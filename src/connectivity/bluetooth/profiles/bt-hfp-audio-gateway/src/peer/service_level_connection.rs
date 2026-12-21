@@ -490,16 +490,25 @@ impl ServiceLevelConnection {
 
     /// Consume and handle a command received from the local device.
     /// This method:
-    ///   1) Attempts to drive the procedure with the `command`. SLCI updates are handled immediately.
-    ///      Any non-SLCI updates received before the SLC has been initialized will be queued and
-    ///      processed FIFO after initialization.
+    ///   1) Attempts to drive the procedure with the `command`. Updates for SLCI and active
+    ///      pre-init HF-initiated procedures are handled immediately. Other unsolicited AG updates
+    ///      received before the SLC has been initialized are queued and processed FIFO after
+    ///      initialization.
     ///   2) Handles any subsequent request from (1) - sending any bytes to the peer
     ///      if needed or queueing up information requests to be consumed by the internal receiver.
     pub async fn receive_ag_request(&mut self, id: ProcedureMarker, command: AgUpdate) {
-        // Non-SLCI requests received before initialization will be queued for later.
-        // If there are still outstanding requests pending initialization, queue the request to
-        // be processed after to maintain ordering of events.
-        if id != ProcedureMarker::SlcInitialization {
+        // Responses to SLCI and pre-init HF-initiated settings procedures must be handled
+        // immediately so the HF receives its OK/ERROR response without deadlocking SLCI.
+        // Unsolicited AG requests (including CallWaitingNotifications) received before
+        // initialization are queued for later, as are requests arriving while the queue is
+        // still draining to maintain event ordering.
+        let bypass_init_queue = matches!(
+            id,
+            ProcedureMarker::SlcInitialization
+                | ProcedureMarker::VolumeSynchronization
+                | ProcedureMarker::Nrec
+        );
+        if !bypass_init_queue {
             if !self.initialized() || !self.requests_pending_initialization.is_empty() {
                 self.requests_pending_initialization.push_back((id, command));
                 return;
@@ -773,13 +782,16 @@ impl FusedStream for ServiceLevelConnection {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::peer::calls::Call;
     use crate::peer::gain_control::Gain;
     use crate::peer::indicators::{
         AgIndicator, BATT_CHG_INDICATOR_INDEX, CALL_HELD_INDICATOR_INDEX, CALL_INDICATOR_INDEX,
     };
     use assert_matches::assert_matches;
     use bt_channel_test_support::{Transport, create_test_channels};
+    use bt_hfp::call::{Direction, Number};
     use bt_hfp::dtmf::Code as DtmfCode;
+    use fidl_fuchsia_bluetooth_hfp::CallState;
     use fuchsia_async as fasync;
     use std::mem::Discriminant;
     use test_case::test_case;
@@ -1115,6 +1127,199 @@ pub(crate) mod tests {
 
         assert!(slc.initialized());
         assert!(!slc.is_active(&slci_marker));
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn benign_settings_commands_during_slci_succeed_and_preserve_state(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut slc, mut remote) = create_and_connect_slc(transport);
+        let slci_marker = ProcedureMarker::SlcInitialization;
+        let ok_bytes = serialize_at_response(at::Response::Ok);
+        let error_bytes = serialize_at_response(at::Response::Error);
+
+        // Start SLCI.
+        let mut fut = remote.send(b"AT+BRSF=0\r".to_vec());
+        assert_write_initiated(exec.run_until_stalled(&mut fut));
+        let response_fn = match exec.run_until_stalled(&mut slc.next()) {
+            Poll::Ready(Some(Ok(SlcRequest::GetAgFeatures { response }))) => response,
+            x => panic!("Expected GetAgFeatures but got: {:?}", x),
+        };
+        do_ag_update(&mut exec, &mut slc, slci_marker, response_fn(AgFeatures::empty()));
+        expect_peer_ready(&mut exec, &mut remote, None);
+        expect_slc_pending(&mut exec, &mut slc);
+
+        // Queue an unsolicited AG update so `requests_pending_initialization` is non-empty.
+        do_ag_update(
+            &mut exec,
+            &mut slc,
+            ProcedureMarker::PhoneStatus,
+            AgIndicator::Call(0).into(),
+        );
+        expect_peer_pending(&mut exec, &mut remote);
+
+        // Benign synchronous settings commands reply OK immediately and update SlcState.
+        for cmd in [&b"AT+CLIP=1\r"[..], &b"AT+CCWA=1\r"[..], &b"AT+CMEE=1\r"[..]] {
+            let mut fut = remote.send(cmd.to_vec());
+            assert_write_initiated(exec.run_until_stalled(&mut fut));
+            expect_slc_pending(&mut exec, &mut slc);
+            expect_peer_ready(&mut exec, &mut remote, Some(ok_bytes.clone()));
+            assert!(!slc.initialized());
+            assert!(slc.is_active(&slci_marker));
+        }
+        assert!(slc.state.call_line_ident_notifications);
+        assert!(slc.state.call_waiting_notifications);
+        assert!(slc.state.extended_errors);
+
+        // Unsolicited AG CallWaiting notification must stay queued until SLCI completes,
+        // even though HF enabled AT+CCWA=1 mid-SLCI.
+        let waiting_call = Call::new(
+            1,
+            Number::from_non_at_string("1234567").expect("valid number"),
+            CallState::IncomingWaiting,
+            Direction::MobileTerminated,
+        );
+        let expected_ccwa = at::success(at::Success::Ccwa {
+            ty: waiting_call.number.type_(),
+            number: waiting_call.number.to_at_string(),
+        });
+        do_ag_update(
+            &mut exec,
+            &mut slc,
+            ProcedureMarker::CallWaitingNotifications,
+            AgUpdate::CallWaiting(waiting_call),
+        );
+        expect_slc_pending(&mut exec, &mut slc);
+        expect_peer_pending(&mut exec, &mut remote);
+
+        // AT+VGS=7 and AT+VGM=5 emit SlcRequests and send OK immediately even while
+        // `!slc.initialized()` and `requests_pending_initialization` is non-empty.
+        let mut fut = remote.send(b"AT+VGS=7\r".to_vec());
+        assert_write_initiated(exec.run_until_stalled(&mut fut));
+        let vgs_response = match exec.run_until_stalled(&mut slc.next()) {
+            Poll::Ready(Some(Ok(SlcRequest::SpeakerVolumeSynchronization { level, response }))) => {
+                assert_eq!(level, Gain::try_from(7u8).unwrap());
+                response
+            }
+            x => panic!("Expected SpeakerVolumeSynchronization but got: {:?}", x),
+        };
+        do_ag_update(&mut exec, &mut slc, ProcedureMarker::VolumeSynchronization, vgs_response());
+        expect_peer_ready(&mut exec, &mut remote, Some(ok_bytes.clone()));
+        assert!(!slc.is_active(&ProcedureMarker::VolumeSynchronization));
+        assert!(!slc.initialized());
+
+        let mut fut = remote.send(b"AT+VGM=5\r".to_vec());
+        assert_write_initiated(exec.run_until_stalled(&mut fut));
+        let vgm_response = match exec.run_until_stalled(&mut slc.next()) {
+            Poll::Ready(Some(Ok(SlcRequest::MicrophoneVolumeSynchronization {
+                level,
+                response,
+            }))) => {
+                assert_eq!(level, Gain::try_from(5u8).unwrap());
+                response
+            }
+            x => panic!("Expected MicrophoneVolumeSynchronization but got: {:?}", x),
+        };
+        do_ag_update(&mut exec, &mut slc, ProcedureMarker::VolumeSynchronization, vgm_response());
+        expect_peer_ready(&mut exec, &mut remote, Some(ok_bytes.clone()));
+        assert!(!slc.is_active(&ProcedureMarker::VolumeSynchronization));
+        assert!(!slc.initialized());
+
+        // Invalid AT+VGS=16 returns ERROR, cleans up VolumeSynchronization without wedging it,
+        // and a subsequent valid AT+VGS=7 succeeds.
+        let mut fut = remote.send(b"AT+VGS=16\r".to_vec());
+        assert_write_initiated(exec.run_until_stalled(&mut fut));
+        expect_slc_pending(&mut exec, &mut slc);
+        expect_peer_ready(&mut exec, &mut remote, Some(error_bytes.clone()));
+        assert!(!slc.is_active(&ProcedureMarker::VolumeSynchronization));
+        assert!(slc.is_active(&slci_marker));
+
+        let mut fut = remote.send(b"AT+VGS=7\r".to_vec());
+        assert_write_initiated(exec.run_until_stalled(&mut fut));
+        let vgs_retry_response = match exec.run_until_stalled(&mut slc.next()) {
+            Poll::Ready(Some(Ok(SlcRequest::SpeakerVolumeSynchronization { level, response }))) => {
+                assert_eq!(level, Gain::try_from(7u8).unwrap());
+                response
+            }
+            x => panic!("Expected SpeakerVolumeSynchronization retry but got: {:?}", x),
+        };
+        do_ag_update(
+            &mut exec,
+            &mut slc,
+            ProcedureMarker::VolumeSynchronization,
+            vgs_retry_response(),
+        );
+        expect_peer_ready(&mut exec, &mut remote, Some(ok_bytes.clone()));
+        assert!(!slc.is_active(&ProcedureMarker::VolumeSynchronization));
+
+        // AT+NREC=0 emits SetNrec and sends OK or ERROR immediately while uninitialized.
+        let mut fut = remote.send(b"AT+NREC=0\r".to_vec());
+        assert_write_initiated(exec.run_until_stalled(&mut fut));
+        let nrec_response = match exec.run_until_stalled(&mut slc.next()) {
+            Poll::Ready(Some(Ok(SlcRequest::SetNrec { enable: false, response }))) => response,
+            x => panic!("Expected SetNrec but got: {:?}", x),
+        };
+        do_ag_update(&mut exec, &mut slc, ProcedureMarker::Nrec, nrec_response(Ok(())));
+        expect_peer_ready(&mut exec, &mut remote, Some(ok_bytes.clone()));
+        assert!(!slc.is_active(&ProcedureMarker::Nrec));
+        assert!(!slc.initialized());
+
+        let mut fut = remote.send(b"AT+NREC=0\r".to_vec());
+        assert_write_initiated(exec.run_until_stalled(&mut fut));
+        let nrec_err_response = match exec.run_until_stalled(&mut slc.next()) {
+            Poll::Ready(Some(Ok(SlcRequest::SetNrec { enable: false, response }))) => response,
+            x => panic!("Expected SetNrec but got: {:?}", x),
+        };
+        do_ag_update(&mut exec, &mut slc, ProcedureMarker::Nrec, nrec_err_response(Err(())));
+        expect_peer_ready(&mut exec, &mut remote, Some(error_bytes.clone()));
+        assert!(!slc.is_active(&ProcedureMarker::Nrec));
+        assert!(!slc.initialized());
+
+        // Non-benign HF commands still return ERROR immediately without disrupting SLCI.
+        for cmd in [&b"AT+BIA=1,1,1,1,1,1,1\r"[..], &b"AT+CLCC\r"[..], &b"AT+CHLD=1\r"[..]] {
+            let mut fut = remote.send(cmd.to_vec());
+            assert_write_initiated(exec.run_until_stalled(&mut fut));
+            expect_slc_pending(&mut exec, &mut slc);
+            expect_peer_ready(&mut exec, &mut remote, Some(error_bytes.clone()));
+            assert!(!slc.initialized());
+            assert!(slc.is_active(&slci_marker));
+        }
+
+        // Complete SLCI cleanly.
+        let mut fut = remote.send(b"AT+CIND=?\r".to_vec());
+        assert_write_initiated(exec.run_until_stalled(&mut fut));
+        expect_slc_pending(&mut exec, &mut slc);
+        expect_peer_ready(&mut exec, &mut remote, None);
+
+        let mut fut = remote.send(b"AT+CIND?\r".to_vec());
+        assert_write_initiated(exec.run_until_stalled(&mut fut));
+        let ind_response = match exec.run_until_stalled(&mut slc.next()) {
+            Poll::Ready(Some(Ok(SlcRequest::GetAgIndicatorStatus { response }))) => response,
+            x => panic!("Expected GetAgIndicatorStatus but got: {:?}", x),
+        };
+        do_ag_update(&mut exec, &mut slc, slci_marker, ind_response(AgIndicators::default()));
+        expect_peer_ready(&mut exec, &mut remote, None);
+        expect_slc_pending(&mut exec, &mut slc);
+
+        let mut fut = remote.send(b"AT+CMER=3,0,0,1\r".to_vec());
+        assert_write_initiated(exec.run_until_stalled(&mut fut));
+        expect_slc_ready(&mut exec, &mut slc, std::mem::discriminant(&SlcRequest::Initialized));
+        expect_peer_ready(&mut exec, &mut remote, Some(ok_bytes));
+
+        assert!(slc.initialized());
+        assert!(!slc.is_active(&slci_marker));
+        assert!(slc.state.call_line_ident_notifications);
+        assert!(slc.state.call_waiting_notifications);
+        assert!(slc.state.extended_errors);
+
+        // Now that SLCI is complete, queued unsolicited AG updates (PhoneStatus and CallWaiting)
+        // are drained and sent to the peer.
+        expect_slc_pending(&mut exec, &mut slc);
+        let expected_ciev =
+            at::Response::Success(at::Success::Ciev { ind: CALL_INDICATOR_INDEX as i64, value: 0 });
+        expect_peer_ready(&mut exec, &mut remote, Some(serialize_at_response(expected_ciev)));
+        expect_peer_ready(&mut exec, &mut remote, Some(serialize_at_response(expected_ccwa)));
     }
 
     /// Tests that the SLC is resilient to a new connection being established while there

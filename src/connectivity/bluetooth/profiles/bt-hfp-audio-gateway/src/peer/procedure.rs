@@ -259,6 +259,10 @@ impl ProcedureMarker {
     }
 
     /// Matches the HF `command` to a procedure allowed before SLC Initialization is complete.
+    ///
+    /// In addition to the SLC Initialization commands themselves, benign HF-initiated settings
+    /// commands are allowed during initialization so peers that configure them before SLCI
+    /// completes are acknowledged immediately.
     pub fn match_init_command(command: &at::Command) -> Result<Self, Box<ProcedureError>> {
         match command {
             at::Command::Brsf { .. }
@@ -270,6 +274,11 @@ impl ProcedureMarker {
             | at::Command::CindRead { .. }
             | at::Command::Cmer { .. }
             | at::Command::Bac { .. } => Ok(Self::SlcInitialization),
+            at::Command::Clip { .. } => Ok(Self::CallLineIdentNotifications),
+            at::Command::Ccwa { .. } => Ok(Self::CallWaitingNotifications),
+            at::Command::Cmee { .. } => Ok(Self::ExtendedErrors),
+            at::Command::Vgs { .. } | at::Command::Vgm { .. } => Ok(Self::VolumeSynchronization),
+            at::Command::Nrec { .. } => Ok(Self::Nrec),
             _ => {
                 warn!("Received unexpected HF command before SLC Initialization was complete");
                 Err(Box::new(command.into()))
@@ -568,11 +577,38 @@ mod tests {
             );
         }
 
+        let benign_pre_init_commands = [
+            (at::Command::Clip { enable: true }, ProcedureMarker::CallLineIdentNotifications),
+            (at::Command::Ccwa { enable: true }, ProcedureMarker::CallWaitingNotifications),
+            (at::Command::Cmee { enable: true }, ProcedureMarker::ExtendedErrors),
+            (at::Command::Vgs { level: 7 }, ProcedureMarker::VolumeSynchronization),
+            (at::Command::Vgm { level: 5 }, ProcedureMarker::VolumeSynchronization),
+            (at::Command::Nrec { nrec: false }, ProcedureMarker::Nrec),
+        ];
+        for (command, expected_marker) in benign_pre_init_commands {
+            assert_eq!(
+                ProcedureMarker::match_command(&command, false)
+                    .expect("benign pre-init command to match"),
+                expected_marker,
+                "expected {:?} to match {:?}",
+                command,
+                expected_marker,
+            );
+        }
+
         let non_slci_commands = [
             at::Command::AtdNumber { number: "123".to_string() },
             at::Command::Answer {},
+            at::Command::Chup {},
+            at::Command::Chld { command: "1".to_string() },
             at::Command::Bcc {},
+            at::Command::Bcs { codec: 1 },
             at::Command::Biev { anum: at::BluetoothHFIndicator::EnhancedSafety, value: 1 },
+            at::Command::Bia { indrep: vec![Some(true)] },
+            at::Command::Clcc {},
+            at::Command::CopsRead {},
+            at::Command::Cnum {},
+            at::Command::Vts { code: "1".to_string() },
         ];
         for command in non_slci_commands {
             assert_matches!(
