@@ -32,6 +32,7 @@ namespace {
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::Pair;
 using ::testing::UnorderedElementsAre;
 
@@ -377,6 +378,201 @@ TEST_F(AttachmentManagerTest, AllowlistedOptInKeyIsCollectedOnce) {
 
   EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite(), {"default"})),
               UnorderedElementsAre(Pair("default", AttachmentValueIs("val1"))));
+  EXPECT_EQ(default_provider.GetCount(), 1u);
+}
+
+TEST_F(AttachmentManagerTest, PatternMatchesZeroKeys) {
+  SimpleAttachmentProvider provider(dispatcher(), zx::sec(0),
+                                    {
+                                        {"exact.txt", "exact_value"},
+                                        {"unmatched.txt", "ignored"},
+                                    });
+
+  AttachmentManager unmatched_only(
+      dispatcher(), Clock(), {"log.system.previous_boot_*.txt", "annotations.previous_boot*.json"},
+      {&provider});
+  EXPECT_THAT(unmatched_only.Allowlist(), IsEmpty());
+  EXPECT_THAT(Run(unmatched_only.GetAttachments(zx::duration::infinite())), IsEmpty());
+  EXPECT_EQ(provider.GetCount(), 0u);
+
+  AttachmentManager mixed(
+      dispatcher(), Clock(),
+      {"exact.txt", "log.system.previous_boot_*.txt", "annotations.previous_boot*.json"},
+      {&provider});
+  EXPECT_THAT(mixed.Allowlist(), UnorderedElementsAre("exact.txt"));
+  EXPECT_THAT(Run(mixed.GetAttachments(zx::duration::infinite())),
+              UnorderedElementsAre(Pair("exact.txt", AttachmentValueIs("exact_value"))));
+  EXPECT_EQ(provider.GetCount(), 1u);
+}
+
+TEST_F(AttachmentManagerTest, PatternMatchesSingleAndMultipleKeysAcrossProviders) {
+  SimpleAttachmentProvider provider1(dispatcher(), zx::sec(0),
+                                     {
+                                         {"log.system.previous_boot.txt", "boot1"},
+                                         {"log.system.previous_boot_2.txt", "boot2"},
+                                         {"log.system.previous_boot_10.txt", "boot10"},
+                                         {"annotations.previous_boot.json", "ann1"},
+                                         {"annotations.previous_boot_2.json", "ann2"},
+                                         {"annotations.previous_boot_10.json", "ann10"},
+                                         {"logXsystem.previous_boot_2.txt", "dot_mismatch"},
+                                         {"annotations.json", "not_previous_boot"},
+                                     });
+  SimpleAttachmentProvider provider2(dispatcher(), zx::sec(0),
+                                     {
+                                         {"log.system.previous_boot_extra.txt", "extra"},
+                                         {"literal[0].txt", "bracket"},
+                                         {"literal0.txt", "no_bracket"},
+                                     });
+
+  AttachmentManager manager(dispatcher(), Clock(),
+                            {
+                                "log.system.previous_boot.txt",
+                                "log.system.previous_boot_*.txt",
+                                "annotations.previous_boot*.json",
+                                "literal[0].*",
+                            },
+                            {&provider1, &provider2});
+
+  EXPECT_THAT(
+      manager.Allowlist(),
+      UnorderedElementsAre("log.system.previous_boot.txt", "log.system.previous_boot_2.txt",
+                           "log.system.previous_boot_10.txt", "log.system.previous_boot_extra.txt",
+                           "annotations.previous_boot.json", "annotations.previous_boot_2.json",
+                           "annotations.previous_boot_10.json", "literal[0].txt"));
+
+  EXPECT_THAT(
+      Run(manager.GetAttachments(zx::duration::infinite())),
+      UnorderedElementsAre(Pair("log.system.previous_boot.txt", AttachmentValueIs("boot1")),
+                           Pair("log.system.previous_boot_2.txt", AttachmentValueIs("boot2")),
+                           Pair("log.system.previous_boot_10.txt", AttachmentValueIs("boot10")),
+                           Pair("log.system.previous_boot_extra.txt", AttachmentValueIs("extra")),
+                           Pair("annotations.previous_boot.json", AttachmentValueIs("ann1")),
+                           Pair("annotations.previous_boot_2.json", AttachmentValueIs("ann2")),
+                           Pair("annotations.previous_boot_10.json", AttachmentValueIs("ann10")),
+                           Pair("literal[0].txt", AttachmentValueIs("bracket"))));
+}
+
+TEST_F(AttachmentManagerTest, MultipleWildcardsAndBoundaryMatching) {
+  SimpleAttachmentProvider provider(dispatcher(), zx::sec(0),
+                                    {
+                                        {"abc", "v1"},
+                                        {"axbxbxc", "v2"},
+                                        {"ab", "drop1"},
+                                        {"ac", "drop2"},
+                                        {"aba", "drop3"},
+                                        {"ababa", "drop4"},
+                                        {"abaaba", "v3"},
+                                        {"abaXaba", "v4"},
+                                        {"foo.bar", "v5"},
+                                    });
+
+  AttachmentManager manager(dispatcher(), Clock(), {"a*b*c", "aba*aba", "foo**bar"}, {&provider});
+
+  EXPECT_THAT(manager.Allowlist(),
+              UnorderedElementsAre("abc", "axbxbxc", "abaaba", "abaXaba", "foo.bar"));
+  EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite())),
+              UnorderedElementsAre(
+                  Pair("abc", AttachmentValueIs("v1")), Pair("axbxbxc", AttachmentValueIs("v2")),
+                  Pair("abaaba", AttachmentValueIs("v3")), Pair("abaXaba", AttachmentValueIs("v4")),
+                  Pair("foo.bar", AttachmentValueIs("v5"))));
+}
+
+TEST_F(AttachmentManagerTest, QuestionMarkMatchesLiterally) {
+  SimpleAttachmentProvider provider(dispatcher(), zx::sec(0),
+                                    {
+                                        {"slot_?.bin", "exact_question"},
+                                        {"slot_a.bin", "letter_a"},
+                                        {"pref_?.txt", "pattern_question"},
+                                        {"pref_a.txt", "pattern_letter"},
+                                    });
+
+  AttachmentManager manager(dispatcher(), Clock(), {"slot_?.bin", "pref_?.*"}, {&provider});
+
+  EXPECT_THAT(manager.Allowlist(), UnorderedElementsAre("slot_?.bin", "pref_?.txt"));
+  EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite())),
+              UnorderedElementsAre(Pair("slot_?.bin", AttachmentValueIs("exact_question")),
+                                   Pair("pref_?.txt", AttachmentValueIs("pattern_question"))));
+}
+
+TEST_F(AttachmentManagerTest, QuestionMarkEntryRequiresExactProvider) {
+  SimpleAttachmentProvider provider(dispatcher(), zx::sec(0), "slot_a.bin", "value");
+
+  ASSERT_DEATH(
+      { AttachmentManager manager(dispatcher(), Clock(), {"slot_?.bin"}, {&provider}); },
+      HasSubstr("Attachment \"slot_?.bin\" collected by 0 providers"));
+}
+
+TEST_F(AttachmentManagerTest, OverlappingExactAndPatternEntries) {
+  SimpleAttachmentProvider provider(dispatcher(), zx::sec(0),
+                                    {
+                                        {"log.a.txt", "exact_and_patterns"},
+                                        {"log.b.txt", "overlapping_patterns"},
+                                        {"other.txt", "leading_star"},
+                                        {"other.bin", "unmatched"},
+                                    });
+
+  AttachmentManager manager(dispatcher(), Clock(), {"log.a.txt", "log.*.txt", "*.txt"},
+                            {&provider});
+
+  EXPECT_THAT(manager.Allowlist(), UnorderedElementsAre("log.a.txt", "log.b.txt", "other.txt"));
+  EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite())),
+              UnorderedElementsAre(Pair("log.a.txt", AttachmentValueIs("exact_and_patterns")),
+                                   Pair("log.b.txt", AttachmentValueIs("overlapping_patterns")),
+                                   Pair("other.txt", AttachmentValueIs("leading_star"))));
+  EXPECT_EQ(provider.GetCount(), 1u);
+}
+
+TEST_F(AttachmentManagerTest, ExactEntryStillRequiresProviderWhenPatternsPresent) {
+  SimpleAttachmentProvider provider(dispatcher(), zx::sec(0), "present.1", "value");
+
+  ASSERT_DEATH(
+      {
+        AttachmentManager manager(dispatcher(), Clock(), {"missing.exact", "present.*"},
+                                  {&provider});
+      },
+      HasSubstr("Attachment \"missing.exact\" collected by 0 providers"));
+}
+
+TEST_F(AttachmentManagerTest, DuplicateProviderKeyMatchedByPattern) {
+  SimpleAttachmentProvider provider1(dispatcher(), zx::sec(0),
+                                     {{"log.a", "value1"}, {"log.shared", "value1"}});
+  SimpleAttachmentProvider provider2(dispatcher(), zx::sec(0),
+                                     {{"log.b", "value2"}, {"log.shared", "value2"}});
+
+  ASSERT_DEATH(
+      { AttachmentManager manager(dispatcher(), Clock(), {"log.*"}, {&provider1, &provider2}); },
+      HasSubstr("Attachment \"log.shared\" collected by 2 providers"));
+}
+
+TEST_F(AttachmentManagerTest, OptInKeyCollidingWithExactAllowlist) {
+  SimpleAttachmentProvider default_provider(dispatcher(), zx::sec(0), "shared", "val1");
+  SimpleAttachmentProvider opt_in_provider(dispatcher(), zx::sec(0), "shared", "val2");
+
+  ASSERT_DEATH(
+      {
+        AttachmentManager manager(dispatcher(), Clock(), {"shared"}, {&default_provider},
+                                  {&opt_in_provider});
+      },
+      HasSubstr("Opt-in attachment \"shared\" also in allowlist"));
+}
+
+TEST_F(AttachmentManagerTest, OptInKeyCollidingWithAllowlistPattern) {
+  SimpleAttachmentProvider opt_in_provider(dispatcher(), zx::sec(0), "starnix_zxdump.zst", "dump");
+
+  ASSERT_DEATH(
+      {
+        AttachmentManager manager(dispatcher(), Clock(), {"starnix_*.zst"}, {}, {&opt_in_provider});
+      },
+      HasSubstr("Opt-in attachment \"starnix_zxdump.zst\" also in allowlist"));
+}
+
+TEST_F(AttachmentManagerTest, PatternAllowlistedOptInKeyIsCollectedOnce) {
+  SimpleAttachmentProvider default_provider(dispatcher(), zx::sec(0), "log.1", "val1");
+
+  AttachmentManager manager(dispatcher(), Clock(), {"log.*"}, {&default_provider});
+
+  EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite(), {"log.1"})),
+              UnorderedElementsAre(Pair("log.1", AttachmentValueIs("val1"))));
   EXPECT_EQ(default_provider.GetCount(), 1u);
 }
 

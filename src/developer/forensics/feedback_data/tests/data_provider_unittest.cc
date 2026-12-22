@@ -97,8 +97,8 @@ class DataProviderTest : public UnitTestFixture {
         opt_in_attachment_providers);
     data_provider_ = std::make_unique<DataProvider>(
         dispatcher(), services(), &clock_, &redactor_, default_snapshot_annotations,
-        attachment_allowlist, cobalt_.get(), annotation_manager_.get(), attachment_manager_.get(),
-        inspect_data_budget_.get());
+        attachment_manager_->Allowlist(), cobalt_.get(), annotation_manager_.get(),
+        attachment_manager_.get(), inspect_data_budget_.get());
   }
 
   Snapshot GetSnapshot(std::optional<zx::channel> channel = std::nullopt,
@@ -554,6 +554,46 @@ TEST_F(DataProviderTest, GetSnapshotOmitsStarnixZxdumpWhenNotRequested) {
   rapidjson::Document metadata;
   ASSERT_FALSE(metadata.Parse(unpacked.at(kAttachmentMetadata).c_str()).HasParseError());
   EXPECT_FALSE(metadata["files"].HasMember(kAttachmentStarnixZxdump));
+}
+
+TEST_F(DataProviderTest, GetSnapshotPatternAllowlistUsesConcreteKeysInMetadata) {
+  constexpr char kMatchedKey[] = "log.system.previous_boot_2.txt";
+  constexpr char kMatchedPattern[] = "log.system.previous_boot_*.txt";
+  constexpr char kUnmatchedPattern[] = "annotations.previous_boot*.json";
+
+  StubAttachmentProvider previous_boot_provider(kMatchedKey, "timed_out");
+  SetUpDataProvider(kDefaultAnnotations, /*attachment_allowlist=*/
+                    {
+                        kMatchedPattern,
+                        kUnmatchedPattern,
+                    },
+                    /*startup_annotations=*/{}, /*attachment_providers=*/{&previous_boot_provider});
+
+  feedback::Annotations annotations;
+  fuchsia_feedback::Attachment archive;
+  data_provider_->GetSnapshotInternal(
+      zx::sec(1), uuid::Generate(),
+      [&annotations, &archive](feedback::Annotations result_annotations,
+                               fuchsia_feedback::Attachment result_archive) {
+        annotations = std::move(result_annotations);
+        archive = std::move(result_archive);
+      });
+
+  previous_boot_provider.CompleteSuccessfully("previous boot 2 logs");
+  RunLoopUntilIdle();
+
+  const std::map<std::string, std::string> unpacked = UnpackArchive(archive);
+  ASSERT_TRUE(unpacked.contains(kMatchedKey));
+  EXPECT_EQ(unpacked.at(kMatchedKey), "previous boot 2 logs");
+  EXPECT_FALSE(unpacked.contains(kMatchedPattern));
+  EXPECT_FALSE(unpacked.contains(kUnmatchedPattern));
+
+  rapidjson::Document metadata;
+  ASSERT_FALSE(metadata.Parse(unpacked.at(kAttachmentMetadata).c_str()).HasParseError());
+  ASSERT_TRUE(metadata["files"].HasMember(kMatchedKey));
+  EXPECT_STREQ(metadata["files"][kMatchedKey]["state"].GetString(), "complete");
+  EXPECT_FALSE(metadata["files"].HasMember(kMatchedPattern));
+  EXPECT_FALSE(metadata["files"].HasMember(kUnmatchedPattern));
 }
 
 }  // namespace

@@ -36,9 +36,9 @@ FeedbackData::FeedbackData(async_dispatcher_t* dispatcher,
       cobalt_(cobalt),
       inspect_node_manager_(inspect_root),
       inspect_data_budget_(options.limit_inspect_data, &inspect_node_manager_, cobalt_),
-      attachment_providers_(MakeAttachmentProviders(
-          options.persisted_logs_config, redactor,
-          std::move(options.snapshot_config.attachment_allowlist), std::move(options.root_job))),
+      attachment_providers_(MakeAttachmentProviders(options.persisted_logs_config, redactor,
+                                                    options.snapshot_config.attachment_allowlist,
+                                                    std::move(options.root_job))),
       data_provider_(dispatcher_, services_, clock_, redactor,
                      options.snapshot_config.default_annotations, attachment_providers_.Allowlist(),
                      cobalt_, annotation_manager, attachment_providers_.GetAttachmentManager(),
@@ -46,7 +46,7 @@ FeedbackData::FeedbackData(async_dispatcher_t* dispatcher,
 
 AttachmentProviders FeedbackData::MakeAttachmentProviders(
     const PersistedLogsConfig& persisted_logs_config, RedactorBase* redactor,
-    std::set<std::string> allowlist, zx::job root_job) {
+    const std::set<std::string>& allowlist, zx::job root_job) {
   // Explicitly create the previous boot logs provider before spawning system_log_recorder so that
   // the provider has a chance to delete expired boots before the system log recorder checks what's
   // on disk.
@@ -54,7 +54,7 @@ AttachmentProviders FeedbackData::MakeAttachmentProviders(
       MakePreviousBootLogs(dispatcher_, clock_, persisted_logs_config);
   return AttachmentProviders(dispatcher_, services_, SpawnSystemLogRecorder(),
                              std::move(previous_boot_logs), clock_, redactor, &inspect_data_budget_,
-                             std::move(allowlist), cobalt_, std::move(root_job));
+                             allowlist, cobalt_, std::move(root_job));
 }
 
 feedback_data::DataProvider* FeedbackData::DataProvider() { return &data_provider_; }
