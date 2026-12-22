@@ -756,7 +756,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/hci/transport/uart/cpp:uart",
+            "package_target": "//src/connectivity/bluetooth/hci/transport/uart/cpp:package",
             "driver_components": ["meta/bt-transport-uart.cm"],
         },
     ],
