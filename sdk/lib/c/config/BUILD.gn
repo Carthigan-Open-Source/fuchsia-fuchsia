@@ -162,12 +162,38 @@ config_categories = [
   },
   {
     name = "string"
-    set = [
-      "LIBC_CONF_FIND_FIRST_CHARACTER_IMPL=element",
-      "LIBC_CONF_STRCMP_IMPL=element",
-      "LIBC_CONF_STRING_LENGTH_IMPL=element",
-      "LIBC_CONF_MEMCPY_X86_USE_NTA_STORES",
-    ]
+    set = [ "LIBC_CONF_MEMCPY_X86_USE_NTA_STORES" ]
+    if (!is_kernel && !is_gcc &&
+        (current_cpu == "x64" || current_cpu == "arm64")) {
+      # Use generic Clang SIMD vector implementations where SIMD is available
+      # (including user.basic, which carries the "no-floating-point" tag but
+      # still enables x64 SSE2 and arm64 NEON).  cpp::simd degrades to 1-byte
+      # vectors on riscv64, so keep it disabled there.
+      set += [
+        "LIBC_CONF_FIND_FIRST_CHARACTER_IMPL=clang_vector",
+        "LIBC_CONF_STRCMP_IMPL=clang_vector",
+        "LIBC_CONF_STRING_LENGTH_IMPL=clang_vector",
+      ]
+    } else if (!is_kernel && is_gcc && current_cpu == "x64") {
+      set += [
+        "LIBC_CONF_FIND_FIRST_CHARACTER_IMPL=arch_vector",
+        "LIBC_CONF_STRCMP_IMPL=element",
+        "LIBC_CONF_STRING_LENGTH_IMPL=arch_vector",
+      ]
+    } else if (!is_kernel && is_gcc && current_cpu == "arm64") {
+      # arch_vector does not implement find_first_character on arm64.
+      set += [
+        "LIBC_CONF_FIND_FIRST_CHARACTER_IMPL=word",
+        "LIBC_CONF_STRCMP_IMPL=element",
+        "LIBC_CONF_STRING_LENGTH_IMPL=arch_vector",
+      ]
+    } else {
+      set += [
+        "LIBC_CONF_FIND_FIRST_CHARACTER_IMPL=word",
+        "LIBC_CONF_STRCMP_IMPL=element",
+        "LIBC_CONF_STRING_LENGTH_IMPL=word",
+      ]
+    }
     unset = [
       "LIBC_CONF_MEMSET_X86_USE_SOFTWARE_PREFETCHING",
       "LIBC_CONF_USE_MEM_BUILTINS",
