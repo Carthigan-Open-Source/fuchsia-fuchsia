@@ -97,6 +97,10 @@ impl TryFrom<u8> for ActionIdentifier {
 pub struct MimeType(String);
 
 impl MimeType {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub fn len(&self) -> usize {
         // The encoded format for the MimeType includes a 1 byte null terminator.
         self.0.len() + 1
@@ -1535,16 +1539,22 @@ mod tests {
             0x74, 0x65, 0x78, 0x74, 0x2f, 0x78, 0x2d, 0x76, 0x43, 0x61, 0x72, 0x64,
             0x00, // 'text/x-vCard'
         ];
-        let result = Header::decode(&type_buf).expect("can decode type header");
-        assert_eq!(result, Header::Type("text/x-vCard".into()));
+        let Header::Type(mime) = Header::decode(&type_buf).expect("can decode type header") else {
+            panic!("expected Header::Type");
+        };
+        assert_eq!(mime.as_str(), "text/x-vCard");
 
         let empty_type_buf = [
             0x42, // HI = Type
             0x00, 0x04, // Total length = 4
             0x00, // Text = empty string with null terminator.
         ];
-        let result = Header::decode(&empty_type_buf).expect("can decode type header");
-        assert_eq!(result, Header::Type("".into()));
+        let Header::Type(empty_mime) =
+            Header::decode(&empty_type_buf).expect("can decode type header")
+        else {
+            panic!("expected Header::Type");
+        };
+        assert_eq!(empty_mime.as_str(), "");
     }
 
     #[fuchsia::test]
