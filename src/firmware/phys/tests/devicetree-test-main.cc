@@ -20,8 +20,6 @@
 #include "test-main.h"
 
 void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
-  ArchSetUpCpu();
-
   // For testing purposes, we explicitly initialize the uart from the
   // devicetree before anything. There is no harm in reinitializing the
   // uart later if the test chooses to call InitMemory.
