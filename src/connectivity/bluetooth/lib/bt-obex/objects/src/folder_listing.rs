@@ -330,6 +330,23 @@ enum ParsedXmlEvent {
     FileElement(File),
 }
 
+impl ParsedXmlEvent {
+    fn append_text(event: Option<&mut Self>, data: String) -> Result<(), Error> {
+        match event {
+            Some(
+                Self::FolderElement(Folder { data: target, .. })
+                | Self::FileElement(File { data: target, .. }),
+            ) => {
+                if !data.is_empty() {
+                    target.get_or_insert_with(String::new).push_str(&data);
+                }
+            }
+            _ => return Err(Error::InvalidData(data)),
+        }
+        Ok(())
+    }
+}
+
 /// FolderListing struct represents the list of the objects in the current folder.
 /// See OBEX v1.4 section 9.1.4 for XML Document Definition for OBEX folder listing.
 /// Version field is not stated explicitly since we only support version 1.0.
@@ -378,12 +395,7 @@ impl Parser for FolderListing {
 
     /// Parses FolderListing from raw bytes of XML data.
     fn parse<R: std::io::prelude::Read>(buf: R) -> Result<Self, Self::Error> {
-        let mut reader = ParserConfig::new()
-            .ignore_comments(true)
-            .whitespace_to_characters(true)
-            .cdata_to_characters(true)
-            .trim_whitespace(true)
-            .create_reader(buf);
+        let mut reader = ParserConfig::new().ignore_comments(false).create_reader(buf);
         let mut prev = Vec::new();
 
         // Process start of document.
@@ -397,7 +409,10 @@ impl Parser for FolderListing {
 
         // Process start of folder listing element.
         let mut xml_event = reader.next()?;
-        while matches!(xml_event, XmlEvent::Doctype { .. } | XmlEvent::Comment(_)) {
+        while matches!(
+            xml_event,
+            XmlEvent::Doctype { .. } | XmlEvent::Comment(_) | XmlEvent::Whitespace(_)
+        ) {
             xml_event = reader.next()?;
         }
         let _ = Self::validate_folder_listing_element(xml_event)?;
@@ -413,14 +428,20 @@ impl Parser for FolderListing {
             let e = reader.next()?;
             let invalid_elem_err = Err(Error::InvalidData(format!("{:?}", e)));
             match e {
-                XmlEvent::StartElement { ref name, .. } => {
+                XmlEvent::StartElement { ref name, ref attributes, .. } => {
+                    if !matches!(prev.last(), Some(ParsedXmlEvent::FolderListingElement)) {
+                        return Err(Error::InvalidData(name.to_string()));
+                    }
                     match (
                         name.prefix.as_deref(),
                         name.namespace.as_deref(),
                         name.local_name.as_str(),
                     ) {
                         (None, None, PARENT_FOLDER_ELEM) => {
-                            prev.push(ParsedXmlEvent::ParentFolderElement)
+                            if let Some(a) = attributes.first() {
+                                return Err(Error::InvalidData(format!("{a:?}")));
+                            }
+                            prev.push(ParsedXmlEvent::ParentFolderElement);
                         }
                         (None, None, FOLDER_ELEM) => {
                             prev.push(ParsedXmlEvent::FolderElement(e.try_into()?))
@@ -467,26 +488,25 @@ impl Parser for FolderListing {
                         _ => return invalid_elem_err,
                     };
                 }
-                XmlEvent::Characters(data) => {
-                    let err = Err(Error::InvalidData(data.clone()));
-                    if let Some(mut event) = prev.pop() {
-                        match &mut event {
-                            ParsedXmlEvent::FolderElement(f) => f.data = Some(data),
-                            ParsedXmlEvent::FileElement(f) => f.data = Some(data),
-                            _ => return err,
-                        };
-                        prev.push(event);
-                    } else {
-                        return err;
-                    }
+                XmlEvent::Characters(data) | XmlEvent::CData(data) => {
+                    ParsedXmlEvent::append_text(prev.last_mut(), data)?;
                 }
+                XmlEvent::Whitespace(data) => match prev.last() {
+                    Some(ParsedXmlEvent::DocumentStart | ParsedXmlEvent::FolderListingElement) => {}
+                    _ => ParsedXmlEvent::append_text(prev.last_mut(), data)?,
+                },
                 XmlEvent::EndDocument => {
                     if !finished_folder_listing {
                         return Err(Error::MissingData(format!("closing {FOLDER_LISTING_ELEM}")));
                     }
                     finished_document = true;
                 }
-                XmlEvent::Doctype { .. } | XmlEvent::Comment(_) => {}
+                XmlEvent::Doctype { .. } => {}
+                XmlEvent::Comment(data) => {
+                    if matches!(prev.last(), Some(ParsedXmlEvent::ParentFolderElement)) {
+                        return Err(Error::InvalidData(data));
+                    }
+                }
                 _ => return invalid_elem_err,
             }
         }
@@ -926,6 +946,100 @@ mod tests {
                 FormattedDateTimeObj::from_str(non_canonical).is_err(),
                 "expected canonical check to reject {non_canonical:?}"
             );
+        }
+    }
+
+    #[test]
+    fn parse_and_build_preserves_display_name_whitespace_and_concatenates_chunks() {
+        let xml = br#"<folder-listing version="1.0">
+            <folder name="A">  spaced folder  </folder>
+            <folder name="B"><![CDATA[]]></folder>
+            <file name="b.txt">part1 <!-- comment --> part2</file>
+            <file name="c.txt">   </file>
+            <file name="d.txt"><![CDATA[  cdata & text  ]]></file>
+            <file name="e.txt"><![CDATA[]]></file>
+            <file name="f.txt"><![CDATA[   ]]></file>
+            <file name="g.txt">a<![CDATA[]]>b</file>
+        </folder-listing>"#;
+        let listing = FolderListing::parse(Cursor::new(xml)).expect("should parse");
+        assert_eq!(
+            listing,
+            FolderListing {
+                parent_folder: false,
+                folders: vec![
+                    Folder {
+                        data: Some("  spaced folder  ".to_string()),
+                        attributes: attrs([FolderListingAttribute::Name("A".to_string())]),
+                    },
+                    Folder {
+                        data: None,
+                        attributes: attrs([FolderListingAttribute::Name("B".to_string())]),
+                    },
+                ],
+                files: vec![
+                    File {
+                        data: Some("part1  part2".to_string()),
+                        attributes: attrs([FolderListingAttribute::Name("b.txt".to_string())]),
+                    },
+                    File {
+                        data: Some("   ".to_string()),
+                        attributes: attrs([FolderListingAttribute::Name("c.txt".to_string())]),
+                    },
+                    File {
+                        data: Some("  cdata & text  ".to_string()),
+                        attributes: attrs([FolderListingAttribute::Name("d.txt".to_string())]),
+                    },
+                    File {
+                        data: None,
+                        attributes: attrs([FolderListingAttribute::Name("e.txt".to_string())]),
+                    },
+                    File {
+                        data: Some("   ".to_string()),
+                        attributes: attrs([FolderListingAttribute::Name("f.txt".to_string())]),
+                    },
+                    File {
+                        data: Some("ab".to_string()),
+                        attributes: attrs([FolderListingAttribute::Name("g.txt".to_string())]),
+                    },
+                ],
+            }
+        );
+
+        let mut buf = Vec::new();
+        listing.build(&mut buf).expect("should build");
+        assert_eq!(listing, FolderListing::parse(Cursor::new(buf)).expect("should roundtrip"));
+    }
+
+    #[test]
+    fn parse_rejects_nested_trailing_elements_and_parent_folder_content() {
+        let parent_attr_err = FolderListing::parse(Cursor::new(
+            br#"<folder-listing version="1.0"><parent-folder name="up"/></folder-listing>"#,
+        ))
+        .expect_err("parent-folder attribute should fail");
+        assert!(
+            matches!(&parent_attr_err, Error::InvalidData(msg) if msg.contains("name") && !msg.contains("parent-folder")),
+            "unexpected error {parent_attr_err:?}"
+        );
+
+        for bad_xml in [
+            br#"<folder-listing version="1.0"><folder name="A"><file name="B"/></folder></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><file name="A"><file name="B"/></file></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><folder-listing version="1.0"/></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><parent-folder><folder name="A"/></parent-folder></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><parent-folder name="up"/></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"/><folder name="A"/>"#.as_slice(),
+            br#"<folder-listing version="1.0"></folder-listing><folder-listing version="1.0"/>"#.as_slice(),
+            br#"<folder-listing version="1.0"><parent-folder> </parent-folder></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><parent-folder>x</parent-folder></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><parent-folder><!-- comment --></parent-folder></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><parent-folder><![CDATA[]]></parent-folder></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><parent-folder><![CDATA[ ]]></parent-folder></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><![CDATA[]]></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><![CDATA[   ]]></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0">stray</folder-listing>"#.as_slice(),
+        ] {
+            let err = FolderListing::parse(Cursor::new(bad_xml)).expect_err("should fail");
+            assert!(matches!(err, Error::InvalidData(_)), "unexpected error {err:?}");
         }
     }
 }
