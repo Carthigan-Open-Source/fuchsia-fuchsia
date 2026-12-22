@@ -49,9 +49,17 @@ pub enum ReadError {
     #[error("read_head {read_head} is out of bounds for capacity {capacity}")]
     ReadHeadOutOfBounds { read_head: u32, capacity: u32 },
 
+    /// A record's declared payload length exceeded the remaining bytes in the used region.
+    #[error("record payload length {record_length} exceeds remaining used bytes {remaining_bytes}")]
+    RecordTruncated { record_length: u32, remaining_bytes: u32 },
+
     /// A varint length prefix ended before reaching a terminating byte (MSB `0`).
     #[error("truncated LEB128 varint length prefix")]
     TruncatedVarint,
+
+    /// Decoding `live_records` frames did not consume the exact `used_bytes` implied by the header.
+    #[error("decoded record bytes {actual} did not match header used_bytes {expected}")]
+    UsedBytesMismatch { expected: u32, actual: u32 },
 
     /// A varint length prefix exceeded the [`crate::MAX_VARINT_BYTES`] (4-byte) limit.
     #[error("LEB128 varint length prefix exceeds maximum 4-byte width")]

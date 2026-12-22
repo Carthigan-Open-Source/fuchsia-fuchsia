@@ -24,6 +24,7 @@ rustc_library(
         "src/error.rs",
         "src/format.rs",
         "src/lib.rs",
+        "src/reader.rs",
         "src/varint.rs",
         "src/writer.rs",
     ],

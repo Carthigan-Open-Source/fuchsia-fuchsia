@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Writer ([`RingBuffer`]) and wire-format primitives for the Inspect `"RB01"` binary ring buffer
-//! stored inside an Inspect `BlobProperty`.
+//! Writer ([`RingBuffer`]), reader ([`RingBufferReader`]), and wire-format primitives
+//! for the Inspect `"RB01"` binary ring buffer stored inside an Inspect `BlobProperty`.
 //!
 //! # Layout
 //!
@@ -26,16 +26,16 @@
 
 #![forbid(unsafe_code)]
 
-// TODO(https://fxbug.dev/573704688): Remove once the reader module is added.
-#[allow(dead_code)]
 pub(crate) mod circular;
 mod error;
 mod format;
+mod reader;
 pub(crate) mod varint;
 mod writer;
 
 pub use error::{ReadError, WriteError};
 pub use format::{HEADER_MAGIC, MAX_CAPACITY, RING_BUFFER_HEADER_SIZE_BYTES, RingBufferHeader};
+pub use reader::{Iter, RingBufferReader};
 pub use varint::{MAX_RECORD_SIZE, MAX_VARINT_BYTES};
 pub use writer::RingBuffer;
 

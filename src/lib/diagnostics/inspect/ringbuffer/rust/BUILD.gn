@@ -61,6 +61,7 @@ rustc_library("inspect-ringbuffer") {
     "src/error.rs",
     "src/format.rs",
     "src/lib.rs",
+    "src/reader.rs",
     "src/varint.rs",
     "src/writer.rs",
   ]
@@ -84,6 +85,7 @@ rustc_test("inspect_ringbuffer_test") {
     "src/error.rs",
     "src/format.rs",
     "src/lib.rs",
+    "src/reader.rs",
     "src/varint.rs",
     "src/writer.rs",
   ]

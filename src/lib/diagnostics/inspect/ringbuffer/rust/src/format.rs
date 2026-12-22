@@ -307,8 +307,6 @@ impl RingBufferHeader {
 
     /// Parses and validates the header at the start of `bytes`, returning
     /// `(header, payload_slice, used_bytes)`.
-    // TODO(https://fxbug.dev/573704688): Remove once the reader module is added.
-    #[allow(dead_code)]
     pub(crate) fn parse_from_prefix(bytes: &[u8]) -> Result<(Self, &[u8], u32), ReadError> {
         let (raw, payload) = RawHeader::read_from_prefix(bytes).map_err(|_| {
             ReadError::BufferTooSmall { actual: bytes.len(), min: RING_BUFFER_HEADER_SIZE_BYTES }
