@@ -19,6 +19,7 @@ rustc_library(
         "src/lossy_utf8.rs",
         "src/opaque.rs",
         "src/opaque_bytes.rs",
+        "src/parse_int.rs",
         "src/pin_init.rs",
         "src/ptr.rs",
         "src/static_assert.rs",
