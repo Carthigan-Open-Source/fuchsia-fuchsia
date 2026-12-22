@@ -9,8 +9,8 @@ import json
 from pathlib import Path
 from sys import stderr
 
-from fuchsia.tools.licenses.common_types import DictReader
-from fuchsia.tools.licenses.spdx_types import (
+from licenses.tools.common_types import DictReader
+from licenses.tools.spdx_types import (
     SpdxDocument,
     SpdxDocumentBuilder,
     SpdxExtractedLicensingInfo,

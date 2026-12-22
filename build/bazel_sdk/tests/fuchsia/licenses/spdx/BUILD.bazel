@@ -15,6 +15,7 @@ load(
     "fuchsia_licenses_spdx",
 )
 load("@rules_license//rules:license.bzl", "license")
+load(":common_test.bzl", "to_package_str_test")
 
 package(
     default_applicable_licenses = [":default_license"],
@@ -123,4 +124,10 @@ diff_test(
     file1 = "expected_licenses.spdx.json",
     file2 = ":actual_licenses_deprecated.spdx.json",
     visibility = ["//visibility:public"],
+)
+
+to_package_str_test(
+    name = "to_package_str_test",
+    target_under_test = ":default_license",
+    visibility = ["//:__pkg__"],
 )

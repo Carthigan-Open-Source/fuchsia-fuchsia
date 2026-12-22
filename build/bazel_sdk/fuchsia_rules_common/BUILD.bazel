@@ -15,6 +15,7 @@ filegroup(
         "@fuchsia_rules_common//components:bzl_srcs",
         "@fuchsia_rules_common//debug_symbols:bzl_srcs",
         "@fuchsia_rules_common//devicetree:bzl_srcs",
+        "@fuchsia_rules_common//licenses:bzl_srcs",
         "@fuchsia_rules_common//packages:bzl_srcs",
     ],
     visibility = ["//visibility:public"],
