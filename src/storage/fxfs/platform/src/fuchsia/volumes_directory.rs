@@ -21,7 +21,7 @@ use fidl_fuchsia_fs_startup::{
 };
 use fidl_fuchsia_fxfs::{
     self as ffxfs, DebugMarker, DebugRequest, DebugRequestStream, FileBackedVolumeProviderMarker,
-    ProfileManagerRequest, ProjectIdMarker,
+    ProfileManagerRequest, QuotaMarker,
 };
 use fidl_fuchsia_io as fio;
 use fs_inspect::{FsInspectTree, FsInspectVolume};
@@ -1153,13 +1153,12 @@ impl VolumesDirectory {
             let vol_scope = vol_scope.clone();
             let weak_vol = weak_vol.clone();
             svc_dir.add_entry(
-                ProjectIdMarker::PROTOCOL_NAME,
+                QuotaMarker::PROTOCOL_NAME,
                 vfs::service::host(move |requests| {
                     let weak_vol = weak_vol.clone();
                     let scope = vol_scope.clone();
                     async move {
-                        let _ =
-                            FxVolume::handle_project_id_requests(weak_vol, scope, requests).await;
+                        let _ = FxVolume::handle_quota_requests(weak_vol, scope, requests).await;
                     }
                 }),
             )?;

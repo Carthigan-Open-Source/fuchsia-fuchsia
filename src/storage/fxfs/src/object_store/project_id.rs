@@ -211,26 +211,27 @@ impl ObjectStore {
             if *object_id != root_id {
                 break;
             }
-            if let (
-                ObjectKeyData::Project { project_id: found_project_id, property },
-                ObjectValue::BytesAndNodes(BytesAndNodes { bytes, nodes }),
-            ) = (key_data, value)
-            {
-                // Outside the range for target project information.
-                if *found_project_id != project_id {
-                    break;
-                }
-                let raw_value: (u64, u64) = (
-                    // Should succeed in conversions since they shouldn't be negative.
-                    (*bytes).try_into().map_err(|_| FxfsError::Inconsistent)?,
-                    (*nodes).try_into().map_err(|_| FxfsError::Inconsistent)?,
-                );
-                match property {
-                    ProjectProperty::Limit => limit = Some(raw_value),
-                    ProjectProperty::Usage => usage = Some(raw_value),
-                }
-            } else {
+            let ObjectKeyData::Project { project_id: found_project_id, property } = key_data else {
                 break;
+            };
+            // Outside the range for target project information.
+            if *found_project_id != project_id {
+                break;
+            }
+            match value {
+                ObjectValue::None => {}
+                ObjectValue::BytesAndNodes(BytesAndNodes { bytes, nodes }) => {
+                    let raw_value: (u64, u64) = (
+                        // Should succeed in conversions since they shouldn't be negative.
+                        (*bytes).try_into().map_err(|_| FxfsError::Inconsistent)?,
+                        (*nodes).try_into().map_err(|_| FxfsError::Inconsistent)?,
+                    );
+                    match property {
+                        ProjectProperty::Limit => limit = Some(raw_value),
+                        ProjectProperty::Usage => usage = Some(raw_value),
+                    }
+                }
+                _ => return Err(FxfsError::Inconsistent.into()),
             }
             iter.advance().await?;
         }

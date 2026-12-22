@@ -173,10 +173,9 @@ closed protocol CryptManagement {
     }) -> () error zx.Status;
 };
 
-/// A token used for paging through tracked projects. One may be returned by the `ProjectId.List`
-/// call so it can be passed into the succeeding call to continue the listing from where it left
-/// off.
-type ProjectIterToken = struct {
+/// A token used for paging through tracked quotas. One may be returned by the `Quota.List` call so
+/// it can be passed into the succeeding call to continue the listing from where it left off.
+type QuotaIterToken = struct {
     value uint64;
 };
 
@@ -186,65 +185,99 @@ type BytesAndNodes = struct {
     nodes uint64;
 };
 
+/// Identifier for a specific quota entity within a volume.
+type QuotaId = flexible union {
+    /// An XFS-style project ID. Must be non-zero.
+    1: project uint64;
+    /// A POSIX user ID (UID).
+    2: user uint32;
+    /// A POSIX group ID (GID).
+    3: group uint32;
+};
+
+/// Class of quotas to enumerate in `Quota.List`.
+type QuotaType = flexible enum {
+    PROJECT = 1;
+    USER = 2;
+    GROUP = 3;
+};
+
 @discoverable
-closed protocol ProjectId {
-    /// Set the limit in bytes and node count for an XFS project id. Setting limits lower than
-    /// current usage is accepted but may in the future prevent further increases. Returns
-    ///  ZX_ERR_OUT_OF_RANGE if `project_id` is set to zero.
+closed protocol Quota {
+    /// Sets the limit in bytes and node count for a quota `id`. Setting limits lower than current
+    /// usage is accepted but may in the future prevent further increases. Returns
+    /// `ZX_ERR_OUT_OF_RANGE` if `id` is a project with ID zero. Returns `ZX_ERR_NOT_SUPPORTED` for
+    /// user, group, or unknown quota ID variants.
     strict SetLimit(struct {
-        project_id uint64;
+        id QuotaId;
         bytes uint64;
         nodes uint64;
     }) -> () error zx.Status;
 
-    /// Stop tracking a project id. This will return  ZX_ERR_NOT_FOUND if the project isn't
-    /// currently tracked. It will succeed even if the project is still in use more by one or more
-    /// nodes.
+    /// Clears the configured limit for a quota `id`. Succeeds even if the quota is still in use by
+    /// one or more nodes. Returns `ZX_ERR_OUT_OF_RANGE` if `id` is a project with ID zero. Returns
+    /// `ZX_ERR_NOT_SUPPORTED` for user, group, or unknown quota ID variants.
     strict Clear(struct {
-        project_id uint64;
+        id QuotaId;
     }) -> () error zx.Status;
 
-    /// Apply project id to a node_id from a GetAttrs call. This will return ZX_ERR_NOT_FOUND if
-    /// node doesn't exist, and ZX_ERR_OUT_OF_RANGE if `project_id` is set to zero.
-    strict SetForNode(struct {
+    /// Applies a project ID to a `node_id` from a [`fuchsia.io/Node.GetAttributes`] call. This
+    /// will return `ZX_ERR_NOT_FOUND` if the node doesn't exist, and `ZX_ERR_OUT_OF_RANGE` if
+    /// `project_id` is zero.
+    ///
+    /// Note: Node assignment methods are project-specific because POSIX UID/GID ownership is
+    /// mutated via `fuchsia.io/Node.UpdateAttributes`.
+    strict SetProjectForNode(struct {
         node_id uint64;
         project_id uint64;
     }) -> () error zx.Status;
 
-    /// Get the project id based on a given node_id from a GetAttrs call.This will return
-    /// ZX_ERR_NOT_FOUND if the node doesn't exist, and a `project_id` of zero if one is not
-    /// currently applied.
-    strict GetForNode(struct {
+    /// Gets the project ID for a given `node_id` from a [`fuchsia.io/Node.GetAttributes`] call.
+    /// This will return `ZX_ERR_NOT_FOUND` if the node doesn't exist, and a `project_id` of zero
+    /// if one is not currently applied.
+    strict GetProjectForNode(struct {
         node_id uint64;
     }) -> (struct {
         project_id uint64;
     }) error zx.Status;
 
-    /// Remove any project id marker for a given node_id from a GetAttrs call. This will return
-    /// ZX_ERR_NOT_FOUND if the node doesn't exist, or success if the node is found to currently
-    /// have no project id applied to it.
-    strict ClearForNode(struct {
+    /// Removes any project ID marker for a given `node_id` from a
+    /// [`fuchsia.io/Node.GetAttributes`] call. This will return `ZX_ERR_NOT_FOUND` if the node
+    /// doesn't exist, or success if the node is found to currently have no project ID applied to
+    /// it.
+    strict ClearProjectForNode(struct {
         node_id uint64;
     }) -> () error zx.Status;
 
-    /// Fetches project id numbers currently tracked with a limit or with non-zero usage from lowest
-    /// to highest. If `token` is null, start at the beginning, if `token` is populated with a
-    /// previously provided `next_token` the iteration continues where it left off. If there are
-    /// more projects to be listed then `next_token` will be populated, otherwise it will be null.
+    /// Fetches quota IDs of the given `quota_type` currently tracked with a limit or with non-zero
+    /// usage from lowest to highest. If `token` is null, start at the beginning; if `token` is
+    /// populated with a previously provided `next_token`, the iteration continues where it left
+    /// off. If there are more entries to be listed then `next_token` will be populated, otherwise
+    /// it will be null. Returns `ZX_ERR_OUT_OF_RANGE` if `token.value` exceeds `u32::MAX` for
+    /// `USER` or `GROUP`, and `ZX_ERR_NOT_SUPPORTED` for unsupported or unknown quota types.
     strict List(struct {
-        token box<ProjectIterToken>;
+        quota_type QuotaType;
+        token box<QuotaIterToken>;
     }) -> (struct {
         entries vector<uint64>:MAX;
-        next_token box<ProjectIterToken>;
+        next_token box<QuotaIterToken>;
     }) error zx.Status;
 
-    /// Looks up the limit and usage for a tracked `project_id`. If the `project_id` does not have
-    /// a limit set, or non-zero usage it will return ZX_ERR_NOT_FOUND.
+    /// Looks up the limit and usage for a tracked quota `id`. If `id` does not have a limit set or
+    /// non-zero usage, this returns `ZX_ERR_NOT_FOUND`. Returns `ZX_ERR_OUT_OF_RANGE` if `id` is a
+    /// project with ID zero, and `ZX_ERR_NOT_SUPPORTED` for unsupported or unknown quota ID
+    /// variants.
+    ///
+    /// The response is a table rather than a struct because `limit` is optional (user and group
+    /// quotas do not currently have limits, and a tracked project may have usage without a limit
+    /// or a limit without usage) and to allow future extensibility (for example, soft limits or
+    /// grace periods). An absent `limit` means no limit is configured; an absent `usage` means
+    /// current usage is zero.
     strict Info(struct {
-        project_id uint64;
-    }) -> (struct {
-        limit BytesAndNodes;
-        usage BytesAndNodes;
+        id QuotaId;
+    }) -> (table {
+        1: limit BytesAndNodes;
+        2: usage BytesAndNodes;
     }) error zx.Status;
 };
 
