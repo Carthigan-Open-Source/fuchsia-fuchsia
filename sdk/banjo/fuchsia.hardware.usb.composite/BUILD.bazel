@@ -13,7 +13,6 @@ fidl_library(
     enable_rust = False,
     enable_rust_next = False,
     visibility = [
-        "//src/connectivity/bluetooth/hci/transport/usb:__pkg__",
         "//src/connectivity/ethernet/drivers:__subpackages__",
         "//src/devices/usb:__subpackages__",
         "//src/media/audio/drivers/usb-audio:__pkg__",
