@@ -16,7 +16,6 @@
 #include <memory>
 #include <memory_resource>
 #include <optional>
-#include <set>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -137,9 +136,13 @@ class VkRenderer final : public Renderer {
   std::optional<vk::ImageLayout> last_acquire_old_layout_for_testing() const {
     return last_acquire_old_layout_for_testing_;
   }
+  std::optional<vk::ImageLayout> render_target_layout_for_testing(GlobalImageId image_id) const;
 
   void set_keep_release_semaphores_alive_for_testing(bool enabled) {
     keep_release_semaphores_alive_ = enabled;
+  }
+  void set_fail_unprotected_transition_submit_for_testing(bool enabled) {
+    fail_unprotected_transition_submit_for_testing_ = enabled;
   }
   size_t pending_semaphore_waits_for_testing() const { return pending_semaphore_waits_.size(); }
   std::vector<zx_koid_t> pending_semaphore_wait_koids_for_testing() const;
@@ -257,7 +260,6 @@ class VkRenderer final : public Renderer {
 
   std::pmr::unordered_map<GlobalImageId, RenderTarget> render_target_map_;
   std::pmr::unordered_map<GlobalImageId, escher::ImagePtr> readback_image_map_;
-  std::pmr::set<GlobalImageId> pending_render_targets_;
 
   // 1x1 white texture used on the main thread for solid-color layers and
   // protected-content replacement.
@@ -275,6 +277,7 @@ class VkRenderer final : public Renderer {
 
   uint32_t layout_transitions_for_testing_ = 0;
   std::optional<vk::ImageLayout> last_acquire_old_layout_for_testing_;
+  bool fail_unprotected_transition_submit_for_testing_ = false;
 
   // Main-thread-only revocation token for sysmem constraints oplocks (lazily initialized on first
   // `CreateGpuCollection()` opt-in; closed on `~VkRenderer()`).

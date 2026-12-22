@@ -506,7 +506,6 @@ VkRenderer::VkRenderer(escher::EscherWeakPtr escher)
       readback_collections_(4, &pool_resource_),
       render_target_map_(8, &pool_resource_),
       readback_image_map_(4, &pool_resource_),
-      pending_render_targets_(&pool_resource_),
       keep_release_semaphores_alive_(is_virtual_gpu_),
       main_dispatcher_(async_get_default_dispatcher()),
       pending_semaphore_waits_(&pool_resource_) {
@@ -762,10 +761,13 @@ VkRenderer::SetConstraintsAndCreateVulkanBufferCollection(
 
   vk::ImageConstraintsInfoFUCHSIA vk_image_constraints;
   const auto image_format_constraints = GetVulkanImageFormatConstraints(usage, size);
+  // Readback images are CPU-visible transfer destinations blitted from an unprotected render
+  // target, so they must not negotiate protected memory.
+  const bool allow_protected =
+      escher_->allow_protected_memory() && usage != BufferCollectionUsage::kReadback;
   vk_image_constraints.setFormatConstraints(image_format_constraints)
-      .setFlags(escher_->allow_protected_memory()
-                    ? vk::ImageConstraintsInfoFlagBitsFUCHSIA::eProtectedOptional
-                    : vk::ImageConstraintsInfoFlagsFUCHSIA{})
+      .setFlags(allow_protected ? vk::ImageConstraintsInfoFlagBitsFUCHSIA::eProtectedOptional
+                                : vk::ImageConstraintsInfoFlagsFUCHSIA{})
       .setBufferCollectionConstraints(
           vk::BufferCollectionConstraintsInfoFUCHSIA().setMinBufferCount(1u));
 
@@ -1068,9 +1070,18 @@ bool VkRenderer::ImportRenderTargetImage(const allocation::ImageMetadata& metada
     FX_LOGS(ERROR) << "Could not extract render target.";
     return false;
   }
+  if (image->use_protected_memory() && readback_image_map_.contains(metadata.identifier)) {
+    FX_LOGS(ERROR) << "Cannot pair protected render target with readback image (image_id="
+                   << metadata.identifier << ").";
+    return false;
+  }
 
   image->set_swapchain_layout(vk::ImageLayout::eColorAttachmentOptimal);
   auto depth_texture = CreateDepthTexture(escher_.get(), image);
+  if (!depth_texture) {
+    FX_LOGS(ERROR) << "Could not create depth texture.";
+    return false;
+  }
 
   auto output_image_view = escher::ImageView::New(image);
   auto framebuffer = compositor_.CreateFramebuffer(output_image_view, depth_texture);
@@ -1085,7 +1096,6 @@ bool VkRenderer::ImportRenderTargetImage(const allocation::ImageMetadata& metada
       .framebuffer = std::move(framebuffer),
       .color_conversion_framebuffer = nullptr,
   };
-  pending_render_targets_.insert(metadata.identifier);
   return true;
 }
 
@@ -1095,6 +1105,17 @@ bool VkRenderer::ImportReadbackImage(const allocation::ImageMetadata& metadata,
       metadata, BufferCollectionUsage::kReadback, collection, vk::ImageUsageFlagBits::eTransferDst);
   if (!readback_image) {
     FX_LOGS(ERROR) << "Could not extract readback image.";
+    return false;
+  }
+  if (readback_image->use_protected_memory()) {
+    FX_LOGS(ERROR) << "Cannot import protected memory as readback image (image_id="
+                   << metadata.identifier << ").";
+    return false;
+  }
+  if (const auto rt_it = render_target_map_.find(metadata.identifier);
+      rt_it != render_target_map_.end() && rt_it->second.image->use_protected_memory()) {
+    FX_LOGS(ERROR) << "Cannot pair readback image with protected render target (image_id="
+                   << metadata.identifier << ").";
     return false;
   }
 
@@ -1153,7 +1174,6 @@ void VkRenderer::ReleaseBufferImage(allocation::GlobalImageId image_id) {
   FX_DCHECK(image_id != allocation::kInvalidImageId);
 
   render_target_map_.erase(image_id);
-  pending_render_targets_.erase(image_id);
   // A readback image may be registered without a render target, e.g. when
   // `ScreenCaptureBufferCollectionImporter` rolls back a failed fallback render target import.
   readback_image_map_.erase(image_id);
@@ -1310,57 +1330,41 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
 
   utils::PmrStackArena<8192> arena;
 
-  if (render_args.apply_color_conversion) {
-    auto it = render_target_map_.find(render_target.identifier);
-    if (it != render_target_map_.end() && !it->second.color_conversion_framebuffer) {
-      escher::ImagePtr matching_transient_image = nullptr;
-      const auto& target_image = it->second.image;
-      for (const auto& [id, rt] : render_target_map_) {
-        if (rt.color_conversion_framebuffer) {
-          auto candidate =
-              escher::RectangleCompositor::GetTransientImage(rt.color_conversion_framebuffer);
-          if (escher::RectangleCompositor::CanShareTransientImage(candidate, target_image)) {
-            matching_transient_image = std::move(candidate);
-            break;
-          }
+  // Grab the output image and framebuffer. If `output_image` is backed by protected memory, render
+  // using a protected `escher::Frame`; otherwise replace any protected layer with black below.
+  const auto target_it = render_target_map_.find(render_target.identifier);
+  FX_CHECK(target_it != render_target_map_.end());
+  auto& target = target_it->second;
+  const auto& output_image = target.image;
+
+  if (render_args.apply_color_conversion && !target.color_conversion_framebuffer) {
+    escher::ImagePtr matching_transient_image = nullptr;
+    for (const auto& [id, rt] : render_target_map_) {
+      if (rt.color_conversion_framebuffer) {
+        auto candidate =
+            escher::RectangleCompositor::GetTransientImage(rt.color_conversion_framebuffer);
+        if (escher::RectangleCompositor::CanShareTransientImage(candidate, output_image)) {
+          matching_transient_image = std::move(candidate);
+          break;
         }
       }
-      auto output_image_view = escher::ImageView::New(target_image);
-      auto depth_texture = CreateDepthTexture(escher_.get(), target_image);
-      it->second.color_conversion_framebuffer = compositor_.CreateColorConversionFramebuffer(
+    }
+    auto output_image_view = escher::ImageView::New(output_image);
+    auto depth_texture = CreateDepthTexture(escher_.get(), output_image);
+    if (depth_texture) {
+      target.color_conversion_framebuffer = compositor_.CreateColorConversionFramebuffer(
           std::move(output_image_view), std::move(depth_texture),
           std::move(matching_transient_image));
     }
   }
 
-  // If the |render_target| is protected, we should switch to a protected escher::Frame. Otherwise,
-  // we should ensure that there is no protected content in |images|.
-  FX_DCHECK(render_target_map_.find(render_target.identifier) != render_target_map_.end());
-  const bool render_in_protected_mode =
-      render_target_map_.at(render_target.identifier).image->use_protected_memory();
-
-  // Escher's frame class acts as a command buffer manager that we use to create a
-  // command buffer and submit it to the device queue once we are done.
-  const auto frame = escher_->NewFrame(
-      "flatland::VkRenderer", ++frame_number_, /*enable_gpu_logging=*/false,
-      /*requested_type=*/escher::CommandBuffer::Type::kGraphics, render_in_protected_mode);
-  auto command_buffer = frame->cmds();
-  if (disable_lazy_pipeline_creation_) {
-    command_buffer->DisableLazyPipelineCreation();
+  const auto& framebuffer =
+      render_args.apply_color_conversion ? target.color_conversion_framebuffer : target.framebuffer;
+  if (!framebuffer) {
+    FX_LOGS(ERROR) << "Framebuffer is null; skipping render.";
+    return;
   }
-
-  // Transition pending render targets to their correct layout.
-  // TODO(https://fxbug.dev/42129471): The way we are transitioning image layouts here and in the
-  // rest of Scenic is incorrect for "external" images. It just happens to be working by luck on our
-  // current hardware.
-  for (auto target_id : pending_render_targets_) {
-    FX_DCHECK(render_target_map_.find(target_id) != render_target_map_.end());
-    const auto& target = render_target_map_.at(target_id);
-    command_buffer->impl()->TransitionImageLayout(
-        target.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
-        VK_QUEUE_FAMILY_FOREIGN_EXT, escher_->device()->vk_main_queue_family());
-  }
-  pending_render_targets_.clear();
+  const bool render_in_protected_mode = output_image->use_protected_memory();
 
   TRACE_DURATION_BEGIN("gfx", "VkRenderer::Render[transform_display_list]");
   std::pmr::vector<escher::Rectangle2D> normalized_rects(arena.resource());
@@ -1450,20 +1454,61 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
   }
   TRACE_DURATION_END("gfx", "VkRenderer::Render[transform_display_list]");
 
-  // Grab the output image and framebuffer.
-  auto& target = render_target_map_.at(render_target.identifier);
-  const auto& output_image = target.image;
-  const auto& framebuffer =
-      render_args.apply_color_conversion ? target.color_conversion_framebuffer : target.framebuffer;
-  if (!framebuffer) {
-    FX_LOGS(ERROR) << "Framebuffer is null; skipping render.";
-    return;
+  // Protected command buffers may read unprotected memory, so a protected frame can sample
+  // unprotected client textures, but Vulkan forbids a protected command buffer from writing to
+  // unprotected memory and treats an image layout transition as a write access. Transition any
+  // newly sampled unprotected slots in a separate unprotected command buffer submitted to the same
+  // main queue before creating and submitting the protected `escher::Frame`.
+  if (render_in_protected_mode) {
+    escher::CommandBufferPtr unprotected_command_buffer;
+    for (VkGpuImage* slot : slots_to_transition) {
+      if (!slot->is_protected && !slot->layout_transitioned) {
+        if (!unprotected_command_buffer) {
+          unprotected_command_buffer =
+              escher::CommandBuffer::NewForGraphics(escher_.get(), /*use_protected_memory=*/false);
+        }
+        unprotected_command_buffer->TransitionImageLayout(slot->texture->image(),
+                                                          vk::ImageLayout::eUndefined,
+                                                          vk::ImageLayout::eShaderReadOnlyOptimal);
+        slot->layout_transitioned = true;
+        ++layout_transitions_for_testing_;
+      }
+    }
+    const vk::Queue submit_queue = fail_unprotected_transition_submit_for_testing_
+                                       ? vk::Queue()
+                                       : escher_->device()->vk_main_queue();
+    if (unprotected_command_buffer && !unprotected_command_buffer->Submit(submit_queue, nullptr)) {
+      FX_LOGS(ERROR) << "VkRenderer::Render: failed to submit unprotected layout transitions; "
+                        "skipping render.";
+      // Clear `layout_transitioned` so a subsequent `Render()` retries the `eUndefined` to
+      // `eShaderReadOnlyOptimal` barrier (`CommandBuffer::TransitionImageLayout()` does not
+      // read `Image::layout()`, and returning early skips `DrawBatch()` / `BindTexture()`).
+      for (VkGpuImage* slot : slots_to_transition) {
+        if (!slot->is_protected && slot->layout_transitioned) {
+          slot->layout_transitioned = false;
+          --layout_transitions_for_testing_;
+        }
+      }
+      return;
+    }
   }
 
-  // Recheck `layout_transitioned` because one slot can appear in several layers
+  // Escher's `Frame` class acts as a command buffer manager that we use to create a
+  // command buffer and submit it to the device queue once we are done.
+  const auto frame = escher_->NewFrame(
+      "flatland::VkRenderer", ++frame_number_, /*enable_gpu_logging=*/false,
+      /*requested_type=*/escher::CommandBuffer::Type::kGraphics, render_in_protected_mode);
+  auto command_buffer = frame->cmds();
+  if (disable_lazy_pipeline_creation_) {
+    command_buffer->DisableLazyPipelineCreation();
+  }
+
+  // Recheck `layout_transitioned` because one slot can appear in several layers, and in a
+  // protected frame unprotected slots were already transitioned above
   // (see https://fxbug.dev/42129471 on external image transitions).
   for (VkGpuImage* slot : slots_to_transition) {
     if (!slot->layout_transitioned) {
+      FX_DCHECK(slot->is_protected == render_in_protected_mode);
       command_buffer->impl()->TransitionImageLayout(slot->texture->image(),
                                                     vk::ImageLayout::eUndefined,
                                                     vk::ImageLayout::eShaderReadOnlyOptimal);
@@ -1717,6 +1762,17 @@ void VkRenderer::WrapGpuImage(VkGpuImage& slot, GlobalImageId id) {
                                                       std::move(sampler), std::move(escher_image));
 }
 
+std::optional<vk::ImageLayout> VkRenderer::render_target_layout_for_testing(
+    GlobalImageId image_id) const {
+  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+
+  const auto it = render_target_map_.find(image_id);
+  if (it == render_target_map_.end()) {
+    return std::nullopt;
+  }
+  return it->second.image->layout();
+}
+
 std::vector<zx_koid_t> VkRenderer::pending_semaphore_wait_koids_for_testing() const {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
 
@@ -1771,6 +1827,19 @@ void VkRenderer::BlitRenderTarget(escher::CommandBuffer* command_buffer,
                                   const ImageMetadata& metadata) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   TRACE_DURATION("gfx", "VkRenderer::BlitRenderTarget");
+
+  FX_DCHECK(command_buffer->use_protected_memory() == source_image->use_protected_memory());
+  // Defense-in-depth: `ImportRenderTargetImage()` and `ImportReadbackImage()` reject pairing a
+  // protected render target with a readback image under the same `GlobalImageId`, because Vulkan
+  // forbids transitioning or blitting across mismatched protected-memory modes on a single command
+  // buffer.
+  FX_DCHECK(source_image->use_protected_memory() == dest_image->use_protected_memory());
+  if (source_image->use_protected_memory() != dest_image->use_protected_memory()) {
+    FX_LOGS(ERROR) << "VkRenderer::BlitRenderTarget: skipping blit due to protected-memory "
+                      "mismatch (image_id="
+                   << metadata.identifier << ").";
+    return;
+  }
 
   command_buffer->TransitionImageLayout(source_image, *source_image_layout,
                                         vk::ImageLayout::eTransferSrcOptimal);

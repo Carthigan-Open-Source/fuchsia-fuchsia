@@ -24,10 +24,13 @@
 #include <vector>
 
 #include "src/lib/fsl/handles/object_info.h"
+#include "src/ui/lib/escher/impl/command_buffer_pool.h"
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
 #include "src/ui/lib/escher/third_party/granite/vk/render_pass.h"
+#include "src/ui/lib/escher/vk/gpu_allocator.h"
 #include "src/ui/lib/escher/vk/impl/render_pass_cache.h"
 #include "src/ui/lib/escher/vk/render_pass_info.h"
+#include "src/ui/lib/escher/vk/vma_gpu_allocator.h"
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/allocation/id.h"
 #include "src/ui/scenic/lib/flatland/buffers/util.h"
@@ -287,6 +290,54 @@ class ScopedImportSemaphoreZirconHandleHook {
   PFN_vkImportSemaphoreZirconHandleFUCHSIA original_;
   std::vector<ImportedSemaphore>* imported_semaphores_;
   static inline ScopedImportSemaphoreZirconHandleHook* active_instance_ = nullptr;
+};
+
+class ScopedSetBufferCollectionImageConstraintsHook {
+ public:
+  ScopedSetBufferCollectionImageConstraintsHook(vk::detail::DispatchLoaderDynamic& loader,
+                                                bool or_in_protected_optional)
+      : loader_(loader),
+        original_(loader.vkSetBufferCollectionImageConstraintsFUCHSIA),
+        or_in_protected_optional_(or_in_protected_optional) {
+    FX_CHECK(active_instance_ == nullptr);
+    active_instance_ = this;
+    loader_.vkSetBufferCollectionImageConstraintsFUCHSIA = &Trampoline;
+  }
+
+  ~ScopedSetBufferCollectionImageConstraintsHook() {
+    loader_.vkSetBufferCollectionImageConstraintsFUCHSIA = original_;
+    active_instance_ = nullptr;
+  }
+
+  ScopedSetBufferCollectionImageConstraintsHook(
+      const ScopedSetBufferCollectionImageConstraintsHook&) = delete;
+  ScopedSetBufferCollectionImageConstraintsHook& operator=(
+      const ScopedSetBufferCollectionImageConstraintsHook&) = delete;
+
+  uint32_t call_count() const { return call_count_; }
+  VkImageConstraintsInfoFlagsFUCHSIA last_observed_flags() const { return last_observed_flags_; }
+
+ private:
+  static VkResult VKAPI_CALL
+  Trampoline(VkDevice device, VkBufferCollectionFUCHSIA collection,
+             const VkImageConstraintsInfoFUCHSIA* image_constraints_info) {
+    ScopedSetBufferCollectionImageConstraintsHook* self = active_instance_;
+    ++self->call_count_;
+    self->last_observed_flags_ = image_constraints_info->flags;
+    if (self->or_in_protected_optional_) {
+      VkImageConstraintsInfoFUCHSIA modified = *image_constraints_info;
+      modified.flags |= VK_IMAGE_CONSTRAINTS_INFO_PROTECTED_OPTIONAL_FUCHSIA;
+      return self->original_(device, collection, &modified);
+    }
+    return self->original_(device, collection, image_constraints_info);
+  }
+
+  vk::detail::DispatchLoaderDynamic& loader_;
+  PFN_vkSetBufferCollectionImageConstraintsFUCHSIA original_;
+  const bool or_in_protected_optional_;
+  uint32_t call_count_ = 0;
+  VkImageConstraintsInfoFlagsFUCHSIA last_observed_flags_ = 0;
+  static inline ScopedSetBufferCollectionImageConstraintsHook* active_instance_ = nullptr;
 };
 
 static constexpr float kDegreesToRadians = glm::pi<float>() / 180.f;
@@ -4325,8 +4376,8 @@ VK_TEST_F(VulkanRendererTest, PartialDamageMultiBufferedTargets) {
   auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
 
-  // Import both targets before any `Render()` so both sit in `pending_render_targets_` and share
-  // matching dimensions/format for `CanShareTransientImage()`.
+  // Import both targets before any `Render()` so they share matching dimensions/format for
+  // `CanShareTransientImage()`.
   PartialDamageTestTarget target0;
   PartialDamageTestTarget target1;
   ASSERT_NO_FATAL_FAILURE(
@@ -4366,13 +4417,11 @@ VK_TEST_F(VulkanRendererTest, PartialDamageMultiBufferedTargets) {
                         .height = static_cast<int32_t>(tile_h)}),
   };
 
-  // Frame 1 (`target0`): full-frame solid red drains `pending_render_targets_` for both targets
-  // while initializing only `target0`.
+  // Frame 1 (`target0`): full-frame solid red initializes only `target0`.
   renderer->Render(target0.render_target, std::span<const ResolvedLayer>(&red_layer, 1), {});
   renderer->WaitIdle();
 
-  // Frame 2 (`target1`): uninitialized target must fall back to full-frame despite
-  // `pending_render_targets_` already being empty.
+  // Frame 2 (`target1`): uninitialized target must fall back to full-frame despite `damage_rects`.
   renderer->Render(target1.render_target, std::span<const ResolvedLayer>(&blue_layer, 1),
                    {.damage_rects = top_left_damage});
   renderer->WaitIdle();
@@ -5138,6 +5187,10 @@ class VkRendererGpuSlotTest : public RendererTest {
  protected:
   static constexpr uint32_t kDefaultTargetWidth = 32;
   static constexpr uint32_t kDefaultTargetHeight = 16;
+  // Vulkan drivers require a minimum extent (commonly 60x40) for render targets
+  // to satisfy image view and framebuffer creation constraints across all test platforms.
+  static constexpr uint32_t kMinRenderTargetWidth = 60;
+  static constexpr uint32_t kMinRenderTargetHeight = 40;
 
   struct AllocatedClientCollection {
     allocation::GlobalBufferCollectionId id = allocation::kInvalidId;
@@ -5146,6 +5199,21 @@ class VkRendererGpuSlotTest : public RendererTest {
     fuchsia_sysmem2::BufferCollectionInfo info;
     uint64_t per_buffer_bytes = 0;
   };
+
+  static fuchsia_sysmem2::BufferMemoryConstraints ProtectedMemoryConstraints() {
+    fuchsia_sysmem2::BufferMemoryConstraints c;
+    c.secure_required(true);
+    c.cpu_domain_supported(false);
+    c.ram_domain_supported(false);
+    c.inaccessible_domain_supported(true);
+    return c;
+  }
+
+  static fuchsia_sysmem2::BufferUsage ProtectedBufferUsage() {
+    fuchsia_sysmem2::BufferUsage u;
+    u.vulkan(fuchsia_sysmem2::kVulkanImageUsageTransferSrc);
+    return u;
+  }
 
   void TearDown() override {
     for (auto& img : armed_images_) {
@@ -5162,6 +5230,7 @@ class VkRendererGpuSlotTest : public RendererTest {
     armed_collections_.clear();
     renderer_.reset();
     escher_.reset();
+    extra_collections_.clear();
     RendererTest::TearDown();
   }
 
@@ -5180,10 +5249,6 @@ class VkRendererGpuSlotTest : public RendererTest {
 
   void SetupRenderTarget(uint32_t width = kDefaultTargetWidth,
                          uint32_t height = kDefaultTargetHeight) {
-    // Vulkan drivers require a minimum extent (commonly 60x40) for render targets
-    // to satisfy image view and framebuffer creation constraints across all test platforms.
-    constexpr uint32_t kMinRenderTargetWidth = 60;
-    constexpr uint32_t kMinRenderTargetHeight = 40;
     const uint32_t alloc_width = std::max(width, kMinRenderTargetWidth);
     const uint32_t alloc_height = std::max(height, kMinRenderTargetHeight);
     const auto target_id = SetupBufferCollection(
@@ -5198,6 +5263,74 @@ class VkRendererGpuSlotTest : public RendererTest {
     };
     ASSERT_TRUE(RunPromise(
         loop_, renderer_->ImportBufferImage(render_target_, BufferCollectionUsage::kRenderTarget)));
+  }
+
+  void SetupProtectedRenderTarget(uint32_t width, uint32_t height, ImageMetadata* out_rt) {
+    const uint32_t alloc_width = std::max(width, kMinRenderTargetWidth);
+    const uint32_t alloc_height = std::max(height, kMinRenderTargetHeight);
+    auto [rt_dup, rt_local] = SysmemTokens::Create(sysmem_allocator_);
+    const auto protected_rt_col_id = allocation::GenerateUniqueBufferCollectionId();
+    ASSERT_TRUE(RunPromise(loop_, renderer_->ImportBufferCollection(
+                                      protected_rt_col_id, sysmem_allocator_, std::move(rt_dup),
+                                      BufferCollectionUsage::kRenderTarget, std::nullopt)));
+    auto protected_rt_col_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
+        sysmem_allocator_, std::move(rt_local), /*image_count=*/1, alloc_width, alloc_height,
+        ProtectedBufferUsage(), fuchsia_images2::PixelFormat::kR8G8B8A8,
+        std::make_optional(ProtectedMemoryConstraints()),
+        std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+    auto wait_result = protected_rt_col_ptr->WaitForAllBuffersAllocated();
+    ASSERT_TRUE(wait_result.is_ok());
+    ASSERT_TRUE(
+        wait_result->buffer_collection_info()->settings()->buffer_settings()->is_secure().value());
+    extra_collections_.push_back(std::move(protected_rt_col_ptr));
+
+    *out_rt = {.collection_id = protected_rt_col_id,
+               .identifier = allocation::GenerateUniqueImageId(),
+               .vmo_index = 0,
+               .width = width,
+               .height = height};
+    ASSERT_TRUE(RunPromise(
+        loop_, renderer_->ImportBufferImage(*out_rt, BufferCollectionUsage::kRenderTarget)));
+  }
+
+  void SetupProtectedClientImage(AllocatedClientCollection* out_col, uint32_t width,
+                                 uint32_t height, std::shared_ptr<ImportedImage>* out_image) {
+    const auto client_col_id = allocation::GenerateUniqueBufferCollectionId();
+    auto [client_dup, client_local] = SysmemTokens::Create(sysmem_allocator_);
+    auto gpu_col_res = renderer_->CreateGpuCollection(client_col_id, std::move(client_dup));
+    ASSERT_TRUE(gpu_col_res.is_ok());
+
+    auto client_col_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
+        sysmem_allocator_, std::move(client_local), /*image_count=*/1, width, height,
+        ProtectedBufferUsage(), fuchsia_images2::PixelFormat::kB8G8R8A8,
+        std::make_optional(ProtectedMemoryConstraints()),
+        std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+    auto client_wait = client_col_ptr->WaitForAllBuffersAllocated();
+    ASSERT_TRUE(client_wait.is_ok());
+    const auto& client_info = client_wait->buffer_collection_info().value();
+    ASSERT_TRUE(client_info.settings()->buffer_settings()->is_secure().value());
+    const uint64_t per_buffer_bytes =
+        client_info.settings()->buffer_settings()->raw_vmo_size().value();
+
+    const ImageMetadata protected_meta = {.collection_id = client_col_id,
+                                          .identifier = allocation::GenerateUniqueImageId(),
+                                          .vmo_index = 0,
+                                          .width = width,
+                                          .height = height};
+    auto slot_res =
+        renderer_->CreateGpuImage(protected_meta, *gpu_col_res.value(), per_buffer_bytes);
+    ASSERT_TRUE(slot_res.is_ok());
+
+    *out_col = {
+        .id = client_col_id,
+        .gpu_collection = std::move(gpu_col_res.value()),
+        .collection_ptr = std::move(client_col_ptr),
+        .info = std::move(client_wait->buffer_collection_info().value()),
+        .per_buffer_bytes = per_buffer_bytes,
+    };
+    auto imported_collection = MakeGpuOnlyCollection(*out_col);
+    *out_image = MakeReadyImage(protected_meta, std::move(imported_collection),
+                                std::move(slot_res.value()), ImageReadinessPolicy::kOptimistic);
   }
 
   std::shared_ptr<ImportedCollection> MakeGpuOnlyCollection(AllocatedClientCollection& client_col) {
@@ -5300,6 +5433,7 @@ class VkRendererGpuSlotTest : public RendererTest {
   std::unique_ptr<VkRenderer> renderer_;
   fuchsia_sysmem2::BufferCollectionInfo target_info_;
   fidl::SyncClient<fuchsia_sysmem2::BufferCollection> target_ptr_;
+  std::vector<fidl::SyncClient<fuchsia_sysmem2::BufferCollection>> extra_collections_;
   ImageMetadata render_target_;
   std::vector<std::shared_ptr<ImportedImage>> armed_images_;
   std::vector<std::shared_ptr<ImportedCollection>> armed_collections_;
@@ -5361,8 +5495,12 @@ VK_TEST_F(VkRendererGpuSlotTest, CreateGpuImageOffMainConcurrentWithRenderWrapsA
                      static_cast<float>(kTexHeight));
   std::vector<ResolvedLayer> layers = {layer_a, layer_b};
 
+  ASSERT_TRUE(escher_->Cleanup());
   renderer_->Render(render_target_, layers, {});
   renderer_->WaitIdle();
+  const uint64_t first_seq = escher_->command_buffer_pool()->OldestPendingSequenceNumber();
+  EXPECT_GT(first_seq, 0u);
+  ASSERT_TRUE(escher_->Cleanup());
   EXPECT_EQ(renderer_->layout_transitions_for_testing(), 1u);
   ASSERT_NE(imported_image->gpu_image(), nullptr);
   EXPECT_TRUE(imported_image->gpu_image()->WasSampled());
@@ -5396,8 +5534,42 @@ VK_TEST_F(VkRendererGpuSlotTest, CreateGpuImageOffMainConcurrentWithRenderWrapsA
                                                     .height = static_cast<float>(kTexHeight)}));
   renderer_->Render(render_target_, layers, {});
   renderer_->WaitIdle();
+  EXPECT_EQ(escher_->command_buffer_pool()->OldestPendingSequenceNumber(), first_seq + 1);
   EXPECT_EQ(renderer_->layout_transitions_for_testing(), 1u);
   expect_two_red_rects(4, 8, 14, 8);
+}
+
+VK_TEST_F(VkRendererGpuSlotTest, RenderDoesNotTransitionUnusedRenderTarget) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+  ASSERT_TRUE(InitRenderer(/*use_protected_memory=*/false, /*prewarm_pipelines=*/false));
+
+  constexpr uint32_t kDim = 32;
+  ASSERT_NO_FATAL_FAILURE(SetupRenderTarget(kDim, kDim));
+
+  fuchsia_sysmem2::BufferCollectionInfo unused_rt_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> unused_rt_ptr;
+  const auto unused_rt_col_id = SetupBufferCollection(
+      loop_, 1, kMinRenderTargetWidth, kMinRenderTargetHeight, BufferCollectionUsage::kRenderTarget,
+      renderer_.get(), sysmem_allocator_, &unused_rt_info, unused_rt_ptr);
+  const ImageMetadata unused_rt = {.collection_id = unused_rt_col_id,
+                                   .identifier = allocation::GenerateUniqueImageId(),
+                                   .vmo_index = 0,
+                                   .width = kDim,
+                                   .height = kDim};
+  ASSERT_TRUE(RunPromise(
+      loop_, renderer_->ImportBufferImage(unused_rt, BufferCollectionUsage::kRenderTarget)));
+
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(render_target_.identifier),
+            vk::ImageLayout::eUndefined);
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(unused_rt.identifier),
+            vk::ImageLayout::eUndefined);
+
+  renderer_->Render(render_target_, {}, {});
+  renderer_->WaitIdle();
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(render_target_.identifier),
+            vk::ImageLayout::eGeneral);
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(unused_rt.identifier),
+            vk::ImageLayout::eUndefined);
 }
 
 VK_TEST_F(VkRendererGpuSlotTest, CreateGpuImageValidatesBoundsAndDestroysUnwrappedSlotCleanly) {
@@ -5743,56 +5915,9 @@ VK_TEST_F(VkRendererGpuSlotTest,
   }
 
   constexpr uint32_t kDim = 32;
-  const fuchsia_sysmem2::BufferMemoryConstraints secure_mem = [] {
-    fuchsia_sysmem2::BufferMemoryConstraints c;
-    c.secure_required(true);
-    c.cpu_domain_supported(false);
-    c.ram_domain_supported(false);
-    c.inaccessible_domain_supported(true);
-    return c;
-  }();
-  const fuchsia_sysmem2::BufferUsage secure_usage = [] {
-    fuchsia_sysmem2::BufferUsage u;
-    u.vulkan(fuchsia_sysmem2::kVulkanImageUsageTransferSrc);
-    return u;
-  }();
-
-  // Allocate a protected client collection through `CreateGpuCollection()`.
-  const auto client_col_id = allocation::GenerateUniqueBufferCollectionId();
-  auto [client_dup, client_local] = SysmemTokens::Create(sysmem_allocator_);
-  auto gpu_col_res = renderer_->CreateGpuCollection(client_col_id, std::move(client_dup));
-  ASSERT_TRUE(gpu_col_res.is_ok());
-
-  auto client_col_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
-      sysmem_allocator_, std::move(client_local), /*image_count=*/1, kDim, kDim, secure_usage,
-      fuchsia_images2::PixelFormat::kB8G8R8A8, std::make_optional(secure_mem),
-      std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
-  auto client_wait = client_col_ptr->WaitForAllBuffersAllocated();
-  ASSERT_TRUE(client_wait.is_ok());
-  const auto& client_info = client_wait->buffer_collection_info().value();
-  ASSERT_TRUE(client_info.settings()->buffer_settings()->is_secure().value());
-  const uint64_t per_buffer_bytes =
-      client_info.settings()->buffer_settings()->raw_vmo_size().value();
-
-  const ImageMetadata protected_meta = {.collection_id = client_col_id,
-                                        .identifier = allocation::GenerateUniqueImageId(),
-                                        .vmo_index = 0,
-                                        .width = kDim,
-                                        .height = kDim};
-  auto slot_res = renderer_->CreateGpuImage(protected_meta, *gpu_col_res.value(), per_buffer_bytes);
-  ASSERT_TRUE(slot_res.is_ok());
-
-  AllocatedClientCollection protected_col = {
-      .id = client_col_id,
-      .gpu_collection = std::move(gpu_col_res.value()),
-      .collection_ptr = std::move(client_col_ptr),
-      .info = std::move(client_wait->buffer_collection_info().value()),
-      .per_buffer_bytes = per_buffer_bytes,
-  };
-  auto imported_collection = MakeGpuOnlyCollection(protected_col);
-  auto protected_image =
-      MakeReadyImage(protected_meta, imported_collection, std::move(slot_res.value()),
-                     ImageReadinessPolicy::kOptimistic);
+  AllocatedClientCollection protected_col;
+  std::shared_ptr<ImportedImage> protected_image;
+  ASSERT_NO_FATAL_FAILURE(SetupProtectedClientImage(&protected_col, kDim, kDim, &protected_image));
 
   const ResolvedLayer protected_layer = MakeImageLayer(
       protected_image.get(), 0.f, 0.f, static_cast<float>(kDim), static_cast<float>(kDim));
@@ -5811,35 +5936,439 @@ VK_TEST_F(VkRendererGpuSlotTest,
   ASSERT_NO_FATAL_FAILURE(SetupRenderTarget(kDim, kDim));
   renderer_->Render(render_target_, layers, {});
   renderer_->WaitIdle();
+  ASSERT_TRUE(escher_->Cleanup());
   EXPECT_FALSE(protected_image->gpu_image()->WasSampled());
   EXPECT_EQ(renderer_->layout_transitions_for_testing(), 0u);
   ForEachLinearTargetPixel([](uint32_t /*x*/, uint32_t /*y*/, glm::ivec4 pixel) {
     EXPECT_EQ(pixel, glm::ivec4(0, 0, 0, 255));
   });
 
-  // Protected `Render()` wraps and renders the protected slot cleanly.
-  auto [rt_dup, rt_local] = SysmemTokens::Create(sysmem_allocator_);
-  const auto protected_rt_col_id = allocation::GenerateUniqueBufferCollectionId();
-  ASSERT_TRUE(RunPromise(loop_, renderer_->ImportBufferCollection(
-                                    protected_rt_col_id, sysmem_allocator_, std::move(rt_dup),
-                                    BufferCollectionUsage::kRenderTarget, std::nullopt)));
-  auto protected_rt_col_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
-      sysmem_allocator_, std::move(rt_local), /*image_count=*/1, kDim, kDim, secure_usage,
-      fuchsia_images2::PixelFormat::kR8G8B8A8, std::make_optional(secure_mem),
-      std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
-  ASSERT_TRUE(protected_rt_col_ptr->WaitForAllBuffersAllocated().is_ok());
-
-  const ImageMetadata protected_rt = {.collection_id = protected_rt_col_id,
-                                      .identifier = allocation::GenerateUniqueImageId(),
-                                      .vmo_index = 0,
-                                      .width = kDim,
-                                      .height = kDim};
-  ASSERT_TRUE(RunPromise(
-      loop_, renderer_->ImportBufferImage(protected_rt, BufferCollectionUsage::kRenderTarget)));
+  // Protected `Render()` wraps and renders the protected slot cleanly without submitting an
+  // unprotected command buffer.
+  ImageMetadata protected_rt;
+  ASSERT_NO_FATAL_FAILURE(SetupProtectedRenderTarget(kDim, kDim, &protected_rt));
   renderer_->Render(protected_rt, layers, {});
   renderer_->WaitIdle();
+  EXPECT_EQ(escher_->command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  EXPECT_GT(escher_->protected_command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  ASSERT_TRUE(escher_->Cleanup());
   EXPECT_TRUE(protected_image->gpu_image()->WasSampled());
   EXPECT_EQ(renderer_->layout_transitions_for_testing(), 1u);
+}
+
+VK_TEST_F(VkRendererGpuSlotTest, ProtectedRenderTransitionsMixedSlotsWithoutCrossModeBarriers) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+  if (!InitRenderer(/*use_protected_memory=*/true)) {
+    FX_LOGS(WARNING) << "Protected memory not supported. Test skipped.";
+    GTEST_SKIP();
+  }
+
+  constexpr uint32_t kDim = 32;
+
+  // Preallocate both unprotected and protected render targets before any `Render()` call, matching
+  // `DisplayCompositor::AddDisplay()`, to verify that unprotected `Render()` does not record a
+  // barrier on an unrendered protected render target (and vice versa).
+  ASSERT_NO_FATAL_FAILURE(SetupRenderTarget(kDim, kDim));
+  ImageMetadata protected_rt;
+  ASSERT_NO_FATAL_FAILURE(SetupProtectedRenderTarget(kDim, kDim, &protected_rt));
+
+  // Render an empty unprotected frame while `protected_rt` is registered and unrendered.
+  renderer_->Render(render_target_, {}, {});
+  renderer_->WaitIdle();
+  ASSERT_TRUE(escher_->Cleanup());
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 0u);
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(render_target_.identifier),
+            vk::ImageLayout::eGeneral);
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(protected_rt.identifier),
+            vk::ImageLayout::eUndefined);
+
+  // Import a second unprotected render target that remains unrendered during the protected frame.
+  fuchsia_sysmem2::BufferCollectionInfo unused_unprotected_rt_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> unused_unprotected_rt_ptr;
+  const auto unused_unprotected_rt_col_id = SetupBufferCollection(
+      loop_, 1, kMinRenderTargetWidth, kMinRenderTargetHeight, BufferCollectionUsage::kRenderTarget,
+      renderer_.get(), sysmem_allocator_, &unused_unprotected_rt_info, unused_unprotected_rt_ptr);
+  const ImageMetadata unused_unprotected_rt = {.collection_id = unused_unprotected_rt_col_id,
+                                               .identifier = allocation::GenerateUniqueImageId(),
+                                               .vmo_index = 0,
+                                               .width = kDim,
+                                               .height = kDim};
+  ASSERT_TRUE(RunPromise(loop_, renderer_->ImportBufferImage(
+                                    unused_unprotected_rt, BufferCollectionUsage::kRenderTarget)));
+
+  // Allocate a protected client image.
+  AllocatedClientCollection protected_col;
+  std::shared_ptr<ImportedImage> protected_image;
+  ASSERT_NO_FATAL_FAILURE(SetupProtectedClientImage(&protected_col, kDim, kDim, &protected_image));
+
+  // Allocate two distinct unprotected client images that have never been sampled yet.
+  AllocatedClientCollection unprotected_col;
+  ASSERT_NO_FATAL_FAILURE(AllocateClientCollection(&unprotected_col, /*image_count=*/2,
+                                                   /*width=*/kDim, /*height=*/kDim));
+  constexpr uint32_t kOverlaySize = 4;
+  const uint8_t kGreen[] = {0u, 255u, 0u, 255u};
+  const uint8_t kBlue[] = {0u, 0u, 255u, 255u};
+  FillSolidRgbaBuffer(unprotected_col.info, /*vmo_index=*/0, kOverlaySize, kOverlaySize, kGreen);
+  FillSolidRgbaBuffer(unprotected_col.info, /*vmo_index=*/1, kOverlaySize, kOverlaySize, kBlue);
+  const ImageMetadata unprotected_meta_a = {.collection_id = unprotected_col.id,
+                                            .identifier = allocation::GenerateUniqueImageId(),
+                                            .vmo_index = 0,
+                                            .width = kOverlaySize,
+                                            .height = kOverlaySize};
+  const ImageMetadata unprotected_meta_b = {.collection_id = unprotected_col.id,
+                                            .identifier = allocation::GenerateUniqueImageId(),
+                                            .vmo_index = 1,
+                                            .width = kOverlaySize,
+                                            .height = kOverlaySize};
+  auto unprot_slot_a_res = renderer_->CreateGpuImage(
+      unprotected_meta_a, *unprotected_col.gpu_collection, unprotected_col.per_buffer_bytes);
+  ASSERT_TRUE(unprot_slot_a_res.is_ok());
+  auto unprot_slot_b_res = renderer_->CreateGpuImage(
+      unprotected_meta_b, *unprotected_col.gpu_collection, unprotected_col.per_buffer_bytes);
+  ASSERT_TRUE(unprot_slot_b_res.is_ok());
+  auto imported_unprotected_col = MakeGpuOnlyCollection(unprotected_col);
+  auto unprotected_image_a = MakeReadyImage(unprotected_meta_a, imported_unprotected_col,
+                                            std::move(unprot_slot_a_res.value()));
+  auto unprotected_image_b = MakeReadyImage(unprotected_meta_b, imported_unprotected_col,
+                                            std::move(unprot_slot_b_res.value()));
+  EXPECT_FALSE(unprotected_image_a->gpu_image()->WasSampled());
+  EXPECT_FALSE(unprotected_image_b->gpu_image()->WasSampled());
+
+  // First-sample `unprotected_image_a` across two layers and `unprotected_image_b` alongside
+  // `protected_image` during a protected frame. Both distinct unprotected slots must be batched
+  // into one shared unprotected command buffer submitted immediately before the protected frame.
+  const ResolvedLayer protected_layer = MakeImageLayer(
+      protected_image.get(), 0.f, 0.f, static_cast<float>(kDim), static_cast<float>(kDim));
+  const ResolvedLayer unprotected_layer_a1 =
+      MakeImageLayer(unprotected_image_a.get(), 2.f, 2.f, static_cast<float>(kOverlaySize),
+                     static_cast<float>(kOverlaySize));
+  const ResolvedLayer unprotected_layer_a2 =
+      MakeImageLayer(unprotected_image_a.get(), 10.f, 2.f, static_cast<float>(kOverlaySize),
+                     static_cast<float>(kOverlaySize));
+  const ResolvedLayer unprotected_layer_b =
+      MakeImageLayer(unprotected_image_b.get(), 18.f, 2.f, static_cast<float>(kOverlaySize),
+                     static_cast<float>(kOverlaySize));
+  const std::vector<ResolvedLayer> mixed_layers = {protected_layer, unprotected_layer_a1,
+                                                   unprotected_layer_a2, unprotected_layer_b};
+  EXPECT_TRUE(renderer_->RequiresRenderInProtected(mixed_layers));
+
+  // Inject a submit failure on the unprotected transition command buffer first. `Render()` must
+  // roll back `layout_transitioned` (without underflowing on the duplicated `unprotected_image_a`
+  // slot) and return before creating a protected frame. `WrapGpuImage()` already ran during
+  // display-list assembly (and `TransitionImageLayout()` registered the unprotected images with
+  // `CommandBuffer::KeepAlive()`), so `WasSampled()` stays true while `layout_transitioned` is
+  // cleared for retry on the next `Render()`.
+  renderer_->set_fail_unprotected_transition_submit_for_testing(true);
+  renderer_->Render(protected_rt, mixed_layers, {});
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 0u);
+  EXPECT_EQ(escher_->protected_command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  EXPECT_TRUE(protected_image->gpu_image()->WasSampled());
+  EXPECT_TRUE(unprotected_image_a->gpu_image()->WasSampled());
+  EXPECT_TRUE(unprotected_image_b->gpu_image()->WasSampled());
+  ASSERT_TRUE(escher_->Cleanup());
+  EXPECT_EQ(escher_->command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  renderer_->set_fail_unprotected_transition_submit_for_testing(false);
+
+  renderer_->Render(protected_rt, mixed_layers, {});
+  renderer_->WaitIdle();
+  const uint64_t unprot_seq = escher_->command_buffer_pool()->OldestPendingSequenceNumber();
+  const uint64_t prot_seq = escher_->protected_command_buffer_pool()->OldestPendingSequenceNumber();
+  EXPECT_GT(unprot_seq, 0u);
+  EXPECT_EQ(prot_seq, unprot_seq + 1);
+  ASSERT_TRUE(escher_->Cleanup());
+  EXPECT_TRUE(protected_image->gpu_image()->WasSampled());
+  EXPECT_TRUE(unprotected_image_a->gpu_image()->WasSampled());
+  EXPECT_TRUE(unprotected_image_b->gpu_image()->WasSampled());
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 3u);
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(protected_rt.identifier),
+            vk::ImageLayout::eGeneral);
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(unused_unprotected_rt.identifier),
+            vk::ImageLayout::eUndefined);
+
+  // A steady-state protected frame with the same layers performs zero additional transitions and
+  // submits no unprotected command buffer.
+  renderer_->Render(protected_rt, mixed_layers, {});
+  renderer_->WaitIdle();
+  EXPECT_EQ(escher_->command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  EXPECT_GT(escher_->protected_command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  ASSERT_TRUE(escher_->Cleanup());
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 3u);
+
+  // A subsequent unprotected frame samples both unprotected images directly without
+  // re-transitioning and produces the expected green and blue overlay pixels.
+  const std::vector<ResolvedLayer> unprotected_layers = {unprotected_layer_a1, unprotected_layer_b};
+  renderer_->Render(render_target_, unprotected_layers, {});
+  renderer_->WaitIdle();
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 3u);
+  ForEachLinearTargetPixel([&](uint32_t x, uint32_t y, glm::ivec4 pixel) {
+    if (x >= 2 && x < 2 + kOverlaySize && y >= 2 && y < 2 + kOverlaySize) {
+      EXPECT_EQ(pixel, glm::ivec4(0, 255, 0, 255));
+    } else if (x >= 18 && x < 18 + kOverlaySize && y >= 2 && y < 2 + kOverlaySize) {
+      EXPECT_EQ(pixel, glm::ivec4(0, 0, 255, 255));
+    } else {
+      EXPECT_EQ(pixel, glm::ivec4(0, 0, 0, 0));
+    }
+  });
+}
+
+VK_TEST_F(VkRendererGpuSlotTest, ProtectedReadbackCollectionIsRejected) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+  if (!InitRenderer(/*use_protected_memory=*/true, /*prewarm_pipelines=*/false)) {
+    FX_LOGS(WARNING) << "Protected memory not supported. Test skipped.";
+    GTEST_SKIP();
+  }
+
+  constexpr uint32_t kDim = 32;
+  ASSERT_NO_FATAL_FAILURE(SetupRenderTarget(kDim, kDim));
+
+  auto& dispatch_loader =
+      const_cast<vk::detail::DispatchLoaderDynamic&>(escher_->device()->dispatch_loader());
+
+  // Gate 1: `SetConstraintsAndCreateVulkanBufferCollection()` must omit `eProtectedOptional` for
+  // `kReadback` so sysmem fails allocation when the client requests protected memory.
+  {
+    ScopedSetBufferCollectionImageConstraintsHook hook(dispatch_loader,
+                                                       /*or_in_protected_optional=*/false);
+    auto [rb_dup, rb_local] = SysmemTokens::Create(sysmem_allocator_);
+    const auto readback_col_id = allocation::GenerateUniqueBufferCollectionId();
+    ASSERT_TRUE(RunPromise(loop_, renderer_->ImportBufferCollection(
+                                      readback_col_id, sysmem_allocator_, std::move(rb_dup),
+                                      BufferCollectionUsage::kReadback, std::nullopt)));
+    EXPECT_EQ(hook.call_count(), 1u);
+    EXPECT_EQ(hook.last_observed_flags() & VK_IMAGE_CONSTRAINTS_INFO_PROTECTED_OPTIONAL_FUCHSIA,
+              0u);
+    auto readback_col_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
+        sysmem_allocator_, std::move(rb_local), /*image_count=*/1, kMinRenderTargetWidth,
+        kMinRenderTargetHeight, ProtectedBufferUsage(), fuchsia_images2::PixelFormat::kR8G8B8A8,
+        std::make_optional(ProtectedMemoryConstraints()),
+        std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+    auto wait_result = readback_col_ptr->WaitForAllBuffersAllocated();
+    EXPECT_TRUE(wait_result.is_error());
+
+    const ImageMetadata readback_meta = {.collection_id = readback_col_id,
+                                         .identifier = render_target_.identifier,
+                                         .vmo_index = 0,
+                                         .width = kDim,
+                                         .height = kDim};
+    EXPECT_FALSE(RunPromise(
+        loop_, renderer_->ImportBufferImage(readback_meta, BufferCollectionUsage::kReadback)));
+  }
+
+  // Gate 2: Even if a protected `kReadback` buffer is allocated (simulated by OR-ing in
+  // `eProtectedOptional` in the constraints hook), `ImportReadbackImage()` must still reject it.
+  {
+    ScopedSetBufferCollectionImageConstraintsHook hook(dispatch_loader,
+                                                       /*or_in_protected_optional=*/true);
+    auto [rb_dup, rb_local] = SysmemTokens::Create(sysmem_allocator_);
+    const auto readback_col_id = allocation::GenerateUniqueBufferCollectionId();
+    ASSERT_TRUE(RunPromise(loop_, renderer_->ImportBufferCollection(
+                                      readback_col_id, sysmem_allocator_, std::move(rb_dup),
+                                      BufferCollectionUsage::kReadback, std::nullopt)));
+    EXPECT_EQ(hook.call_count(), 1u);
+    auto readback_col_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
+        sysmem_allocator_, std::move(rb_local), /*image_count=*/1, kMinRenderTargetWidth,
+        kMinRenderTargetHeight, ProtectedBufferUsage(), fuchsia_images2::PixelFormat::kR8G8B8A8,
+        std::make_optional(ProtectedMemoryConstraints()),
+        std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+    auto wait_result = readback_col_ptr->WaitForAllBuffersAllocated();
+    ASSERT_TRUE(wait_result.is_ok());
+
+    const ImageMetadata readback_meta = {.collection_id = readback_col_id,
+                                         .identifier = render_target_.identifier,
+                                         .vmo_index = 0,
+                                         .width = kDim,
+                                         .height = kDim};
+    EXPECT_FALSE(RunPromise(
+        loop_, renderer_->ImportBufferImage(readback_meta, BufferCollectionUsage::kReadback)));
+  }
+
+  // Rendering to the unprotected render target sharing `render_target_.identifier` must succeed
+  // with zero Vulkan validation errors because no protected readback image was registered.
+  renderer_->Render(render_target_, {}, {});
+  renderer_->WaitIdle();
+}
+
+VK_TEST_F(VkRendererGpuSlotTest, ImportBufferImageRejectsProtectedRenderTargetPairedWithReadback) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+  if (!InitRenderer(/*use_protected_memory=*/true, /*prewarm_pipelines=*/false)) {
+    FX_LOGS(WARNING) << "Protected memory not supported. Test skipped.";
+    GTEST_SKIP();
+  }
+
+  constexpr uint32_t kDim = 32;
+
+  // Order 1: protected `kRenderTarget` imported first, then unprotected `kReadback` under the same
+  // `GlobalImageId` must be rejected by `ImportReadbackImage()`.
+  ImageMetadata protected_rt;
+  ASSERT_NO_FATAL_FAILURE(SetupProtectedRenderTarget(kDim, kDim, &protected_rt));
+  {
+    fuchsia_sysmem2::BufferCollectionInfo rb_info;
+    fidl::SyncClient<fuchsia_sysmem2::BufferCollection> rb_ptr;
+    const auto rb_col_id = SetupBufferCollection(
+        loop_, 1, kMinRenderTargetWidth, kMinRenderTargetHeight, BufferCollectionUsage::kReadback,
+        renderer_.get(), sysmem_allocator_, &rb_info, rb_ptr);
+    const ImageMetadata mismatched_rb = {.collection_id = rb_col_id,
+                                         .identifier = protected_rt.identifier,
+                                         .vmo_index = 0,
+                                         .width = kDim,
+                                         .height = kDim};
+    EXPECT_FALSE(RunPromise(
+        loop_, renderer_->ImportBufferImage(mismatched_rb, BufferCollectionUsage::kReadback)));
+  }
+
+  // Rendering to `protected_rt` must succeed with zero validation errors because no mismatched
+  // readback image was registered.
+  renderer_->Render(protected_rt, {}, {});
+  renderer_->WaitIdle();
+
+  // Order 2: unprotected `kReadback` imported first, then protected `kRenderTarget` under the same
+  // `GlobalImageId` must be rejected by `ImportRenderTargetImage()`.
+  const auto shared_id = allocation::GenerateUniqueImageId();
+  fuchsia_sysmem2::BufferCollectionInfo rb_info_2;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> rb_ptr_2;
+  const auto rb_col_id_2 = SetupBufferCollection(
+      loop_, 1, kMinRenderTargetWidth, kMinRenderTargetHeight, BufferCollectionUsage::kReadback,
+      renderer_.get(), sysmem_allocator_, &rb_info_2, rb_ptr_2);
+  const ImageMetadata valid_rb = {.collection_id = rb_col_id_2,
+                                  .identifier = shared_id,
+                                  .vmo_index = 0,
+                                  .width = kDim,
+                                  .height = kDim};
+  ASSERT_TRUE(
+      RunPromise(loop_, renderer_->ImportBufferImage(valid_rb, BufferCollectionUsage::kReadback)));
+
+  auto [rt_dup, rt_local] = SysmemTokens::Create(sysmem_allocator_);
+  const auto prot_rt_col_id = allocation::GenerateUniqueBufferCollectionId();
+  ASSERT_TRUE(RunPromise(loop_, renderer_->ImportBufferCollection(
+                                    prot_rt_col_id, sysmem_allocator_, std::move(rt_dup),
+                                    BufferCollectionUsage::kRenderTarget, std::nullopt)));
+  auto prot_rt_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
+      sysmem_allocator_, std::move(rt_local), /*image_count=*/1, kMinRenderTargetWidth,
+      kMinRenderTargetHeight, ProtectedBufferUsage(), fuchsia_images2::PixelFormat::kR8G8B8A8,
+      std::make_optional(ProtectedMemoryConstraints()),
+      std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+  ASSERT_TRUE(prot_rt_ptr->WaitForAllBuffersAllocated().is_ok());
+
+  const ImageMetadata mismatched_prot_rt = {.collection_id = prot_rt_col_id,
+                                            .identifier = shared_id,
+                                            .vmo_index = 0,
+                                            .width = kDim,
+                                            .height = kDim};
+  EXPECT_FALSE(RunPromise(loop_, renderer_->ImportBufferImage(
+                                     mismatched_prot_rt, BufferCollectionUsage::kRenderTarget)));
+}
+
+VK_TEST_F(VkRendererGpuSlotTest, NullColorConversionFramebufferReturnsEarlyAndRecovers) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+
+  // Delegating allocator that can independently fail `AllocateImage()` (causing
+  // `ObtainDepthTexture()` to return null) or `AllocateMemory()` (causing
+  // `RectangleCompositor::CreateColorConversionFramebuffer()` to fail when allocating its
+  // transient image).
+  class FailingMemoryGpuAllocator final : public escher::GpuAllocator {
+   public:
+    explicit FailingMemoryGpuAllocator(const escher::VulkanContext& context) : inner_(context) {}
+
+    void set_fail_allocate_image(bool fail) { fail_allocate_image_ = fail; }
+    void set_fail_allocate_memory(bool fail) { fail_allocate_memory_ = fail; }
+
+    escher::GpuMemPtr AllocateMemory(vk::MemoryRequirements reqs,
+                                     vk::MemoryPropertyFlags memory_property_flags) override {
+      if (fail_allocate_memory_) {
+        return nullptr;
+      }
+      return inner_.AllocateMemory(reqs, memory_property_flags);
+    }
+
+    escher::BufferPtr AllocateBuffer(escher::ResourceManager* manager, vk::DeviceSize size,
+                                     vk::BufferUsageFlags usage_flags,
+                                     vk::MemoryPropertyFlags memory_property_flags,
+                                     escher::GpuMemPtr* out_ptr) override {
+      return inner_.AllocateBuffer(manager, size, usage_flags, memory_property_flags, out_ptr);
+    }
+
+    escher::ImagePtr AllocateImage(escher::ResourceManager* manager, const escher::ImageInfo& info,
+                                   escher::GpuMemPtr* out_ptr) override {
+      if (fail_allocate_image_) {
+        return nullptr;
+      }
+      return inner_.AllocateImage(manager, info, out_ptr);
+    }
+
+    size_t GetTotalBytesAllocated() const override { return inner_.GetTotalBytesAllocated(); }
+    size_t GetUnusedBytesAllocated() const override { return inner_.GetUnusedBytesAllocated(); }
+
+   private:
+    escher::VmaGpuAllocator inner_;
+    bool fail_allocate_image_ = false;
+    bool fail_allocate_memory_ = false;
+  };
+
+  auto* env = escher::test::EscherEnvironment::GetGlobalTestEnvironment();
+  auto allocator =
+      std::make_shared<FailingMemoryGpuAllocator>(env->GetVulkanDevice()->GetVulkanContext());
+  escher_ =
+      std::make_unique<escher::Escher>(env->GetVulkanDevice(), env->GetFilesystem(), allocator);
+  renderer_ = std::make_unique<VkRenderer>(escher_->GetWeakPtr());
+  sysmem_allocator_ = CreateSysmemAllocatorClient(loop_.dispatcher());
+
+  ASSERT_NO_FATAL_FAILURE(SetupRenderTarget());
+
+  AllocatedClientCollection client_col;
+  ASSERT_NO_FATAL_FAILURE(AllocateClientCollection(&client_col, /*image_count=*/1,
+                                                   /*width=*/16, /*height=*/16));
+  constexpr uint32_t kTexSize = 4;
+  const uint8_t kRed[] = {255u, 0u, 0u, 255u};
+  FillSolidRgbaBuffer(client_col.info, /*vmo_index=*/0, kTexSize, kTexSize, kRed);
+  const ImageMetadata client_meta = {.collection_id = client_col.id,
+                                     .identifier = allocation::GenerateUniqueImageId(),
+                                     .vmo_index = 0,
+                                     .width = kTexSize,
+                                     .height = kTexSize};
+  auto slot_res = renderer_->CreateGpuImage(client_meta, *client_col.gpu_collection,
+                                            client_col.per_buffer_bytes);
+  ASSERT_TRUE(slot_res.is_ok());
+  auto imported_col = MakeGpuOnlyCollection(client_col);
+  auto client_image = MakeReadyImage(client_meta, imported_col, std::move(slot_res.value()));
+  const ResolvedLayer layer = MakeImageLayer(
+      client_image.get(), 2.f, 2.f, static_cast<float>(kTexSize), static_cast<float>(kTexSize));
+
+  ASSERT_TRUE(escher_->Cleanup());
+
+  // Fail depth-texture image allocation so `CreateDepthTexture()` returns null and `Render()`
+  // skips `CreateColorConversionFramebuffer()`, returning before `WrapGpuImage()`, layout
+  // transitions, and `escher_->NewFrame()`.
+  allocator->set_fail_allocate_image(true);
+  renderer_->Render(render_target_, std::span<const ResolvedLayer>(&layer, 1),
+                    {.apply_color_conversion = true});
+  EXPECT_EQ(escher_->command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  EXPECT_FALSE(client_image->gpu_image()->WasSampled());
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 0u);
+  allocator->set_fail_allocate_image(false);
+
+  // Fail transient-image memory allocation so `CreateColorConversionFramebuffer()` returns null.
+  // `Render()` must return before `WrapGpuImage()`, layout transitions, and `escher_->NewFrame()`.
+  allocator->set_fail_allocate_memory(true);
+  renderer_->Render(render_target_, std::span<const ResolvedLayer>(&layer, 1),
+                    {.apply_color_conversion = true});
+  EXPECT_EQ(escher_->command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  EXPECT_FALSE(client_image->gpu_image()->WasSampled());
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 0u);
+
+  // Re-enable memory allocation and verify the next color-conversion `Render()` succeeds.
+  allocator->set_fail_allocate_memory(false);
+  renderer_->Render(render_target_, std::span<const ResolvedLayer>(&layer, 1),
+                    {.apply_color_conversion = true});
+  renderer_->WaitIdle();
+  EXPECT_TRUE(client_image->gpu_image()->WasSampled());
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 1u);
+  ForEachLinearTargetPixel([&](uint32_t x, uint32_t y, glm::ivec4 pixel) {
+    if (x >= 2 && x < 2 + kTexSize && y >= 2 && y < 2 + kTexSize) {
+      EXPECT_EQ(pixel, glm::ivec4(255, 0, 0, 255));
+    } else {
+      EXPECT_EQ(pixel, glm::ivec4(0, 0, 0, 0));
+    }
+  });
 }
 
 VK_TEST_F(VkRendererGpuSlotTest, ConcurrentCreateGpuImageOnSameCollectionSucceedsAndRendersBoth) {
