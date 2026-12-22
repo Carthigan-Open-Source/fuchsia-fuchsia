@@ -54,6 +54,19 @@ _GETVAR_REGEX = re.compile(
 )
 
 
+# Partition holding the Fuchsia filesystem (and therefore /data), which the
+# flashing test skips so other tests sharing the device keep their state.
+#
+# This name is board-specific; it's correct for vim3, which is currently the
+# only environment this test runs in. `ffx target flash` rejects any
+# `--skip-partition` name that isn't in the product bundle before flashing
+# anything, so running on a board that uses a different name fails up front
+# instead of silently wiping /data.
+#
+# TODO(b/598597530): figure out how to generalize this across boards.
+_FILESYSTEM_PARTITION = "fvm"
+
+
 def parse_getvar(line: str) -> tuple[str, str]:  # type: ignore[return]
     """Parses a `getvar` or `getvar all` output line.
 
@@ -180,7 +193,13 @@ class FastbootTest(fuchsia_base_test.FuchsiaBaseTest):
         self.dut.fastboot.wait_for_fastboot_mode()
 
     async def _flash_and_boot_fuchsia(self) -> None:
-        """Flashes the product bundle in fastboot mode and waits for Fuchsia mode."""
+        """Flashes the product bundle in fastboot mode and waits for Fuchsia mode.
+
+        Skips the filesystem partition so that /data is preserved; other tests
+        sharing the device rely on state there (e.g. the package repository
+        config), and flashing it with the new firmware is already exercised by
+        the infra flash at the start of each shard.
+        """
         self.dut.ffx.notify_intentional_disconnect()
         self.dut.ffx.run(
             cmd=[
@@ -190,6 +209,8 @@ class FastbootTest(fuchsia_base_test.FuchsiaBaseTest):
                 "flash",
                 "--product-bundle",
                 self._product_bundle_path,
+                "--skip-partition",
+                _FILESYSTEM_PARTITION,
             ],
             include_target=False,
             log_status_on_failure=False,
