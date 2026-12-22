@@ -351,15 +351,7 @@ group("package_tool") {
 }
 
 group("lspci") {
-  deps = [ ":lspci.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("lspci.bootfs_files_package") {
-  deps = [ "//src/devices/pci/bin:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel("lspci.bootfs_files_package.bazel_input") {
-  package = ":lspci.bootfs_files_package"
+  deps = []
 }
 
 group("spmi-ctl") {
@@ -367,16 +359,7 @@ group("spmi-ctl") {
 }
 
 group("batteryutil") {
-  deps = [ ":batteryutil.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("batteryutil.bootfs_files_package") {
-  deps = [ "//src/devices/power/bin/batteryutil:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel(
-    "batteryutil.bootfs_files_package.bazel_input") {
-  package = ":batteryutil.bootfs_files_package"
+  deps = []
 }
 
 group("kernel_debug_broker_userdebug") {

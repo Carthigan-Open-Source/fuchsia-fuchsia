@@ -1072,7 +1072,7 @@ assembly_input_bundle(
     allowed_in = [
         "eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:lspci.bootfs_files_package",
+    bootfs_files_package = "//src/devices/pci/bin/lspci:bootfs",
 )
 
 # spmi-ctl shell utility. Used in products that use SPMI and have shell commands enabled.
@@ -1098,7 +1098,7 @@ assembly_input_bundle(
         "utility::eng",
         "standard::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:batteryutil.bootfs_files_package",
+    bootfs_files_package = "//src/devices/power/bin/batteryutil:bootfs",
 )
 
 # The kernel_debug_broker AIB is included by all eng and userdebug products.
