@@ -59,3 +59,16 @@ fx_bootfs_files_package(
     }),
     visibility = ["//products/bringup:__pkg__"],
 )
+
+# Only include tests that intentionally violate ELF validation requirements.
+# Document the reason for each exception next to its label.
+fx_bootfs_files_package(
+    name = "bootfs_tests_no_elf_validation_package",
+    testonly = True,
+    resources = [
+        # test-dso-no-note deliberately omits .note.gnu.build-id via -Wl,--build-id=none.
+        "//zircon/system/utest/dlfcn:dlfcn-bootfs-test",
+    ],
+    validate_elf_binaries = False,
+    visibility = ["//products/bringup:__pkg__"],
+)
