@@ -2007,7 +2007,9 @@ mod tests {
     use fuchsia_sync::Mutex;
     use futures::channel::oneshot;
     use futures::{FutureExt, poll, select};
-    use mapping::{Extent, Extents, MappingCommand, PENDING_COMMANDS_CAPACITY, RawMappingCommand};
+    use mapping::{
+        Extent, Extents, ExtentsRef, MappingPayload, PENDING_COMMANDS_CAPACITY, RawMappingCommand,
+    };
     use mmio::{ReadableRegister, Register, WritableRegister};
     use std::future::Future;
     use std::mem::size_of;
@@ -4681,28 +4683,20 @@ mod tests {
             session.create_vmo(size, fblock::CreateVmoOptions::empty()).await.unwrap().unwrap();
         let extents = [Extent::try_new(0..size, Some(device_offset)).unwrap()];
         let encoded_extents = Extents::try_new(&extents, 0).unwrap();
-        let words: Vec<u64> = Extents::encode_extents(&encoded_extents).collect();
         let mut sender = SyncSender::<RawMappingCommand>::new(
             mapping_vmo,
             Alignment::SIZE_8B,
             PENDING_COMMANDS_CAPACITY,
         )
         .unwrap();
-        let mut payload = sender.reserve_payload(words.len() * size_of::<u64>()).unwrap();
-        for (mut chunk, word) in payload.data().chunks_mut(size_of::<u64>()).zip(words) {
-            chunk.copy_from_slice(&word.to_le_bytes());
-        }
-        let cmd = MappingCommand::Mappings {
-            key,
-            offset: u32::try_from(payload.offset()).unwrap(),
+        MappingPayload::Blob {
             stored_size: size,
             uncompressed_size: size,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: 1,
-            encrypted: false,
-        };
-        payload.commit(cmd.into()).unwrap();
+            data_extents: encoded_extents.as_ref(),
+            metadata_extents: ExtentsRef::EMPTY,
+        }
+        .send_sync(&mut sender, key)
+        .unwrap();
         (session, sender, paged_vmo)
     }
 

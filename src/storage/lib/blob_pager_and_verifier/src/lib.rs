@@ -1729,8 +1729,8 @@ struct SharedChildSession {
 }
 
 impl SharedChildSession {
-    // Encodes `encoded_extents` into the shared child mapping VMO and pushes a `ChildMappings`
-    // command associating `key` (with logical byte size `stored_size`) with `parent_key`.
+    // Encodes `encoded_extents` into the shared child mapping VMO and pushes a `Child`
+    // payload command associating `key` (with logical byte size `stored_size`) with `parent_key`.
     async fn send_child_mappings(
         &self,
         key: u64,
@@ -1738,31 +1738,20 @@ impl SharedChildSession {
         stored_size: u64,
         encoded_extents: &mapping::Extents,
     ) -> Result<(), zx::Status> {
-        let extent_count = encoded_extents.len() as u32;
-        let allocation_size = extent_count as usize * std::mem::size_of::<u64>();
-        let mut sender = self.sender.lock().await;
-        let mut payload =
-            sender.reserve_payload(allocation_size).await.map_err(|_| zx::Status::INTERNAL)?;
-        let offset = payload.offset();
-        for (elem, word) in payload.data().iter_as_mut::<u64>().zip(encoded_extents.encode()) {
-            elem.write(word.to_le());
-        }
-        let cmd = mapping::MappingCommand::ChildMappings {
-            key,
+        let payload = mapping::MappingPayload::Child {
             parent_key,
-            offset,
             stored_size,
-            extent_count,
+            data_extents: encoded_extents.as_ref(),
         };
-        let _ = payload.commit(cmd.into()).await.map_err(|_| zx::Status::INTERNAL)?;
+        let mut sender = self.sender.lock().await;
+        payload.send_async(&mut sender, key).await.map_err(|_| zx::Status::INTERNAL)?;
         Ok(())
     }
 
     // Notifies the block driver that the child VMO `key` has been closed so its extent mappings
     // can be discarded.
     async fn send_close_blob(&self, key: u64) {
-        let _ =
-            self.sender.lock().await.push(mapping::MappingCommand::CloseBlob { key }.into()).await;
+        let _ = self.sender.lock().await.push(mapping::RawMappingCommand::close(key)).await;
     }
 }
 
@@ -2526,25 +2515,18 @@ mod tests {
         expected_extents: &mapping::Extents,
     ) {
         let msg = child_rx.claim().expect("claim ChildMappings");
-        let mapping::MappingCommand::ChildMappings {
+        let mapping::MappingCommand::Payload {
             key,
-            parent_key,
-            offset,
-            stored_size,
-            extent_count,
-        } = mapping::MappingCommand::try_from(*msg).expect("decode ChildMappings")
+            payload: mapping::MappingPayload::Child { parent_key, stored_size, data_extents },
+        } = mapping::MappingCommand::decode(&msg).expect("decode ChildMappings")
         else {
             panic!("expected ChildMappings");
         };
         assert_eq!(
-            (key, parent_key, stored_size, extent_count),
-            (expected_key, expected_parent_key, expected_size, expected_extents.len() as u32)
+            (key, parent_key, stored_size, data_extents.len()),
+            (expected_key, expected_parent_key, expected_size, expected_extents.len())
         );
-        let payload =
-            msg.try_payload_slice(offset, extent_count * 8).expect("ChildMappings payload slice");
-        let decoded = mapping::Extents::from_encoded(payload.iter_as::<u64>(), 0)
-            .expect("decode ChildMappings extents");
-        assert_eq!(&decoded, expected_extents);
+        assert_eq!(&data_extents, expected_extents);
         msg.pop().expect("pop ChildMappings");
     }
 
@@ -2554,7 +2536,7 @@ mod tests {
         }
         let msg = child_rx.claim().expect("claim CloseBlob");
         let mapping::MappingCommand::CloseBlob { key } =
-            mapping::MappingCommand::try_from(*msg).expect("decode CloseBlob")
+            mapping::MappingCommand::decode(&msg).expect("decode CloseBlob")
         else {
             panic!("expected CloseBlob");
         };

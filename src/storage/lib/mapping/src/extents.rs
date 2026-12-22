@@ -4,9 +4,14 @@
 
 use crate::BLOCK_SIZE;
 use anyhow::{Error, anyhow, ensure};
+use fxfs_serialization::{
+    DeserializeError, FxfsSerialization, Reader, SerializeError, SerializedSizeBounds, Writer,
+};
 use smallvec::SmallVec;
 use std::borrow::Borrow;
+use std::mem::MaybeUninit;
 use std::ops::Range;
+use zerocopy::IntoBytes as _;
 
 const TYPE_MASK: u64 = 0xc0000000_00000000;
 const REGULAR: u64 = 0x00000000_00000000;
@@ -155,6 +160,175 @@ impl ExtentEntry {
 
 // Inline storage avoids heap allocations for the common case of files with at most 4 extents.
 const INLINE_EXTENT_CAPACITY: usize = 4;
+
+// Stack chunk size (512 bytes) for bulk streaming extent serialization/deserialization without
+// intermediate heap `Vec<u64>` allocations.
+const EXTENT_CHUNK_LEN: usize = 64;
+
+fn extent_entries_serialized_size(base_device_offset: u64, len: usize) -> u64 {
+    if len == 0 {
+        0usize.serialized_size()
+    } else {
+        len.serialized_size()
+            + base_device_offset.serialized_size()
+            + (len as u64) * (std::mem::size_of::<u64>() as u64)
+    }
+}
+
+fn serialize_extent_entries<W: Writer>(
+    base_device_offset: u64,
+    entries: &[ExtentEntry],
+    writer: &mut W,
+) -> Result<(), SerializeError> {
+    entries.len().serialize_into(writer)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    base_device_offset.serialize_into(writer)?;
+    let mut buf = [0u64; EXTENT_CHUNK_LEN];
+    let mut iter = encode_entries(base_device_offset, entries);
+    loop {
+        let mut count = 0;
+        for slot in &mut buf {
+            let Some(word) = iter.next() else {
+                break;
+            };
+            *slot = word.to_le();
+            count += 1;
+        }
+        if count == 0 {
+            break;
+        }
+        writer.write_bytes(buf[..count].as_bytes())?;
+    }
+    Ok(())
+}
+
+fn decode_extent_word(
+    val: u64,
+    base_device_offset: u64,
+    current_logical_offset: &mut u64,
+    has_sparse: &mut bool,
+) -> Result<ExtentEntry, DeserializeError> {
+    let kind = val & TYPE_MASK;
+    if kind == REGULAR {
+        let length_blocks = ((val & !TYPE_MASK) >> 32) as u64;
+        let target_block = (val & 0xffff_ffff) as u64;
+        let length_bytes =
+            length_blocks.checked_mul(BLOCK_SIZE).ok_or(DeserializeError::Overflow)?;
+        *current_logical_offset =
+            current_logical_offset.checked_add(length_bytes).ok_or(DeserializeError::Overflow)?;
+        let rel_bytes = target_block.checked_mul(BLOCK_SIZE).ok_or(DeserializeError::Overflow)?;
+        let device_offset =
+            base_device_offset.checked_add(rel_bytes).ok_or(DeserializeError::Overflow)?;
+        if device_offset == ExtentEntry::SPARSE_DEVICE_OFFSET
+            || device_offset.checked_add(length_bytes).is_none()
+        {
+            return Err(DeserializeError::Overflow);
+        }
+        Ok(ExtentEntry { end_logical_offset: *current_logical_offset, device_offset })
+    } else if kind == INLINE_TAIL {
+        let relative_offset = val & !TYPE_MASK;
+        if relative_offset % BLOCK_SIZE == 0 || relative_offset > MAX_INLINE_TAIL_OFFSET {
+            return Err(DeserializeError::InvalidEnumTag);
+        }
+        *current_logical_offset =
+            current_logical_offset.checked_add(BLOCK_SIZE).ok_or(DeserializeError::Overflow)?;
+        let device_offset =
+            base_device_offset.checked_add(relative_offset).ok_or(DeserializeError::Overflow)?;
+        if device_offset == ExtentEntry::SPARSE_DEVICE_OFFSET
+            || device_offset.checked_add(BLOCK_SIZE).is_none()
+        {
+            return Err(DeserializeError::Overflow);
+        }
+        Ok(ExtentEntry { end_logical_offset: *current_logical_offset, device_offset })
+    } else if kind == SPARSE {
+        let length_blocks = val & !TYPE_MASK;
+        let length_bytes =
+            length_blocks.checked_mul(BLOCK_SIZE).ok_or(DeserializeError::Overflow)?;
+        *has_sparse = true;
+        *current_logical_offset =
+            current_logical_offset.checked_add(length_bytes).ok_or(DeserializeError::Overflow)?;
+        Ok(ExtentEntry {
+            end_logical_offset: *current_logical_offset,
+            device_offset: ExtentEntry::SPARSE_DEVICE_OFFSET,
+        })
+    } else {
+        Err(DeserializeError::InvalidEnumTag)
+    }
+}
+
+fn deserialize_extents<R: Reader>(reader: &mut R) -> Result<Extents, DeserializeError> {
+    let count = usize::deserialize_from(reader)?;
+    if count == 0 {
+        return Ok(Extents::default());
+    }
+    let byte_len =
+        count.checked_mul(std::mem::size_of::<u64>()).ok_or(DeserializeError::UnexpectedEof)?;
+    let base_device_offset = u64::deserialize_from(reader)?;
+    if byte_len > reader.remaining() {
+        return Err(DeserializeError::UnexpectedEof);
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut current_logical_offset = 0u64;
+    let mut has_sparse = false;
+    let mut buf = [MaybeUninit::<u8>::uninit(); EXTENT_CHUNK_LEN * std::mem::size_of::<u64>()];
+    let mut remaining = count;
+    while remaining > 0 {
+        let chunk_len = remaining.min(EXTENT_CHUNK_LEN);
+        let chunk_bytes = chunk_len * std::mem::size_of::<u64>();
+        reader.read_bytes_uninit(&mut buf[..chunk_bytes])?;
+        // SAFETY: `Reader::read_bytes_uninit` guarantees all `chunk_bytes` bytes of
+        // `buf[..chunk_bytes]` are initialized on `Ok(())`.
+        let init_bytes =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), chunk_bytes) };
+        for word_bytes in init_bytes.chunks_exact(std::mem::size_of::<u64>()) {
+            let val = u64::from_le_bytes(word_bytes.try_into().unwrap());
+            entries.push(decode_extent_word(
+                val,
+                base_device_offset,
+                &mut current_logical_offset,
+                &mut has_sparse,
+            )?);
+        }
+        remaining -= chunk_len;
+    }
+    Ok(Extents { base_device_offset, entries: entries.into_boxed_slice(), has_sparse })
+}
+
+/// Borrowed view over validated, coalesced extent entries for zero-copy serialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExtentsRef<'a> {
+    base_device_offset: u64,
+    entries: &'a [ExtentEntry],
+}
+
+impl<'a> ExtentsRef<'a> {
+    /// Empty extent view covering 0 bytes.
+    pub const EMPTY: Self = Self { base_device_offset: 0, entries: &[] };
+}
+
+impl FxfsSerialization for ExtentsRef<'_> {
+    const SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds =
+        SerializedSizeBounds::unbounded(usize::SERIALIZED_SIZE_BOUNDS.min());
+
+    fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
+        serialize_extent_entries(self.base_device_offset, self.entries, writer)
+    }
+
+    fn deserialize_from<R: Reader>(_reader: &mut R) -> Result<Self, DeserializeError> {
+        // `ExtentsRef` is a serialize-only borrowed view; deserialize into `Extents`.
+        Err(DeserializeError::SkippedVariant)
+    }
+
+    fn serialized_size(&self) -> u64 {
+        extent_entries_serialized_size(self.base_device_offset, self.entries.len())
+    }
+
+    fn fingerprint() -> String {
+        Extents::fingerprint()
+    }
+}
 
 fn encode_entries<'a>(
     base_device_offset: u64,
@@ -375,6 +549,14 @@ impl ExtentsBuilder {
         Ok(())
     }
 
+    /// Returns a borrowed view of the accumulated extents for zero-copy serialization.
+    pub fn as_ref(&self) -> ExtentsRef<'_> {
+        ExtentsRef {
+            base_device_offset: if self.entries.is_empty() { 0 } else { self.base_device_offset },
+            entries: self.entries.as_slice(),
+        }
+    }
+
     /// Encodes the accumulated extents into 64-bit mapping descriptors relative to
     /// `base_device_offset`.
     pub fn encode(&self) -> impl Iterator<Item = u64> + '_ {
@@ -390,8 +572,9 @@ impl ExtentsBuilder {
 
     /// Finalizes this builder into an immutable [`Extents`] container.
     pub fn build(self) -> Extents {
+        let base_device_offset = if self.entries.is_empty() { 0 } else { self.base_device_offset };
         Extents {
-            base_device_offset: self.base_device_offset,
+            base_device_offset,
             entries: self.entries.into_boxed_slice(),
             has_sparse: self.has_sparse,
         }
@@ -486,6 +669,11 @@ impl Extents {
         Ok(builder.build())
     }
 
+    /// Returns a borrowed view of these extents for zero-copy serialization.
+    pub fn as_ref(&self) -> ExtentsRef<'_> {
+        ExtentsRef { base_device_offset: self.base_device_offset, entries: &self.entries }
+    }
+
     /// Encodes this `Extents` container into 64-bit mapping descriptors relative to its base
     /// device offset.
     pub fn encode(&self) -> impl Iterator<Item = u64> + '_ {
@@ -518,43 +706,18 @@ impl Extents {
         let mut has_sparse = false;
 
         for val in iter {
-            let kind = val & TYPE_MASK;
-            if kind == REGULAR {
-                let length_blocks = ((val & !TYPE_MASK) >> 32) as u64;
-                let target_block = (val & 0xffff_ffff) as u64;
-                let length_bytes = length_blocks.checked_mul(BLOCK_SIZE)?;
-                current_logical_offset = current_logical_offset.checked_add(length_bytes)?;
-                let device_offset =
-                    base_device_offset.checked_add(target_block.checked_mul(BLOCK_SIZE)?)?;
-                entries.push(ExtentEntry {
-                    end_logical_offset: current_logical_offset,
-                    device_offset,
-                });
-            } else if kind == INLINE_TAIL {
-                let relative_offset = val & !TYPE_MASK;
-                if relative_offset % BLOCK_SIZE == 0 || relative_offset > MAX_INLINE_TAIL_OFFSET {
-                    return None;
-                }
-                current_logical_offset = current_logical_offset.checked_add(BLOCK_SIZE)?;
-                let device_offset = base_device_offset.checked_add(relative_offset)?;
-                entries.push(ExtentEntry {
-                    end_logical_offset: current_logical_offset,
-                    device_offset,
-                });
-            } else if kind == SPARSE {
-                let length_blocks = (val & !TYPE_MASK) as u64;
-                let length_bytes = length_blocks.checked_mul(BLOCK_SIZE)?;
-                has_sparse = true;
-                current_logical_offset = current_logical_offset.checked_add(length_bytes)?;
-                entries.push(ExtentEntry {
-                    end_logical_offset: current_logical_offset,
-                    device_offset: ExtentEntry::SPARSE_DEVICE_OFFSET,
-                });
-            } else {
-                return None;
-            }
+            entries.push(
+                decode_extent_word(
+                    val,
+                    base_device_offset,
+                    &mut current_logical_offset,
+                    &mut has_sparse,
+                )
+                .ok()?,
+            );
         }
 
+        let base_device_offset = if entries.is_empty() { 0 } else { base_device_offset };
         Some(Self { base_device_offset, entries: entries.into_boxed_slice(), has_sparse })
     }
 
@@ -611,6 +774,27 @@ impl Extents {
 
     fn entry_to_result(&self, idx: usize) -> Extent {
         entry_at(self.base_device_offset, &self.entries, idx)
+    }
+}
+
+impl FxfsSerialization for Extents {
+    const SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds =
+        SerializedSizeBounds::unbounded(usize::SERIALIZED_SIZE_BOUNDS.min());
+
+    fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
+        serialize_extent_entries(self.base_device_offset, &self.entries, writer)
+    }
+
+    fn deserialize_from<R: Reader>(reader: &mut R) -> Result<Self, DeserializeError> {
+        deserialize_extents(reader)
+    }
+
+    fn serialized_size(&self) -> u64 {
+        extent_entries_serialized_size(self.base_device_offset, self.entries.len())
+    }
+
+    fn fingerprint() -> String {
+        "Extents".to_owned()
     }
 }
 
@@ -1223,5 +1407,116 @@ mod tests {
         let decoded = Extents::from_encoded(offset_builder.encode(), base_offset)
             .expect("from_encoded failed");
         assert_eq!(decoded.mappings(), vec![block_ext, sparse_ext, inline_ext]);
+    }
+
+    #[test]
+    fn test_extents_wire_deserialization_and_base_offset_errors() {
+        use fxfs_serialization::{deserialize_from, serialize_into};
+
+        // Empty extents encode as a single `count = 0` byte without a `base_device_offset`.
+        let mut empty_buf = Vec::new();
+        serialize_into(&ExtentsRef::EMPTY, &mut empty_buf).expect("serialize empty failed");
+        assert_eq!(empty_buf, vec![0]);
+        assert_eq!(empty_buf.len() as u64, ExtentsRef::EMPTY.serialized_size());
+        assert_eq!(deserialize_from::<Extents, _>(empty_buf.as_slice()), Ok(Extents::default()));
+
+        // Non-empty extents with a non-zero, non-block-aligned `base_device_offset` round-trip
+        // with exact serialized size and preserved entries.
+        let base_offset = 17408u64;
+        let round_trip_extents = Extents::try_new(
+            [
+                Extent::new(0..(2 * BLOCK_SIZE), Some(base_offset + 3 * BLOCK_SIZE)),
+                Extent::new((2 * BLOCK_SIZE)..(3 * BLOCK_SIZE), None),
+                Extent::new(
+                    (3 * BLOCK_SIZE)..(4 * BLOCK_SIZE),
+                    DeviceExtent::InlineTail(base_offset + 5 * BLOCK_SIZE + 128),
+                ),
+            ],
+            base_offset,
+        )
+        .expect("try_new failed");
+        let mut wire_buf = Vec::new();
+        serialize_into(&round_trip_extents.as_ref(), &mut wire_buf)
+            .expect("serialize extents failed");
+        assert_eq!(wire_buf.len() as u64, round_trip_extents.serialized_size());
+        assert_eq!(wire_buf.len() as u64, round_trip_extents.as_ref().serialized_size());
+        assert_eq!(deserialize_from::<Extents, _>(wire_buf.as_slice()), Ok(round_trip_extents));
+
+        // `ExtentsRef::deserialize_from` always fails with `SkippedVariant`.
+        assert_eq!(
+            deserialize_from::<ExtentsRef<'_>, _>([0u8].as_slice()),
+            Err(DeserializeError::SkippedVariant)
+        );
+
+        // `deserialize_extents` rejects `count * size_of::<u64>()` overflow with `UnexpectedEof`.
+        let mut overflow_count = Vec::new();
+        serialize_into(&usize::MAX, &mut overflow_count).expect("serialize count failed");
+        assert_eq!(
+            deserialize_from::<Extents, _>(overflow_count.as_slice()),
+            Err(DeserializeError::UnexpectedEof)
+        );
+
+        // `deserialize_extents` rejects missing `base_device_offset` on non-empty count.
+        let mut missing_base = Vec::new();
+        serialize_into(&1usize, &mut missing_base).expect("serialize count failed");
+        assert_eq!(
+            deserialize_from::<Extents, _>(missing_base.as_slice()),
+            Err(DeserializeError::UnexpectedEof)
+        );
+
+        // `deserialize_extents` rejects truncated extent word streams with `UnexpectedEof`.
+        let mut truncated = Vec::new();
+        serialize_into(&2usize, &mut truncated).expect("serialize count failed");
+        serialize_into(&0u64, &mut truncated).expect("serialize base failed");
+        truncated.extend_from_slice(&encode_regular(1, 0).to_le_bytes());
+        assert_eq!(
+            deserialize_from::<Extents, _>(truncated.as_slice()),
+            Err(DeserializeError::UnexpectedEof)
+        );
+
+        // `deserialize_extents` rejects cumulative logical offset overflow in `decode_extent_word`.
+        let huge_sparse = SPARSE | (!TYPE_MASK);
+        let mut logical_overflow = Vec::new();
+        serialize_into(&2usize, &mut logical_overflow).expect("serialize count failed");
+        serialize_into(&0u64, &mut logical_overflow).expect("serialize base failed");
+        logical_overflow.extend_from_slice(&huge_sparse.to_le_bytes());
+        logical_overflow.extend_from_slice(&huge_sparse.to_le_bytes());
+        assert_eq!(
+            deserialize_from::<Extents, _>(logical_overflow.as_slice()),
+            Err(DeserializeError::Overflow)
+        );
+
+        // `deserialize_extents` rejects `base_device_offset` overflows, `device_offset + extent_len`
+        // overflows, and `SPARSE_DEVICE_OFFSET` (`u64::MAX`) collisions.
+        for (bad_base, word) in [
+            (u64::MAX, encode_regular(1, 1)),
+            (u64::MAX - BLOCK_SIZE + 1, encode_regular(1, 0)),
+            (u64::MAX, encode_regular(0, 0)),
+            (u64::MAX - BLOCK_SIZE, encode_inline_tail(1)),
+        ] {
+            let mut bad_buf = Vec::new();
+            serialize_into(&1usize, &mut bad_buf).expect("serialize count failed");
+            serialize_into(&bad_base, &mut bad_buf).expect("serialize base failed");
+            bad_buf.extend_from_slice(&word.to_le_bytes());
+            assert_eq!(
+                deserialize_from::<Extents, _>(bad_buf.as_slice()),
+                Err(DeserializeError::Overflow)
+            );
+        }
+
+        // Exact `u64::MAX` end boundary succeeds.
+        let max_valid_base = u64::MAX - 2 * BLOCK_SIZE;
+        let mut valid_max = Vec::new();
+        serialize_into(&1usize, &mut valid_max).expect("serialize count failed");
+        serialize_into(&max_valid_base, &mut valid_max).expect("serialize base failed");
+        valid_max.extend_from_slice(&encode_regular(1, 1).to_le_bytes());
+        let decoded_max =
+            deserialize_from::<Extents, _>(valid_max.as_slice()).expect("exact max end failed");
+        assert_eq!(decoded_max.base_device_offset(), max_valid_base);
+
+        // `from_encoded` enforces the same physical offset and sentinel checks.
+        assert!(Extents::from_encoded([encode_regular(1, 0)], u64::MAX - BLOCK_SIZE + 1).is_none());
+        assert!(Extents::from_encoded([encode_regular(0, 0)], u64::MAX).is_none());
+        assert!(Extents::from_encoded([encode_inline_tail(1)], u64::MAX - BLOCK_SIZE).is_none());
     }
 }

@@ -36,7 +36,7 @@ read, decrypt, verify in place, and splice pages straight into the kernel pager
         FxRemoteVolume::RemoteVmo)                   │
         │                                            │
         │ MapperSession.CreateVmo                    │
-        │ vmo-fifo: FsverityMappings / CloseBlob     ▼
+        │ vmo-fifo: Payload(Fsverity) / CloseBlob    ▼
         └────────────────────────────────────▶ Block Driver (DirectPager)
                                                  ├─ mapping::Files (FileState)
                                                  ├─ mapping::fsverity
@@ -83,16 +83,16 @@ command/payload VMO (`RawMappingCommand`).
 
 1. `DataObjectHandle::fsverity_driver_info` collects sorted data extents, sorted
    `AttributeId::FSVERITY_MERKLE` extents, byte lengths, and (if encrypted) the
-   unwrapped 32-byte `FxfsCipher` key (`FsverityDriverInfo`, zeroized on drop)
+   unwrapped 64-byte `FxfsCipher` key (`FsverityDriverInfo`, zeroized on drop)
    without populating `KeyManager` or loading the Merkle tree into Fxfs memory.
 2. `DriverPagerImpl::register_fsverity_file` converts Fxfs extents into
    `mapping::Extents` (inserting explicit sparse `None` hole descriptors up to
    the block-aligned size), calls `MapperSession.CreateVmo`, and strips
    `ZX_RIGHT_WRITE` from the returned parent VMO so neither VFS streams nor
    `GetBackingMemory` clones can mutate verified pages.
-3. The encoded data extents, metadata extents, and optional 32-byte key are
-   packed into the mapping FIFO payload and pushed as
-   `MappingCommand::FsverityMappings`.
+3. The encoded data extents, metadata extents, and optional 64-byte key are
+   serialized via `fxfs_serialization` into the mapping FIFO payload as
+   `MappingPayload::Fsverity`.
 4. **Eligibility, edge cases, and limits**:
    * **Empty (0-byte) files** skip driver registration (`NO_MAPPER_KEY`) and use
      a plain read-only zero-size VMO.
@@ -107,11 +107,12 @@ command/payload VMO (`RawMappingCommand`).
      `FsverityMetadata::F2fs(start..end)`, or the metadata/extents exceed the
      limits below.
    * Metadata size is bounded by `MAX_FSVERITY_METADATA_SIZE` (128 MiB), and a
-     single registration payload is bounded by `MAX_MAPPING_PAYLOAD_SIZE`
-     (256 KiB: the 512 KiB `MAPPING_VMO_SIZE` reserves 16 KiB for headers and
-     the 256 command slots, leaving a 496 KiB payload region managed by a
-     buddy allocator (`PayloadAllocator`) whose largest single power-of-two
-     block (`max_allocation_size()`) is 256 KiB).
+     single serialized registration payload is bounded by
+     `MAX_MAPPING_PAYLOAD_SIZE` (256 KiB: the 512 KiB `MAPPING_VMO_SIZE`
+     reserves 8 KiB for headers and the 256 24-byte command slots, leaving a
+     504 KiB payload region managed by a buddy allocator (`PayloadAllocator`)
+     whose largest single power-of-two block (`max_allocation_size()`) is
+     256 KiB).
 
 ### Driver Side (`mapping` and `block_server`)
 

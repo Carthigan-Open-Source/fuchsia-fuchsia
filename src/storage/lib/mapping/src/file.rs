@@ -8,8 +8,8 @@ use crate::reader::{
     read_aligned_range_with_precommit,
 };
 use crate::{
-    BLOCK_SIZE, DeliveryAlignment, ENCRYPTION_KEY_SIZE, Extents, MappingCommand, NullPageRequest,
-    PageRequest, RawMappingCommand,
+    BLOCK_SIZE, DeliveryAlignment, Extents, MAPPING_SLOT_PAYLOAD, MappingCommand, MappingPayload,
+    NullPageRequest, PageRequest, RawEncryptionKey, RawMappingCommand,
 };
 use anyhow::{Error, anyhow, bail};
 use blob_metadata::{BlobMetadata, BlobMetadataV53, BlobMetadataV64, MerkleLeaves};
@@ -21,11 +21,10 @@ use delivery_blob::{expected_merkle_leaf_bytes, expected_merkle_leaf_count};
 use fsverity_merkle::MerkleVerifier;
 use fuchsia_sync::{Mutex, MutexGuard};
 use futures::channel::oneshot;
-use fxfs_crypto::{Cipher, FxfsCipher, UnwrappedKey};
+use fxfs_crypto::{Cipher, FxfsCipher, XtsKey};
 use std::borrow::Borrow;
 use std::cmp::{max, min};
 use std::collections::hash_map::{Entry, HashMap};
-use std::mem::size_of;
 use std::num::NonZero;
 use std::ops::{ControlFlow, Range};
 use std::sync::{Arc, OnceLock, Weak};
@@ -55,9 +54,6 @@ pub const DATA_ATTRIBUTE_ID: u64 = 0;
 /// Merkle leaf table for `delivery_blob::MAX_BLOB_SIZE` plus framing, compressed seek offsets, and
 /// block alignment).
 pub const MAX_BLOB_METADATA_SIZE: u64 = 16 * 1024 * 1024;
-
-/// Byte size of each encoded 64-bit extent descriptor in a mapping command payload.
-const EXTENT_DESCRIPTOR_SIZE: usize = size_of::<u64>();
 
 /// Calculates the readahead size for a given `compression_chunk_size`, rounding down
 /// `target_read_ahead_size` to a multiple of `compression_chunk_size`, or returning
@@ -2315,159 +2311,10 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Drop for LoadingFil
     }
 }
 
-struct DecodedMappingsPayload {
-    data_extents: Extents,
-    metadata_extents: Extents,
-    cipher: Option<Arc<dyn Cipher>>,
-}
-
-/// Decodes the shared VMO payload layout used by [`MappingCommand::Mappings`]:
-/// `[data_extents (extent_count * 8B) | metadata_extents (metadata_count * 8B) | optional 32B key]`
-fn decode_mappings_payload(
-    msg: &Message<'_, RawMappingCommand>,
-    offset: u32,
-    device_offset: u64,
-    extent_count: u32,
-    metadata_count: u32,
-    encrypted: bool,
-) -> Result<DecodedMappingsPayload, Error> {
-    let extent_bytes_len = (extent_count as usize)
-        .checked_mul(EXTENT_DESCRIPTOR_SIZE)
-        .ok_or_else(|| anyhow!("Overflow calculating extent byte length"))?;
-    let metadata_bytes_len = (metadata_count as usize)
-        .checked_mul(EXTENT_DESCRIPTOR_SIZE)
-        .ok_or_else(|| anyhow!("Overflow calculating metadata extent byte length"))?;
-    let key_bytes_len = if encrypted { ENCRYPTION_KEY_SIZE } else { 0 };
-    let total_bytes_len = extent_bytes_len
-        .checked_add(metadata_bytes_len)
-        .and_then(|len| len.checked_add(key_bytes_len))
-        .ok_or_else(|| anyhow!("Overflow calculating total mapping payload length"))?;
-    let payload_len: u32 =
-        total_bytes_len.try_into().map_err(|_| anyhow!("Mapping payload length exceeds u32"))?;
-
-    // `offset` comes from the client, so validate it before decoding. Extents are read as `u64`s
-    // and the payload region is page aligned, so `offset` must be 8-byte aligned.
-    if !offset.is_multiple_of(std::mem::align_of::<u64>() as u32) {
-        bail!("Payload offset {offset} is not 8-byte aligned");
-    }
-
-    let metadata_end = extent_bytes_len + metadata_bytes_len;
-    let (data_extents, metadata_extents, key_vec) = {
-        let payload_bytes = msg
-            .try_payload_slice(offset, payload_len)
-            .ok_or_else(|| anyhow!("Payload slice is out of bounds"))?;
-        let data_bytes = payload_bytes.subslice(0..extent_bytes_len);
-        let data_extents = Extents::from_encoded(data_bytes.iter_as::<u64>(), device_offset);
-
-        let metadata_bytes = payload_bytes.subslice(extent_bytes_len..metadata_end);
-        let metadata_extents =
-            Extents::from_encoded(metadata_bytes.iter_as::<u64>(), device_offset);
-
-        let key_vec =
-            encrypted.then(|| payload_bytes.subslice(metadata_end..total_bytes_len).to_vec());
-        (data_extents, metadata_extents, key_vec)
-    };
-
-    let cipher = if let Some(key_vec) = key_vec {
-        let mut cipher_key = UnwrappedKey::new(key_vec);
-        let cipher_res = offset
-            .checked_add(metadata_end as u32)
-            .ok_or_else(|| anyhow!("Overflow calculating encryption key VMO offset"))
-            .and_then(|key_vmo_offset| {
-                msg.zero_payload_range(key_vmo_offset, ENCRYPTION_KEY_SIZE as u32)
-                    .map_err(|status| anyhow!("Failed to zero encryption key slice: {status}"))
-            })
-            .and_then(|()| {
-                FxfsCipher::try_new(&cipher_key).map_err(|s| anyhow!("Invalid encryption key: {s}"))
-            });
-        cipher_key.fill(0);
-        std::hint::black_box(&mut cipher_key);
-        Some(Arc::new(cipher_res?) as Arc<dyn Cipher>)
-    } else {
-        None
-    };
-
-    let data_extents = data_extents.ok_or_else(|| anyhow!("Failed to decode data extents"))?;
-    let metadata_extents =
-        metadata_extents.ok_or_else(|| anyhow!("Failed to decode metadata extents"))?;
-
-    Ok(DecodedMappingsPayload { data_extents, metadata_extents, cipher })
-}
-
-enum DecodedMapping {
-    Encrypted(Arc<File>),
-    Blob { data_extents: Extents, metadata_extents: Extents, max_leaf_bytes: usize },
-}
-
-fn decode_root_mapping(
-    msg: &Message<'_, RawMappingCommand>,
-    offset: u32,
-    stored_size: u64,
-    uncompressed_size: u64,
-    device_offset: u64,
-    metadata_count: u32,
-    extent_count: u32,
-    encrypted: bool,
-) -> Result<DecodedMapping, Error> {
-    if encrypted && metadata_count > 0 {
-        bail!("Encrypted files cannot have blob metadata");
-    }
-    let payload = decode_mappings_payload(
-        msg,
-        offset,
-        device_offset,
-        extent_count,
-        metadata_count,
-        encrypted,
-    )?;
-    if let Some(cipher) = payload.cipher {
-        if uncompressed_size != stored_size {
-            bail!(
-                "Uncompressed size ({uncompressed_size}) must match stored size \
-                 ({stored_size}) for encrypted files"
-            );
-        }
-        let file =
-            Arc::new(File::new(payload.data_extents, stored_size, Transform::Encrypted(cipher)));
-        return Ok(DecodedMapping::Encrypted(file));
-    }
-
-    let metadata_len = payload.metadata_extents.logical_len();
-    if metadata_len > MAX_BLOB_METADATA_SIZE {
-        bail!("Metadata byte length ({metadata_len}) exceeds maximum ({MAX_BLOB_METADATA_SIZE})");
-    }
-    let has_metadata = metadata_len > 0;
-    if !has_metadata && uncompressed_size != stored_size {
-        bail!(
-            "Uncompressed size ({uncompressed_size}) must match stored size \
-             ({stored_size}) without blob metadata"
-        );
-    }
-    let max_leaf_bytes =
-        if has_metadata { expected_merkle_leaf_bytes(uncompressed_size) as usize } else { 0 };
-    Ok(DecodedMapping::Blob {
-        data_extents: payload.data_extents,
-        metadata_extents: payload.metadata_extents,
-        max_leaf_bytes,
-    })
-}
-
-fn decode_child_extents(
-    msg: &Message<'_, RawMappingCommand>,
-    offset: u32,
-    extent_count: u32,
-) -> Result<Extents, Error> {
-    let payload_len = extent_count
-        .checked_mul(std::mem::size_of::<u64>() as u32)
-        .ok_or_else(|| anyhow!("Child extent byte length exceeds u32"))?;
-    if !offset.is_multiple_of(std::mem::align_of::<u64>() as u32) {
-        bail!("Payload offset {offset} is not 8-byte aligned");
-    }
-    let payload_bytes = msg
-        .try_payload_slice(offset, payload_len)
-        .ok_or_else(|| anyhow!("Payload slice is out of bounds"))?;
-    Extents::from_encoded(payload_bytes.iter_as::<u64>(), 0)
-        .ok_or_else(|| anyhow!("Failed to decode child data extents"))
+fn decode_cipher(raw_key: &RawEncryptionKey) -> Result<Arc<dyn Cipher>, Error> {
+    let xts_key = XtsKey::try_from(raw_key.as_bytes().as_slice())
+        .map_err(|s| anyhow!("Invalid encryption key: {s}"))?;
+    Ok(Arc::new(FxfsCipher::from(&xts_key)) as Arc<dyn Cipher>)
 }
 
 /// Processes a claimed raw mapping command (`RawMappingCommand`), decoding extent descriptors,
@@ -2480,148 +2327,167 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
     receiver: &Arc<Receiver<RawMappingCommand>>,
     files: &Arc<Files<S, D>>,
 ) -> Result<(), Error> {
-    let cmd = MappingCommand::try_from(*msg)?;
+    let raw = *msg;
+    let cmd = match MappingCommand::decode(&msg) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            if raw.opcode == MAPPING_SLOT_PAYLOAD {
+                let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
+                files.fail_with_slot_guard(raw.key, zx::Status::INVALID_ARGS, Some(slot_guard));
+            }
+            return Err(err);
+        }
+    };
+    let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
     match (files.has_parent(), &cmd) {
         (_, MappingCommand::CloseBlob { .. })
-        | (false, MappingCommand::Mappings { .. } | MappingCommand::FsverityMappings { .. })
-        | (true, MappingCommand::ChildMappings { .. }) => {}
-        (true, MappingCommand::Mappings { .. } | MappingCommand::FsverityMappings { .. }) => {
+        | (
+            false,
+            MappingCommand::Payload {
+                payload:
+                    MappingPayload::Blob { .. }
+                    | MappingPayload::Encrypted { .. }
+                    | MappingPayload::Fsverity { .. },
+                ..
+            },
+        )
+        | (true, MappingCommand::Payload { payload: MappingPayload::Child { .. }, .. }) => {}
+        (true, MappingCommand::Payload { key, .. }) => {
+            files.fail_with_slot_guard(*key, zx::Status::INVALID_ARGS, Some(slot_guard));
             bail!("Root mapping command is not valid on child sessions");
         }
-        (false, MappingCommand::ChildMappings { .. }) => {
-            bail!("ChildMappings command is only valid on child sessions");
+        (false, MappingCommand::Payload { key, payload: MappingPayload::Child { .. } }) => {
+            files.fail_with_slot_guard(*key, zx::Status::INVALID_ARGS, Some(slot_guard));
+            bail!("Child mapping command is only valid on child sessions");
         }
     }
     match cmd {
-        MappingCommand::Mappings {
-            key,
-            offset,
-            stored_size,
-            uncompressed_size,
-            device_offset,
-            metadata_count,
-            extent_count,
-            encrypted,
-        } => {
-            let decoded = decode_root_mapping(
-                &msg,
-                offset,
-                stored_size,
-                uncompressed_size,
-                device_offset,
-                metadata_count,
-                extent_count,
-                encrypted,
-            );
-            let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
-
-            match decoded {
-                Ok(DecodedMapping::Encrypted(file)) => {
-                    files.insert_with_slot_guard(key, file, Some(slot_guard));
-                    Ok(())
-                }
-                Ok(DecodedMapping::Blob { data_extents, metadata_extents, max_leaf_bytes }) => {
-                    // Advance `key`'s generation before reserving `delivery_vmo` space so any
-                    // in-flight overwrite is immediately superseded and cannot transition a
-                    // `Loaded` entry to `Failed`. Overwritten root blobs (`!needs_registration`)
-                    // keep their existing verifier initialised on initial open; for initial opens
-                    // and recoveries from `Failed`, preallocate the delivery VMO space outside
-                    // `files.state` and before issuing the metadata block read so blocking
-                    // reservations stay off the block-completion thread and resources are acquired
-                    // in `delivery_vmo` -> `BufferAllocator` order.
-                    //
-                    // Reserve only the exact Merkle leaf hash length for `uncompressed_size`
-                    // rather than `metadata_extents.logical_len()`, so metadata framing, block
-                    // alignment, and compressed seek offsets do not reduce the maximum blob size
-                    // below `delivery_blob::MAX_BLOB_SIZE`.
-                    let guard = LoadingFileGuard::new(
-                        files.clone(),
-                        key,
-                        slot_guard,
-                        Some(max_leaf_bytes),
-                    )?;
-                    if metadata_extents.logical_len() == 0 {
-                        let file = Arc::new(File::new(data_extents, stored_size, Transform::None));
-                        guard.commit(file, &[]);
-                    } else {
-                        let service = files.service().clone();
-                        let guarded_service = GuardedBlockService::new(
-                            service.as_ref(),
-                            Arc::clone(&guard.slot_guard),
-                        );
-                        read_blob_metadata(
-                            &guarded_service,
-                            &metadata_extents,
-                            stored_size,
-                            uncompressed_size,
-                            move |result| match result {
-                                Ok(metadata) => {
-                                    let file = Arc::new(File::new(
-                                        data_extents,
-                                        uncompressed_size,
-                                        metadata.compression_info.into(),
-                                    ));
-                                    guard.commit(file, &metadata.merkle_leaves);
-                                }
-                                Err(zx::Status::CANCELED) => {}
-                                Err(status) => {
-                                    guard.fail(status);
-                                }
-                            },
-                        );
-                    }
-                    Ok(())
-                }
-                Err(err) => {
-                    files.fail_with_slot_guard(key, zx::Status::INVALID_ARGS, Some(slot_guard));
-                    Err(err)
-                }
-            }
-        }
-        MappingCommand::ChildMappings { key, parent_key, offset, stored_size, extent_count } => {
-            let decoded = decode_child_extents(&msg, offset, extent_count);
-            let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
-            match decoded {
-                Ok(data_extents) => {
-                    let file = Arc::new(File::new_child(data_extents, stored_size, parent_key));
-                    files.insert_child_with_slot_guard(key, file, Some(slot_guard));
-                    Ok(())
-                }
-                Err(err) => {
-                    files.fail_with_slot_guard(key, zx::Status::INVALID_ARGS, Some(slot_guard));
-                    Err(err)
-                }
-            }
-        }
         MappingCommand::CloseBlob { key } => {
-            let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
             files.remove_with_slot_guard(key, Some(slot_guard));
             Ok(())
         }
-        MappingCommand::FsverityMappings {
+        MappingCommand::Payload {
             key,
-            offset,
-            stored_size,
-            device_offset,
-            metadata_count,
-            extent_count,
-            encrypted,
+            payload:
+                MappingPayload::Blob { stored_size, uncompressed_size, data_extents, metadata_extents },
         } => {
-            let decoded = if metadata_count == 0 {
-                Err(anyhow!("Fsverity files must have metadata extents"))
-            } else {
-                decode_mappings_payload(
-                    &msg,
-                    offset,
-                    device_offset,
-                    extent_count,
-                    metadata_count,
-                    encrypted,
-                )
+            let decoded: Result<_, Error> = (|| {
+                let metadata_len = metadata_extents.logical_len();
+                if metadata_len > MAX_BLOB_METADATA_SIZE {
+                    bail!(
+                        "Metadata byte length ({metadata_len}) exceeds maximum \
+                         ({MAX_BLOB_METADATA_SIZE})"
+                    );
+                }
+                let has_metadata = metadata_len > 0;
+                if !has_metadata && uncompressed_size != stored_size {
+                    bail!(
+                        "Uncompressed size ({uncompressed_size}) must match stored size \
+                         ({stored_size}) without blob metadata"
+                    );
+                }
+                let max_leaf_bytes = if has_metadata {
+                    expected_merkle_leaf_bytes(uncompressed_size) as usize
+                } else {
+                    0
+                };
+                Ok(max_leaf_bytes)
+            })();
+            let max_leaf_bytes = match decoded {
+                Ok(max_leaf_bytes) => max_leaf_bytes,
+                Err(err) => {
+                    files.fail_with_slot_guard(key, zx::Status::INVALID_ARGS, Some(slot_guard));
+                    return Err(err);
+                }
             };
-            let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
-            let payload = match decoded {
-                Ok(payload) => payload,
+
+            // Advance `key`'s generation before reserving `delivery_vmo` space so any in-flight
+            // overwrite is immediately superseded and cannot transition a `Loaded` entry to
+            // `Failed`. Overwritten root blobs (`!needs_registration`) keep their existing verifier
+            // initialised on initial open; for initial opens and recoveries from `Failed`,
+            // preallocate the delivery VMO space outside `files.state` and before issuing the
+            // metadata block read so blocking reservations stay off the block-completion thread and
+            // resources are acquired in `delivery_vmo` -> `BufferAllocator` order.
+            //
+            // Reserve only the exact Merkle leaf hash length for `uncompressed_size` rather than
+            // `metadata_extents.logical_len()`, so metadata framing, block alignment, and
+            // compressed seek offsets do not reduce the maximum blob size below
+            // `delivery_blob::MAX_BLOB_SIZE`.
+            let guard =
+                LoadingFileGuard::new(files.clone(), key, slot_guard, Some(max_leaf_bytes))?;
+            if metadata_extents.logical_len() == 0 {
+                let file = Arc::new(File::new(data_extents, stored_size, Transform::None));
+                guard.commit(file, &[]);
+            } else {
+                let service = files.service().clone();
+                let guarded_service =
+                    GuardedBlockService::new(service.as_ref(), Arc::clone(&guard.slot_guard));
+                read_blob_metadata(
+                    &guarded_service,
+                    &metadata_extents,
+                    stored_size,
+                    uncompressed_size,
+                    move |result| match result {
+                        Ok(metadata) => {
+                            let file = Arc::new(File::new(
+                                data_extents,
+                                uncompressed_size,
+                                metadata.compression_info.into(),
+                            ));
+                            guard.commit(file, &metadata.merkle_leaves);
+                        }
+                        Err(zx::Status::CANCELED) => {}
+                        Err(status) => {
+                            guard.fail(status);
+                        }
+                    },
+                );
+            }
+            Ok(())
+        }
+        MappingCommand::Payload {
+            key,
+            payload: MappingPayload::Encrypted { raw_key, stored_size, data_extents },
+        } => match decode_cipher(&raw_key) {
+            Ok(cipher) => {
+                let file =
+                    Arc::new(File::new(data_extents, stored_size, Transform::Encrypted(cipher)));
+                files.insert_with_slot_guard(key, file, Some(slot_guard));
+                Ok(())
+            }
+            Err(err) => {
+                files.fail_with_slot_guard(key, zx::Status::INVALID_ARGS, Some(slot_guard));
+                Err(err)
+            }
+        },
+        MappingCommand::Payload {
+            key,
+            payload: MappingPayload::Child { parent_key, stored_size, data_extents },
+        } => {
+            if data_extents.base_device_offset() != 0 {
+                files.fail_with_slot_guard(key, zx::Status::INVALID_ARGS, Some(slot_guard));
+                bail!(
+                    "Child mapping command cannot have non-zero base_device_offset ({})",
+                    data_extents.base_device_offset()
+                );
+            }
+            let file = Arc::new(File::new_child(data_extents, stored_size, parent_key));
+            files.insert_child_with_slot_guard(key, file, Some(slot_guard));
+            Ok(())
+        }
+        MappingCommand::Payload {
+            key,
+            payload:
+                MappingPayload::Fsverity { raw_key, stored_size, data_extents, metadata_extents },
+        } => {
+            let decoded: Result<_, Error> = (|| {
+                if metadata_extents.is_empty() {
+                    bail!("Fsverity files must have metadata extents");
+                }
+                raw_key.as_ref().map(decode_cipher).transpose()
+            })();
+            let cipher = match decoded {
+                Ok(cipher) => cipher,
                 Err(error) => {
                     files.fail_with_slot_guard(
                         key,
@@ -2636,12 +2502,11 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
             let service = files.service().clone();
             let guarded_service =
                 GuardedBlockService::new(service.as_ref(), Arc::clone(&guard.slot_guard));
-            let data_extents = payload.data_extents;
             read_fsverity_metadata(
                 &guarded_service,
-                &payload.metadata_extents,
+                &metadata_extents,
                 stored_size,
-                payload.cipher,
+                cipher,
                 move |res| match res {
                     Ok(transform) => {
                         let file = Arc::new(File::new(data_extents, stored_size, transform));
@@ -2664,7 +2529,7 @@ pub mod tests {
     use crate::reader::tests::FakeBlockService;
     use crate::reader::{MAX_READ_BUFFER_SIZE, OwnedBuffer};
     use crate::testing::{TestDeliveryHandler, TestVecBuffer, TestVecBufferReceiver};
-    use crate::{BLOCK_SIZE, Extent};
+    use crate::{BLOCK_SIZE, ENCRYPTION_KEY_SIZE, Extent, ExtentsRef};
     use anyhow::Error;
     use bincode::Options;
     use blob_metadata::{BlobFormat, BlobFormatV64};
@@ -3382,12 +3247,6 @@ pub mod tests {
         // `process_mapping_command` rejects oversized metadata extents with `INVALID_ARGS`.
         let files =
             Arc::new(Files::new(service, TrackingDeliveryHandler::default(), zx::Port::create()));
-        let mut payload_bytes = Vec::new();
-        for w in
-            Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&meta_extents))
-        {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
         let vmo = zx::Vmo::create(65536).expect("create VMO failed");
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate VMO failed"),
@@ -3395,21 +3254,14 @@ pub mod tests {
             16,
         )
         .expect("SyncSender::new failed");
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).expect("reserve");
-        let offset = payload_buf.offset();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        payload_buf
-            .commit(crate::RawMappingCommand {
-                opcode: crate::MAPPINGS_COMMAND,
-                offset,
-                key: 999,
-                stored_size: BLOCK_SIZE,
-                uncompressed_size: BLOCK_SIZE,
-                device_offset: 0,
-                metadata_count: 1,
-                extent_count: 1,
-            })
-            .expect("commit");
+        MappingPayload::Blob {
+            stored_size: BLOCK_SIZE,
+            uncompressed_size: BLOCK_SIZE,
+            data_extents: data_extents.as_ref(),
+            metadata_extents: meta_extents.as_ref(),
+        }
+        .send_sync(&mut sender, 999)
+        .expect("send_sync");
         let receiver =
             Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
         let msg = receiver.claim().expect("claim");
@@ -3451,41 +3303,16 @@ pub mod tests {
 
         let data_extents =
             Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).expect("data extents");
-        let encoded_extent = Extents::encode_extents(&data_extents)
-            .flat_map(|w| w.to_le_bytes())
-            .collect::<Vec<u8>>();
-
-        let push_and_process = |sender: &mut vmo_fifo::SyncSender<crate::RawMappingCommand>,
-                                files: &Arc<Files<FakeBlockService, TrackingDeliveryHandler>>,
-                                encrypted: bool|
-         -> Result<(), Error> {
-            let mut payload = encoded_extent.clone();
-            if encrypted {
-                payload.extend_from_slice(&test_raw_key(0x11));
-            }
-            let mut buf = sender.reserve_payload(payload.len()).expect("reserve_payload failed");
-            buf.data().copy_from_slice(&payload);
-            let offset = buf.offset();
-            buf.commit(
-                MappingCommand::Mappings {
-                    key: 42,
-                    offset,
-                    stored_size: BLOCK_SIZE,
-                    uncompressed_size: BLOCK_SIZE * 2,
-                    device_offset: 0,
-                    metadata_count: 0,
-                    extent_count: 1,
-                    encrypted,
-                }
-                .into(),
-            )
-            .expect("commit failed");
-            let msg = receiver.claim().expect("claim failed");
-            process_mapping_command(msg, &receiver, files)
-        };
-
-        assert!(push_and_process(&mut sender, &parent_files, false).is_err());
-        assert!(push_and_process(&mut sender, &parent_files, true).is_err());
+        MappingPayload::Blob {
+            stored_size: BLOCK_SIZE,
+            uncompressed_size: BLOCK_SIZE * 2,
+            data_extents: data_extents.as_ref(),
+            metadata_extents: ExtentsRef::EMPTY,
+        }
+        .send_sync(&mut sender, 42)
+        .expect("send_sync failed");
+        let msg = receiver.claim().expect("claim failed");
+        assert!(process_mapping_command(msg, &receiver, &parent_files).is_err());
     }
 
     #[fuchsia::test]
@@ -3591,12 +3418,6 @@ pub mod tests {
         let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
         let meta_extents =
             Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(BLOCK_SIZE))], 0).unwrap();
-        let mut payload_bytes = Vec::new();
-        for w in
-            Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&meta_extents))
-        {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
 
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
@@ -3605,19 +3426,14 @@ pub mod tests {
             16,
         )
         .unwrap();
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        let cmd = crate::RawMappingCommand {
-            opcode: crate::MAPPINGS_COMMAND,
-            offset: payload_buf.offset(),
-            key: 99,
+        MappingPayload::Blob {
             stored_size: 4096,
             uncompressed_size: 65536,
-            device_offset: 0,
-            metadata_count: 1,
-            extent_count: 1,
-        };
-        payload_buf.commit(cmd).unwrap();
+            data_extents: data_extents.as_ref(),
+            metadata_extents: meta_extents.as_ref(),
+        }
+        .send_sync(&mut sender, 99)
+        .unwrap();
         let receiver =
             Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
@@ -3691,12 +3507,6 @@ pub mod tests {
         let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
         let meta_extents =
             Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(BLOCK_SIZE))], 0).unwrap();
-        let data_extent_words = Extents::encode_extents(&data_extents);
-        let meta_extent_words = Extents::encode_extents(&meta_extents);
-        let mut payload_bytes = Vec::new();
-        for w in data_extent_words.chain(meta_extent_words) {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
 
         // Inject the Mappings command and extent payload into the VMO FIFO.
         let vmo = zx::Vmo::create(65536).unwrap();
@@ -3706,19 +3516,14 @@ pub mod tests {
             16,
         )
         .unwrap();
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        let cmd = crate::RawMappingCommand {
-            opcode: crate::MAPPINGS_COMMAND,
-            offset: payload_buf.offset(),
-            key: 42,
+        MappingPayload::Blob {
             stored_size: 16384,
             uncompressed_size: 16384,
-            device_offset: 0,
-            metadata_count: 1,
-            extent_count: 1,
-        };
-        payload_buf.commit(cmd).unwrap();
+            data_extents: data_extents.as_ref(),
+            metadata_extents: meta_extents.as_ref(),
+        }
+        .send_sync(&mut sender, 42)
+        .unwrap();
         let receiver =
             Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
@@ -3815,12 +3620,6 @@ pub mod tests {
         let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
         let meta_extents =
             Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(BLOCK_SIZE))], 0).unwrap();
-        let mut payload_bytes = Vec::new();
-        for w in
-            Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&meta_extents))
-        {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
 
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
@@ -3829,19 +3628,14 @@ pub mod tests {
             16,
         )
         .unwrap();
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        let cmd = crate::RawMappingCommand {
-            opcode: crate::MAPPINGS_COMMAND,
-            offset: payload_buf.offset(),
-            key: 99,
+        MappingPayload::Blob {
             stored_size: 4096,
             uncompressed_size: 65536,
-            device_offset: 0,
-            metadata_count: 1,
-            extent_count: 1,
-        };
-        payload_buf.commit(cmd).unwrap();
+            data_extents: data_extents.as_ref(),
+            metadata_extents: meta_extents.as_ref(),
+        }
+        .send_sync(&mut sender, 99)
+        .unwrap();
         let receiver =
             Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
@@ -3900,12 +3694,6 @@ pub mod tests {
         let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
         let meta_extents =
             Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(BLOCK_SIZE))], 0).unwrap();
-        let mut payload_bytes = Vec::new();
-        for w in
-            Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&meta_extents))
-        {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
 
         let vmo = Vmo::create(65536).unwrap();
         let mut sender = SyncSender::<crate::RawMappingCommand>::new(
@@ -3914,19 +3702,14 @@ pub mod tests {
             16,
         )
         .unwrap();
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        let cmd = crate::RawMappingCommand {
-            opcode: crate::MAPPINGS_COMMAND,
-            offset: payload_buf.offset(),
-            key: 42,
+        MappingPayload::Blob {
             stored_size: BLOCK_SIZE,
             uncompressed_size: BLOCK_SIZE,
-            device_offset: 0,
-            metadata_count: 1,
-            extent_count: 1,
-        };
-        payload_buf.commit(cmd).unwrap();
+            data_extents: data_extents.as_ref(),
+            metadata_extents: meta_extents.as_ref(),
+        }
+        .send_sync(&mut sender, 42)
+        .unwrap();
         let receiver =
             Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
@@ -4009,12 +3792,6 @@ pub mod tests {
         let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
         let meta_extents =
             Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(BLOCK_SIZE))], 0).unwrap();
-        let mut payload_bytes = Vec::new();
-        for w in
-            Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&meta_extents))
-        {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
 
         let vmo = Vmo::create(65536).unwrap();
         let mut sender = SyncSender::<crate::RawMappingCommand>::new(
@@ -4023,19 +3800,14 @@ pub mod tests {
             16,
         )
         .unwrap();
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        let cmd = crate::RawMappingCommand {
-            opcode: crate::MAPPINGS_COMMAND,
-            offset: payload_buf.offset(),
-            key: 42,
+        MappingPayload::Blob {
             stored_size: BLOCK_SIZE,
             uncompressed_size: BLOCK_SIZE,
-            device_offset: 0,
-            metadata_count: 1,
-            extent_count: 1,
-        };
-        payload_buf.commit(cmd).unwrap();
+            data_extents: data_extents.as_ref(),
+            metadata_extents: meta_extents.as_ref(),
+        }
+        .send_sync(&mut sender, 42)
+        .unwrap();
         let receiver =
             Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
@@ -4089,25 +3861,16 @@ pub mod tests {
         )
         .unwrap();
 
-        // 1. Send Mappings command with 0 metadata extents (uncompressed file, loads immediately).
+        // 1. Send Blob payload with 0 metadata extents (uncompressed file, loads immediately).
         let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
-        let mut payload_bytes = Vec::new();
-        for w in Extents::encode_extents(&data_extents) {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        let cmd = crate::RawMappingCommand {
-            opcode: crate::MAPPINGS_COMMAND,
-            offset: payload_buf.offset(),
-            key: 123,
+        MappingPayload::Blob {
             stored_size: 4096,
             uncompressed_size: 4096,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: 1,
-        };
-        payload_buf.commit(cmd).unwrap();
+            data_extents: data_extents.as_ref(),
+            metadata_extents: ExtentsRef::EMPTY,
+        }
+        .send_sync(&mut sender, 123)
+        .unwrap();
 
         let receiver =
             Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
@@ -4117,18 +3880,7 @@ pub mod tests {
         assert!(files.is_loaded(123));
 
         // 2. Send CloseBlob command.
-        sender
-            .push(crate::RawMappingCommand {
-                opcode: crate::CLOSE_BLOB_COMMAND,
-                offset: 0,
-                key: 123,
-                stored_size: 0,
-                uncompressed_size: 0,
-                device_offset: 0,
-                metadata_count: 0,
-                extent_count: 0,
-            })
-            .unwrap();
+        sender.push(RawMappingCommand::close(123)).unwrap();
 
         let msg = receiver.claim().unwrap();
         process_mapping_command(msg, &receiver, &files).unwrap();
@@ -4428,10 +4180,6 @@ pub mod tests {
         let data_extents =
             Extents::try_new([Extent::new(0..(block_count as u64 * BLOCK_SIZE), Some(0))], 0)
                 .unwrap();
-        let mut payload_bytes = Vec::new();
-        for w in Extents::encode_extents(&data_extents) {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
 
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
@@ -4440,19 +4188,14 @@ pub mod tests {
             16,
         )
         .unwrap();
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        let cmd = crate::RawMappingCommand {
-            opcode: crate::MAPPINGS_COMMAND,
-            offset: payload_buf.offset(),
-            key: 100,
+        MappingPayload::Blob {
             stored_size: block_count as u64 * BLOCK_SIZE,
             uncompressed_size: block_count as u64 * BLOCK_SIZE,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: 1,
-        };
-        payload_buf.commit(cmd).unwrap();
+            data_extents: data_extents.as_ref(),
+            metadata_extents: ExtentsRef::EMPTY,
+        }
+        .send_sync(&mut sender, 100)
+        .unwrap();
         let receiver =
             Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
@@ -4504,11 +4247,6 @@ pub mod tests {
         let data_extents =
             Extents::try_new([Extent::new(0..(block_count as u64 * BLOCK_SIZE), Some(0))], 0)
                 .unwrap();
-        let mut payload_bytes = Vec::new();
-        for w in Extents::encode_extents(&data_extents) {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
-        payload_bytes.extend_from_slice(&raw_key);
 
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
@@ -4517,31 +4255,22 @@ pub mod tests {
             16,
         )
         .unwrap();
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        let cmd = crate::RawMappingCommand {
-            opcode: crate::MAPPINGS_COMMAND | crate::MAPPINGS_FLAG_ENCRYPTED,
-            offset: payload_buf.offset(),
-            key: 101,
+        MappingPayload::Encrypted {
             stored_size: block_count as u64 * BLOCK_SIZE,
-            uncompressed_size: block_count as u64 * BLOCK_SIZE,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: 1,
-        };
-        payload_buf.commit(cmd).unwrap();
+            data_extents: data_extents.as_ref(),
+            raw_key: RawEncryptionKey::new(raw_key),
+        }
+        .send_sync(&mut sender, 101)
+        .unwrap();
 
-        let invalid_cmd = crate::RawMappingCommand {
-            opcode: crate::MAPPINGS_COMMAND | crate::MAPPINGS_FLAG_ENCRYPTED,
-            offset: 0,
-            key: 102,
+        // Identical 32-byte XTS halves must be rejected by key validation.
+        MappingPayload::Encrypted {
             stored_size: block_count as u64 * BLOCK_SIZE,
-            uncompressed_size: block_count as u64 * BLOCK_SIZE,
-            device_offset: 0,
-            metadata_count: 1,
-            extent_count: 1,
-        };
-        sender.reserve_payload(0).unwrap().commit(invalid_cmd).unwrap();
+            data_extents: data_extents.as_ref(),
+            raw_key: RawEncryptionKey::new([0x11; ENCRYPTION_KEY_SIZE]),
+        }
+        .send_sync(&mut sender, 102)
+        .unwrap();
 
         let receiver = Arc::new(
             vmo_fifo::Receiver::<crate::RawMappingCommand>::new(
@@ -4552,15 +4281,17 @@ pub mod tests {
         );
 
         let msg = receiver.claim().unwrap();
-        let key_vmo_offset = msg.payload_region_offset() + msg.offset as usize + 8;
-        let mut before_scrub = [0u8; ENCRYPTION_KEY_SIZE];
-        vmo.read(&mut before_scrub, key_vmo_offset as u64).unwrap();
-        assert_eq!(before_scrub, raw_key);
+        let payload_vmo_offset = (msg.payload_region_offset() + msg.offset as usize) as u64;
+        let payload_len = msg.length as usize;
+        let mut before_scrub = vec![0u8; payload_len];
+        vmo.read(&mut before_scrub, payload_vmo_offset).unwrap();
+        assert!(before_scrub.windows(ENCRYPTION_KEY_SIZE).any(|w| w == raw_key));
         process_mapping_command(msg, &receiver, &files).unwrap();
 
-        let mut scrubbed = [0xFFu8; ENCRYPTION_KEY_SIZE];
-        vmo.read(&mut scrubbed, key_vmo_offset as u64).unwrap();
-        assert_eq!(scrubbed, [0u8; ENCRYPTION_KEY_SIZE]);
+        let mut scrubbed = vec![0xFFu8; payload_len];
+        vmo.read(&mut scrubbed, payload_vmo_offset).unwrap();
+        assert!(scrubbed[1..1 + ENCRYPTION_KEY_SIZE].iter().all(|&b| b == 0));
+        assert!(!scrubbed.windows(ENCRYPTION_KEY_SIZE).any(|w| w == raw_key));
 
         let invalid_msg = receiver.claim().unwrap();
         assert!(process_mapping_command(invalid_msg, &receiver, &files).is_err());
@@ -5737,12 +5468,6 @@ pub mod tests {
         let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
         let meta_extents =
             Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(BLOCK_SIZE))], 0).unwrap();
-        let mut payload_bytes = Vec::new();
-        for w in
-            Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&meta_extents))
-        {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
 
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
@@ -5751,21 +5476,14 @@ pub mod tests {
             16,
         )
         .unwrap();
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-        let offset = payload_buf.offset();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        payload_buf
-            .commit(crate::RawMappingCommand {
-                opcode: crate::MAPPINGS_COMMAND,
-                offset,
-                key: 77,
-                stored_size: 16384,
-                uncompressed_size: 16384,
-                device_offset: 0,
-                metadata_count: 1,
-                extent_count: 1,
-            })
-            .unwrap();
+        MappingPayload::Blob {
+            stored_size: 16384,
+            uncompressed_size: 16384,
+            data_extents: data_extents.as_ref(),
+            metadata_extents: meta_extents.as_ref(),
+        }
+        .send_sync(&mut sender, 77)
+        .unwrap();
         let receiver =
             Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
         let msg = receiver.claim().unwrap();
@@ -5787,30 +5505,18 @@ pub mod tests {
             ]
         );
 
-        // 2. Verify `metadata_count == 0` on a root session (`!files.has_parent()`):
+        // 2. Verify empty `metadata_extents` on a root session (`!files.has_parent()`):
         // `prepare_register_blob(key, 0)` and synchronous `commit` with zero metadata buffer
         // allocations.
         steps.lock().clear();
-        let data_only_words: Vec<u64> = Extents::encode_extents(&data_extents).collect();
-        let mut data_only_bytes = Vec::new();
-        for w in data_only_words {
-            data_only_bytes.extend_from_slice(&w.to_le_bytes());
+        MappingPayload::Blob {
+            stored_size: 4096,
+            uncompressed_size: 4096,
+            data_extents: data_extents.as_ref(),
+            metadata_extents: ExtentsRef::EMPTY,
         }
-        let mut payload_buf = sender.reserve_payload(data_only_bytes.len()).unwrap();
-        let offset = payload_buf.offset();
-        payload_buf.data().copy_from_slice(&data_only_bytes);
-        payload_buf
-            .commit(crate::RawMappingCommand {
-                opcode: crate::MAPPINGS_COMMAND,
-                offset,
-                key: 78,
-                stored_size: 4096,
-                uncompressed_size: 4096,
-                device_offset: 0,
-                metadata_count: 0,
-                extent_count: 1,
-            })
-            .unwrap();
+        .send_sync(&mut sender, 78)
+        .unwrap();
         let msg_78 = receiver.claim().unwrap();
         process_mapping_command(msg_78, &receiver, &files).unwrap();
         assert!(files.is_loaded(78));
@@ -5963,12 +5669,12 @@ pub mod tests {
         let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
         let meta_extents =
             Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(BLOCK_SIZE))], 0).unwrap();
-        let mut payload_bytes = Vec::new();
-        for w in
-            Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&meta_extents))
-        {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
+        let payload = MappingPayload::Blob {
+            stored_size: BLOCK_SIZE,
+            uncompressed_size: BLOCK_SIZE,
+            data_extents: data_extents.as_ref(),
+            metadata_extents: meta_extents.as_ref(),
+        };
 
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
@@ -5984,21 +5690,7 @@ pub mod tests {
             |key: u64,
              sender: &mut vmo_fifo::SyncSender<crate::RawMappingCommand>,
              receiver: &Arc<vmo_fifo::Receiver<crate::RawMappingCommand>>| {
-                let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-                let offset = payload_buf.offset();
-                payload_buf.data().copy_from_slice(&payload_bytes);
-                payload_buf
-                    .commit(crate::RawMappingCommand {
-                        opcode: crate::MAPPINGS_COMMAND,
-                        offset,
-                        key,
-                        stored_size: BLOCK_SIZE,
-                        uncompressed_size: BLOCK_SIZE,
-                        device_offset: 0,
-                        metadata_count: 1,
-                        extent_count: 1,
-                    })
-                    .unwrap();
+                payload.send_sync(sender, key).unwrap();
                 let msg = receiver.claim().unwrap();
                 process_mapping_command(msg, receiver, &files).unwrap();
             };
@@ -6106,12 +5798,12 @@ pub mod tests {
         let data_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
         let meta_extents =
             Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(BLOCK_SIZE))], 0).unwrap();
-        let mut payload_bytes = Vec::new();
-        for w in
-            Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&meta_extents))
-        {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
+        let payload = MappingPayload::Blob {
+            stored_size: BLOCK_SIZE,
+            uncompressed_size: BLOCK_SIZE,
+            data_extents: data_extents.as_ref(),
+            metadata_extents: meta_extents.as_ref(),
+        };
 
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = vmo_fifo::SyncSender::<crate::RawMappingCommand>::new(
@@ -6124,21 +5816,7 @@ pub mod tests {
             Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
 
         for key in [10u64, 20u64] {
-            let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-            let offset = payload_buf.offset();
-            payload_buf.data().copy_from_slice(&payload_bytes);
-            payload_buf
-                .commit(crate::RawMappingCommand {
-                    opcode: crate::MAPPINGS_COMMAND,
-                    offset,
-                    key,
-                    stored_size: BLOCK_SIZE,
-                    uncompressed_size: BLOCK_SIZE,
-                    device_offset: 0,
-                    metadata_count: 1,
-                    extent_count: 1,
-                })
-                .unwrap();
+            payload.send_sync(&mut sender, key).unwrap();
             let msg = receiver.claim().unwrap();
             process_mapping_command(msg, &receiver, &files).unwrap();
             if key == 10 {
@@ -6148,18 +5826,7 @@ pub mod tests {
             }
 
             // Close the blob before its metadata read completes.
-            sender
-                .push(crate::RawMappingCommand {
-                    opcode: crate::CLOSE_BLOB_COMMAND,
-                    offset: 0,
-                    key,
-                    stored_size: 0,
-                    uncompressed_size: 0,
-                    device_offset: 0,
-                    metadata_count: 0,
-                    extent_count: 0,
-                })
-                .unwrap();
+            sender.push(RawMappingCommand::close(key)).unwrap();
             let close_msg = receiver.claim().unwrap();
             process_mapping_command(close_msg, &receiver, &files).unwrap();
             assert!(!files.is_loading(key));
@@ -6327,27 +5994,14 @@ pub mod tests {
             let meta_extents =
                 Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(meta_block * BLOCK_SIZE))], 0)
                     .unwrap();
-            let mut payload_bytes = Vec::new();
-            for w in
-                Extents::encode_extents(&data_extents).chain(Extents::encode_extents(&meta_extents))
-            {
-                payload_bytes.extend_from_slice(&w.to_le_bytes());
+            MappingPayload::Blob {
+                stored_size,
+                uncompressed_size: stored_size,
+                data_extents: data_extents.as_ref(),
+                metadata_extents: meta_extents.as_ref(),
             }
-            let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-            let offset = payload_buf.offset();
-            payload_buf.data().copy_from_slice(&payload_bytes);
-            payload_buf
-                .commit(crate::RawMappingCommand {
-                    opcode: crate::MAPPINGS_COMMAND,
-                    offset,
-                    key,
-                    stored_size,
-                    uncompressed_size: stored_size,
-                    device_offset: 0,
-                    metadata_count: 1,
-                    extent_count: 1,
-                })
-                .unwrap();
+            .send_sync(sender, key)
+            .unwrap();
             let msg = receiver.claim().unwrap();
             process_mapping_command(msg, receiver, &files)
         };
@@ -6598,34 +6252,15 @@ pub mod tests {
             meta_extents: &Extents,
             stored_size: u64,
         ) -> u64 {
-            let mut payload_bytes = Vec::new();
-            let mut extent_count = 0u32;
-            for w in Extents::encode_extents(data_extents) {
-                payload_bytes.extend_from_slice(&w.to_le_bytes());
-                extent_count += 1;
-            }
-            let mut metadata_count = 0u32;
-            for w in Extents::encode_extents(meta_extents) {
-                payload_bytes.extend_from_slice(&w.to_le_bytes());
-                metadata_count += 1;
-            }
-            let mut payload_buf = self
-                .sender
-                .reserve_payload(payload_bytes.len())
-                .await
-                .expect("reserve_payload failed");
-            payload_buf.data().copy_from_slice(&payload_bytes);
-            let cmd = crate::RawMappingCommand {
-                opcode: crate::MAPPINGS_COMMAND,
-                offset: payload_buf.offset(),
-                key,
+            MappingPayload::Blob {
                 stored_size,
                 uncompressed_size: stored_size,
-                device_offset: 0,
-                metadata_count,
-                extent_count,
-            };
-            payload_buf.commit(cmd).await.expect("commit failed")
+                data_extents: data_extents.as_ref(),
+                metadata_extents: meta_extents.as_ref(),
+            }
+            .send_async(&mut self.sender, key)
+            .await
+            .expect("send_async failed")
         }
 
         async fn push_mapping(
@@ -6645,10 +6280,7 @@ pub mod tests {
         }
 
         async fn push_close(&mut self, key: u64) -> u64 {
-            self.sender
-                .push(crate::MappingCommand::CloseBlob { key }.into())
-                .await
-                .expect("push CloseBlob failed")
+            self.sender.push(RawMappingCommand::close(key)).await.expect("push CloseBlob failed")
         }
 
         async fn push_child_mapping(
@@ -6660,23 +6292,10 @@ pub mod tests {
         ) -> u64 {
             let extents = Extents::try_new([Extent::new(0..stored_size, Some(parent_offset))], 0)
                 .expect("child extents");
-            let extent_count = extents.len() as u32;
-            let mut payload_buf = self
-                .sender
-                .reserve_payload(extents.len() * std::mem::size_of::<u64>())
+            MappingPayload::Child { parent_key, stored_size, data_extents: extents.as_ref() }
+                .send_async(&mut self.sender, key)
                 .await
-                .expect("reserve_payload failed");
-            for (elem, word) in payload_buf.data().iter_as_mut::<u64>().zip(extents.encode()) {
-                elem.write(word.to_le());
-            }
-            let cmd = crate::MappingCommand::ChildMappings {
-                key,
-                parent_key,
-                offset: payload_buf.offset(),
-                stored_size,
-                extent_count,
-            };
-            payload_buf.commit(cmd.into()).await.expect("commit ChildMappings failed")
+                .expect("send_async Child failed")
         }
 
         fn try_process_next<S, D>(&self, files: &Arc<Files<S, D>>) -> Result<(), Error>
@@ -7944,24 +7563,15 @@ pub mod tests {
         let mut parent_fifo = TestMappingFifo::new();
         let mut child_fifo = TestMappingFifo::new();
 
-        // 1. Validation failure (unaligned payload offset) on a root key with a queued waiter must
-        // transition `key` to `FileState::Failed(INVALID_ARGS)`, wake the waiter, and notify
+        // 1. Validation failure (out-of-bounds payload offset) on a root key with a queued waiter
+        // must transition `key` to `FileState::Failed(INVALID_ARGS)`, wake the waiter, and notify
         // `fail_blob` so subsequent reads do not hang.
         let bad_key = 70;
         let mut waiter = pin!(parent_files.wait_for_file(bad_key));
         assert!(futures::poll!(&mut waiter).is_pending());
         let bad_slot = parent_fifo
             .sender
-            .push(crate::RawMappingCommand {
-                opcode: crate::MAPPINGS_COMMAND,
-                offset: 1, // not 8-byte aligned
-                key: bad_key,
-                stored_size: BLOCK_SIZE,
-                uncompressed_size: BLOCK_SIZE,
-                device_offset: 0,
-                metadata_count: 0,
-                extent_count: 1,
-            })
+            .push(RawMappingCommand::payload(bad_key, u32::MAX, 8))
             .await
             .expect("push bad mapping failed");
         let wait_bad_slot = parent_fifo.sender.wait_until_popped(bad_slot);
@@ -7992,16 +7602,7 @@ pub mod tests {
 
         let bad_overwrite_slot = parent_fifo
             .sender
-            .push(crate::RawMappingCommand {
-                opcode: crate::MAPPINGS_COMMAND,
-                offset: 1, // not 8-byte aligned
-                key: loaded_key,
-                stored_size: BLOCK_SIZE,
-                uncompressed_size: BLOCK_SIZE,
-                device_offset: 0,
-                metadata_count: 0,
-                extent_count: 1,
-            })
+            .push(RawMappingCommand::payload(loaded_key, u32::MAX, 8))
             .await
             .expect("push bad overwrite failed");
         let mut wait_overwrite_slot =
@@ -8027,16 +7628,7 @@ pub mod tests {
         assert!(futures::poll!(&mut child_waiter).is_pending());
         let _ = child_fifo
             .sender
-            .push(crate::RawMappingCommand {
-                opcode: crate::CHILD_MAPPINGS_COMMAND,
-                offset: 1, // not 8-byte aligned
-                key: bad_child_key,
-                stored_size: BLOCK_SIZE,
-                uncompressed_size: 0,
-                device_offset: loaded_key,
-                metadata_count: 0,
-                extent_count: 1,
-            })
+            .push(RawMappingCommand::payload(bad_child_key, u32::MAX, 8))
             .await
             .expect("push bad child mapping failed");
         assert!(child_fifo.try_process_next(&child_files).is_err());
@@ -8135,16 +7727,7 @@ pub mod tests {
         handler.unknown_keys.lock().insert(bogus_key);
         let _ = parent_fifo
             .sender
-            .push(crate::RawMappingCommand {
-                opcode: crate::MAPPINGS_COMMAND,
-                offset: 1, // not 8-byte aligned
-                key: bogus_key,
-                stored_size: BLOCK_SIZE,
-                uncompressed_size: BLOCK_SIZE,
-                device_offset: 0,
-                metadata_count: 0,
-                extent_count: 1,
-            })
+            .push(RawMappingCommand::payload(bogus_key, u32::MAX, 8))
             .await
             .expect("push bad mapping failed");
         assert!(parent_fifo.try_process_next(&parent_files).is_err());
@@ -8586,53 +8169,76 @@ pub mod tests {
 
         let vmo = zx::Vmo::create(65536).expect("Vmo::create failed");
         let vmo_rx = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup vmo failed");
-        let sender = SyncSender::<RawMappingCommand>::new(vmo, vmo_fifo::Alignment::SIZE_8B, 16)
-            .expect("SyncSender failed");
+        let mut sender =
+            SyncSender::<RawMappingCommand>::new(vmo, vmo_fifo::Alignment::SIZE_8B, 16)
+                .expect("SyncSender failed");
         let receiver =
             Arc::new(Receiver::<RawMappingCommand>::new(vmo_rx, 16).expect("Receiver failed"));
 
-        // Child sessions must reject both `Mappings` and `FsverityMappings`.
-        let root_mappings = MappingCommand::Mappings {
-            key: 201,
-            offset: 0,
+        // Child sessions must reject root payloads (`Blob`, `Encrypted`, and `Fsverity`).
+        MappingPayload::Blob {
             stored_size: 4096,
             uncompressed_size: 4096,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: 0,
-            encrypted: false,
-        };
-        sender.push(root_mappings.into()).expect("push root_mappings failed");
+            data_extents: ExtentsRef::EMPTY,
+            metadata_extents: ExtentsRef::EMPTY,
+        }
+        .send_sync(&mut sender, 201)
+        .expect("send root Blob failed");
         let msg = receiver.claim().expect("claim failed");
         assert!(process_mapping_command(msg, &receiver, &child_files).is_err());
         assert!(child_files.get_file(201).is_none());
+        assert!(matches!(
+            child_files.get_file_or_status(201),
+            FileLookup::Failed(zx::Status::INVALID_ARGS)
+        ));
 
-        let fsverity_mappings = MappingCommand::FsverityMappings {
-            key: 202,
-            offset: 0,
+        let meta_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
+        MappingPayload::Fsverity {
+            raw_key: None,
             stored_size: 4096,
-            device_offset: 0,
-            metadata_count: 1,
-            extent_count: 0,
-            encrypted: false,
-        };
-        sender.push(fsverity_mappings.into()).expect("push fsverity_mappings failed");
+            data_extents: ExtentsRef::EMPTY,
+            metadata_extents: meta_extents.as_ref(),
+        }
+        .send_sync(&mut sender, 202)
+        .expect("send root Fsverity failed");
         let msg = receiver.claim().expect("claim failed");
         assert!(process_mapping_command(msg, &receiver, &child_files).is_err());
         assert!(child_files.get_file(202).is_none());
+        assert!(matches!(
+            child_files.get_file_or_status(202),
+            FileLookup::Failed(zx::Status::INVALID_ARGS)
+        ));
 
-        // Root sessions must reject `ChildMappings`.
-        let child_mappings = MappingCommand::ChildMappings {
-            key: 203,
-            parent_key: 1,
-            offset: 0,
-            stored_size: 4096,
-            extent_count: 0,
-        };
-        sender.push(child_mappings.into()).expect("push child_mappings failed");
+        // Root sessions must reject `Child` payloads.
+        MappingPayload::Child { parent_key: 1, stored_size: 4096, data_extents: ExtentsRef::EMPTY }
+            .send_sync(&mut sender, 203)
+            .expect("send Child failed");
         let msg = receiver.claim().expect("claim failed");
         assert!(process_mapping_command(msg, &receiver, &parent_files).is_err());
         assert!(parent_files.get_file(203).is_none());
+        assert!(matches!(
+            parent_files.get_file_or_status(203),
+            FileLookup::Failed(zx::Status::INVALID_ARGS)
+        ));
+
+        // Child sessions must reject `Child` payloads whose `data_extents` has a non-zero
+        // `base_device_offset`.
+        let nonzero_child_extents =
+            Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(BLOCK_SIZE))], BLOCK_SIZE).unwrap();
+        MappingPayload::Child {
+            parent_key: 1,
+            stored_size: 4096,
+            data_extents: nonzero_child_extents.as_ref(),
+        }
+        .send_sync(&mut sender, 204)
+        .expect("send nonzero-base Child failed");
+        let msg = receiver.claim().expect("claim failed");
+        assert!(process_mapping_command(msg, &receiver, &child_files).is_err());
+        assert!(child_files.get_file(204).is_none());
+        assert!(matches!(
+            child_files.get_file_or_status(204),
+            FileLookup::Failed(zx::Status::INVALID_ARGS)
+        ));
     }
 
     fn make_compressed_test_file(corrupt_first_byte: bool) -> (Arc<File>, Vec<u8>) {

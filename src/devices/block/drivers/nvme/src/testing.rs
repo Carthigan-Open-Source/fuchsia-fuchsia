@@ -34,7 +34,9 @@ use fuchsia_sync::Mutex;
 use futures::channel::{mpsc, oneshot};
 use futures::future::join_all;
 use futures::stream::StreamExt;
-use mapping::{Extent, Extents, MAPPINGS_COMMAND, PENDING_COMMANDS_CAPACITY, RawMappingCommand};
+use mapping::{
+    Extent, Extents, ExtentsRef, MappingPayload, PENDING_COMMANDS_CAPACITY, RawMappingCommand,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use vmo_fifo::{Alignment, SyncSender};
@@ -1722,24 +1724,14 @@ fn commit_mapper_extents(
     extents_slice: &[Extent],
 ) {
     let extents = Extents::try_new(extents_slice, 0).expect("Extents::try_new");
-    let encoded: Vec<u64> = Extents::encode_extents(&extents).collect();
-    let payload_bytes = encoded.len() * size_of::<u64>();
-    let mut payload = sender.reserve_payload(payload_bytes).expect("reserve_payload");
-    for (mut chunk, val) in payload.data().chunks_mut(size_of::<u64>()).zip(encoded.iter().copied())
-    {
-        chunk.copy_from_slice(&val.to_le_bytes());
-    }
-    let cmd = RawMappingCommand {
-        opcode: MAPPINGS_COMMAND,
-        offset: payload.offset(),
-        key,
+    MappingPayload::Blob {
         stored_size,
         uncompressed_size: stored_size,
-        device_offset: 0,
-        metadata_count: 0,
-        extent_count: u32::try_from(encoded.len()).expect("extent_count fits"),
-    };
-    payload.commit(cmd).expect("commit mapping command");
+        data_extents: extents.as_ref(),
+        metadata_extents: ExtentsRef::EMPTY,
+    }
+    .send_sync(sender, key)
+    .expect("commit mapping command");
 }
 
 #[fuchsia::test]
@@ -1766,7 +1758,7 @@ async fn stop_with_wedged_mapper_session_completes_without_deadlock() {
         .expect("create_vmo fidl")
         .expect("create_vmo");
 
-    // Push a single `MAPPINGS_COMMAND` into `mapping_vmo` mapping `[0..8192)` to device offset 0
+    // Push a single `MappingPayload::Blob` into `mapping_vmo` mapping `[0..8192)` to device offset 0
     // so faulting `paged_vmo` triggers an internal `Read` on hardware SQ 1 from `PagerThread`.
     commit_mapper_extents(
         &mut sender,

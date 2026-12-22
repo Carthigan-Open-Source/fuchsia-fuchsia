@@ -7,15 +7,18 @@
 //! `pkg-cache`). Depending on the session mode passed to
 //! `fuchsia.storage.block/Mapper.OpenSession`, one or two VMOs are used:
 //!
-//! 1. **Mapping Queue (`RawMappingCommand`)**:
+//! 1. **Mapping Queue (`RawMappingCommand` + [`MappingPayload`])**:
 //!    Direction: Filesystem (Fxfs) -> Driver
 //!    Purpose: Informs the driver of where a file's data and optional metadata extents reside on
 //!    the storage device (plus an optional encryption key). When the driver receives a page fault
 //!    from the kernel for a specific `key`, it consults this mapping to read the required blocks.
-//!    In direct pager sessions (such as encrypted regular files and
-//!    [`MappingCommand::FsverityMappings`]), only this queue is used: the driver decrypts and/or
-//!    verifies blocks in-process and supplies pages directly to the kernel pager
-//!    (`zx_pager_supply_pages`).
+//!    In direct pager sessions (such as encrypted regular files and [`MappingPayload::Fsverity`]),
+//!    only this queue is used: the driver decrypts and/or verifies blocks in-process and supplies
+//!    pages directly to the kernel pager (`zx_pager_supply_pages`).
+//!
+//!    Each fixed-size [`RawMappingCommand`] slot carries `key` inline: `CloseBlob` needs no
+//!    payload allocation, while mapping registrations point to a [`MappingPayload`] serialized
+//!    into the VMO payload region via `fxfs_serialization`.
 //!
 //! 2. **Delivery Queue (`RawDeliveryCommand`)** *(external-verifier sessions only)*:
 //!    Direction: Driver -> Client/Verifier (e.g., `pkg-cache`, which also acts as the Pager)
@@ -25,259 +28,323 @@
 //!    it to the kernel pager (`zx_pager_supply_pages`). The blob's Merkle leaf data is also
 //!    transported via the delivery queue when the driver fetches and caches the metadata.
 
-use anyhow::{Error, anyhow};
+use crate::Extents;
+use anyhow::{Error, anyhow, bail};
 use delivery_blob::{MAX_BLOB_SIZE, expected_merkle_leaf_bytes};
+use fxfs_crypto::{FXFS_XTS_KEY_SIZE, XtsKey};
+use fxfs_serialization::{FxfsSerialization, Reader as _, deserialize_from, serialize_into};
+use std::fmt::{self, Debug, Formatter};
+use vmo_fifo::{AsyncSender, Message, SyncSender};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-pub const MAPPINGS_COMMAND: u32 = 1;
-pub const CLOSE_BLOB_COMMAND: u32 = 2;
-pub const CHILD_MAPPINGS_COMMAND: u32 = 3;
-pub const FSVERITY_MAPPINGS_COMMAND: u32 = 4;
+/// Ring-buffer opcode for closing a mapped file (`key` inline, no payload allocation).
+pub const MAPPING_SLOT_CLOSE: u32 = 1;
 
-const OPCODE_MASK: u32 = 0xffff;
-
-/// Flag indicating that the mapping payload contains an encryption key.
-pub const MAPPINGS_FLAG_ENCRYPTED: u32 = 1 << 16;
+/// Ring-buffer opcode for a serialized [`MappingPayload`] stored in the VMO payload region.
+pub const MAPPING_SLOT_PAYLOAD: u32 = 2;
 
 /// Size of the encryption key in bytes (512 bits for two-key AES-256-XTS).
-pub const ENCRYPTION_KEY_SIZE: usize = fxfs_crypto::FXFS_XTS_KEY_SIZE;
+pub const ENCRYPTION_KEY_SIZE: usize = FXFS_XTS_KEY_SIZE;
 
 // The `vmo-fifo` divides the VMO into two regions: a fixed-size command slots region, and a
-// dynamically allocated payload region where the actual extents are written.
+// dynamically allocated payload region where serialized `MappingPayload` values are written.
 //
 // The following is the layout for a 512KB VMO with 256 capacity:
-// [ Headers (64B) | Command Slots: 256 * 48B = 12,288B | .. Padding to 16KB .. | Payload (496KB) ]
-// Note: Each command slot takes 48 bytes for `RawMappingCommand`.
-//
-// 496KB / 8-bytes per extent = 63,488 maximum extents bounded by the payload block.
+// [ Headers (64B) | Command Slots: 256 * 24B = 6,144B | .. Padding to 8KB .. | Payload (504KB) ]
+// Note: Each command slot takes 24 bytes for `RawMappingCommand`.
 pub const MAPPING_VMO_SIZE: u64 = 512 * 1024;
 
-// With a maximum capacity of 256 pending mapping commands, this allows for an average of ~248
-// extents per blob. In the worst case of maximum fragmentation (every 4KB block maps to one
-// extent), 63,488 extents can map up to ~248MB of blob data (or ~496MB if block size is 8KB).
+// Maximum number of in-flight mapping commands in the ring buffer.
 pub const PENDING_COMMANDS_CAPACITY: u32 = 256;
 
-/// A command packet used to communicate extent mappings.
-#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Copy, Clone, Debug, PartialEq)]
+/// Fixed-size command slot stored in the `vmo-fifo` ring buffer.
+///
+/// [`MAPPING_SLOT_CLOSE`] carries `key` inline so file unregistration never requires a payload
+/// allocation and cannot block when the payload region is full.
+/// [`MAPPING_SLOT_PAYLOAD`] carries `key` alongside `[offset .. offset + length)` in the VMO
+/// payload region holding a serialized [`MappingPayload`]; carrying `key` in the slot ensures the
+/// driver can still fail pending readers on `key` if payload decoding fails or the range is out of
+/// bounds.
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct RawMappingCommand {
     pub opcode: u32,
     pub offset: u32,
+    pub length: u32,
+    pub reserved: u32,
     pub key: u64,
-    pub stored_size: u64,
-    /// For `MAPPINGS_COMMAND`, the uncompressed logical byte size of the file.
-    pub uncompressed_size: u64,
-    /// For `MAPPINGS_COMMAND`, the base physical byte offset on the underlying storage device.
-    /// For `CHILD_MAPPINGS_COMMAND`, reused to store `parent_key`.
-    pub device_offset: u64,
-    pub metadata_count: u32,
-    pub extent_count: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<RawMappingCommand>() == 24);
 
 impl RawMappingCommand {
-    /// Returns the command opcode without flags.
-    pub fn opcode(&self) -> u32 {
-        self.opcode & OPCODE_MASK
+    /// Creates a close command slot for `key` (requires no payload allocation).
+    pub const fn close(key: u64) -> Self {
+        Self { opcode: MAPPING_SLOT_CLOSE, offset: 0, length: 0, reserved: 0, key }
     }
 
-    /// Returns whether the command has the encrypted flag set.
-    pub fn is_encrypted(&self) -> bool {
-        (self.opcode & MAPPINGS_FLAG_ENCRYPTED) != 0
+    /// Creates a payload command slot for `key` referencing `[offset .. offset + length)` in the
+    /// VMO payload region.
+    pub const fn payload(key: u64, offset: u32, length: u32) -> Self {
+        Self { opcode: MAPPING_SLOT_PAYLOAD, offset, length, reserved: 0, key }
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub enum MappingCommand {
-    /// Informs the driver of the extent mappings for a file.
-    /// The VMO payload contains `extent_count` data extent mappings followed by `metadata_count`
-    /// Merkle extent mappings, and optionally a 64-byte encryption key if `encrypted` is true.
-    Mappings {
-        /// Session-unique identifier for the file.
-        key: u64,
-        /// Byte offset within the shared VMO where the extent descriptors begin.
-        offset: u32,
+/// 64-byte raw AES-256-XTS encryption key (`data_key || tweak_key`), zeroized on drop and redacted
+/// in [`Debug`] output.
+#[derive(Clone, PartialEq, Eq, FxfsSerialization)]
+pub struct RawEncryptionKey([u8; ENCRYPTION_KEY_SIZE]);
+
+impl RawEncryptionKey {
+    /// Creates a new `RawEncryptionKey` from raw key bytes.
+    pub const fn new(bytes: [u8; ENCRYPTION_KEY_SIZE]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the underlying raw key bytes.
+    pub fn as_bytes(&self) -> &[u8; ENCRYPTION_KEY_SIZE] {
+        &self.0
+    }
+}
+
+impl From<&XtsKey> for RawEncryptionKey {
+    fn from(key: &XtsKey) -> Self {
+        Self(*key.as_bytes())
+    }
+}
+
+impl Drop for RawEncryptionKey {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&mut self.0);
+    }
+}
+
+impl Debug for RawEncryptionKey {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("RawEncryptionKey(<redacted>)")
+    }
+}
+
+/// Serialized payload for a [`MAPPING_SLOT_PAYLOAD`] command.
+///
+/// Parameterized by the extent container type `E` so producers can serialize borrowed
+/// [`crate::ExtentsRef`] views with zero heap allocations while consumers decode directly into
+/// owned [`Extents`].
+#[derive(Clone, Debug, PartialEq, Eq, FxfsSerialization)]
+pub enum MappingPayload<E = Extents> {
+    /// Extent mappings for an unencrypted blob, file, or partition.
+    Blob {
         /// Total stored size of the file's data (compressed size if compressed, or byte size).
         stored_size: u64,
         /// Uncompressed logical byte size of the file (equals `stored_size` if uncompressed).
         uncompressed_size: u64,
-        /// Base physical device byte offset on the underlying storage device.
-        device_offset: u64,
-        /// Number of Merkle tree metadata extent mappings.
-        metadata_count: u32,
-        /// Number of file data extent mappings.
-        extent_count: u32,
-        /// Whether the file is encrypted. If true, the payload contains a 64-byte key following
-        /// the extent descriptors.
-        encrypted: bool,
+        /// File data extents on the underlying storage device.
+        data_extents: E,
+        /// Merkle tree / blob metadata extents on the underlying storage device.
+        metadata_extents: E,
     },
-    /// Informs the driver of the extent mappings for a child file mapped over `parent_key`.
-    /// The VMO payload contains `extent_count` data extent mappings encoded relative to offset 0 in
-    /// `parent_key`.
-    ChildMappings {
-        /// Session-unique identifier for the child file.
-        key: u64,
+    /// Extent mappings for a software-encrypted regular file.
+    Encrypted {
+        /// 64-byte AES-256-XTS encryption key.
+        ///
+        /// Must remain the first field so [`MappingCommand::decode`] scrubs only the 64-byte key
+        /// at a fixed byte offset (`ENCRYPTED_KEY_OFFSET`) without zeroing full pages on large
+        /// payloads.
+        raw_key: RawEncryptionKey,
+        /// Logical byte size of the file (stored uncompressed).
+        stored_size: u64,
+        /// File data extents on the underlying storage device.
+        data_extents: E,
+    },
+    /// Extent mappings for an fsverity-enabled file.
+    Fsverity {
+        /// Optional 64-byte software encryption key.
+        ///
+        /// Must remain the first field so [`MappingCommand::decode`] scrubs only the 64-byte key
+        /// at a fixed byte offset (`FSVERITY_KEY_OFFSET`) without zeroing full pages on large
+        /// payloads.
+        raw_key: Option<RawEncryptionKey>,
+        /// Logical byte size of the file (fsverity files are stored uncompressed; must match the
+        /// `file_size` recorded in the on-disk fsverity descriptor).
+        stored_size: u64,
+        /// File data extents on the underlying storage device.
+        data_extents: E,
+        /// Fsverity Merkle metadata extents (`AttributeId::FSVERITY_MERKLE`) on the underlying
+        /// storage device.
+        metadata_extents: E,
+    },
+    /// Extent mappings for a child file mapped over `parent_key` in the parent session.
+    Child {
         /// Key of the backing parent file in the parent session.
         parent_key: u64,
-        /// Byte offset within the shared VMO where the extent descriptors begin.
-        offset: u32,
         /// Logical byte size of the child file.
         stored_size: u64,
-        /// Number of child file data extent mappings.
-        extent_count: u32,
+        /// Child file data extents relative to offset 0 in `parent_key`.
+        data_extents: E,
     },
+}
+
+/// Variant discriminant tags emitted by `#[derive(FxfsSerialization)]` for [`MappingPayload`].
+const ENCRYPTED_VARIANT_TAG: u8 = 1;
+const FSVERITY_VARIANT_TAG: u8 = 2;
+const OPTION_SOME_TAG: u8 = 1;
+
+/// Byte offset of `raw_key` within a serialized [`MappingPayload::Encrypted`] payload (after the
+/// 1-byte enum discriminant).
+const ENCRYPTED_KEY_OFFSET: u32 = 1;
+
+/// Byte offset of `raw_key` within a serialized [`MappingPayload::Fsverity`] payload when
+/// `raw_key` is `Some` (after the 1-byte enum discriminant and 1-byte `Option::Some` tag).
+const FSVERITY_KEY_OFFSET: u32 = 2;
+
+/// Returns `(offset_in_payload, len)` of any raw software encryption key bytes in a serialized
+/// [`MappingPayload`] buffer based on its leading discriminant/option bytes. Works even when
+/// trailing fields are truncated or corrupt so error paths still scrub key material.
+fn secret_key_range_from_header(header: &[u8], payload_len: u32) -> Option<(u32, u32)> {
+    let key_offset = match header {
+        [ENCRYPTED_VARIANT_TAG, ..] => ENCRYPTED_KEY_OFFSET,
+        [FSVERITY_VARIANT_TAG, OPTION_SOME_TAG, ..] => FSVERITY_KEY_OFFSET,
+        _ => return None,
+    };
+    let len = payload_len.saturating_sub(key_offset).min(ENCRYPTION_KEY_SIZE as u32);
+    (len > 0).then_some((key_offset, len))
+}
+
+const _: () = assert!(MappingPayload::<Extents>::SERIALIZED_SIZE_BOUNDS.min() > 0);
+const _: () = assert!(ENCRYPTION_KEY_SIZE < 4096);
+
+impl<E: FxfsSerialization> MappingPayload<E> {
+    /// Returns the exact serialized byte length of `self`.
+    pub fn encoded_len(&self) -> u64 {
+        self.serialized_size()
+    }
+
+    /// Returns the byte offset of the 64-byte raw software encryption key within the serialized
+    /// payload, if this payload carries one.
+    pub fn secret_key_offset(&self) -> Option<u32> {
+        match self {
+            Self::Encrypted { .. } => Some(ENCRYPTED_KEY_OFFSET),
+            Self::Fsverity { raw_key: Some(_), .. } => Some(FSVERITY_KEY_OFFSET),
+            Self::Blob { .. } | Self::Fsverity { raw_key: None, .. } | Self::Child { .. } => None,
+        }
+    }
+
+    /// Serializes `self` into `sender`'s payload region and commits the mapping command for `key`.
+    pub fn send_sync(
+        &self,
+        sender: &mut SyncSender<RawMappingCommand>,
+        key: u64,
+    ) -> Result<(), Error> {
+        let size = usize::try_from(self.encoded_len())
+            .map_err(|_| anyhow!("Mapping payload size overflows usize"))?;
+        let len = u32::try_from(size).map_err(|_| anyhow!("Mapping payload size exceeds u32"))?;
+        let mut payload = sender.reserve_payload(size)?;
+        let offset = payload.offset();
+        serialize_into(self, payload.data().subslice_mut(0..size))?;
+        payload.commit(RawMappingCommand::payload(key, offset, len))?;
+        Ok(())
+    }
+
+    /// Serializes `self` into `sender`'s payload region and commits the mapping command for `key`,
+    /// returning the committed FIFO slot index.
+    pub async fn send_async(
+        &self,
+        sender: &mut AsyncSender<RawMappingCommand>,
+        key: u64,
+    ) -> Result<u64, Error> {
+        let size = usize::try_from(self.encoded_len())
+            .map_err(|_| anyhow!("Mapping payload size overflows usize"))?;
+        let len = u32::try_from(size).map_err(|_| anyhow!("Mapping payload size exceeds u32"))?;
+        let mut payload = sender.reserve_payload(size).await?;
+        let offset = payload.offset();
+        serialize_into(self, payload.data().subslice_mut(0..size))?;
+        Ok(payload.commit(RawMappingCommand::payload(key, offset, len)).await?)
+    }
+}
+
+/// Decoded mapping queue command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MappingCommand {
     /// Informs the driver that a mapped file (blob, encrypted file, or fsverity file) is closed
     /// and its mappings can be discarded.
     CloseBlob {
         /// Session-unique identifier for the file.
         key: u64,
     },
-    /// Informs the driver of the extent mappings for an fsverity-enabled file.
-    /// The VMO payload contains `extent_count` data extent mappings followed by `metadata_count`
-    /// fsverity Merkle extent mappings (`AttributeId::FSVERITY_MERKLE`), and optionally a 64-byte
-    /// encryption key if `encrypted` is true.
-    FsverityMappings {
+    /// Informs the driver of extent mappings for `key`.
+    Payload {
         /// Session-unique identifier for the file.
         key: u64,
-        /// Byte offset within the shared VMO where the extent descriptors begin.
-        offset: u32,
-        /// Logical byte size of the file (fsverity files are stored uncompressed; must match the
-        /// `file_size` recorded in the on-disk fsverity descriptor).
-        stored_size: u64,
-        /// Base physical device byte offset on the underlying storage device.
-        device_offset: u64,
-        /// Number of fsverity Merkle metadata extent mappings.
-        metadata_count: u32,
-        /// Number of file data extent mappings.
-        extent_count: u32,
-        /// Whether the file is encrypted. If true, the payload contains a 64-byte key following
-        /// the extent descriptors.
-        encrypted: bool,
+        /// Deserialized mapping payload.
+        payload: MappingPayload,
     },
 }
 
-impl From<MappingCommand> for RawMappingCommand {
-    fn from(cmd: MappingCommand) -> Self {
-        match cmd {
-            MappingCommand::Mappings {
-                key,
-                offset,
-                stored_size,
-                uncompressed_size,
-                device_offset,
-                metadata_count,
-                extent_count,
-                encrypted,
-            } => RawMappingCommand {
-                opcode: MAPPINGS_COMMAND | if encrypted { MAPPINGS_FLAG_ENCRYPTED } else { 0 },
-                offset,
-                key,
-                stored_size,
-                uncompressed_size,
-                device_offset,
-                metadata_count,
-                extent_count,
-            },
-            MappingCommand::FsverityMappings {
-                key,
-                offset,
-                stored_size,
-                device_offset,
-                metadata_count,
-                extent_count,
-                encrypted,
-            } => RawMappingCommand {
-                opcode: FSVERITY_MAPPINGS_COMMAND
-                    | if encrypted { MAPPINGS_FLAG_ENCRYPTED } else { 0 },
-                offset,
-                key,
-                stored_size,
-                uncompressed_size: stored_size,
-                device_offset,
-                metadata_count,
-                extent_count,
-            },
-            MappingCommand::ChildMappings {
-                key,
-                parent_key,
-                offset,
-                stored_size,
-                extent_count,
-            } => RawMappingCommand {
-                opcode: CHILD_MAPPINGS_COMMAND,
-                offset,
-                key,
-                stored_size,
-                uncompressed_size: 0,
-                device_offset: parent_key,
-                metadata_count: 0,
-                extent_count,
-            },
-            MappingCommand::CloseBlob { key } => RawMappingCommand {
-                opcode: CLOSE_BLOB_COMMAND,
-                offset: 0,
-                key,
-                stored_size: 0,
-                uncompressed_size: 0,
-                device_offset: 0,
-                metadata_count: 0,
-                extent_count: 0,
-            },
+impl MappingCommand {
+    /// Decodes a [`RawMappingCommand`] slot and, for [`MAPPING_SLOT_PAYLOAD`], deserializes its
+    /// [`MappingPayload`] from `msg`'s payload region.
+    ///
+    /// Automatically scrubs the VMO payload range after decoding any payload carrying a raw
+    /// software encryption key.
+    pub fn decode(msg: &Message<'_, RawMappingCommand>) -> Result<Self, Error> {
+        let raw = **msg;
+        if raw.reserved != 0 {
+            bail!("Non-zero reserved field in RawMappingCommand: {:#x}", raw.reserved);
         }
-    }
-}
-
-impl TryFrom<RawMappingCommand> for MappingCommand {
-    type Error = Error;
-
-    fn try_from(cmd: RawMappingCommand) -> Result<Self, Self::Error> {
-        let opcode = cmd.opcode();
-        let encrypted = cmd.is_encrypted();
-        let unknown_flags = cmd.opcode & !(OPCODE_MASK | MAPPINGS_FLAG_ENCRYPTED);
-        if unknown_flags != 0 {
-            return Err(anyhow!("Unknown flags in opcode: {:#x}", cmd.opcode));
-        }
-        match opcode {
-            MAPPINGS_COMMAND => Ok(MappingCommand::Mappings {
-                key: cmd.key,
-                offset: cmd.offset,
-                stored_size: cmd.stored_size,
-                uncompressed_size: cmd.uncompressed_size,
-                device_offset: cmd.device_offset,
-                metadata_count: cmd.metadata_count,
-                extent_count: cmd.extent_count,
-                encrypted,
-            }),
-            CHILD_MAPPINGS_COMMAND => {
-                if encrypted {
-                    return Err(anyhow!("Encrypted flag not allowed for ChildMappings"));
+        match raw.opcode {
+            MAPPING_SLOT_CLOSE => {
+                if raw.offset != 0 || raw.length != 0 {
+                    bail!(
+                        "CloseBlob command cannot specify payload range (offset={}, length={})",
+                        raw.offset,
+                        raw.length
+                    );
                 }
-                if cmd.metadata_count != 0 {
-                    return Err(anyhow!("ChildMappings cannot have metadata extents"));
-                }
-                Ok(MappingCommand::ChildMappings {
-                    key: cmd.key,
-                    parent_key: cmd.device_offset,
-                    offset: cmd.offset,
-                    stored_size: cmd.stored_size,
-                    extent_count: cmd.extent_count,
-                })
+                Ok(Self::CloseBlob { key: raw.key })
             }
-            CLOSE_BLOB_COMMAND => {
-                if encrypted {
-                    return Err(anyhow!("Encrypted flag not allowed for CloseBlob"));
+            MAPPING_SLOT_PAYLOAD => {
+                if raw.length == 0 {
+                    bail!("Mapping payload command cannot have zero length");
                 }
-                Ok(MappingCommand::CloseBlob { key: cmd.key })
+                let (decode_result, scrub_range) = {
+                    let mut slice = msg
+                        .try_payload_slice(raw.offset, raw.length)
+                        .ok_or_else(|| anyhow!("Mapping payload slice is out of bounds"))?;
+                    let mut header = [0u8; 2];
+                    let header_len = header.len().min(slice.len());
+                    slice.subslice(0..header_len).copy_to_slice(&mut header[..header_len]);
+                    let scrub_range =
+                        secret_key_range_from_header(&header[..header_len], raw.length);
+                    let result = deserialize_from::<MappingPayload, _>(&mut slice)
+                        .map(|payload| (payload, slice.remaining()))
+                        .map_err(|e| anyhow!("Failed to deserialize mapping payload: {e}"));
+                    (result, scrub_range)
+                };
+                let scrub_result = if let Some((key_offset, key_len)) = scrub_range {
+                    raw.offset
+                        .checked_add(key_offset)
+                        .ok_or_else(|| anyhow!("Overflow calculating encryption key VMO offset"))
+                        .and_then(|vmo_key_offset| {
+                            msg.zero_payload_range(vmo_key_offset, key_len).map_err(|status| {
+                                anyhow!("Failed to zero secret mapping payload key: {status}")
+                            })
+                        })
+                } else {
+                    Ok(())
+                };
+                let (payload, remaining) = decode_result?;
+                debug_assert_eq!(
+                    payload.secret_key_offset().map(|off| (off, ENCRYPTION_KEY_SIZE as u32)),
+                    scrub_range
+                );
+                scrub_result?;
+                if remaining != 0 {
+                    bail!("Unexpected {remaining} trailing bytes in mapping payload");
+                }
+                Ok(Self::Payload { key: raw.key, payload })
             }
-            FSVERITY_MAPPINGS_COMMAND => Ok(MappingCommand::FsverityMappings {
-                key: cmd.key,
-                offset: cmd.offset,
-                stored_size: cmd.stored_size,
-                device_offset: cmd.device_offset,
-                metadata_count: cmd.metadata_count,
-                extent_count: cmd.extent_count,
-                encrypted,
-            }),
-            _ => Err(anyhow!("Unknown opcode: {}", cmd.opcode)),
+            other => bail!("Unknown mapping slot opcode: {other}"),
         }
     }
 }
@@ -569,156 +636,341 @@ impl TryFrom<RawDeliveryCommand> for DeliveryCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{BLOCK_SIZE, Extent, ExtentsRef};
+    use vmo_fifo::{Alignment, Receiver};
+    use zx::Rights;
 
-    #[test]
-    fn test_mappings_command_round_trip() {
-        let cmd = MappingCommand::Mappings {
-            key: 123,
-            offset: 456,
-            stored_size: 789,
-            uncompressed_size: 16384,
-            device_offset: 1011,
-            metadata_count: 2,
-            extent_count: 3,
-            encrypted: false,
-        };
-        let raw = RawMappingCommand::from(cmd);
-        assert_eq!(raw.opcode(), MAPPINGS_COMMAND);
-        assert!(!raw.is_encrypted());
-        assert_eq!(MappingCommand::try_from(raw).unwrap(), cmd);
+    fn make_fifo() -> (zx::Vmo, SyncSender<RawMappingCommand>, Receiver<RawMappingCommand>) {
+        let vmo = zx::Vmo::create(65536).expect("Vmo::create failed");
+        let sender = SyncSender::new(
+            vmo.duplicate_handle(Rights::SAME_RIGHTS).expect("dup failed"),
+            Alignment::SIZE_8B,
+            16,
+        )
+        .expect("SyncSender::new failed");
+        let receiver =
+            Receiver::new(vmo.duplicate_handle(Rights::SAME_RIGHTS).expect("dup failed"), 16)
+                .expect("Receiver::new failed");
+        (vmo, sender, receiver)
     }
 
     #[test]
-    fn test_mappings_command_encrypted_round_trip() {
-        let cmd = MappingCommand::Mappings {
-            key: 123,
-            offset: 456,
-            stored_size: 789,
-            uncompressed_size: 789,
-            device_offset: 1011,
-            metadata_count: 2,
-            extent_count: 3,
-            encrypted: true,
-        };
-        let raw = RawMappingCommand::from(cmd);
-        assert_eq!(raw.opcode(), MAPPINGS_COMMAND);
-        assert!(raw.is_encrypted());
-        assert_eq!(MappingCommand::try_from(raw).unwrap(), cmd);
-    }
+    fn test_mapping_payload_round_trips() {
+        let (_vmo, mut sender, receiver) = make_fifo();
+        let blob_data = Extents::try_new(
+            [
+                Extent::new(0..BLOCK_SIZE, Some(4096)),
+                Extent::new(BLOCK_SIZE..3 * BLOCK_SIZE, Some(16384)),
+            ],
+            4096,
+        )
+        .unwrap();
+        let blob_meta = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(8192))], 4096).unwrap();
+        let enc_data = Extents::try_new(
+            [Extent::new(0..BLOCK_SIZE, Some(0)), Extent::new(BLOCK_SIZE..2 * BLOCK_SIZE, None)],
+            0,
+        )
+        .unwrap();
+        let verity_data = Extents::try_new(
+            [
+                Extent::new(0..BLOCK_SIZE, Some(8192)),
+                Extent::new(BLOCK_SIZE..2 * BLOCK_SIZE, None),
+                Extent::new(2 * BLOCK_SIZE..3 * BLOCK_SIZE, Some(20480)),
+            ],
+            8192,
+        )
+        .unwrap();
+        let verity_meta =
+            Extents::try_new([Extent::new(0..2 * BLOCK_SIZE, Some(12288))], 8192).unwrap();
+        let child_data = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(4096))], 0).unwrap();
 
-    #[fuchsia::test]
-    fn test_fsverity_mappings_command_round_trip() {
-        for encrypted in [false, true] {
-            let cmd = MappingCommand::FsverityMappings {
-                key: 123,
-                offset: 456,
+        let payloads = [
+            MappingPayload::Blob {
                 stored_size: 789,
-                device_offset: 1011,
-                metadata_count: 2,
-                extent_count: 3,
-                encrypted,
-            };
-            let raw = RawMappingCommand::from(cmd);
-            assert_eq!(raw.opcode(), FSVERITY_MAPPINGS_COMMAND);
-            assert_eq!(raw.is_encrypted(), encrypted);
-            assert_eq!(MappingCommand::try_from(raw).unwrap(), cmd);
+                uncompressed_size: 16384,
+                data_extents: blob_data,
+                metadata_extents: blob_meta,
+            },
+            MappingPayload::Encrypted {
+                raw_key: RawEncryptionKey::new([0x5a; ENCRYPTION_KEY_SIZE]),
+                stored_size: 8192,
+                data_extents: enc_data,
+            },
+            MappingPayload::Fsverity {
+                raw_key: None,
+                stored_size: 12288,
+                data_extents: verity_data.clone(),
+                metadata_extents: verity_meta.clone(),
+            },
+            MappingPayload::Fsverity {
+                raw_key: Some(RawEncryptionKey::new([0xa5; ENCRYPTION_KEY_SIZE])),
+                stored_size: 12288,
+                data_extents: verity_data,
+                metadata_extents: verity_meta,
+            },
+            MappingPayload::Child { parent_key: 88, stored_size: 4096, data_extents: child_data },
+        ];
+
+        for (i, payload) in payloads.into_iter().enumerate() {
+            let key = (i as u64) + 10;
+            payload.send_sync(&mut sender, key).expect("send_sync failed");
+            let msg = receiver.claim().expect("claim failed");
+            assert_eq!(msg.opcode, MAPPING_SLOT_PAYLOAD);
+            assert_eq!(msg.key, key);
+            assert_eq!(msg.length as u64, payload.encoded_len());
+            let decoded = MappingCommand::decode(&msg).expect("decode failed");
+            assert_eq!(decoded, MappingCommand::Payload { key, payload });
+            msg.pop().expect("pop failed");
         }
     }
 
     #[test]
-    fn test_child_mappings_command_round_trip() {
-        let cmd = MappingCommand::ChildMappings {
-            key: 77,
-            parent_key: 88,
-            offset: 256,
-            stored_size: 4096,
-            extent_count: 2,
-        };
-        let raw = RawMappingCommand::from(cmd);
-        assert_eq!(raw.opcode(), CHILD_MAPPINGS_COMMAND);
-        assert!(!raw.is_encrypted());
-        assert_eq!(MappingCommand::try_from(raw).unwrap(), cmd);
+    fn test_close_blob_command_round_trip_and_validation() {
+        let (_vmo, sender, receiver) = make_fifo();
+        sender.push(RawMappingCommand::close(42)).expect("push close failed");
+        let msg = receiver.claim().expect("claim failed");
+        assert_eq!(
+            MappingCommand::decode(&msg).expect("decode close failed"),
+            MappingCommand::CloseBlob { key: 42 }
+        );
+        msg.pop().expect("pop failed");
+
+        // CloseBlob with non-zero offset or length must be rejected.
+        for bad in [
+            RawMappingCommand {
+                opcode: MAPPING_SLOT_CLOSE,
+                offset: 8,
+                length: 0,
+                reserved: 0,
+                key: 42,
+            },
+            RawMappingCommand {
+                opcode: MAPPING_SLOT_CLOSE,
+                offset: 0,
+                length: 8,
+                reserved: 0,
+                key: 42,
+            },
+        ] {
+            sender.push(bad).expect("push bad close failed");
+            let msg = receiver.claim().expect("claim failed");
+            assert!(MappingCommand::decode(&msg).is_err());
+            msg.pop().expect("pop failed");
+        }
     }
 
     #[test]
-    fn test_child_mappings_invalid_flags_and_metadata_rejected() {
-        let encrypted = RawMappingCommand {
-            opcode: CHILD_MAPPINGS_COMMAND | MAPPINGS_FLAG_ENCRYPTED,
-            offset: 256,
-            key: 77,
-            stored_size: 4096,
-            uncompressed_size: 0,
-            device_offset: 88,
-            metadata_count: 0,
-            extent_count: 2,
-        };
-        assert!(MappingCommand::try_from(encrypted).is_err());
+    fn test_invalid_mapping_slots_and_payloads_rejected() {
+        let (_vmo, mut sender, receiver) = make_fifo();
 
-        let with_metadata = RawMappingCommand {
-            opcode: CHILD_MAPPINGS_COMMAND,
-            offset: 256,
-            key: 77,
+        // Unknown opcode, zero-initialized slot, non-zero reserved, zero-length payload, OOB range.
+        for bad in [
+            RawMappingCommand { opcode: 0, offset: 0, length: 0, reserved: 0, key: 1 },
+            RawMappingCommand { opcode: 99, offset: 0, length: 0, reserved: 0, key: 1 },
+            RawMappingCommand {
+                opcode: MAPPING_SLOT_CLOSE,
+                offset: 0,
+                length: 0,
+                reserved: 1,
+                key: 1,
+            },
+            RawMappingCommand::payload(1, 0, 0),
+            RawMappingCommand::payload(1, u32::MAX, 16),
+        ] {
+            sender.push(bad).expect("push bad slot failed");
+            let msg = receiver.claim().expect("claim failed");
+            assert!(MappingCommand::decode(&msg).is_err());
+            msg.pop().expect("pop failed");
+        }
+
+        // Trailing bytes after a valid payload must be rejected.
+        let child_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
+        let payload = MappingPayload::Child {
+            parent_key: 7,
             stored_size: 4096,
-            uncompressed_size: 0,
-            device_offset: 88,
-            metadata_count: 1,
-            extent_count: 2,
+            data_extents: child_extents.as_ref(),
         };
-        assert!(MappingCommand::try_from(with_metadata).is_err());
+        let exact_len = payload.encoded_len() as usize;
+        let mut buf = sender.reserve_payload(exact_len + 1).expect("reserve failed");
+        let offset = buf.offset();
+        serialize_into(&payload, buf.data().subslice_mut(0..exact_len)).expect("serialize failed");
+        buf.data().subslice_mut(exact_len..exact_len + 1).copy_from_slice(&[0xaa]);
+        buf.commit(RawMappingCommand::payload(1, offset, (exact_len + 1) as u32))
+            .expect("commit failed");
+        let msg = receiver.claim().expect("claim failed");
+        assert!(MappingCommand::decode(&msg).is_err());
+        msg.pop().expect("pop failed");
     }
 
     #[test]
-    fn test_close_blob_command_round_trip() {
-        let cmd = MappingCommand::CloseBlob { key: 42 };
-        let raw = RawMappingCommand::from(cmd);
-        assert_eq!(raw.opcode(), CLOSE_BLOB_COMMAND);
-        assert!(!raw.is_encrypted());
-        assert_eq!(MappingCommand::try_from(raw).unwrap(), cmd);
-    }
+    fn test_decode_scrubs_only_secret_key_bytes_without_decommitting_pages() {
+        let (vmo, mut sender, receiver) = make_fifo();
+        let raw_key = RawEncryptionKey::new([0x3c; ENCRYPTION_KEY_SIZE]);
+        assert!(!format!("{raw_key:?}").contains("60"));
+        assert!(format!("{raw_key:?}").contains("redacted"));
 
-    #[test]
-    fn test_close_blob_encrypted_flag_rejected() {
-        let raw = RawMappingCommand {
-            opcode: CLOSE_BLOB_COMMAND | MAPPINGS_FLAG_ENCRYPTED,
-            offset: 0,
-            key: 42,
+        let small_data = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
+        let small_meta =
+            Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(BLOCK_SIZE))], 0).unwrap();
+
+        // Large payload (>= 8 KiB, > 503 extents) spanning multiple 4 KiB pages: scrubbing only
+        // the 64-byte key must zero all key bytes without decommitting any VMO pages.
+        let large_extents: Vec<Extent> = (0..600u64)
+            .map(|i| {
+                let logical = i * BLOCK_SIZE;
+                // Alternate allocated/sparse so extents do not coalesce.
+                if i % 2 == 0 {
+                    Extent::new(logical..logical + BLOCK_SIZE, Some(i * BLOCK_SIZE))
+                } else {
+                    Extent::new(logical..logical + BLOCK_SIZE, None)
+                }
+            })
+            .collect();
+        let large_data = Extents::try_new(&large_extents, 0).unwrap();
+        assert!(large_data.len() == 600);
+
+        let cases = [
+            (
+                5u64,
+                MappingPayload::Encrypted {
+                    raw_key: raw_key.clone(),
+                    stored_size: 4096,
+                    data_extents: small_data.clone(),
+                },
+            ),
+            (
+                6u64,
+                MappingPayload::Fsverity {
+                    raw_key: Some(raw_key.clone()),
+                    stored_size: 4096,
+                    data_extents: small_data,
+                    metadata_extents: small_meta.clone(),
+                },
+            ),
+            (
+                7u64,
+                MappingPayload::Encrypted {
+                    raw_key: raw_key.clone(),
+                    stored_size: 600 * BLOCK_SIZE,
+                    data_extents: large_data.clone(),
+                },
+            ),
+            (
+                8u64,
+                MappingPayload::Fsverity {
+                    raw_key: Some(raw_key),
+                    stored_size: 600 * BLOCK_SIZE,
+                    data_extents: large_data,
+                    metadata_extents: small_meta,
+                },
+            ),
+        ];
+
+        for (key, payload) in cases {
+            let key_offset = payload.secret_key_offset().expect("expected key offset") as usize;
+            payload.send_sync(&mut sender, key).expect("send_sync failed");
+            let msg = receiver.claim().expect("claim failed");
+            let vmo_offset = (msg.payload_region_offset() + msg.offset as usize) as u64;
+            let len = msg.length as usize;
+            let mut before = vec![0u8; len];
+            vmo.read(&mut before, vmo_offset).expect("vmo read before failed");
+            assert_eq!(
+                &before[key_offset..key_offset + ENCRYPTION_KEY_SIZE],
+                &[0x3c; ENCRYPTION_KEY_SIZE]
+            );
+            let committed_before = vmo.info().expect("vmo.info before failed").committed_bytes;
+
+            let decoded = MappingCommand::decode(&msg).expect("decode failed");
+            assert_eq!(decoded, MappingCommand::Payload { key, payload });
+
+            let committed_after = vmo.info().expect("vmo.info after failed").committed_bytes;
+            assert!(
+                committed_after >= committed_before,
+                "key scrub decommitted pages ({committed_before} -> {committed_after})"
+            );
+
+            let mut after = vec![0xffu8; len];
+            vmo.read(&mut after, vmo_offset).expect("vmo read after failed");
+            assert!(after[key_offset..key_offset + ENCRYPTION_KEY_SIZE].iter().all(|&b| b == 0));
+            assert!(!after.windows(ENCRYPTION_KEY_SIZE).any(|w| w == [0x3c; ENCRYPTION_KEY_SIZE]));
+            // Non-secret payload bytes remain intact (proving only the 64-byte key was scrubbed).
+            assert_eq!(after[0], before[0]);
+            assert_eq!(
+                after[key_offset + ENCRYPTION_KEY_SIZE..],
+                before[key_offset + ENCRYPTION_KEY_SIZE..]
+            );
+            msg.pop().expect("pop failed");
+        }
+        // Verify borrowed `ExtentsRef::EMPTY` encodes identically to `Extents::default()`.
+        let empty_borrowed = MappingPayload::Blob {
             stored_size: 0,
             uncompressed_size: 0,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: 0,
+            data_extents: ExtentsRef::EMPTY,
+            metadata_extents: ExtentsRef::EMPTY,
         };
-        assert!(MappingCommand::try_from(raw).is_err());
+        empty_borrowed.send_sync(&mut sender, 9).expect("send_sync empty failed");
+        let msg = receiver.claim().expect("claim empty failed");
+        assert_eq!(
+            MappingCommand::decode(&msg).expect("decode empty failed"),
+            MappingCommand::Payload {
+                key: 9,
+                payload: MappingPayload::Blob {
+                    stored_size: 0,
+                    uncompressed_size: 0,
+                    data_extents: Extents::default(),
+                    metadata_extents: Extents::default(),
+                },
+            }
+        );
+        msg.pop().expect("pop empty failed");
     }
 
     #[test]
-    fn test_unknown_opcode_rejected() {
-        let raw = RawMappingCommand {
-            opcode: 99,
-            offset: 0,
-            key: 42,
-            stored_size: 0,
-            uncompressed_size: 0,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: 0,
-        };
-        assert!(MappingCommand::try_from(raw).is_err());
-    }
+    fn test_decode_scrubs_secret_key_on_deserialization_error() {
+        let (vmo, mut sender, receiver) = make_fifo();
+        let key_bytes = [0x6b; ENCRYPTION_KEY_SIZE];
 
-    #[test]
-    fn test_unknown_flags_rejected() {
-        let raw = RawMappingCommand {
-            opcode: MAPPINGS_COMMAND | (1 << 31),
-            offset: 0,
-            key: 42,
-            stored_size: 0,
-            uncompressed_size: 0,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: 0,
-        };
-        assert!(MappingCommand::try_from(raw).is_err());
+        // 1. Corrupt trailing bytes after a full `Encrypted` key (truncating `stored_size` /
+        //    `data_extents`).
+        let mut corrupt_encrypted = vec![ENCRYPTED_VARIANT_TAG];
+        corrupt_encrypted.extend_from_slice(&key_bytes);
+        corrupt_encrypted.extend_from_slice(&[0xff; 4]);
+
+        // 2. Truncated mid-key `Encrypted` payload (only first 20 bytes of key present).
+        let mut partial_encrypted = vec![ENCRYPTED_VARIANT_TAG];
+        partial_encrypted.extend_from_slice(&key_bytes[..20]);
+
+        // 3. Corrupt trailing bytes after a full `Fsverity { raw_key: Some(..) }` key.
+        let mut corrupt_fsverity = vec![FSVERITY_VARIANT_TAG, OPTION_SOME_TAG];
+        corrupt_fsverity.extend_from_slice(&key_bytes);
+        corrupt_fsverity.extend_from_slice(&[0xff; 4]);
+
+        for (i, (bytes, key_offset, key_len)) in [
+            (corrupt_encrypted, ENCRYPTED_KEY_OFFSET as usize, ENCRYPTION_KEY_SIZE),
+            (partial_encrypted, ENCRYPTED_KEY_OFFSET as usize, 20),
+            (corrupt_fsverity, FSVERITY_KEY_OFFSET as usize, ENCRYPTION_KEY_SIZE),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut buf = sender.reserve_payload(bytes.len()).expect("reserve failed");
+            let offset = buf.offset();
+            buf.data().subslice_mut(0..bytes.len()).copy_from_slice(&bytes);
+            buf.commit(RawMappingCommand::payload(100 + i as u64, offset, bytes.len() as u32))
+                .expect("commit failed");
+            let msg = receiver.claim().expect("claim failed");
+            let vmo_offset = (msg.payload_region_offset() + msg.offset as usize) as u64;
+
+            assert!(MappingCommand::decode(&msg).is_err());
+
+            let mut after = vec![0xffu8; bytes.len()];
+            vmo.read(&mut after, vmo_offset).expect("vmo read after failed");
+            assert!(
+                after[key_offset..key_offset + key_len].iter().all(|&b| b == 0),
+                "case {i}: key bytes were not scrubbed on decode error"
+            );
+            msg.pop().expect("pop failed");
+        }
     }
 
     #[test]

@@ -50,6 +50,7 @@ rustc_library("mapping") {
     "//src/lib/fuchsia-runtime",
     "//src/lib/fuchsia-sync",
     "//src/storage/fxfs/crypto",
+    "//src/storage/fxfs/serialization",
     "//src/storage/lib/blob_metadata",
     "//src/storage/lib/delivery_blob",
     "//src/storage/lib/fsverity-merkle",

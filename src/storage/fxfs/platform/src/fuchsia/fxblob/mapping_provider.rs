@@ -15,7 +15,7 @@ use futures::future::join_all;
 use futures::lock::Mutex as AsyncMutex;
 use fxfs::errors::FxfsError;
 use log::{error, warn};
-use mapping::{MAPPING_VMO_SIZE, MappingCommand, PENDING_COMMANDS_CAPACITY, RawMappingCommand};
+use mapping::{MAPPING_VMO_SIZE, MappingPayload, PENDING_COMMANDS_CAPACITY, RawMappingCommand};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use vmo_fifo::{Alignment, AsyncSender};
@@ -155,33 +155,13 @@ impl BlobMappingSession {
         if info.uncompressed_size == 0 {
             return Ok((0, None));
         }
-        let extent_count = info.data.len() as u32;
-        let metadata_count = info.merkle.len() as u32;
-        let allocation_size = (extent_count + metadata_count) as usize * std::mem::size_of::<u64>();
-
-        let mut payload = sender.reserve_payload(allocation_size).await?;
-        let offset_in_vmo = payload.offset();
-
-        for (mut chunk, val_res) in payload
-            .data()
-            .chunks_mut(std::mem::size_of::<u64>())
-            .zip(info.data.encode().chain(info.merkle.encode()))
-        {
-            chunk.copy_from_slice(&val_res.to_le_bytes());
-        }
-
-        let command = MappingCommand::Mappings {
-            key,
-            offset: offset_in_vmo as u32,
+        let payload = MappingPayload::Blob {
             stored_size: info.stored_size,
             uncompressed_size: info.uncompressed_size,
-            device_offset: 0,
-            metadata_count,
-            extent_count,
-            encrypted: false,
+            data_extents: info.data.as_ref(),
+            metadata_extents: info.merkle.as_ref(),
         };
-
-        let slot = payload.commit(command.into()).await?;
+        let slot = payload.send_async(sender, key).await?;
         Ok((info.uncompressed_size, Some(slot)))
     }
 
@@ -274,7 +254,7 @@ impl BlobMappingSession {
         if inner.opened_blobs.remove(&key).is_none() {
             return Ok(());
         }
-        inner.sender.push(MappingCommand::CloseBlob { key }.into()).await?;
+        inner.sender.push(RawMappingCommand::close(key)).await?;
         Ok(())
     }
 
@@ -375,7 +355,7 @@ mod tests {
     use fxfs::object_store::{
         AttributeId, ExtentValue, HandleOptions, ObjectKey, ObjectStore, ObjectValue,
     };
-    use mapping::Extents;
+    use mapping::{Extents, MappingCommand};
     use std::pin::pin;
     use vmo_fifo::Receiver;
 
@@ -425,46 +405,25 @@ mod tests {
 
             // First Open Command
             let cmd1_raw = receiver.peek().expect("peek failed");
-            let cmd1 = MappingCommand::try_from(*cmd1_raw).expect("try_from failed");
+            let cmd1 = MappingCommand::decode(&cmd1_raw).expect("decode failed");
 
             let data_extents_container = data_extents.build();
             let merkle_extents_container = merkle_extents.build();
 
-            let (cmd1_offset, cmd1_extent_count, cmd1_metadata_count) = match cmd1 {
-                MappingCommand::Mappings {
-                    key,
-                    offset,
-                    stored_size: _,
-                    uncompressed_size: _,
-                    device_offset: _,
-                    metadata_count,
-                    extent_count,
-                    encrypted,
+            match cmd1 {
+                MappingCommand::Payload {
+                    key: 1,
+                    payload: MappingPayload::Blob { data_extents, metadata_extents, .. },
                 } => {
-                    assert_eq!(key, 1);
-                    assert_eq!(extent_count, data_extents_container.len() as u32);
-                    assert_eq!(metadata_count, merkle_extents_container.len() as u32);
-                    assert!(!encrypted);
-                    (offset, extent_count, metadata_count)
+                    assert_eq!(data_extents, data_extents_container);
+                    assert_eq!(metadata_extents, merkle_extents_container);
                 }
-                _ => panic!("Expected Mappings command"),
-            };
-
-            // Verify payload
-            let total_extents = cmd1_extent_count + cmd1_metadata_count;
-            let buffer = cmd1_raw.payload_slice(cmd1_offset, total_extents * 8).to_vec();
-
-            let mut expected_payload = Vec::new();
-            for val in Extents::encode_extents(&data_extents_container)
-                .chain(Extents::encode_extents(&merkle_extents_container))
-            {
-                expected_payload.extend_from_slice(&val.to_le_bytes());
+                other => panic!("Expected Blob payload command, got {other:?}"),
             }
-            assert_eq!(buffer, expected_payload);
             cmd1_raw.pop().expect("Failed pop_commit");
 
             let cmd2_raw = receiver.peek().expect("peek failed");
-            let cmd2 = MappingCommand::try_from(*cmd2_raw).expect("try_from failed");
+            let cmd2 = MappingCommand::decode(&cmd2_raw).expect("decode failed");
             match cmd2 {
                 MappingCommand::CloseBlob { key } => assert_eq!(key, 1),
                 _ => panic!("Expected CloseBlob command"),
@@ -620,7 +579,7 @@ mod tests {
         fixture.close().await;
     }
 
-    // Verifies that overwriting an open blob sends an updated `MappingCommand::Mappings` with the
+    // Verifies that overwriting an open blob sends an updated `MappingPayload::Blob` with the
     // new blob's extents and keeps the old blob's extents alive until the receiver pops the
     // updated mapping command.
     #[fuchsia::test]
@@ -660,18 +619,18 @@ mod tests {
 
         let initial_offset = {
             let msg = receiver.peek().expect("peek initial Mappings failed");
-            let cmd = MappingCommand::try_from(*msg).expect("try_from failed");
-            let offset = match cmd {
-                MappingCommand::Mappings { key: k, offset, extent_count, .. } => {
+            let cmd = MappingCommand::decode(&msg).expect("decode failed");
+            let raw_extent = match cmd {
+                MappingCommand::Payload {
+                    key: k,
+                    payload: MappingPayload::Blob { data_extents, .. },
+                } => {
                     assert_eq!(k, key);
-                    assert_eq!(extent_count, 1);
-                    offset
+                    assert_eq!(data_extents.len(), 1);
+                    data_extents.encode().next().unwrap()
                 }
-                _ => panic!("Expected Mappings command"),
+                other => panic!("Expected Blob payload command, got {other:?}"),
             };
-            let raw_extent = u64::from_le_bytes(
-                msg.payload_slice(offset, 8).to_vec().as_slice().try_into().expect("8-byte slice"),
-            );
             msg.pop().expect("pop initial Mappings failed");
             raw_extent
         };
@@ -687,22 +646,18 @@ mod tests {
         let inspect_and_pop = async {
             let (mut receiver, new_raw_extent) = fasync::unblock(move || {
                 let msg = receiver.peek().expect("peek overwrite Mappings failed");
-                let cmd = MappingCommand::try_from(*msg).expect("try_from failed");
-                let offset = match cmd {
-                    MappingCommand::Mappings { key: k, offset, extent_count, .. } => {
+                let cmd = MappingCommand::decode(&msg).expect("decode failed");
+                let raw_extent = match cmd {
+                    MappingCommand::Payload {
+                        key: k,
+                        payload: MappingPayload::Blob { data_extents, .. },
+                    } => {
                         assert_eq!(k, key);
-                        assert_eq!(extent_count, 1);
-                        offset
+                        assert_eq!(data_extents.len(), 1);
+                        data_extents.encode().next().unwrap()
                     }
-                    _ => panic!("Expected updated Mappings command on overwrite"),
+                    other => panic!("Expected updated Blob payload on overwrite, got {other:?}"),
                 };
-                let raw_extent = u64::from_le_bytes(
-                    msg.payload_slice(offset, 8)
-                        .to_vec()
-                        .as_slice()
-                        .try_into()
-                        .expect("8-byte slice"),
-                );
                 drop(msg);
                 (receiver, raw_extent)
             })
@@ -870,17 +825,14 @@ mod tests {
             let mut latest_key1_extent = None;
             for _ in 0..4 {
                 let msg = receiver.peek().expect("peek failed");
-                let cmd = MappingCommand::try_from(*msg).expect("decode failed");
-                if let MappingCommand::Mappings { key: 1, offset, extent_count, .. } = cmd {
-                    assert_eq!(extent_count, 1);
-                    let raw = u64::from_le_bytes(
-                        msg.payload_slice(offset, 8)
-                            .to_vec()
-                            .as_slice()
-                            .try_into()
-                            .expect("8-byte extent"),
-                    );
-                    latest_key1_extent = Some(raw);
+                let cmd = MappingCommand::decode(&msg).expect("decode failed");
+                if let MappingCommand::Payload {
+                    key: 1,
+                    payload: MappingPayload::Blob { data_extents, .. },
+                } = cmd
+                {
+                    assert_eq!(data_extents.len(), 1);
+                    latest_key1_extent = data_extents.encode().next();
                 }
                 msg.pop().expect("pop failed");
             }
@@ -1298,16 +1250,20 @@ mod tests {
         assert_eq!(blob_size as usize, uncompressed_data.len());
 
         let msg = receiver.claim().expect("Failed to claim message");
-        if let Ok(MappingCommand::Mappings { extent_count, metadata_count, .. }) =
-            MappingCommand::try_from(*msg)
+        if let Ok(MappingCommand::Payload {
+            payload: MappingPayload::Blob { data_extents, metadata_extents, .. },
+            ..
+        }) = MappingCommand::decode(&msg)
         {
-            if (extent_count as usize) < min_data_extents
-                || (metadata_count as usize) < min_merkle_extents
+            if data_extents.len() < min_data_extents || metadata_extents.len() < min_merkle_extents
             {
                 panic!(
                     "EXTENTS MISMATCH: extent_count = {}, metadata_count = {}, \
                      required min_data = {}, min_merkle = {}",
-                    extent_count, metadata_count, min_data_extents, min_merkle_extents
+                    data_extents.len(),
+                    metadata_extents.len(),
+                    min_data_extents,
+                    min_merkle_extents
                 );
             }
         }
@@ -1520,45 +1476,26 @@ mod tests {
                 .expect("Failed to create the Receiver wrapper");
 
             let cmd1_raw = receiver.peek().expect("peek failed");
-            let cmd1 = MappingCommand::try_from(*cmd1_raw).expect("try_from failed");
-
-            let (cmd1_offset, cmd1_extent_count, cmd1_metadata_count) = match cmd1 {
-                MappingCommand::Mappings {
-                    key,
-                    offset,
-                    stored_size: _,
-                    uncompressed_size: _,
-                    device_offset: _,
-                    metadata_count,
-                    extent_count,
-                    encrypted,
-                } => {
-                    assert_eq!(key, 1);
-                    assert_eq!(extent_count, 2);
-                    assert_eq!(metadata_count, merkle_extents.len() as u32);
-                    assert!(!encrypted);
-                    (offset, extent_count, metadata_count)
-                }
-                _ => panic!("Expected Mappings command"),
-            };
-
-            let total_extents = cmd1_extent_count + cmd1_metadata_count;
-            let buffer = cmd1_raw.payload_slice(cmd1_offset, total_extents * 8).to_vec();
+            let cmd1 = MappingCommand::decode(&cmd1_raw).expect("decode failed");
 
             let expected_data_extents =
                 Extents::try_new([mapping::Extent::new(0..large_len, Some(start_dev))], 0)
                     .expect("Extents::try_new failed");
-            let mut expected_payload = Vec::new();
-            for val in
-                Extents::encode_extents(&expected_data_extents).chain(merkle_extents.encode())
-            {
-                expected_payload.extend_from_slice(&val.to_le_bytes());
+            match cmd1 {
+                MappingCommand::Payload {
+                    key: 1,
+                    payload: MappingPayload::Blob { data_extents, metadata_extents, .. },
+                } => {
+                    assert_eq!(data_extents.len(), 2);
+                    assert_eq!(data_extents, expected_data_extents);
+                    assert_eq!(metadata_extents, merkle_extents.build());
+                }
+                other => panic!("Expected Blob payload command, got {other:?}"),
             }
-            assert_eq!(buffer, expected_payload);
             cmd1_raw.pop().expect("Failed pop_commit");
 
             let cmd2_raw = receiver.peek().expect("peek failed");
-            let cmd2 = MappingCommand::try_from(*cmd2_raw).expect("try_from failed");
+            let cmd2 = MappingCommand::decode(&cmd2_raw).expect("decode failed");
             match cmd2 {
                 MappingCommand::CloseBlob { key } => assert_eq!(key, 1),
                 _ => panic!("Expected CloseBlob command"),

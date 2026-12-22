@@ -11,7 +11,7 @@ pub mod reader;
 pub mod testing;
 
 pub use delivery_blob::{expected_merkle_leaf_bytes, expected_merkle_leaf_count};
-pub use extents::{DeviceExtent, Extent, Extents, ExtentsBuilder, ExtentsIterator};
+pub use extents::{DeviceExtent, Extent, Extents, ExtentsBuilder, ExtentsIterator, ExtentsRef};
 pub use file::{
     BlobRegistration, DEFAULT_VERIFICATION_ALIGNMENT, DecodedBlobMetadata, DeliveryHandler, File,
     Files, NoopDeliveryHandler, TARGET_READ_AHEAD_SIZE, Transform, process_mapping_command,
@@ -20,12 +20,12 @@ pub use file::{
 pub use fxfs_crypto::Cipher;
 pub use page_request::{DeliveryAlignment, NullPageRequest, PagePrecommit, PageRequest};
 pub use protocol::{
-    CHILD_MAPPINGS_COMMAND, CLOSE_BLOB_COMMAND, DELIVERY_CHILD_DATA_COMMAND,
-    DELIVERY_CHILD_INLINE_TAIL_COMMAND, DELIVERY_DATA_COMMAND, DELIVERY_FAIL_BLOB_COMMAND,
-    DELIVERY_FAIL_RANGE_COMMAND, DELIVERY_REGISTER_BLOB_COMMAND, DELIVERY_VMO_SIZE,
-    DeliveryCommand, ENCRYPTION_KEY_SIZE, FSVERITY_MAPPINGS_COMMAND, MAPPING_VMO_SIZE,
-    MAPPINGS_COMMAND, MAPPINGS_FLAG_ENCRYPTED, MappingCommand, PENDING_COMMANDS_CAPACITY,
-    PENDING_DELIVERY_COMMANDS_CAPACITY, RawDeliveryCommand, RawMappingCommand,
+    DELIVERY_CHILD_DATA_COMMAND, DELIVERY_CHILD_INLINE_TAIL_COMMAND, DELIVERY_DATA_COMMAND,
+    DELIVERY_FAIL_BLOB_COMMAND, DELIVERY_FAIL_RANGE_COMMAND, DELIVERY_REGISTER_BLOB_COMMAND,
+    DELIVERY_VMO_SIZE, DeliveryCommand, ENCRYPTION_KEY_SIZE, MAPPING_SLOT_CLOSE,
+    MAPPING_SLOT_PAYLOAD, MAPPING_VMO_SIZE, MappingCommand, MappingPayload,
+    PENDING_COMMANDS_CAPACITY, PENDING_DELIVERY_COMMANDS_CAPACITY, RawDeliveryCommand,
+    RawEncryptionKey, RawMappingCommand,
 };
 pub use reader::{ChildBlockService, read_buffer_from_extents};
 
