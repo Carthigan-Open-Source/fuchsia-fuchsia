@@ -110,7 +110,7 @@ def _verify_golden_files_impl(ctx):
                     format_args.add(format_script_depfile.path)
                     format_args.add(golden_file.path)
                     format_args.add(formatted_golden_output.path)
-                    format_args.add(ctx.executable.formatter_executable.path)
+                    format_args.add(ctx.file.formatter_executable)
                     for arg in ctx.attr.formatter_args:
                         format_args.add(
                             ctx.expand_location(arg, targets = ctx.attr.formatter_inputs),
@@ -123,7 +123,7 @@ def _verify_golden_files_impl(ctx):
                     ctx.actions.run(
                         outputs = [formatted_golden_output, format_script_depfile],
                         inputs = format_action_inputs,
-                        tools = [ctx.executable.formatter_executable],
+                        tools = [ctx.attr.formatter_executable[DefaultInfo].files_to_run],
                         executable = ctx.executable._format_script,
                         arguments = [format_args],
                         mnemonic = "FormatGoldenFile",
@@ -230,7 +230,9 @@ verify_golden_files = rule(
                   "The formatter takes a file via stdin and outputs its contents to stdout.",
             allow_single_file = True,
             cfg = "exec",
-            executable = True,
+            # Do not set `executable = True` so `cipd_prebuilt_file()` targets
+            # (which provide `DefaultInfo(files = ...)` without
+            # `DefaultInfo(executable = ...)`) can be used as formatters.
             mandatory = False,
         ),
         "formatter_args": attr.string_list(
