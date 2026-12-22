@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-/// Errors returned when validating or reading an `"RB01"` ring buffer snapshot.
+/// Errors returned when validating or reading an `"RB01"` ring buffer.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ReadError {
     /// Checked offset or length arithmetic overflowed.

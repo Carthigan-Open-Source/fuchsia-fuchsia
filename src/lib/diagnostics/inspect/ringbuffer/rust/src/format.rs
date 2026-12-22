@@ -9,13 +9,13 @@ use std::mem::{offset_of, size_of};
 use zerocopy::little_endian::U32;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-/// Size in bytes of the underlying Inspect `"BLOB"` VMO header stripped on snapshot.
+/// Size in bytes of the underlying Inspect `"BLOB"` VMO header stripped by Archivist.
 ///
 /// Kept coupled to `BlobProperty`'s 32-byte `"BLOB"` header because `BlobProperty` is the only
 /// planned backing implementation for this crate.
 const BLOB_HEADER_SIZE: usize = 32;
 
-/// 4-byte magic identifier and format version for Inspect ring buffer snapshots.
+/// 4-byte magic identifier and format version for Inspect ring buffers.
 ///
 /// The header starts with this exact 4-byte ASCII sequence (`"RB01"`).
 pub const HEADER_MAGIC: [u8; 4] = *b"RB01";
@@ -125,7 +125,7 @@ impl RingBufferHeader {
     /// `write_head_wraparounds * capacity + write_head` modulo `2^32 * capacity`. Because
     /// `write_head_wraparounds` wraps rather than saturates, readers can track deltas across
     /// overflow using `new_wraparounds.wrapping_sub(old_wraparounds)` as long as fewer than `2^32`
-    /// wraparounds occurred between snapshots.
+    /// wraparounds occurred between reads.
     #[inline]
     pub const fn write_head_wraparounds(&self) -> u32 {
         self.0.write_head_wraparounds.get()

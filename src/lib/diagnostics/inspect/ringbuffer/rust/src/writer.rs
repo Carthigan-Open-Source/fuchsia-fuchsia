@@ -390,9 +390,9 @@ mod tests {
     }
 
     // TODO(https://fxbug.dev/573704688): Replace with `RingBufferReader` once the reader CL lands.
-    fn decode_all_records(snapshot: &[u8]) -> (RingBufferHeader, Vec<Vec<u8>>) {
+    fn decode_all_records(buffer: &[u8]) -> (RingBufferHeader, Vec<Vec<u8>>) {
         let (header, payload_bytes, used_bytes) =
-            RingBufferHeader::parse_from_prefix(snapshot).expect("valid snapshot header");
+            RingBufferHeader::parse_from_prefix(buffer).expect("valid buffer header");
         let circular = CircularSlice::new(payload_bytes).expect("non-empty payload");
         let mut cursor = header.read_head();
         let mut bytes_read: u32 = 0;
@@ -471,8 +471,8 @@ mod tests {
         let inspector = Inspector::default();
         let ring = RingBuffer::new(inspector.root(), "events", 24).unwrap();
 
-        let snapshot = read_blob_bytes(&inspector, "events").await.unwrap();
-        let (header, records) = decode_all_records(&snapshot);
+        let buffer = read_blob_bytes(&inspector, "events").await.unwrap();
+        let (header, records) = decode_all_records(&buffer);
         assert_eq!(header, *ring.header());
         assert!(records.is_empty());
     }
@@ -521,8 +521,8 @@ mod tests {
         blob.write_at(0, &[0x5Au8; HEADER_SIZE + 16]).unwrap();
 
         let _ring = RingBuffer::from_blob(blob).unwrap();
-        let snapshot = read_blob_bytes(&inspector, "reused").await.unwrap();
-        let (header, records) = decode_all_records(&snapshot);
+        let buffer = read_blob_bytes(&inspector, "reused").await.unwrap();
+        let (header, records) = decode_all_records(&buffer);
         assert_eq!(header, RingBufferHeader::new(16));
         assert!(records.is_empty());
     }
@@ -534,8 +534,8 @@ mod tests {
         blob.write_at(0, &[0x5Au8; HEADER_SIZE + 16]).unwrap();
 
         let _ring = RingBuffer::from_blob(blob).unwrap();
-        let snapshot = read_blob_bytes(&inspector, "reused").await.unwrap();
-        assert_eq!(&snapshot[HEADER_SIZE..], &[0x5Au8; 16]);
+        let buffer = read_blob_bytes(&inspector, "reused").await.unwrap();
+        assert_eq!(&buffer[HEADER_SIZE..], &[0x5Au8; 16]);
     }
 
     #[fuchsia::test]
@@ -550,8 +550,8 @@ mod tests {
             RingBuffer::from_blob(blob).unwrap()
         });
 
-        let snapshot = read_blob_bytes(&inspector, "events").await.unwrap();
-        let (header, records) = decode_all_records(&snapshot);
+        let buffer = read_blob_bytes(&inspector, "events").await.unwrap();
+        let (header, records) = decode_all_records(&buffer);
         assert_eq!(header, *ring.header());
         assert!(records.is_empty());
     }
@@ -587,14 +587,14 @@ mod tests {
         assert_eq!(ring.dropped_records(), 0);
         assert_eq!(ring.write_head_wraparounds(), 0);
 
-        let snapshot = read_blob_bytes(&inspector, "events").await.unwrap();
-        let (header, records) = decode_all_records(&snapshot);
+        let buffer = read_blob_bytes(&inspector, "events").await.unwrap();
+        let (header, records) = decode_all_records(&buffer);
         assert_eq!(header, *ring.header());
         assert_eq!(records, vec![b"alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec()]);
     }
 
     #[fuchsia::test]
-    async fn append_evicts_and_wraps_around_updating_counters_and_snapshot() {
+    async fn append_evicts_and_wraps_around_updating_counters_and_buffer() {
         let inspector = Inspector::default();
         let mut ring = RingBuffer::new(inspector.root(), "events", 8).unwrap();
         ring.append(b"aa").unwrap(); // 3 bytes -> [0..3]
@@ -606,8 +606,8 @@ mod tests {
         assert_eq!(ring.dropped_records(), 2);
         assert_eq!(ring.write_head_wraparounds(), 1);
 
-        let snapshot = read_blob_bytes(&inspector, "events").await.unwrap();
-        let (header, records) = decode_all_records(&snapshot);
+        let buffer = read_blob_bytes(&inspector, "events").await.unwrap();
+        let (header, records) = decode_all_records(&buffer);
         assert_eq!(header, *ring.header());
         assert_eq!(header.dropped_records(), 2);
         assert_eq!(header.write_head_wraparounds(), 1);
@@ -632,8 +632,8 @@ mod tests {
         assert_eq!(ring.dropped_records(), 2);
         assert_eq!(ring.write_head_wraparounds(), 1);
 
-        let snapshot = read_blob_bytes(&inspector, "events").await.unwrap();
-        let (header, records) = decode_all_records(&snapshot);
+        let buffer = read_blob_bytes(&inspector, "events").await.unwrap();
+        let (header, records) = decode_all_records(&buffer);
         assert_eq!(header, *ring.header());
         assert_eq!(records, vec![b"efgh".to_vec(), b"xy".to_vec()]);
     }
@@ -654,8 +654,8 @@ mod tests {
         assert_eq!(ring.dropped_records(), 3);
         assert_eq!(ring.write_head_wraparounds(), 1);
 
-        let snapshot = read_blob_bytes(&inspector, "events").await.unwrap();
-        let (header, records) = decode_all_records(&snapshot);
+        let buffer = read_blob_bytes(&inspector, "events").await.unwrap();
+        let (header, records) = decode_all_records(&buffer);
         assert_eq!(header, *ring.header());
         assert_eq!(records, vec![b"123456789".to_vec()]);
     }
@@ -683,8 +683,8 @@ mod tests {
         assert_eq!(ring.dropped_records(), u32::MAX);
         assert_eq!(ring.write_head_wraparounds(), 0);
 
-        let snapshot = read_blob_bytes(&inspector, "events").await.unwrap();
-        let (header, records) = decode_all_records(&snapshot);
+        let buffer = read_blob_bytes(&inspector, "events").await.unwrap();
+        let (header, records) = decode_all_records(&buffer);
         assert_eq!(header, *ring.header());
         assert_eq!(header.dropped_records(), u32::MAX);
         assert_eq!(header.write_head_wraparounds(), 0);
