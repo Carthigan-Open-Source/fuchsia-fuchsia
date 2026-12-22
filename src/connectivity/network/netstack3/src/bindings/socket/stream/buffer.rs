@@ -113,6 +113,18 @@ impl<H> TaskHalf<H> {
     }
 }
 
+/// Lifecycle state of the core-side handle inside [`SharedHalfState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreState {
+    /// Core has not yet created the buffer (for example while the socket is in
+    /// `SynSent` or simultaneous-open `SynRcvd`).
+    Unestablished,
+    /// Core has constructed its buffer and may allocate/drive ringbuffers.
+    Established,
+    /// Core has dropped its handle (either before or after establishment).
+    Closed,
+}
+
 /// Mutex-protected state shared between a core TCP buffer and its async I/O
 /// task.
 ///
@@ -120,8 +132,16 @@ impl<H> TaskHalf<H> {
 /// [`SendBufferProducer`] for send).
 struct SharedHalfState<H> {
     half: TaskHalf<H>,
-    /// Set when the core-side handle is dropped.
-    closed: bool,
+    core: CoreState,
+}
+
+impl<H> SharedHalfState<H> {
+    fn is_closed(&self) -> bool {
+        match self.core {
+            CoreState::Unestablished | CoreState::Established => false,
+            CoreState::Closed => true,
+        }
+    }
 }
 
 /// Synchronization state shared between a core TCP buffer and its async I/O
@@ -132,7 +152,7 @@ struct SharedHalfState<H> {
 struct SharedRingHalf<H> {
     state: CoreMutex<SharedHalfState<H>>,
     waker: AtomicWaker,
-    /// Separate waker used when the task only needs to observe `closed`
+    /// Separate waker used when the task only needs to observe [`CoreState::Closed`]
     /// transitions (for example while idling before the deallocation timeout),
     /// avoiding spurious wakeups from data/ACK `wake()` calls.
     close_waker: AtomicWaker,
@@ -141,7 +161,10 @@ struct SharedRingHalf<H> {
 impl<H> SharedRingHalf<H> {
     fn new_unallocated() -> Self {
         Self {
-            state: CoreMutex::new(SharedHalfState { half: TaskHalf::Unallocated, closed: false }),
+            state: CoreMutex::new(SharedHalfState {
+                half: TaskHalf::Unallocated,
+                core: CoreState::Unestablished,
+            }),
             waker: AtomicWaker::new(),
             close_waker: AtomicWaker::new(),
         }
@@ -222,13 +245,20 @@ impl<H> SharedCoreHandle<H> {
     fn wake(&self) {
         self.0.wake();
     }
+
+    /// Marks the core-side buffer as established.
+    fn mark_established(&self) {
+        let mut guard = self.0.lock();
+        assert_eq!(guard.core, CoreState::Unestablished);
+        guard.core = CoreState::Established;
+    }
 }
 
 impl<H> Drop for SharedCoreHandle<H> {
     fn drop(&mut self) {
         {
             let mut guard = self.0.lock();
-            guard.closed = true;
+            guard.core = CoreState::Closed;
         }
         self.0.wake();
         self.0.close_waker.wake();
@@ -264,9 +294,29 @@ impl<H> SharedTaskHandle<H> {
         }
     }
 
+    /// Waits until core establishes its buffer or drops its handle.
+    ///
+    /// Returns `true` if core established the buffer, or `false` if core
+    /// dropped its handle before establishing.
+    async fn wait_established(&self) -> bool {
+        futures::future::poll_fn(|cx| {
+            self.poll_state(cx, |guard| match guard.core {
+                CoreState::Unestablished => Poll::Pending,
+                CoreState::Established => Poll::Ready(true),
+                CoreState::Closed => Poll::Ready(false),
+            })
+        })
+        .await
+    }
+
     async fn wait_closed(&self) {
         futures::future::poll_fn(|cx| {
-            self.poll_closed(cx, |guard| if guard.closed { Poll::Ready(()) } else { Poll::Pending })
+            self.poll_closed(
+                cx,
+                |guard| {
+                    if guard.is_closed() { Poll::Ready(()) } else { Poll::Pending }
+                },
+            )
         })
         .await
     }
@@ -316,6 +366,7 @@ impl CoreReceiveBuffer {
         capacity: usize,
         notifier: Option<DataNotifier>,
     ) -> Self {
+        shared.mark_established();
         Self { inner: CoreReceiveBufferInner::Unallocated { capacity }, notifier, shared }
     }
 
@@ -629,7 +680,7 @@ enum SocketWriteOutcome {
 
 fn try_write_to_socket(reader: &ReceiveBufferReader, socket: &zx::Socket) -> SocketWriteOutcome {
     let mut guard = reader.lock();
-    let closed = guard.closed;
+    let closed = guard.is_closed();
     let cons = match &mut guard.half {
         TaskHalf::Active(cons) => cons,
         TaskHalf::Unallocated | TaskHalf::Stopped => {
@@ -720,7 +771,7 @@ pub(super) async fn receive_task<O: ReceiveTaskOps>(
                             TaskHalf::Active(c) => !c.is_empty(),
                             TaskHalf::Unallocated | TaskHalf::Stopped => false,
                         };
-                        if guard.closed || has_data { Poll::Ready(()) } else { Poll::Pending }
+                        if guard.is_closed() || has_data { Poll::Ready(()) } else { Poll::Pending }
                     })
                 });
                 match futures::future::select(wait_data, timer_fut).await {
@@ -847,6 +898,8 @@ pub(crate) struct CoreSendBuffer {
 
 impl CoreSendBuffer {
     pub(super) fn new(capacity: usize, shared: SendBufferCoreHandle) -> Self {
+        shared.mark_established();
+        shared.wake();
         Self { inner: CoreSendBufferInner::Unallocated { capacity }, shared }
     }
 
@@ -1165,6 +1218,13 @@ pub(super) async fn send_task<O: SendTaskOps>(
     let handle = fasync::RWHandle::new(&*socket);
     let mut allocated = false;
     let send_loop = async {
+        // Wait for core to establish the send buffer before polling the zircon
+        // socket; premature peer writes while in `SynSent` or simultaneous-open
+        // `SynRcvd` would otherwise observe `ops.with_send_buffer(...) == None`
+        // and terminate `send_task` early.
+        if !writer.wait_established().await {
+            return;
+        }
         loop {
             if !allocated {
                 let did_alloc = futures::select! {
@@ -1268,7 +1328,7 @@ enum SocketReadOutcome {
 
 fn try_read_from_socket(writer: &SendBufferWriter, socket: &zx::Socket) -> SocketReadOutcome {
     let mut guard = writer.lock();
-    if guard.closed {
+    if guard.is_closed() {
         return SocketReadOutcome::Shutdown;
     }
     let producer = match &mut guard.half {
@@ -1347,7 +1407,7 @@ impl<'a, O: SendTaskOps> Future for DriveSendBufferFut<'a, O> {
                                 Retry,
                             }
                             match writer.poll_state(cx, |guard| {
-                                if guard.closed {
+                                if guard.is_closed() {
                                     Poll::Ready(BufferWait::Shutdown)
                                 } else {
                                     match &guard.half {
@@ -1408,7 +1468,7 @@ impl<'a, O: SendTaskOps> Future for DriveSendBufferFut<'a, O> {
                 Dealloc,
             }
             let check_idle = |guard: &SharedHalfState<SendBufferProducer>| {
-                if guard.closed {
+                if guard.is_closed() {
                     Poll::Ready(IdleAction::Shutdown)
                 } else {
                     match &guard.half {
@@ -2256,7 +2316,7 @@ mod test {
 
         // After dropping the buffer the shared state is marked closed.
         drop(buffer);
-        assert!(reader.lock().closed);
+        assert_eq!(reader.lock().core, CoreState::Closed);
     }
 
     #[test]
@@ -2814,7 +2874,7 @@ mod test {
     #[test]
     fn unestablished_core_handles_wake_and_close_tasks_on_drop() {
         let mut executor = fasync::TestExecutor::new();
-        let (local, _peer) = zx::Socket::create_stream();
+        let (local, peer) = zx::Socket::create_stream();
         let socket = Arc::new(local);
 
         let (rx_handle, rx_reader) = ReceiveBufferCoreHandle::new_pair();
@@ -2827,12 +2887,73 @@ mod test {
         let mut tx_task = pin!(send_task(Arc::clone(&socket), tx_ops, shutdown_rx, tx_writer));
         assert_eq!(executor.run_until_stalled(&mut tx_task), Poll::Pending);
 
+        // Premature writes on the peer socket before establishment must keep
+        // `send_task` pending rather than letting it exit early.
+        assert_eq!(peer.write(&TEST_PAYLOAD), Ok(TEST_PAYLOAD.len()));
+        assert_eq!(executor.run_until_stalled(&mut tx_task), Poll::Pending);
+
         // Dropping unestablished handles (e.g. SynSent => Closed before
         // `into_buffers`) must wake and terminate both tasks.
         drop(rx_handle);
         drop(tx_handle);
         assert_eq!(executor.run_until_stalled(&mut rx_task), Poll::Ready(()));
         assert_eq!(executor.run_until_stalled(&mut tx_task), Poll::Ready(()));
+    }
+
+    #[test]
+    fn send_task_handles_premature_writes_on_establishment() {
+        let mut executor = fasync::TestExecutor::new_with_fake_time();
+        let (local, peer) = zx::Socket::create_stream();
+        let socket = Arc::new(local);
+
+        let (tx_handle, tx_writer) = SendBufferCoreHandle::new_pair();
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let tx_ops = Rc::new(RefCell::new(None));
+        let mut tx_task =
+            pin!(send_task(Arc::clone(&socket), Rc::clone(&tx_ops), shutdown_rx, tx_writer));
+        assert_eq!(executor.run_until_stalled(&mut tx_task), Poll::Pending);
+
+        // Write before the send buffer exists; `send_task` must stay pending.
+        assert_eq!(peer.write(&TEST_PAYLOAD), Ok(TEST_PAYLOAD.len()));
+        assert_eq!(executor.run_until_stalled(&mut tx_task), Poll::Pending);
+
+        // Once core establishes the send buffer, `send_task` must wake,
+        // allocate, and shuttle the already-buffered bytes into core.
+        *tx_ops.borrow_mut() = Some(CoreSendBuffer::new(TEST_CAPACITY, tx_handle));
+        assert_eq!(executor.run_until_stalled(&mut tx_task), Poll::Pending);
+        let got = tx_ops.borrow_mut().as_mut().unwrap().peek_with(0, |p| p.to_vec());
+        assert_eq!(got, TEST_PAYLOAD);
+
+        // Dropping the core send buffer terminates `send_task`.
+        let _: CoreSendBuffer = tx_ops.borrow_mut().take().unwrap();
+        assert_eq!(executor.run_until_stalled(&mut tx_task), Poll::Ready(()));
+    }
+
+    #[test]
+    fn send_task_shutdown_while_unestablished_disables_peer_writes() {
+        let mut executor = fasync::TestExecutor::new();
+        let (local, peer) = zx::Socket::create_stream();
+        let socket = Arc::new(local);
+
+        let (_tx_handle, tx_writer) = SendBufferCoreHandle::new_pair();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let tx_ops = Rc::new(RefCell::new(None));
+        let mut tx_task = pin!(send_task(Arc::clone(&socket), tx_ops, shutdown_rx, tx_writer));
+        assert_eq!(executor.run_until_stalled(&mut tx_task), Poll::Pending);
+
+        // Premature peer write must not cause `send_task` to exit before
+        // shutdown runs.
+        assert_eq!(peer.write(&TEST_PAYLOAD), Ok(TEST_PAYLOAD.len()));
+        assert_eq!(executor.run_until_stalled(&mut tx_task), Poll::Pending);
+
+        let (done_tx, mut done_rx) = oneshot::channel();
+        shutdown_tx.send(done_tx).unwrap();
+        assert_eq!(executor.run_until_stalled(&mut tx_task), Poll::Ready(()));
+        assert_eq!(done_rx.try_recv(), Ok(Some(())));
+        // Keep `socket` alive so the write observes the disabled disposition
+        // (`BAD_STATE`) rather than `PEER_CLOSED`.
+        assert_eq!(peer.write(&[0u8]), Err(zx::Status::BAD_STATE));
+        drop(socket);
     }
 
     fn new_receive_buffer_and_reader(capacity: usize) -> (CoreReceiveBuffer, ReceiveBufferReader) {

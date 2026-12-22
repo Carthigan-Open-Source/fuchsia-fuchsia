@@ -177,20 +177,16 @@ impl TaskControl {
     /// writes on the zircon socket and flushes all pending bytes into the core
     /// send buffer.
     ///
-    /// Returns `true` if the send task ran shutdown (disabling peer writes and
-    /// flushing pending bytes), or `false` if shutdown was already triggered or
-    /// the send task had already exited.
-    ///
     /// Only returns when all the pending bytes are available to core.
     ///
     /// This function is very permissive with errors since shutdown might be
     /// called multiple times and it could be racing with the send task, what
     /// matters is that _when the send task is running_ all the bytes are
     /// flushed properly and we properly synchronize on it.
-    async fn shutdown_send(&mut self) -> bool {
+    async fn shutdown_send(&mut self) {
         let Some(signal) = self.send_shutdown.take() else {
             // Shutdown already called, do nothing.
-            return false;
+            return;
         };
         let (sender, receiver) = oneshot::channel();
         match signal.send(sender) {
@@ -198,22 +194,21 @@ impl TaskControl {
             Err(_sender) => {
                 // Send task already dropped its shutdown listener so it must be
                 // shutting down already.
-                return false;
+                return;
             }
         }
         match receiver.await {
-            Ok(()) => true,
+            Ok(()) => {}
             Err(oneshot::Canceled) => {
                 // Race with send task finishing for other reasons, zircon
                 // socket must've been flushed already or connection was dropped
                 // from the peer side.
-                false
             }
         }
     }
 
     async fn shutdown_send_and_stop_tasks(mut self) {
-        let _: bool = self.shutdown_send().await;
+        self.shutdown_send().await;
         let Self { send_shutdown, scope } = self;
         // Must've been handled by shutdown_send.
         assert!(send_shutdown.is_none());
@@ -666,26 +661,23 @@ impl<I: IpSockAddrExt + IpExt> RequestHandler<'_, I> {
         // here is NoConnection as shown by the match below, in which case the
         // send task would either be done already or never spawned which means
         // we can't get here.
-        let peer_write_disabled =
-            if let (true, Some(task_control)) = (shutdown_send, task_control.as_mut()) {
-                task_control.shutdown_send().await
-            } else {
-                false
-            };
+        if let (true, Some(task_control)) = (shutdown_send, task_control.as_mut()) {
+            task_control.shutdown_send().await;
+        }
 
         let is_conn = ctx
             .api()
             .tcp()
             .shutdown(id, shutdown_type)
             .map_err(|e @ NoConnection| e.into_errno_error())?;
-        if is_conn {
-            let peer_disposition = (shutdown_send && !peer_write_disabled)
-                .then_some(zx::SocketWriteDisposition::Disabled);
-            let my_disposition = shutdown_recv.then_some(zx::SocketWriteDisposition::Disabled);
-            if peer_disposition.is_some() || my_disposition.is_some() {
-                peer.set_disposition(peer_disposition, my_disposition)
-                    .expect("failed to set socket disposition");
-            }
+        if is_conn && shutdown_recv {
+            // Peer writes for `shutdown_send` are already disabled by
+            // `task_control.shutdown_send` above.
+            peer.set_disposition(
+                /* disposition */ None,
+                /* disposition_peer */ Some(zx::SocketWriteDisposition::Disabled),
+            )
+            .expect("failed to set socket disposition");
         }
         Ok(())
     }
