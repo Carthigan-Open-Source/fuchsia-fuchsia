@@ -416,3 +416,77 @@ async fn test_show_text_sanitizes_terminal_control_sequences() {
     let parsed: serde_json::Value = serde_json::from_str(&json_output).unwrap();
     assert_eq!(parsed[0]["payload"]["root\x1b[31m"]["benign"], "hello こんにちは 🚀");
 }
+
+struct FailingWriter(std::io::ErrorKind);
+
+impl std::io::Write for FailingWriter {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(self.0, "simulated write failure"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::new(self.0, "simulated flush failure"))
+    }
+}
+
+#[fuchsia::test]
+async fn test_show_broken_pipe_exits_141_text_and_machine() {
+    for format in [None, Some(Format::Json)] {
+        let mut writer = VerifiedMachineWriter::new_buffers(
+            format,
+            FailingWriter(std::io::ErrorKind::BrokenPipe),
+            Vec::new(),
+        );
+        let cmd = ShowCommand { data: vec![], selectors: vec![], accessor: None, name: None };
+        let inspect_data = inspect_accessor_data(
+            ClientSelectorConfiguration::SelectAll(true),
+            vec![make_inspect_with_length("test/moniker1", 1, 10)],
+        );
+        let client = fdomain_local::local_client_empty();
+        let rcs_proxy = setup_fake_rcs(client.clone(), vec![]);
+        let accessor_proxy = setup_fake_archive_accessor(client, vec![inspect_data]);
+
+        let err = run_command(rcs_proxy, accessor_proxy, cmd, &mut writer)
+            .await
+            .expect_err("expected BrokenPipe error");
+        assert!(
+            matches!(fho::Error::from(err), fho::Error::ExitWithCode(141)),
+            "expected ExitWithCode(141) for format={format:?}"
+        );
+    }
+}
+
+#[fuchsia::test]
+async fn test_show_non_broken_pipe_write_error_propagates() {
+    for format in [None, Some(Format::Json)] {
+        let mut writer = VerifiedMachineWriter::new_buffers(
+            format,
+            FailingWriter(std::io::ErrorKind::PermissionDenied),
+            Vec::new(),
+        );
+        let cmd = ShowCommand { data: vec![], selectors: vec![], accessor: None, name: None };
+        let inspect_data = inspect_accessor_data(
+            ClientSelectorConfiguration::SelectAll(true),
+            vec![make_inspect_with_length("test/moniker1", 1, 10)],
+        );
+        let client = fdomain_local::local_client_empty();
+        let rcs_proxy = setup_fake_rcs(client.clone(), vec![]);
+        let accessor_proxy = setup_fake_archive_accessor(client, vec![inspect_data]);
+
+        let err = run_command(rcs_proxy, accessor_proxy, cmd, &mut writer)
+            .await
+            .expect_err("expected write error");
+        assert!(
+            matches!(
+                err.downcast_ref::<ffx_writer::Error>(),
+                Some(ffx_writer::Error::Io(io_err))
+                    if io_err.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "expected ffx_writer::Error::Io(PermissionDenied) for format={format:?}, got {err:?}"
+        );
+        assert!(
+            matches!(fho::Error::from(err), fho::Error::Unexpected(_)),
+            "expected fho::Error::Unexpected for format={format:?}"
+        );
+    }
+}
