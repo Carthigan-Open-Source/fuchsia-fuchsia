@@ -7,6 +7,11 @@
 //! There is no support for actual resource constraints, or any operations outside of adding tasks
 //! to a control group (for the duration of their lifetime).
 
+use super::controllers::{ControllerState, ControllerType};
+use super::cpuset::{
+    CpusetControllerState, CpusetOps, set_task_cpuset_path, sync_task_scheduler_role,
+};
+use super::freezer::{CgroupFreezerState, FreezerControllerState, FreezerOps, FreezerState};
 use crate::signals::{SignalInfo, send_freeze_signal};
 use crate::task::{Kernel, Pid, Task, TaskFlags, ThreadGroup};
 use crate::vfs::{FsStr, FsString, PathBuilder};
@@ -24,81 +29,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::signals::KernelSignal;
-use zx;
 
 /// Hierarchy ID reserved for the unified cgroup v2 hierarchy.
 const CGROUP2_HIERARCHY_ID: u32 = 0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ControllerType {
-    Cpu,
-    Cpuacct,
-    Cpuset,
-    Memory,
-    Freezer,
-    Blkio,
-}
-
-impl ControllerType {
-    pub const ALL: [Self; 6] =
-        [Self::Cpu, Self::Cpuacct, Self::Cpuset, Self::Memory, Self::Freezer, Self::Blkio];
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Cpu => "cpu",
-            Self::Cpuacct => "cpuacct",
-            Self::Cpuset => "cpuset",
-            Self::Memory => "memory",
-            Self::Freezer => "freezer",
-            Self::Blkio => "blkio",
-        }
-    }
-
-    /// Returns the controller name in the cgroup v2 hierarchy, or `None` if the controller is not
-    /// exposed in `cgroup.controllers` / `cgroup.subtree_control` (`freezer` is a core v2
-    /// interface and `cpuacct` is merged into `cpu`).
-    pub fn v2_name(&self) -> Option<&'static str> {
-        match self {
-            Self::Cpu => Some("cpu"),
-            Self::Cpuset => Some("cpuset"),
-            Self::Memory => Some("memory"),
-            Self::Blkio => Some("io"),
-            Self::Cpuacct | Self::Freezer => None,
-        }
-    }
-
-    /// Parses a cgroup v2 controller name from `cgroup.subtree_control`.
-    pub fn from_v2_str(s: &str) -> Result<Self, ()> {
-        match s {
-            "cpu" => Ok(Self::Cpu),
-            "cpuset" => Ok(Self::Cpuset),
-            "memory" => Ok(Self::Memory),
-            "io" => Ok(Self::Blkio),
-            _ => Err(()),
-        }
-    }
-}
-
-impl std::str::FromStr for ControllerType {
-    type Err = ();
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "cpu" => Ok(Self::Cpu),
-            "cpuacct" => Ok(Self::Cpuacct),
-            "cpuset" => Ok(Self::Cpuset),
-            "memory" => Ok(Self::Memory),
-            "freezer" => Ok(Self::Freezer),
-            "blkio" => Ok(Self::Blkio),
-            _ => Err(()),
-        }
-    }
-}
-
-impl std::fmt::Display for ControllerType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_str())
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CgroupV1Key {
@@ -201,97 +134,6 @@ impl Default for KernelCgroups {
             cgroup1: Default::default(),
         }
     }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum FreezerState {
-    Thawed,
-    Frozen,
-}
-
-impl Default for FreezerState {
-    fn default() -> Self {
-        FreezerState::Thawed
-    }
-}
-
-impl std::fmt::Display for FreezerState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FreezerState::Frozen => write!(f, "1"),
-            FreezerState::Thawed => write!(f, "0"),
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct CgroupFreezerState {
-    /// Cgroups's own freezer state as set by the `cgroup.freeze` file.
-    pub self_freezer_state: FreezerState,
-    /// Considers both the cgroup's self freezer state as set by the `cgroup.freeze` file and
-    /// the freezer state of its ancestors. A cgroup is considered frozen if either itself or any
-    /// of its ancestors is frozen.
-    pub effective_freezer_state: FreezerState,
-    /// Total monotonic duration this cgroup has spent in the frozen state.
-    pub frozen_duration: zx::MonotonicDuration,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct CpusetControllerState {
-    pub cpus: Option<Vec<u32>>,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct FreezerControllerState {
-    self_freezer_state: FreezerState,
-    inherited_freezer_state: FreezerState,
-    /// Start of the current frozen interval, if the cgroup is effectively frozen. The interval is
-    /// open until the cgroup becomes effectively thawed.
-    frozen_start_time: Option<zx::MonotonicInstant>,
-    /// Frozen time accumulated so far, exact as of the last `refresh_frozen_duration()` call.
-    /// Does not include the portion of the current interval since that call.
-    total_frozen_duration: zx::MonotonicDuration,
-}
-
-impl FreezerControllerState {
-    /// Folds the elapsed portion of the current frozen interval (if any) into
-    /// `total_frozen_duration`, restarts the interval from now, and returns the updated total.
-    ///
-    /// Safe to call at any point: mid-freeze it refreshes the running total; at thaw time the
-    /// caller clears `frozen_start_time` afterwards to close the interval.
-    fn refresh_frozen_duration(&mut self) -> zx::MonotonicDuration {
-        if let Some(start) = self.frozen_start_time {
-            let now = zx::MonotonicInstant::get();
-            self.total_frozen_duration += (now - start).max(zx::MonotonicDuration::ZERO);
-            self.frozen_start_time = Some(now);
-        }
-        self.total_frozen_duration
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ControllerState {
-    Cpuset(CpusetControllerState),
-    Freezer(FreezerControllerState),
-}
-
-pub trait FreezerOps: Send + Sync + 'static {
-    /// Get the freezer `self state` and `effective state`.
-    fn get_freezer_state(&self) -> CgroupFreezerState;
-
-    /// Freeze all tasks in the cgroup.
-    fn freeze(&self);
-
-    /// Thaw all tasks in the cgroup.
-    fn thaw(&self);
-}
-
-pub trait CpusetOps: Send + Sync + 'static {
-    /// Returns the cpuset cpus of the cgroup.
-    fn cpuset_cpus(&self) -> Vec<u32>;
-
-    /// Sets the cpuset cpus of the cgroup.
-    fn set_cpuset_cpus(&self, cpus: Vec<u32>);
 }
 
 /// Common operations of all cgroups.
@@ -434,22 +276,6 @@ impl CgroupPidTable {
                 cgroup.state.lock().processes.remove(pid);
             }
         }
-    }
-}
-
-/// Updates `cpuset_path` on `task` and returns `true` if `cpuset_path` changed.
-fn set_task_cpuset_path(task: &Task, cpuset_path: &str) -> bool {
-    let mut state = task.write();
-    let changed = state.cpuset_path != cpuset_path;
-    if changed {
-        state.cpuset_path = cpuset_path.to_string();
-    }
-    changed
-}
-
-fn sync_task_scheduler_role(task: &Task) {
-    if let Err(e) = task.sync_scheduler_state_to_role() {
-        log_warn!("Failed to set thread role for task {}: {:?}", task.tid, e);
     }
 }
 
