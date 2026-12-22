@@ -2911,3 +2911,396 @@ func TestPlanEditLines(t *testing.T) {
 		t.Errorf("lib/ready/BUILD.gn changed by planning: %v", err)
 	}
 }
+
+// `scan --follow` follows blockers to hand-written code that nothing live
+// uses, reports glue already in BUILD.bazel, and ranks root blockers.
+func TestFollow(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		// Dead bootfs glue blocks its own directory.
+		"bringup/dlog/BUILD.gn": `bootfs_files_for_assembly("bootfs") {
+  deps = [ ":dlog" ]
+}
+
+` + sentinel + `executable("dlog") {
+}
+`,
+		// An unreferenced testonly group blocks ex/lib, and through it
+		// ex/lib/sub.
+		"bundles/BUILD.gn": `group("ex") {
+  testonly = true
+  deps = [ "//ex/lib" ]
+}
+`,
+		"ex/lib/BUILD.gn": sentinel + `source_set("lib") {
+  deps = [ "//ex/lib/sub" ]
+}
+`,
+		"ex/lib/sub/BUILD.gn": sentinel + `source_set("sub") {
+}
+`,
+		// An unreferenced library.
+		"dead/BUILD.gn": `rustc_library("l") {
+  deps = [ "//d/x" ]
+}
+`,
+		"d/x/BUILD.gn": sentinel + `source_set("x") {
+}
+`,
+		// A package keeps its library, and so live/x and live/y, live.
+		"app/BUILD.gn": `fuchsia_package("pkg") {
+  deps = [ ":lib" ]
+}
+
+rustc_library("lib") {
+  deps = [ "//live/x" ]
+}
+`,
+		"live/x/BUILD.gn": sentinel + `source_set("x") {
+  deps = [ "//live/y" ]
+}
+`,
+		"live/y/BUILD.gn": sentinel + `source_set("y") {
+}
+`,
+		// A file scope without targets, and a .gni list, are always live.
+		"fs/BUILD.gn": `_list = [ "//f/x" ]
+`,
+		"f/x/BUILD.gn": sentinel + `source_set("x") {
+}
+`,
+		"build/x.gni": `foo = [ "//g/x" ]
+`,
+		"g/x/BUILD.gn": sentinel + `source_set("x") {
+}
+`,
+		// A dead library referenced by an unreferenced testonly group must
+		// surface both dead targets and drop confidence to medium.
+		"deadchain/BUILD.gn": `group("grp") {
+  testonly = true
+  deps = [ ":helper" ]
+}
+
+rustc_library("helper") {
+  deps = [ "//dc/x" ]
+}
+`,
+		"dc/x/BUILD.gn": sentinel + `source_set("x") {
+}
+`,
+		// A file with an unnamed target alongside a dead-eligible named
+		// target must keep its file-scope list live.
+		"unnamed/BUILD.gn": `_list = [ "//un/x" ]
+rustc_library("dead_side") {
+}
+foreach(n, [ "a" ]) {
+  group(n) {
+    deps = _list
+  }
+}
+`,
+		"un/x/BUILD.gn": sentinel + `source_set("x") {
+}
+`,
+		// Dead glue whose name also exists in BUILD.bazel is dead, not
+		// live glue to repoint.
+		"deadglue/BUILD.gn": `bootfs_files_for_assembly("bootfs") {
+  deps = [ ":bin" ]
+}
+
+` + sentinel + `executable("bin") {
+}
+`,
+		"deadglue/BUILD.bazel": `cc_binary(name = "bootfs")
+cc_binary(name = "bin")
+`,
+		// Above-sentinel dead-eligible library sharing a name with a
+		// below-sentinel target: consumers must keep it (and its dep) live.
+		"shadow/BUILD.gn": `if (is_host) {
+  rustc_library("dup") {
+    deps = [ "//shadow_dep" ]
+  }
+}
+
+` + sentinel + `if (!is_host) {
+  source_set("dup") {
+  }
+}
+`,
+		"shadow_dep/BUILD.gn": sentinel + `source_set("shadow_dep") {
+}
+`,
+		"shadow_user/BUILD.gn": `fuchsia_package("pkg") {
+  deps = [ "//shadow:dup" ]
+}
+`,
+		// A cycle rejected for an unwired test must not be marked dead GN.
+		"rej/a/BUILD.gn": `group("tests") {
+  testonly = true
+  deps = [ ":a_test" ]
+}
+
+` + sentinel + `source_set("a") {
+  deps = [ "//rej/b" ]
+}
+
+go_test("a_test") {
+}
+`,
+		"rej/b/BUILD.gn": sentinel + `source_set("b") {
+  deps = [ "//rej/a" ]
+}
+`,
+		// A directory blocked only by a READY directory (wave 2) has no dead
+		// hand-written GN target, so it stays BLOCKED.
+		"wave/top/BUILD.gn": sentinel + `source_set("top") {
+  deps = [ "//wave/bot" ]
+}
+`,
+		"wave/bot/BUILD.gn": sentinel + `source_set("bot") {
+}
+`,
+		// Conditional live group + dead-eligible library sharing one label
+		// must seed both branches live.
+		"condlive/BUILD.gn": `if (is_fuchsia) {
+  group("dual") {
+  }
+} else {
+  static_library("dual") {
+    deps = [ "//cl/x" ]
+  }
+}
+`,
+		"cl/x/BUILD.gn": sentinel + `source_set("x") {
+}
+`,
+		// Conditional testonly group + library sharing one label must keep
+		// medium confidence even when the library branch is visited second.
+		"conddead/BUILD.gn": `if (is_fuchsia) {
+  group("mix") {
+    testonly = true
+    deps = [ "//cd/x" ]
+  }
+} else {
+  static_library("mix") {
+    deps = [ "//cd/x" ]
+  }
+}
+`,
+		"cd/x/BUILD.gn": sentinel + `source_set("x") {
+}
+`,
+		// A directory blocked by a sentinel file's top-level variable must
+		// walk backward through the sentinel dir to its upstream dead caller.
+		"fcaller/BUILD.gn": `group("grp") {
+  testonly = true
+  deps = [ "//fdir" ]
+}
+`,
+		"fdir/BUILD.gn": `_shared = [ "//fdep" ]
+rustc_library("dead_above") {
+}
+
+` + sentinel + `source_set("fdir") {
+}
+`,
+		"fdep/BUILD.gn": sentinel + `source_set("fdep") {
+}
+`,
+		// Glue that BUILD.bazel already defines, used by a board.
+		"glue/BUILD.gn": `group("glue") {
+  deps = [ ":glue_bin" ]
+}
+
+` + sentinel + `executable("glue_bin") {
+}
+`,
+		"glue/BUILD.bazel": `group(name = "glue")
+
+cc_binary(name = "glue_bin")
+`,
+		"boards/BUILD.gn": `group("board") {
+  deps = [ "//glue" ]
+}
+`,
+		// Only allowlisted component templates are dead-eligible;
+		// assert_driver_components and component_config stay live.
+		"comp/BUILD.gn": `fuchsia_component("dead_comp") {
+  deps = [ "//comp_dead" ]
+}
+
+assert_driver_components("assert_drivers") {
+  deps = [ "//comp_assert" ]
+}
+
+component_config("cfg") {
+  deps = [ "//comp_cfg" ]
+}
+`,
+		"comp_dead/BUILD.gn": sentinel + `source_set("comp_dead") {
+}
+`,
+		"comp_assert/BUILD.gn": sentinel + `source_set("comp_assert") {
+}
+`,
+		"comp_cfg/BUILD.gn": sentinel + `source_set("comp_cfg") {
+}
+`,
+		// Sentinel dir sorting alphabetically before its dependent is
+		// already mutated to BLOCKED_BY_DEAD_GN when markDead runs on the
+		// dependent, and must still be traversed into DeadVia and DeadGN.
+		"afcaller/BUILD.gn": `group("grp") {
+  testonly = true
+  deps = [ "//afdir" ]
+}
+`,
+		"afdir/BUILD.gn": `_shared = [ "//bfdep" ]
+rustc_library("dead_above") {
+}
+
+` + sentinel + `source_set("afdir") {
+}
+`,
+		"bfdep/BUILD.gn": sentinel + `source_set("bfdep") {
+}
+`,
+		// A READY sentinel dir with a dead file-scope variable must not be
+		// added to DeadVia (it is not a blocked dir on the dead chain).
+		"readyfile/BUILD.gn": `_shared = [ "//rfdep" ]
+rustc_library("dead_above") {
+}
+
+` + sentinel + `source_set("readyfile") {
+}
+`,
+		"rfdep/BUILD.gn": sentinel + `source_set("rfdep") {
+}
+`,
+		// A Bazel rule importing @gn_targets//... depends on the GN glue
+		// rather than replacing it, so it is not GlueInBazel.
+		"gnbridge/BUILD.gn": `fuchsia_package("pkg") {
+  deps = [ ":bin" ]
+}
+
+` + sentinel + `executable("bin") {
+}
+`,
+		"gnbridge/BUILD.bazel": `fuchsia_prebuilt_package(
+    name = "pkg",
+    archive = "@gn_targets//gnbridge:pkg",
+)
+`,
+		"gnbridge_user/BUILD.gn": `group("user") {
+  deps = [ "//gnbridge:pkg" ]
+}
+`,
+	})
+	idx := load(t, root)
+	reps := idx.ScanAll()
+	roots := idx.Follow(reps, true)
+
+	type result struct {
+		State      State
+		Confidence Confidence
+		DeadGN     []DeadTarget
+		DeadVia    []string
+		Glue       []GlueTarget
+	}
+	got := map[string]result{}
+	for _, r := range reps {
+		got[r.Dir] = result{r.State, r.Confidence, r.DeadGN, r.DeadVia, r.GlueInBazel}
+	}
+	bundle := DeadTarget{Label: "//bundles:ex", Kind: "testonly group", Confidence: ConfidenceMedium}
+	want := map[string]result{
+		"bringup/dlog": {State: StateBlockedByDeadGN, Confidence: ConfidenceHigh, DeadGN: []DeadTarget{
+			{Label: "//bringup/dlog:bootfs", Kind: "bootfs glue", Confidence: ConfidenceHigh},
+		}},
+		"ex/lib":     {State: StateBlockedByDeadGN, Confidence: ConfidenceMedium, DeadGN: []DeadTarget{bundle}},
+		"ex/lib/sub": {State: StateBlockedByDeadGN, Confidence: ConfidenceMedium, DeadGN: []DeadTarget{bundle}, DeadVia: []string{"//ex/lib"}},
+		"d/x": {State: StateBlockedByDeadGN, Confidence: ConfidenceHigh, DeadGN: []DeadTarget{
+			{Label: "//dead:l", Kind: "library", Confidence: ConfidenceHigh},
+		}},
+		"dc/x": {State: StateBlockedByDeadGN, Confidence: ConfidenceMedium, DeadGN: []DeadTarget{
+			{Label: "//deadchain:grp", Kind: "testonly group", Confidence: ConfidenceMedium},
+			{Label: "//deadchain:helper", Kind: "library", Confidence: ConfidenceHigh},
+		}},
+		"un/x": {State: StateBlocked},
+		"deadglue": {State: StateBlockedByDeadGN, Confidence: ConfidenceHigh, DeadGN: []DeadTarget{
+			{Label: "//deadglue:bootfs", Kind: "bootfs glue", Confidence: ConfidenceHigh},
+		}},
+		"shadow":     {State: StateBlocked},
+		"shadow_dep": {State: StateBlocked},
+		"rej/a":      {State: StateBlocked},
+		"rej/b":      {State: StateBlocked},
+		"wave/top":   {State: StateReady},
+		"wave/bot":   {State: StateBlocked},
+		"cl/x":       {State: StateBlocked},
+		"cd/x": {State: StateBlockedByDeadGN, Confidence: ConfidenceMedium, DeadGN: []DeadTarget{
+			{Label: "//conddead:mix", Kind: "testonly group", Confidence: ConfidenceMedium},
+		}},
+		"fdir": {State: StateBlockedByDeadGN, Confidence: ConfidenceMedium, DeadGN: []DeadTarget{
+			{Label: "//fcaller:grp", Kind: "testonly group", Confidence: ConfidenceMedium},
+		}},
+		"fdep": {State: StateBlockedByDeadGN, Confidence: ConfidenceMedium, DeadGN: []DeadTarget{
+			{Label: "//fcaller:grp", Kind: "testonly group", Confidence: ConfidenceMedium},
+			{Label: "//fdir:dead_above", Kind: "library", Confidence: ConfidenceHigh},
+			{Label: "fdir/BUILD.gn (file scope)", Kind: "file scope", Confidence: ConfidenceHigh},
+		}, DeadVia: []string{"//fdir"}},
+		"live/x": {State: StateBlocked},
+		"live/y": {State: StateBlocked},
+		"f/x":    {State: StateBlocked},
+		"g/x":    {State: StateBlocked},
+		"glue": {State: StateBlocked, Glue: []GlueTarget{
+			{Name: "glue", Template: "group", Consumers: []string{`boards/BUILD.gn:2 group("board")`}},
+		}},
+		"comp_dead": {State: StateBlockedByDeadGN, Confidence: ConfidenceHigh, DeadGN: []DeadTarget{
+			{Label: "//comp:dead_comp", Kind: "component", Confidence: ConfidenceHigh},
+		}},
+		"comp_assert": {State: StateBlocked},
+		"comp_cfg":    {State: StateBlocked},
+		"afdir": {State: StateBlockedByDeadGN, Confidence: ConfidenceMedium, DeadGN: []DeadTarget{
+			{Label: "//afcaller:grp", Kind: "testonly group", Confidence: ConfidenceMedium},
+		}},
+		"bfdep": {State: StateBlockedByDeadGN, Confidence: ConfidenceMedium, DeadGN: []DeadTarget{
+			{Label: "//afcaller:grp", Kind: "testonly group", Confidence: ConfidenceMedium},
+			{Label: "//afdir:dead_above", Kind: "library", Confidence: ConfidenceHigh},
+			{Label: "afdir/BUILD.gn (file scope)", Kind: "file scope", Confidence: ConfidenceHigh},
+		}, DeadVia: []string{"//afdir"}},
+		"readyfile": {State: StateReady},
+		"rfdep": {State: StateBlockedByDeadGN, Confidence: ConfidenceHigh, DeadGN: []DeadTarget{
+			{Label: "//readyfile:dead_above", Kind: "library", Confidence: ConfidenceHigh},
+			{Label: "readyfile/BUILD.gn (file scope)", Kind: "file scope", Confidence: ConfidenceHigh},
+		}},
+		"gnbridge": {State: StateBlocked},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Follow() reports diff (-want +got):\n%s", diff)
+	}
+	wantRoots := []RootBlocker{
+		{Root: "//app:lib [rustc_library]", Sole: 2, Total: 2},
+		{Root: "//comp:assert_drivers [assert_driver_components]", Sole: 1, Total: 1},
+		{Root: "//comp:cfg [component_config]", Sole: 1, Total: 1},
+		{Root: "//condlive:dual [static_library]", Sole: 1, Total: 1},
+		{Root: "//glue:glue [group]", Sole: 1, Total: 1},
+		{Root: "//gnbridge:pkg [fuchsia_package]", Sole: 1, Total: 1},
+		{Root: "//rej/a (BLOCKED cycle)", Sole: 1, Total: 1},
+		{Root: "//rej/b (BLOCKED cycle)", Sole: 1, Total: 1},
+		{Root: "//shadow:dup [rustc_library]", Sole: 1, Total: 1},
+		{Root: "//shadow_user:pkg [fuchsia_package]", Sole: 1, Total: 1},
+		{Root: "build/x.gni foo", Sole: 1, Total: 1},
+		{Root: "fs/BUILD.gn (file scope)", Sole: 1, Total: 1},
+		{Root: "unnamed/BUILD.gn (file scope)", Sole: 1, Total: 1},
+	}
+	if diff := cmp.Diff(wantRoots, roots); diff != "" {
+		t.Errorf("Follow() roots diff (-want +got):\n%s", diff)
+	}
+
+	// Without apply, only the ranking is computed.
+	reps = idx.ScanAll()
+	idx.Follow(reps, false)
+	for _, r := range reps {
+		if r.State == StateBlockedByDeadGN || len(r.GlueInBazel) > 0 {
+			t.Errorf("Follow(apply=false) changed //%s: %s %v", r.Dir, r.State, r.GlueInBazel)
+		}
+	}
+}

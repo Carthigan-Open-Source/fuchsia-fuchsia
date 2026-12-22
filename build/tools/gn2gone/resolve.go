@@ -110,6 +110,14 @@ func (r *Resolver) Unattributed() []*Literal {
 // assigned a "//..." string literal in //.gn (typically in default_args) are
 // substituted when a label starts with them.
 func NewResolver(files []*FileIndex) *Resolver {
+	return newResolver(files, false)
+}
+
+// newResolver builds a resolver over the sentinel directories or, if
+// `allDirs`, over every directory with a BUILD.gn, where targets outside a
+// synced section (above the sentinel or in a BUILD.gn without one) count as
+// RegionAbove.
+func newResolver(files []*FileIndex, allDirs bool) *Resolver {
 	r := &Resolver{
 		sentinelDirs: map[string]bool{},
 		below:        map[string]map[string]bool{},
@@ -120,7 +128,7 @@ func NewResolver(files []*FileIndex) *Resolver {
 	}
 	for _, fi := range files {
 		r.files[fi.Path] = fi
-		if fi.IsSentinelFile() && path.Base(fi.Path) == "BUILD.gn" {
+		if (allDirs || fi.IsSentinelFile()) && path.Base(fi.Path) == "BUILD.gn" {
 			d := fi.Dir()
 			r.sentinelDirs[d] = true
 			r.below[d] = map[string]bool{}
@@ -138,7 +146,7 @@ func NewResolver(files []*FileIndex) *Resolver {
 			}
 			if t.Region == RegionBelow {
 				r.below[d][t.Name] = true
-			} else if t.Region == RegionAbove {
+			} else if t.Region == RegionAbove || t.Region == RegionExternal {
 				r.above[d][t.Name] = true
 			}
 		}

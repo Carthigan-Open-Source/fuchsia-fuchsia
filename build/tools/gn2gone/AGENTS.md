@@ -29,6 +29,14 @@ the tool.
     `test_spec.gni`'s 2 `//vendor/` strings are no longer unattributed),
     `-tests` groups (see Pitfalls), and `unsync --dry-run` / `-o` (trying waves
     needed a scratch tree, and `fx bazel run` output broke JSON parsing).
+    The read-only `scan --follow` / `--rank` came from a prototype that
+    predicted 25 unsyncable directories behind dead GN code, all READY after
+    removing it; at the tip `--follow` finds 34 (8 high, all stale bootfs
+    glue, and 26 medium), `--rank` puts `//src/developer/ffx/tools`
+    first (sole root of 73 directories), and 19 directories are blocked only
+    by glue that BUILD.bazel already defines. `unsync --delete-dead` (also
+    deleting the dead code) is not built: deleting hand-written code needs a
+    human check of infra and `--with` uses.
 
 ## 2. Pipeline
 
@@ -64,6 +72,12 @@ the tool.
     static/dynamic callers.
 6.  `PlanUnsync` / `Apply` / `UnsyncWaves` ([`unsync.go`](./unsync.go)) edit
     `BUILD.gn` and `BUILD.bazel` files.
+7.  `Index.Follow` ([`liveness.go`](./liveness.go)), for `scan --follow` /
+    `--rank` only, resolves every literal again over all BUILD.gn
+    directories (`newResolver(files, true)`), computes the least fixpoint of
+    liveness over hand-written targets, file scopes, and synced directories
+    (edges into synced directories are the scan's blockers, through
+    `Reference.lit`), and reads the result back into the reports.
 
 ## 3. Pitfalls
 
@@ -114,6 +128,10 @@ the tool.
     bazel2gn generated from a Bazel `test_suite` may be the only path from GN
     to hand-written GN test groups (or to the GN group holding a directory's
     `bazel_test_suite()`s). Those leaves block like unwired tests.
+-   **Liveness is advisory.** `BLOCKED_BY_DEAD_GN` never makes `unsync` act:
+    references outside GN (infra, `fx build //x`) are invisible, which is
+    why `testonly` groups are only `medium`. Keep `deadKind` narrow; widen it
+    only with data.
 -   **Test groups are matched strictly** (`IsTestGroup`): a `testonly` group
     named `tests`, `*_tests`, or `*-tests` setting only `deps`, `public_deps`,
     `visibility`. A looser match let `group("all")` through in the prototype

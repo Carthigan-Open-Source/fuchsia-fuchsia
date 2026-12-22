@@ -27,6 +27,10 @@ parsed, a reference that exists in any configuration is found.
 # Report every sentinel directory, closest-to-ready blocked directories first.
 gn2gone --fuchsia_dir "$FUCHSIA_DIR" scan [-v] [--json]
 
+# Also follow blockers through dead hand-written GN code, flag glue that
+# BUILD.bazel already defines, and rank the root blockers.
+gn2gone scan --follow --rank
+
 # Where is a synced target (or any synced target in a directory) still used?
 gn2gone query //sdk/fidl/fuchsia.nand:fuchsia.nand
 gn2gone query //tools/lib/color
@@ -60,6 +64,16 @@ fx bazel run --config=host //build/tools/gn2gone -- --fuchsia_dir "$FUCHSIA_DIR"
 | `BLOCKED_TESTS_UNWIRED` | No GN consumers, but a synced test that a GN test group runs isn't run by any `bazel_test_suite()`, or a synced test group is how GN reaches hand-written GN tests (listed as `(GN-only, via :<group>)`). Unsyncing would silently drop them from CQ. |
 | `EMPTY_SENTINEL` | Nothing is synced below the sentinel (e.g. every rule is `# @bazel2gn:skip`), so there's nothing to unsync. |
 | `BLOCKED` | GN still references synced targets. `-v` or `query` lists each reference. |
+| `BLOCKED_BY_DEAD_GN` | (`scan --follow` only) `BLOCKED`, but every blocker comes, directly or through other blocked synced directories, from hand-written GN code that nothing live references (and at least one dead hand-written target is on the chain; directories blocked only by `READY` directories stay `BLOCKED` for `unsync --waves`). Lists every dead target reached backward along the chain with a confidence: `high` for libraries, components, and `bootfs_files_for_assembly`, which nothing builds on its own; `medium` for `testonly` groups, which `fx build`, `fx test`, or infra may still name. Delete the dead code together with the unsync. |
+
+`scan --follow` also lists live `BLOCKED` directories blocked only by their own
+hand-written targets above the sentinel when `BUILD.bazel` defines all of
+them (`glue_in_bazel`, skipping Bazel rules that import `@gn_targets//` back
+from GN), with their GN consumers to repoint to the Bazel targets. `scan --rank` follows each live `BLOCKED` directory's blockers
+through other blocked synced directories to its root blockers (hand-written
+targets, `BUILD.gn` file scopes, `.gni` variables, or synced directories that
+stay synced) and lists the roots that block the most directories, alone and
+in total.
 
 **Cycle units.** Synced directories that are blocked only by each other's
 synced sections (a cycle with no blocker from outside it) can't wait for each
@@ -95,9 +109,17 @@ stripped annotation or attribute.
 
 ### Known limits
 
-*   **Direct references only.** `query` shows who references a synced target,
-    not who depends on that referencer. Use `gn refs` for a specific build
-    configuration, or query the referencer if it is synced too.
+*   **Direct references only, except with `scan --follow`.** `query` shows
+    who references a synced target, not who depends on that referencer. Use
+    `gn refs` for a specific build configuration, or query the referencer if
+    it is synced too. `scan --follow` and `--rank` follow references
+    transitively without `gn gen`: a hand-written target is live if it may
+    be built on its own (anything but a library, component,
+    `bootfs_files_for_assembly`, or `testonly` group) or a live target,
+    file scope, `.gni`/`.gn` file, or template references it. Targets in
+    loops, templates, or the root `BUILD.gn`, or without a literal name,
+    are always live. Dynamic labels resolve as in `scan`, so strings with an
+    empty or too broad static start keep nothing live.
 *   **Labels built at evaluation time.** A label written in pieces
     (`"//sdk/lib/$name"`, `"//tools/" + x`, `"//sdk/fidl/fuchsia.$x"`) blocks
     every sentinel directory whose path starts with the static text, up to 50
@@ -182,8 +204,8 @@ stripped annotation or attribute.
 *   [`cmd/main.go`](./cmd/main.go): CLI with `scan`, `query`, `empty-groups`,
     and `unsync`.
     Flags: `--fuchsia_dir` (default `$FUCHSIA_DIR`), `--gn_bin` (default: the
-    prebuilt under `--fuchsia_dir`), `--json`, `-o`, `-v`, `--waves`,
-    `--dry-run`, `--workers`, `--batch`.
+    prebuilt under `--fuchsia_dir`), `--json`, `-o`, `-v`, `--follow`,
+    `--rank`, `--waves`, `--dry-run`, `--workers`, `--batch`.
 *   [`load.go`](./load.go): `Load()` lists GN files, parses them, and builds
     the `Index`.
 *   [`gnast.go`](./gnast.go): `ParseFiles()` runs `gn format --dump-tree=json`
@@ -199,6 +221,8 @@ stripped annotation or attribute.
     `Query()`; `DirReport`, `Reference`, `State`, `Mode`.
 *   [`emptygroups.go`](./emptygroups.go): `Index.EmptyGroups()`, `EmptyGroup`
     (read-only discovery of hand-written empty test groups and their callers).
+*   [`liveness.go`](./liveness.go): `Index.Follow()` (`scan --follow` and
+    `--rank`): `DeadTarget`, `GlueTarget`, `RootBlocker`.
 *   [`unsync.go`](./unsync.go): `Index.PlanUnsync()`, `Plan.Apply()`,
     `Plan.EditLines()`, and `UnsyncWaves()`.
 

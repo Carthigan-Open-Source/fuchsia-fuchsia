@@ -119,6 +119,15 @@ type DirReport struct {
 	// directories blocked only by each other's synced sections, which must
 	// be unsynced together.
 	Unit []string `json:"unit,omitempty"`
+	// DeadGN (BLOCKED_BY_DEAD_GN) are the dead hand-written targets on the
+	// directory's blocker chains, and DeadVia the synced directories on them.
+	DeadGN  []DeadTarget `json:"dead_gn,omitempty"`
+	DeadVia []string     `json:"dead_via,omitempty"`
+	// Confidence (BLOCKED_BY_DEAD_GN) is the lowest confidence of DeadGN.
+	Confidence Confidence `json:"confidence,omitempty"`
+	// GlueInBazel (`scan --follow`) lists the directory's own above-sentinel
+	// targets that are its only blockers, when BUILD.bazel defines them all.
+	GlueInBazel []GlueTarget `json:"glue_in_bazel,omitempty"`
 }
 
 // Index is the result of parsing and resolving the whole tree.

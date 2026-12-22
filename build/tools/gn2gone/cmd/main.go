@@ -25,9 +25,14 @@ import (
 const usage = `Usage: gn2gone [flags] <command> [args]
 
 Commands:
-  scan                 Report every bazel2gn sentinel directory: READY,
+  scan [--follow] [--rank]
+                       Report every bazel2gn sentinel directory: READY,
                        EMPTY_SENTINEL, BLOCKED_DUAL_TESTED,
-                       BLOCKED_TESTS_UNWIRED, or BLOCKED.
+                       BLOCKED_TESTS_UNWIRED, or BLOCKED. --follow follows
+                       blockers transitively: BLOCKED_BY_DEAD_GN for
+                       directories only dead hand-written GN code blocks,
+                       and glue that BUILD.bazel already defines. --rank
+                       lists the root blockers of BLOCKED directories.
   query <label>        List GN references to synced targets: //dir, //dir:*,
                        or //dir:target.
   empty-groups         Report hand-written empty GN test groups and their
@@ -53,6 +58,8 @@ func main() {
 	waves := fs.Bool("waves", false, "unsync: repeat scan and unsync until no READY directories remain.")
 	dryRun := fs.Bool("dry-run", false, "unsync: print the planned edits and touched files without changing anything.")
 	outFile := fs.String("o", "", "Write the report to this file instead of stdout.")
+	follow := fs.Bool("follow", false, "scan: follow blockers through dead hand-written GN code (BLOCKED_BY_DEAD_GN) and report glue already in BUILD.bazel.")
+	rank := fs.Bool("rank", false, "scan: rank the root blockers of BLOCKED directories.")
 	workers := fs.Int("workers", runtime.NumCPU(), "Number of gn processes to run in parallel.")
 	batch := fs.Int("batch", 50, "Number of files per gn process.")
 	fs.Usage = func() {
@@ -145,8 +152,15 @@ func main() {
 	switch cmd {
 	case "scan":
 		reps := idx.ScanAll()
+		var roots []gn2gone.RootBlocker
+		if *follow || *rank {
+			roots = idx.Follow(reps, *follow)
+		}
+		if !*rank {
+			roots = nil
+		}
 		if *jsonOut {
-			res := scanJSON{Reports: reps, ParseErrors: []string{}, Unattributed: []string{}}
+			res := scanJSON{Reports: reps, ParseErrors: []string{}, Unattributed: []string{}, RootBlockers: roots}
 			for _, e := range stats.ParseErrors {
 				res.ParseErrors = append(res.ParseErrors, e.Error())
 			}
@@ -157,6 +171,12 @@ func main() {
 			return
 		}
 		printScan(out, reps, stats, *verbose)
+		if *follow {
+			printGlue(out, reps)
+		}
+		if *rank {
+			printRank(out, roots)
+		}
 	case "query":
 		refs, err := idx.Query(args[0])
 		if err != nil {
@@ -276,6 +296,9 @@ type scanJSON struct {
 	// sentinel directories but block none, because their static prefix is
 	// empty or too broad.
 	Unattributed []string `json:"unattributed_dynamic_labels"`
+	// RootBlockers (--rank) ranks the root blockers of live BLOCKED
+	// directories.
+	RootBlockers []gn2gone.RootBlocker `json:"root_blockers,omitempty"`
 }
 
 // emptyGroupsJSON is the `empty-groups --json` output.
@@ -305,9 +328,13 @@ func printScan(w io.Writer, reps []*gn2gone.DirReport, stats *gn2gone.Stats, ver
 	}
 	fmt.Fprintf(w, "Scanned %d GN files (%d string literals) in %.1fs (parsing %.1fs).\n",
 		stats.Files, stats.Literals, stats.TotalTime.Seconds(), stats.ParseTime.Seconds())
-	fmt.Fprintf(w, "%d sentinel directories: %d READY, %d BLOCKED_DUAL_TESTED, %d BLOCKED_TESTS_UNWIRED, %d EMPTY_SENTINEL, %d BLOCKED.\n",
+	dead := ""
+	if n := counts[gn2gone.StateBlockedByDeadGN]; n > 0 {
+		dead = fmt.Sprintf(", %d BLOCKED_BY_DEAD_GN", n)
+	}
+	fmt.Fprintf(w, "%d sentinel directories: %d READY, %d BLOCKED_DUAL_TESTED, %d BLOCKED_TESTS_UNWIRED, %d EMPTY_SENTINEL%s, %d BLOCKED.\n",
 		len(reps), counts[gn2gone.StateReady], counts[gn2gone.StateBlockedDualTested], counts[gn2gone.StateBlockedTestsUnwired],
-		counts[gn2gone.StateEmptySentinel], counts[gn2gone.StateBlocked])
+		counts[gn2gone.StateEmptySentinel], dead, counts[gn2gone.StateBlocked])
 	fmt.Fprintf(w, "%d dynamic strings may name sentinel directories but block none (static prefix empty or matching more than 50); -v lists them.\n\n",
 		len(stats.Unattributed))
 	if verbose && len(stats.Unattributed) > 0 {
@@ -317,7 +344,7 @@ func printScan(w io.Writer, reps []*gn2gone.DirReport, stats *gn2gone.Stats, ver
 		}
 		fmt.Fprintln(w)
 	}
-	for _, st := range []gn2gone.State{gn2gone.StateReady, gn2gone.StateBlockedDualTested, gn2gone.StateBlockedTestsUnwired, gn2gone.StateEmptySentinel} {
+	for _, st := range []gn2gone.State{gn2gone.StateReady, gn2gone.StateBlockedDualTested, gn2gone.StateBlockedTestsUnwired, gn2gone.StateEmptySentinel, gn2gone.StateBlockedByDeadGN} {
 		if counts[st] == 0 {
 			continue
 		}
@@ -333,6 +360,19 @@ func printScan(w io.Writer, reps []*gn2gone.DirReport, stats *gn2gone.Stats, ver
 					unit = ", cycle unit with //" + strings.Join(r.Unit, ", //")
 				}
 				fmt.Fprintf(w, "  //%s  (%s, %d cleanup entries%s)\n", r.Dir, r.Mode, len(r.Cleanup), unit)
+			case gn2gone.StateBlockedByDeadGN:
+				var dead []string
+				for _, d := range r.DeadGN {
+					dead = append(dead, fmt.Sprintf("%s (%s, %s)", d.Label, d.Kind, d.Confidence))
+				}
+				line := fmt.Sprintf("  //%s  [%s]", r.Dir, r.Confidence)
+				if len(dead) > 0 {
+					line += " dead: " + strings.Join(dead, ", ")
+				}
+				if len(r.DeadVia) > 0 {
+					line += " via " + strings.Join(r.DeadVia, ", ")
+				}
+				fmt.Fprintln(w, line)
 			case gn2gone.StateBlockedDualTested:
 				fmt.Fprintf(w, "  //%s  tests GN-built: %s\n", r.Dir, strings.Join(r.UnderTest, ", "))
 			case gn2gone.StateBlockedTestsUnwired:
@@ -363,6 +403,41 @@ func printScan(w io.Writer, reps []*gn2gone.DirReport, stats *gn2gone.Stats, ver
 				fmt.Fprintf(w, "      %s\n", b.String())
 			}
 		}
+	}
+}
+
+func printGlue(w io.Writer, reps []*gn2gone.DirReport) {
+	var glued []*gn2gone.DirReport
+	for _, r := range reps {
+		if len(r.GlueInBazel) > 0 {
+			glued = append(glued, r)
+		}
+	}
+	if len(glued) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "\nBlocked only by their own glue, which BUILD.bazel already defines (%d directories; repoint the consumers):\n", len(glued))
+	for _, r := range glued {
+		fmt.Fprintf(w, "  //%s\n", r.Dir)
+		for _, g := range r.GlueInBazel {
+			fmt.Fprintf(w, "      :%s (%s)\n", g.Name, g.Template)
+			for _, c := range g.Consumers {
+				fmt.Fprintf(w, "          <- %s\n", c)
+			}
+		}
+	}
+}
+
+// printRank prints the top root blockers.
+func printRank(w io.Writer, roots []gn2gone.RootBlocker) {
+	const top = 30
+	fmt.Fprintf(w, "\nRoot blockers of BLOCKED directories (%d; top %d by directories where they are the only root; --json lists all):\n", len(roots), min(top, len(roots)))
+	fmt.Fprintln(w, "   sole  total  root")
+	for i, r := range roots {
+		if i == top {
+			break
+		}
+		fmt.Fprintf(w, "  %5d  %5d  %s\n", r.Sole, r.Total, r.Root)
 	}
 }
 

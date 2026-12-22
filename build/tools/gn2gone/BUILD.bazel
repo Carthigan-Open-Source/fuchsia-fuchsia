@@ -23,6 +23,7 @@ go_library(
         "emptygroups.go",
         "gnast.go",
         "index.go",
+        "liveness.go",
         "load.go",
         "resolve.go",
         "scan.go",
