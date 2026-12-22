@@ -27,6 +27,7 @@ load(
     "//build/bazel/rules/idk:idk_molecule.bzl",
     "idk_all_api_level_and_cpu_combinations_molecule",
     "idk_host_tool_molecule_for_configured_host_cpus",
+    "idk_host_tool_molecule_for_current_host_cpu",
     "idk_molecule",
 )
 load(
@@ -141,6 +142,10 @@ verify_atom_info(
 # TODO(https://fxbug.dev/417305295): Add test coverage for `implementation_deps`
 # (and `fuchsia_implementation_deps`) for all three cc library types such that
 # the resulting atom info is validated.
+# TODO(https://fxbug.dev/598641276): Add test coverage for additional
+# `idk_cc_*` options not yet exercised here:
+# `idk_cc_shared_library(..., no_headers = True)`,
+# `idk_cc_source_library(..., stable = False)`, and `include_base = "//sdk"`.
 
 # The headers used by some_library.cc are made available as follows for Fuchsia builds:
 # * dependency.h: via `hdrs` in the `fuchsia_deps` ":test_source_set_dependency"
@@ -883,10 +888,14 @@ idk_molecule(
     deps = [
         ":test_data_atom_idk",
         ":test_host_tools_for_configured_host_cpus_idk",
+        ":test_host_tools_for_current_host_cpu_idk",
         "//build/bazel/rules/fidl/tests:main_platform_build_test_molecule_idk",
     ],
 )
 
+# TODO(https://fxbug.dev/598641276): Increase host tool atom test coverage to
+# include `idk_cc_binary_host_tool`, `idk_go_binary_host_tool`, and
+# `idk_rustc_binary_host_tool`, possibly using small real tools.
 idk_molecule(
     name = "test_host_tools_molecule_idk",
     testonly = True,
@@ -899,6 +908,15 @@ idk_molecule(
 
 idk_host_tool_molecule_for_configured_host_cpus(
     name = "test_host_tools_for_configured_host_cpus_idk",
+    testonly = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":test_host_tools_molecule_idk",
+    ],
+)
+
+idk_host_tool_molecule_for_current_host_cpu(
+    name = "test_host_tools_for_current_host_cpu_idk",
     testonly = True,
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
@@ -1156,9 +1174,10 @@ filegroup(
     name = "targets_to_build_for_each_cpu_and_api_level_combination",
     testonly = True,
     srcs = [
-        # Depend directly on the underlying source libraries since they are not
-        # dependencies of the atoms.
+        # Depend directly on the underlying source libraries and noop atom
+        # targets since they are not dependencies of the atoms.
         ":all_underlying_source_libraries",
+        ":test_noop_atom",
         "//build/bazel/rules/fidl/tests:targets_to_build_for_each_cpu_and_api_level_combination",
     ] + select({
         # TODO(https://fxbug.dev/505380228): Merge these targets into the main
