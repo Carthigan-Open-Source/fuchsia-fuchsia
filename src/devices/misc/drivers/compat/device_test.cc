@@ -863,4 +863,147 @@ TEST_F(DeviceTest, PublishInspectInvalidVmo) {
   EXPECT_EQ(ZX_ERR_BAD_HANDLE, device.PublishInspect(zx::vmo()));
 }
 
+class RecordingNode : public fidl::testing::WireTestBase<fdf::Node> {
+ public:
+  struct AddedChild {
+    std::string name;
+    bool has_devfs_args = false;
+    bool has_connector = false;
+    bool has_controller_connector = false;
+    std::optional<std::string> class_name;
+    std::vector<fdf::NodeProperty2> properties;
+  };
+
+  void AddChild(AddChildRequestView request, AddChildCompleter::Sync& completer) override {
+    AddedChild child{
+        .name = std::string(request->args.name().get()),
+        .has_devfs_args = request->args.has_devfs_args(),
+    };
+    if (request->args.has_properties2()) {
+      std::optional properties = fidl::ToNatural(request->args.properties2());
+      if (properties.has_value()) {
+        child.properties = std::move(*properties);
+      }
+    }
+    if (request->args.has_devfs_args()) {
+      const auto& devfs_args = request->args.devfs_args();
+      child.has_connector = devfs_args.has_connector() && devfs_args.connector().is_valid();
+      child.has_controller_connector =
+          devfs_args.has_controller_connector() && devfs_args.controller_connector().is_valid();
+      if (devfs_args.has_class_name()) {
+        child.class_name = std::string(devfs_args.class_name().get());
+      }
+    }
+    controllers_.push_back(std::move(request->controller));
+    children_.push_back(std::move(child));
+    completer.ReplySuccess();
+  }
+
+  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
+    ADD_FAILURE() << "Unexpected Node call: " << name;
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  const std::vector<AddedChild>& children() const { return children_; }
+
+ private:
+  std::vector<AddedChild> children_;
+  std::vector<fidl::ServerEnd<fdf::NodeController>> controllers_;
+};
+
+TEST_F(DeviceTest, CreateNodeSetsClassNameForMappedProtocol) {
+  RecordingNode recording_node;
+  auto [node_client, node_server] = fidl::Endpoints<fdf::Node>::Create();
+  fidl::ServerBinding<fdf::Node> binding(dispatcher(), std::move(node_server), &recording_node,
+                                         fidl::kIgnoreBindingClosure);
+
+  zx_protocol_device_t ops{};
+  compat::Device parent(compat::kDefaultDevice, &ops, nullptr, std::nullopt, logger(),
+                        dispatcher());
+  parent.Bind({std::move(node_client), dispatcher()});
+
+  struct Case {
+    const char* name;
+    uint32_t proto_id;
+    const char* expected_class_name;
+  };
+  const Case cases[] = {
+      {.name = "temp-child",
+       .proto_id = ZX_PROTOCOL_TEMPERATURE,
+       .expected_class_name = "temperature"},
+      {.name = "test-child", .proto_id = ZX_PROTOCOL_TEST, .expected_class_name = "test"},
+  };
+
+  for (const Case& test_case : cases) {
+    device_add_args_t args{.name = test_case.name, .proto_id = test_case.proto_id};
+    zx_device_t* child = nullptr;
+    ASSERT_EQ(ZX_OK, parent.Add(&args, &child));
+    ASSERT_EQ(ZX_OK, child->CreateNode());
+  }
+  ASSERT_TRUE(RunLoopUntilIdle());
+
+  ASSERT_EQ(recording_node.children().size(), std::size(cases));
+  for (size_t i = 0; i < std::size(cases); ++i) {
+    const RecordingNode::AddedChild& recorded = recording_node.children()[i];
+    EXPECT_EQ(recorded.name, cases[i].name);
+    EXPECT_TRUE(recorded.has_devfs_args);
+    EXPECT_TRUE(recorded.has_connector);
+    EXPECT_TRUE(recorded.has_controller_connector);
+    EXPECT_EQ(recorded.class_name, std::optional<std::string>(cases[i].expected_class_name));
+    ASSERT_EQ(recorded.properties.size(), 1ul);
+    EXPECT_EQ(recorded.properties[0].key(), bind_fuchsia::PROTOCOL);
+    ASSERT_TRUE(recorded.properties[0].value().int_value().has_value());
+    EXPECT_EQ(recorded.properties[0].value().int_value().value(), cases[i].proto_id);
+  }
+
+  parent.Unbind();
+  ASSERT_TRUE(RunLoopUntilIdle());
+}
+
+TEST_F(DeviceTest, CreateNodeOmitsClassNameForUnmappedProtocol) {
+  RecordingNode recording_node;
+  auto [node_client, node_server] = fidl::Endpoints<fdf::Node>::Create();
+  fidl::ServerBinding<fdf::Node> binding(dispatcher(), std::move(node_server), &recording_node,
+                                         fidl::kIgnoreBindingClosure);
+
+  zx_protocol_device_t ops{};
+  compat::Device parent(compat::kDefaultDevice, &ops, nullptr, std::nullopt, logger(),
+                        dispatcher());
+  parent.Bind({std::move(node_client), dispatcher()});
+
+  struct Case {
+    const char* name;
+    uint32_t proto_id;
+  };
+  const Case cases[] = {
+      {.name = "ctap-child", .proto_id = ZX_PROTOCOL_CTAP},
+      {.name = "eth-impl-child", .proto_id = ZX_PROTOCOL_ETHERNET_IMPL},
+  };
+
+  for (const Case& test_case : cases) {
+    device_add_args_t args{.name = test_case.name, .proto_id = test_case.proto_id};
+    zx_device_t* child = nullptr;
+    ASSERT_EQ(ZX_OK, parent.Add(&args, &child));
+    ASSERT_EQ(ZX_OK, child->CreateNode());
+  }
+  ASSERT_TRUE(RunLoopUntilIdle());
+
+  ASSERT_EQ(recording_node.children().size(), std::size(cases));
+  for (size_t i = 0; i < std::size(cases); ++i) {
+    const RecordingNode::AddedChild& recorded = recording_node.children()[i];
+    EXPECT_EQ(recorded.name, cases[i].name);
+    EXPECT_TRUE(recorded.has_devfs_args);
+    EXPECT_TRUE(recorded.has_connector);
+    EXPECT_TRUE(recorded.has_controller_connector);
+    EXPECT_FALSE(recorded.class_name.has_value());
+    ASSERT_EQ(recorded.properties.size(), 1ul);
+    EXPECT_EQ(recorded.properties[0].key(), bind_fuchsia::PROTOCOL);
+    ASSERT_TRUE(recorded.properties[0].value().int_value().has_value());
+    EXPECT_EQ(recorded.properties[0].value().int_value().value(), cases[i].proto_id);
+  }
+
+  parent.Unbind();
+  ASSERT_TRUE(RunLoopUntilIdle());
+}
+
 }  // namespace
