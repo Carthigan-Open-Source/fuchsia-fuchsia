@@ -387,7 +387,7 @@ zx::result<fdio_ptr> OpenAt(int dirfd, const char* path, fio::Flags flags, OpenA
   if (!options.allow_directory && !(flags & fio::wire::kMaskKnownProtocols)) {
     flags |= fio::Flags::kProtocolFile | fio::Flags::kProtocolSymlink;
   }
-  return iodir->open(clean, flags);
+  return iodir->open(clean, flags, {.inout_attr = options.inout_attr});
 }
 
 namespace {
@@ -530,26 +530,22 @@ zx::result<fdio_ptr> opendir_containing_at(int dirfd, const char* path, NameBuff
   }
 
   constexpr int32_t kPosixFlags = O_RDONLY | O_DIRECTORY;
-  return iodir->open(base, TranslateDeprecatedFlags(PosixToDeprecatedOpenFlags(kPosixFlags)));
+  return iodir->open(base, TranslateDeprecatedFlags(PosixToDeprecatedOpenFlags(kPosixFlags)), {});
 }
 
-zx_status_t stat_impl(const fdio_ptr& io, struct stat* s) {
-  zxio_node_attributes_t attr = {.has = {
-                                     .protocols = true,
-                                     .abilities = true,
-                                     .id = true,
-                                     .content_size = true,
-                                     .storage_size = true,
-                                     .link_count = true,
-                                     .modification_time = true,
-                                     .change_time = true,
-                                     .mode = true,
-                                 }};
-  const zx_status_t status = io->get_attr(&attr);
-  if (status != ZX_OK) {
-    return status;
-  }
+constexpr zxio_node_attributes_t kStatAttrQuery = {.has = {
+                                                       .protocols = true,
+                                                       .abilities = true,
+                                                       .id = true,
+                                                       .content_size = true,
+                                                       .storage_size = true,
+                                                       .link_count = true,
+                                                       .modification_time = true,
+                                                       .change_time = true,
+                                                       .mode = true,
+                                                   }};
 
+void populate_stat(const zxio_node_attributes_t& attr, struct stat* s) {
   memset(s, 0, sizeof(struct stat));
   // If the filesystem doesn't support POSIX attributes, we report an approximated set of type and
   // permission bits for the mode field.
@@ -570,7 +566,41 @@ zx_status_t stat_impl(const fdio_ptr& io, struct stat* s) {
   }
   s->st_mtim.tv_sec = static_cast<time_t>(attr.modification_time / ZX_SEC(1));
   s->st_mtim.tv_nsec = static_cast<int64_t>(attr.modification_time % ZX_SEC(1));
+}
+
+zx_status_t stat_impl(const fdio_ptr& io, struct stat* s) {
+  zxio_node_attributes_t attr = kStatAttrQuery;
+  const zx_status_t status = io->get_attr(&attr);
+  if (status != ZX_OK) {
+    return status;
+  }
+  populate_stat(attr, s);
   return ZX_OK;
+}
+
+zx_status_t stat_at_impl(int dirfd, const char* fn, struct stat* s) {
+  zxio_node_attributes_t attr = kStatAttrQuery;
+  zx::result io =
+      fdio_internal::OpenAt(dirfd, fn, fio::Flags::kProtocolNode | fio::Flags::kPermGetAttributes,
+                            {
+                                .allow_directory = true,
+                                .allow_absolute_path = true,
+                                .inout_attr = &attr,
+                            });
+  if (io.is_ok()) {
+    populate_stat(attr, s);
+    return ZX_OK;
+  }
+  if (io.status_value() != ZX_ERR_INVALID_ARGS && io.status_value() != ZX_ERR_NOT_SUPPORTED) {
+    return io.status_value();
+  }
+  // Fall back to Open + GetAttributes for servers that omit attributes from OnRepresentation
+  // or reject attribute queries on Open.
+  io = fdio_internal::open_at(dirfd, fn, O_PATH, 0);
+  if (io.is_error()) {
+    return io.status_value();
+  }
+  return fdio_internal::stat_impl(io.value(), s);
 }
 
 }  // namespace
@@ -1366,11 +1396,7 @@ int fstat(int fd, struct stat* s) {
 
 __EXPORT
 int fstatat(int dirfd, const char* fn, struct stat* s, int flags) {
-  zx::result io = fdio_internal::open_at(dirfd, fn, O_PATH, 0);
-  if (io.is_error()) {
-    return ERROR(io.status_value());
-  }
-  return STATUS(fdio_internal::stat_impl(io.value(), s));
+  return STATUS(fdio_internal::stat_at_impl(dirfd, fn, s));
 }
 
 __EXPORT
@@ -1567,13 +1593,8 @@ int faccessat(int dirfd, const char* filename, int amode, int flag) {
   }
 
   if (amode == F_OK) {
-    // Check that the file exists a la fstatat.
-    zx::result io = fdio_internal::open_at(dirfd, filename, O_PATH, 0);
-    if (io.is_error()) {
-      return ERROR(io.status_value());
-    }
-    struct stat s;
-    return STATUS(fdio_internal::stat_impl(io.value(), &s));
+    // Check that the file exists without querying attributes.
+    return STATUS(fdio_internal::open_at(dirfd, filename, O_PATH, 0).status_value());
   }
 
   // Check that the file has each of the permissions in mode.

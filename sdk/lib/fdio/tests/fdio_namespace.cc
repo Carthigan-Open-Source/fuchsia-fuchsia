@@ -9,6 +9,7 @@
 #include <lib/zxio/ops.h>
 #include <lib/zxio/zxio.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <zircon/errors.h>
 #include <zircon/processargs.h>
@@ -288,12 +289,37 @@ TEST(NamespaceTest, BindShadowingFails) {
 }
 
 TEST(NamespaceTest, LocalBinding) {
+  struct TestContext {
+    zx_status_t open_status = ZX_ERR_NOT_SUPPORTED;
+    zx_status_t attr_status = ZX_OK;
+  };
+  struct TestStorage {
+    zxio_t io;
+    const TestContext* context;
+  };
+  static_assert(sizeof(TestStorage) <= sizeof(zxio_storage_t));
+
   auto on_test_opened = [](zxio_storage_t* storage, void* context, zxio_ops_t const** ops) {
     static constexpr zxio_ops_t test_ops = []() {
       zxio_ops_t ops = zxio_default_ops;
       ops.attr_get = [](zxio_t* io, zxio_node_attributes_t* inout_attr) {
-        if (inout_attr->has.abilities) {
+        const auto* test_storage = reinterpret_cast<const TestStorage*>(io);
+        if (test_storage->context->attr_status != ZX_OK) {
+          return test_storage->context->attr_status;
+        }
+        const auto requested = inout_attr->has;
+        *inout_attr = {};
+        if (requested.protocols) {
+          ZXIO_NODE_ATTR_SET(*inout_attr, protocols, ZXIO_NODE_PROTOCOL_FILE);
+        }
+        if (requested.abilities) {
           ZXIO_NODE_ATTR_SET(*inout_attr, abilities, ZXIO_OPERATION_GET_ATTRIBUTES);
+        }
+        if (requested.id) {
+          ZXIO_NODE_ATTR_SET(*inout_attr, id, 123);
+        }
+        if (requested.content_size) {
+          ZXIO_NODE_ATTR_SET(*inout_attr, content_size, 456);
         }
         return ZX_OK;
       };
@@ -301,8 +327,11 @@ TEST(NamespaceTest, LocalBinding) {
     }();
     EXPECT_NE(storage, nullptr);
     EXPECT_NE(context, nullptr);
+    const auto* test_context = static_cast<const TestContext*>(context);
+    auto* test_storage = reinterpret_cast<TestStorage*>(storage);
+    test_storage->context = test_context;
     *ops = &test_ops;
-    return *static_cast<zx_status_t*>(context);
+    return test_context->open_status;
   };
 
   fdio_ns_t* root;
@@ -315,7 +344,7 @@ TEST(NamespaceTest, LocalBinding) {
   ASSERT_EQ(access(local_file, F_OK), -1);
   ASSERT_EQ(errno, ENOENT, "%s", strerror(errno));
 
-  zx_status_t context = ZX_ERR_NOT_SUPPORTED;
+  TestContext context;
   ASSERT_OK(fdio_ns_bind_local(root, local_file, on_test_opened, &context));
 
   // Test when callback fails
@@ -323,8 +352,21 @@ TEST(NamespaceTest, LocalBinding) {
   ASSERT_EQ(errno, EOPNOTSUPP, "%s", strerror(errno));
 
   // Test when callback succeeds
-  context = ZX_OK;
+  context.open_status = ZX_OK;
   ASSERT_EQ(access(local_file, F_OK), 0);
+
+  // Test stat populates attributes from local node's attr_get
+  struct stat st = {};
+  ASSERT_EQ(stat(local_file, &st), 0, "%s", strerror(errno));
+  EXPECT_TRUE(S_ISREG(st.st_mode));
+  EXPECT_EQ(st.st_ino, 123u);
+  EXPECT_EQ(st.st_size, 456);
+
+  // Test stat propagates attr_get errors
+  context.attr_status = ZX_ERR_IO;
+  ASSERT_EQ(stat(local_file, &st), -1);
+  ASSERT_EQ(errno, EIO, "%s", strerror(errno));
+  context.attr_status = ZX_OK;
 
   DIR* dir = opendir("/local/");
   ASSERT_NE(dir, nullptr);
