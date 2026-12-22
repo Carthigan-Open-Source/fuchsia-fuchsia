@@ -5736,4 +5736,181 @@ TEST_F(ProcTaskDirTest, AttrCurrentWriteRespectsGuardPage) {
   EXPECT_THAT(write(fd.get(), buf.at(1), buf.page_size()), SyscallFailsWithErrno(EFAULT));
 }
 
+template <typename Predicate>
+std::string PollSelfStatusUntil(Predicate&& pred,
+                                std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  std::string status;
+  while (true) {
+    EXPECT_TRUE(files::ReadFileToString("/proc/self/status", &status));
+    if (status.empty() || pred(status) || std::chrono::steady_clock::now() >= deadline) {
+      return status;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+}
+
+TEST(ProcfsMemoryStatsTest, TracedProbesStatusReflectsMappedMemory) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    constexpr size_t kMappingPages = 256;
+    const size_t mapping_size = kMappingPages * page_size;
+    const uint64_t mapping_kb = mapping_size / 1024;
+
+    // Capture the exact pre-mmap baseline as a Default reader; the subsequent `MAP_POPULATE`
+    // mapping expires `cached_stats` so `traced_probes` refreshes live stats via a VMAR walk.
+    std::string status_before;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/status", &status_before));
+    const std::optional<uint64_t> vm_size_before = StatusFieldKb(status_before, "VmSize");
+    const std::optional<uint64_t> vm_rss_before = StatusFieldKb(status_before, "VmRSS");
+    const std::optional<uint64_t> rss_anon_before = StatusFieldKb(status_before, "RssAnon");
+    const std::optional<uint64_t> rss_file_before = StatusFieldKb(status_before, "RssFile");
+    const std::optional<uint64_t> rss_shmem_before = StatusFieldKb(status_before, "RssShmem");
+    ASSERT_TRUE(vm_size_before.has_value() && vm_rss_before.has_value() &&
+                rss_anon_before.has_value() && rss_file_before.has_value() &&
+                rss_shmem_before.has_value())
+        << status_before;
+    const uint64_t baseline_size_kb = *vm_size_before;
+
+    ASSERT_THAT(prctl(PR_SET_NAME, "traced_probes", 0, 0, 0), SyscallSucceeds());
+
+    auto mapping = test_helper::ScopedMMap::MMapAnon(mapping_size, PROT_READ | PROT_WRITE,
+                                                     MAP_PRIVATE | MAP_POPULATE);
+    ASSERT_TRUE(mapping.is_ok()) << strerror(mapping.error_value());
+    memset(mapping->mapping(), 1, mapping_size);
+
+    constexpr size_t kFilePages = 16;
+    const size_t file_size = kFilePages * page_size;
+    const uint64_t file_kb = file_size / 1024;
+    test_helper::ScopedTempFD temp_file;
+    ASSERT_TRUE(temp_file.is_valid());
+    std::string zeros(file_size, 'f');
+    ASSERT_EQ(write(temp_file.fd(), zeros.data(), file_size), static_cast<ssize_t>(file_size));
+    auto file_mapping = test_helper::ScopedMMap::MMap(nullptr, file_size, PROT_READ, MAP_PRIVATE,
+                                                      temp_file.fd(), 0);
+    ASSERT_TRUE(file_mapping.is_ok()) << strerror(file_mapping.error_value());
+    volatile const char* file_bytes = file_mapping->as<volatile const char>();
+    for (size_t offset = 0; offset < file_size; offset += page_size) {
+      (void)file_bytes[offset];
+    }
+
+    // The kernel rate-limits traced_probes VMAR walks across tests in the same kernel, so retry
+    // until a budget permit refills rather than flaking on back-to-back runs.
+    std::optional<uint64_t> vm_size;
+    std::optional<uint64_t> vm_rss;
+    std::optional<uint64_t> rss_anon;
+    std::optional<uint64_t> rss_file;
+    std::optional<uint64_t> rss_shmem;
+    const std::string status = PollSelfStatusUntil([&](const std::string& sample) {
+      vm_size = StatusFieldKb(sample, "VmSize");
+      vm_rss = StatusFieldKb(sample, "VmRSS");
+      rss_anon = StatusFieldKb(sample, "RssAnon");
+      rss_file = StatusFieldKb(sample, "RssFile");
+      rss_shmem = StatusFieldKb(sample, "RssShmem");
+      return vm_size.has_value() && vm_rss.has_value() && rss_anon.has_value() &&
+             rss_file.has_value() && rss_shmem.has_value() &&
+             *vm_rss >= *vm_rss_before + mapping_kb + file_kb &&
+             *rss_anon >= *rss_anon_before + mapping_kb &&
+             *rss_file + *rss_shmem >= *rss_file_before + *rss_shmem_before + file_kb;
+    });
+    ASSERT_TRUE(vm_size.has_value() && vm_rss.has_value() && rss_anon.has_value() &&
+                rss_file.has_value() && rss_shmem.has_value())
+        << status;
+    EXPECT_GE(*vm_size, baseline_size_kb + mapping_kb + file_kb) << status;
+    EXPECT_GE(*vm_rss, *vm_rss_before + mapping_kb + file_kb) << "before=" << *vm_rss_before << "\n"
+                                                              << status;
+    EXPECT_GE(*rss_anon, *rss_anon_before + mapping_kb) << "before=" << *rss_anon_before << "\n"
+                                                        << status;
+    EXPECT_GE(*rss_file + *rss_shmem, *rss_file_before + *rss_shmem_before + file_kb) << status;
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(ProcfsMemoryStatsTest, TracedProbesStatusReflectsMlockOnFaultVmLck) {
+#ifndef MLOCK_ONFAULT
+  constexpr int kMlockOnFault = 0x01;
+#else
+  constexpr int kMlockOnFault = MLOCK_ONFAULT;
+#endif
+
+  const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  const size_t lock_size = 4 * page_size;
+
+  // Probe `mlock2(MLOCK_ONFAULT)` in the parent process before `ForkHelper` so `GTEST_SKIP()` is
+  // reported directly to GTest instead of exiting `0` (`PASSED`) inside a forked child.
+  {
+    auto probe = test_helper::ScopedMMap::MMapAnon(lock_size);
+    ASSERT_TRUE(probe.is_ok()) << strerror(probe.error_value());
+    const int probe_rc =
+        static_cast<int>(syscall(SYS_mlock2, probe->mapping(), lock_size, kMlockOnFault));
+    const int probe_errno = errno;
+    if (probe_rc == 0) {
+      ASSERT_THAT(munlock(probe->mapping(), lock_size), SyscallSucceeds());
+    }
+    probe->Unmap();
+    if (probe_rc != 0) {
+      if (!test_helper::IsStarnix() && (probe_errno == EPERM || probe_errno == ENOMEM)) {
+        GTEST_SKIP() << "mlock2(MLOCK_ONFAULT) failed (RLIMIT_MEMLOCK / privilege): "
+                     << strerror(probe_errno);
+      }
+      FAIL() << "mlock2(MLOCK_ONFAULT) failed: " << strerror(probe_errno);
+    }
+  }
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([page_size, lock_size] {
+    constexpr size_t kMappingPages = 256;
+    const size_t mapping_size = kMappingPages * page_size;
+    const uint64_t mapping_kb = mapping_size / 1024;
+    const uint64_t lock_kb = lock_size / 1024;
+
+    std::string status_before;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/status", &status_before));
+    const std::optional<uint64_t> vmlck_before = StatusFieldKb(status_before, "VmLck");
+    const std::optional<uint64_t> vm_rss_before = StatusFieldKb(status_before, "VmRSS");
+    ASSERT_TRUE(vmlck_before.has_value() && vm_rss_before.has_value()) << status_before;
+
+    ASSERT_THAT(prctl(PR_SET_NAME, "traced_probes", 0, 0, 0), SyscallSucceeds());
+
+    auto anon = test_helper::ScopedMMap::MMapAnon(mapping_size);
+    ASSERT_TRUE(anon.is_ok()) << strerror(anon.error_value());
+    memset(anon->mapping(), 1, mapping_size);
+
+    auto locked = test_helper::ScopedMMap::MMapAnon(lock_size);
+    ASSERT_TRUE(locked.is_ok()) << strerror(locked.error_value());
+
+    ASSERT_THAT(syscall(SYS_mlock2, locked->mapping(), lock_size, kMlockOnFault),
+                SyscallSucceeds());
+    auto unlock = fit::defer([&] { munlock(locked->mapping(), lock_size); });
+
+    std::optional<uint64_t> vmlck_locked;
+    std::optional<uint64_t> vm_rss;
+    const std::string status_locked = PollSelfStatusUntil([&](const std::string& sample) {
+      vmlck_locked = StatusFieldKb(sample, "VmLck");
+      vm_rss = StatusFieldKb(sample, "VmRSS");
+      return vmlck_locked.has_value() && vm_rss.has_value() &&
+             *vm_rss >= *vm_rss_before + mapping_kb && *vmlck_locked == *vmlck_before + lock_kb;
+    });
+    ASSERT_TRUE(vmlck_locked.has_value() && vm_rss.has_value()) << status_locked;
+    EXPECT_GE(*vm_rss, *vm_rss_before + mapping_kb) << "before=" << *vm_rss_before << "\n"
+                                                    << status_locked;
+    EXPECT_EQ(*vmlck_locked - *vmlck_before, lock_kb) << status_locked;
+
+    unlock.call();
+    std::optional<uint64_t> vmlck_unlocked;
+    std::optional<uint64_t> vm_rss_unlocked;
+    const std::string status_unlocked = PollSelfStatusUntil([&](const std::string& sample) {
+      vmlck_unlocked = StatusFieldKb(sample, "VmLck");
+      vm_rss_unlocked = StatusFieldKb(sample, "VmRSS");
+      return vmlck_unlocked.has_value() && vm_rss_unlocked.has_value() &&
+             *vmlck_unlocked == *vmlck_before && *vm_rss_unlocked >= *vm_rss_before + mapping_kb;
+    });
+    ASSERT_TRUE(vmlck_unlocked.has_value() && vm_rss_unlocked.has_value()) << status_unlocked;
+    EXPECT_EQ(*vmlck_unlocked, *vmlck_before) << status_unlocked;
+    EXPECT_GE(*vm_rss_unlocked, *vm_rss_before + mapping_kb) << "before=" << *vm_rss_before << "\n"
+                                                             << status_unlocked;
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
 }  // namespace
