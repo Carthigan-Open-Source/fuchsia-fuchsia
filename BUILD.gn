@@ -2319,6 +2319,12 @@ build_api_module("nuc11_fastboot_images_location") {
 #          - Required: path in the ninja outdir where the package archive is extracted to
 #          - Type: string
 #
+#        copy_licenses:
+#          - Optional: whether to copy the package's generated SPDX license file
+#            (licenses.spdx.json) and Bazel licenses collection JSON
+#            (licenses_collection.json) into ninja_package_out_dir
+#          - Type: bool
+#
 #     "final_symlink":
 #        bazel_file:
 #          - Required: path in the bazel outputs that's the symlink target

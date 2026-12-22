@@ -11,6 +11,7 @@ load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files", "host_test_data_map")
 load(":assert_no_deps_test.bzl", "assert_no_deps_test_suite")
 load(":component_manifests_test.bzl", "component_manifests_test_suite")
+load(":package_licenses_spdx_test.bzl", "package_licenses_spdx_test_suite")
 load(":pyrefly_test.bzl", "pyrefly_attr_forwarding_test_target", "pyrefly_build_only_tests_group", "pyrefly_test_suite")
 
 package(default_applicable_licenses = ["//:license"])
@@ -21,6 +22,10 @@ assert_no_deps_test_suite(
 
 component_manifests_test_suite(
     name = "component_manifests_test",
+)
+
+package_licenses_spdx_test_suite(
+    name = "package_licenses_spdx_test",
 )
 
 py_library(
@@ -216,6 +221,7 @@ test_suite(
     tests = [
         ":assert_no_deps_test",
         ":component_manifests_test",
+        ":package_licenses_spdx_test",
         ":pyrefly_test",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],

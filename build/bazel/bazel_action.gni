@@ -219,6 +219,13 @@ declare_args() {
 #             the package's ELF binaries to the top-level ${root_build_dir}/.build-id/
 #             directory.
 #
+#          copy_licenses: (optional)
+#             A boolean flag; set it to true to collect the package's Bazel
+#             licenses and copy `licenses.spdx.json` and
+#             `licenses_collection.json` into `package_out_dir` (for GN
+#             `generated_licenses_spdx()` consumption and verification).
+#             Default: false
+#
 #   final_symlink_outputs: (optional)
 #     A list of scopes describing symlink locations, relative to the Ninja build
 #     directory, pointing to Bazel artifacts directly. This is similar
@@ -538,6 +545,7 @@ template("bazel_action") {
           copy_debug_symbols =
               _copy_debug_symbols ||
               (defined(entry.copy_debug_symbols) && entry.copy_debug_symbols)
+          copy_licenses = defined(entry.copy_licenses) && entry.copy_licenses
         },
       ]
     }
@@ -690,6 +698,7 @@ template("bazel_action") {
     action(target_name) {
       forward_variables_from(invoker,
                              [
+                               "applicable_licenses",
                                "deps",
                                "check_for_output_dir_leaks",
                                "testonly",
@@ -813,6 +822,13 @@ template("bazel_action") {
             "${output.ninja_package_out_dir}/package_manifest.json",
             "${output.ninja_package_out_dir}/blobs.json",
           ]
+          if (output.copy_licenses) {
+            outputs += [
+              "${output.ninja_package_out_dir}/licenses.spdx.json",
+              "${output.ninja_package_out_dir}/licenses_collection.json",
+            ]
+          }
+
           # LINT.ThenChange(//build/bazel/scripts/bazel_action_utils.py:extracted_package_outputs)
         } else if (output.type == "final_symlink") {
           outputs += [ output.ninja_file ]
