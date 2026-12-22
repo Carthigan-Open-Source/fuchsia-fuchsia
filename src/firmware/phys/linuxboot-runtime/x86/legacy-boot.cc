@@ -159,7 +159,7 @@ void LegacyBootInitMemory(AddressSpace* aspace) {
   }
 
   InitMemoryFromRanges(memalloc::AsRanges(gLegacyBoot.mem_config),
-                       ktl::span(ranges).subspan(0, num_ranges), aspace);
+                       ktl::span(ranges).subspan(0, num_ranges), {}, aspace);
 }
 
 ktl::optional<uart::ns8250::PioDriver> LegacyUartFromTty(const boot_shim::Tty& tty) {

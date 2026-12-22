@@ -44,7 +44,7 @@ size_t Base64Encode(const uint8_t* src, size_t len, char* dst) {
 
 void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
   AddressSpace aspace;
-  InitMemory(flat_devicetree_blob, {}, &aspace);
+  InitMemory(flat_devicetree_blob, {}, {}, &aspace);
   Symbolize symbolize(kShimName);
 
   // At this point UART should be available, and we should just encode.

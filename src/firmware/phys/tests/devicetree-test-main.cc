@@ -15,6 +15,7 @@
 #include <ktl/limits.h>
 #include <phys/boot-options.h>
 #include <phys/output/stdout.h>
+#include <phys/runtime/init-info.h>
 #include <phys/runtime/main.h>
 
 #include "test-main.h"
@@ -46,7 +47,7 @@ void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
   printf("\n\n");
 
   // Run the test.
-  int status = TestMain(flat_devicetree_blob, {}, ticks);
+  int status = TestMain(flat_devicetree_blob, {}, ticks, gArchInitInfo);
   if (status == 0) {
     printf("\n*** Test succeeded ***\n%s\n\n", BOOT_TEST_SUCCESS_STRING);
   } else {
