@@ -15,7 +15,7 @@ rustc_library(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     visibility = [
         "//src/devices/spi/drivers/dw-spi:__pkg__",
-        "//vendor/google:__subpackages__",
+        "//vendor:__subpackages__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_rust_next",
