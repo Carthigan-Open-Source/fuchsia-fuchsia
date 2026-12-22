@@ -10,7 +10,7 @@ mod device_mapper_test {
         DM_MAX_TYPE_NAME, DM_NAME_LEN, DM_READONLY_FLAG, DM_STATUS_TABLE_FLAG, DM_SUSPEND_FLAG,
         DM_TABLE_LOAD, DM_TABLE_STATUS, DM_UEVENT_GENERATED_FLAG, DM_UUID_LEN, DM_VERSION_MAJOR,
         DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL, LOOP_CLR_FD, LOOP_CONFIGURE, LOOP_CTL_GET_FREE,
-        dm_ioctl,
+        LOOP_GET_STATUS64, LOOP_SET_FD, dm_ioctl, loop_info64,
     };
     use serial_test::serial;
     use sha2::{Digest, Sha256};
@@ -18,6 +18,7 @@ mod device_mapper_test {
     use std::fs::OpenOptions;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
     use test_case::test_case;
     use zerocopy::{FromBytes, IntoBytes};
 
@@ -3389,5 +3390,220 @@ mod device_mapper_test {
             }
             assert!(!version_names.is_empty());
         }
+    }
+
+    fn load_and_resume_dm_verity<'a>(
+        dm_control: &'a std::fs::File,
+        name: &str,
+        sectors: u64,
+        params: &str,
+    ) -> (Vec<std::ffi::c_char>, DmDeviceGuard<'a>, u32) {
+        let ioctl_size = std::mem::size_of::<linux_uapi::dm_ioctl>() as u32;
+        let (c_name, guard) = create_dm_device_with_name(dm_control, name);
+        let status = dm_dev_status_by_name(dm_control, &c_name);
+        let minor = libc::minor(status.dev);
+
+        let payload = build_target_payload(0, sectors, "verity", params, None);
+        let mut load_buf =
+            build_table_load_buf(&c_name, DM_READONLY_FLAG, 1, ioctl_size, None, &payload);
+        assert_eq!(dm_table_load(dm_control, &mut load_buf), Ok(()));
+
+        let mut resume_io = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut resume_io, c_name.clone());
+        // SAFETY: `dm_control` is a valid open file descriptor and `resume_io` is initialized.
+        let ret = unsafe {
+            libc::ioctl(dm_control.as_raw_fd(), DM_DEV_SUSPEND.try_into().unwrap(), &mut resume_io)
+        };
+        assert_eq!(
+            ret,
+            0,
+            "DM_DEV_SUSPEND failed for {name}: {:?}",
+            std::io::Error::last_os_error()
+        );
+        (c_name, guard, minor)
+    }
+
+    fn sha256_verity_params(data_dev: &str, hash_dev: &str) -> (u64, String) {
+        let root_hash = read_root_hash_sha256();
+        let sectors = 68u64 * (DATA_BLOCK_SIZE as u64 / SECTOR_SIZE);
+        let params = format!(
+            "1 {data_dev} {hash_dev} {DATA_BLOCK_SIZE} {HASH_BLOCK_SIZE} 68 0 sha256 {root_hash} ffffffffffffffff 1 ignore_zero_blocks"
+        );
+        (sectors, params)
+    }
+
+    #[test]
+    #[serial]
+    fn dm_verity_pread_and_misaligned_preserves_valid_status() {
+        let image_loop = ConfiguredLoopDevice::with_image("data/device_mapper_ext4.img");
+        let hashtree_loop = ConfiguredLoopDevice::with_image("data/hashtree_sha256.txt");
+        let dm_control = open_dm_control();
+        let (sectors, params_str) =
+            sha256_verity_params(&image_loop.dev_str(), &hashtree_loop.dev_str());
+        let (c_name, _guard, dm_minor) =
+            load_and_resume_dm_verity(&dm_control, "dm-test-pread", sectors, &params_str);
+
+        let expected = std::fs::read("data/device_mapper_ext4.img").expect("read ext4 image");
+        let dm_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&format!("/dev/dm-{dm_minor}"))
+            .expect("open dm");
+
+        #[repr(C, align(4096))]
+        struct PageAlignedBlock([u8; DATA_BLOCK_SIZE]);
+
+        let mut block = PageAlignedBlock([0u8; DATA_BLOCK_SIZE]);
+        dm_file.read_exact_at(&mut block.0, 0).expect("pread block 0");
+        assert_eq!(&block.0[..], &expected[..DATA_BLOCK_SIZE]);
+        dm_file.read_exact_at(&mut block.0, DATA_BLOCK_SIZE as u64).expect("pread block 1");
+        assert_eq!(&block.0[..], &expected[DATA_BLOCK_SIZE..2 * DATA_BLOCK_SIZE]);
+
+        // Misaligned pread length and misaligned pread offset both return EINVAL without marking
+        // the verity target corrupted.
+        assert_eq!(
+            dm_file.read_at(&mut block.0[..100], 0).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            dm_file.read_at(&mut block.0, SECTOR_SIZE).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        drop(dm_file);
+
+        let ioctl_size = std::mem::size_of::<linux_uapi::dm_ioctl>() as u32;
+        let spec_size = std::mem::size_of::<linux_uapi::dm_target_spec>() as u32;
+        let total = (ioctl_size + spec_size + 8) as usize;
+        let mut status_io = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut status_io, c_name);
+        status_io.data_start = ioctl_size;
+        status_io.data_size = total as u32;
+        let mut buf = vec![0u8; total];
+        buf[..ioctl_size as usize].copy_from_slice(status_io.as_bytes());
+        // SAFETY: `dm_control` is a valid open file descriptor and `buf` is writable.
+        let ret = unsafe {
+            libc::ioctl(
+                dm_control.as_raw_fd(),
+                DM_TABLE_STATUS.try_into().unwrap(),
+                buf.as_mut_ptr(),
+            )
+        };
+        assert_eq!(ret, 0, "DM_TABLE_STATUS failed: {:?}", std::io::Error::last_os_error());
+        let status =
+            std::ffi::CStr::from_bytes_until_nul(&buf[(ioctl_size + spec_size) as usize..])
+                .unwrap();
+        assert_eq!(status.to_str().unwrap(), "V");
+    }
+
+    #[test]
+    #[serial]
+    fn dm_verity_nested_read_and_ioctl_delegation() {
+        let image_loop = ConfiguredLoopDevice::with_image("data/device_mapper_ext4.img");
+        let hashtree_loop = ConfiguredLoopDevice::with_image("data/hashtree_sha256.txt");
+        let hashtree_dev = hashtree_loop.dev_str();
+        let dm_control = open_dm_control();
+        let (sectors, inner_params) = sha256_verity_params(&image_loop.dev_str(), &hashtree_dev);
+        let (_inner_name, _inner_guard, inner_minor) =
+            load_and_resume_dm_verity(&dm_control, "dm-test-nested-inner", sectors, &inner_params);
+
+        let expected_image_loop_minor: u32 = image_loop.minor.try_into().unwrap();
+        let inner_dev_path = format!("/dev/dm-{inner_minor}");
+        let (_, outer_params) = sha256_verity_params(&inner_dev_path, &hashtree_dev);
+
+        let (_outer_name, _outer_guard, outer_minor) =
+            load_and_resume_dm_verity(&dm_control, "dm-test-nested-outer", sectors, &outer_params);
+
+        let expected = std::fs::read("data/device_mapper_ext4.img").expect("read ext4 image");
+        let outer_file = OpenOptions::new()
+            .read(true)
+            .open(&format!("/dev/dm-{outer_minor}"))
+            .expect("open outer dm");
+
+        let mut actual = vec![0u8; expected.len()];
+        outer_file.read_exact_at(&mut actual, 0).expect("nested dm -> dm pread");
+        assert_eq!(actual, expected);
+
+        let mut loop_info = loop_info64::default();
+        // SAFETY: `outer_file` is a valid block device fd and `loop_info` is writable.
+        let ret = unsafe {
+            libc::ioctl(
+                outer_file.as_raw_fd(),
+                LOOP_GET_STATUS64.try_into().unwrap(),
+                &mut loop_info,
+            )
+        };
+        assert_eq!(
+            ret,
+            0,
+            "LOOP_GET_STATUS64 delegation failed: {:?}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(loop_info.lo_number, expected_image_loop_minor);
+    }
+
+    // Note: This test relies on Starnix allowing `DM_TABLE_LOAD` over an unbound loop device
+    // and returning `ELOOP` across `dm -> loop -> dm`; Linux rejects loading a verity target
+    // over an unbound 0-byte loop device, which future work on https://fxbug.dev/555172047
+    // should note.
+    #[test]
+    #[serial]
+    fn dm_verity_loop_cycle_returns_eloop() {
+        struct LoopClearGuard<'a>(&'a std::fs::File);
+        impl Drop for LoopClearGuard<'_> {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is a valid open loop device file descriptor.
+                unsafe {
+                    libc::ioctl(self.0.as_raw_fd(), LOOP_CLR_FD.try_into().unwrap());
+                }
+            }
+        }
+
+        let hashtree_loop = ConfiguredLoopDevice::with_image("data/hashtree_sha256.txt");
+        let dm_control = open_dm_control();
+
+        let loop_control_device =
+            OpenOptions::new().read(true).write(true).open("/dev/loop-control").unwrap();
+        // SAFETY: `loop_control_device` is a valid open `/dev/loop-control` file descriptor.
+        let free_loop_minor = unsafe {
+            libc::ioctl(loop_control_device.as_raw_fd(), LOOP_CTL_GET_FREE.try_into().unwrap())
+        };
+        assert!(
+            free_loop_minor >= 0,
+            "loop ctl get free ioctl failed: {:?}",
+            std::io::Error::last_os_error()
+        );
+        let loop_path = format!("/dev/loop{free_loop_minor}");
+        let loop_file = OpenOptions::new().read(true).write(true).open(&loop_path).unwrap();
+
+        let (cycle_sectors, cycle_params) =
+            sha256_verity_params(&loop_path, &hashtree_loop.dev_str());
+
+        let (_cycle_name, _cycle_dm_guard, cycle_minor) = load_and_resume_dm_verity(
+            &dm_control,
+            "dm-test-loop-cycle",
+            cycle_sectors,
+            &cycle_params,
+        );
+        let _loop_clear_guard = LoopClearGuard(&loop_file);
+        let dm_cycle_file = OpenOptions::new()
+            .read(true)
+            .open(&format!("/dev/dm-{cycle_minor}"))
+            .expect("open dm cycle device");
+
+        // SAFETY: `loop_file` and `dm_cycle_file` are valid open file descriptors.
+        let bind_ret = unsafe {
+            libc::ioctl(
+                loop_file.as_raw_fd(),
+                LOOP_SET_FD.try_into().unwrap(),
+                dm_cycle_file.as_raw_fd(),
+            )
+        };
+        assert_eq!(bind_ret, 0, "LOOP_SET_FD failed: {:?}", std::io::Error::last_os_error());
+
+        let mut buf = [0u8; DATA_BLOCK_SIZE];
+        assert_eq!(
+            dm_cycle_file.read_at(&mut buf, 0).unwrap_err().raw_os_error(),
+            Some(libc::ELOOP)
+        );
     }
 }

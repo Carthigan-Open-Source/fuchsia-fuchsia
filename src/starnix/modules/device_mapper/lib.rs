@@ -50,6 +50,8 @@ use starnix_uapi::{
 };
 use std::cell::RefCell;
 use std::collections::btree_map::{BTreeMap, Entry};
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -64,6 +66,8 @@ thread_local! {
 /// after `DM_TABLE_LOAD`).
 struct DmDelegationGuard {
     device_addr: usize,
+    // Keep `!Send + !Sync` so a guard on a thread-local stack cannot cross `.await`.
+    _not_send_sync: PhantomData<*const ()>,
 }
 
 impl DmDelegationGuard {
@@ -75,14 +79,14 @@ impl DmDelegationGuard {
                 return error!(ELOOP);
             }
             active.push(device_addr);
-            Ok(Self { device_addr })
+            Ok(Self { device_addr, _not_send_sync: PhantomData })
         })
     }
 }
 
 impl Drop for DmDelegationGuard {
     fn drop(&mut self) {
-        ACTIVE_DM_DELEGATIONS.with(|active| {
+        let _ = ACTIVE_DM_DELEGATIONS.try_with(|active| {
             let popped = active.borrow_mut().pop();
             debug_assert_eq!(popped, Some(self.device_addr));
         });
@@ -128,6 +132,8 @@ const MAX_DM_IOCTL_DATA_SIZE: usize = 1024 * 1024;
 // Upper bound on the leaf hash layer loaded into kernel memory for dm-verity verification
 // (64 MiB covers up to 8 GiB of 4 KiB SHA-256 blocks or 4 GiB of 4 KiB SHA-512 blocks).
 const MAX_VERITY_LEAF_NODES_SIZE: usize = 64 * 1024 * 1024;
+// Bounded chunk size for verified reads through `DmDeviceFile::read`.
+const MAX_DM_READ_CHUNK_SIZE: usize = 1024 * 1024;
 // The value of the data_size field in the output dm_ioctl struct when no data is returned as per
 // Linux 6.6.15 (the offset of `dm_ioctl.data`).
 const DATA_SIZE: u32 = std::mem::offset_of!(uapi::dm_ioctl, data) as u32;
@@ -459,6 +465,85 @@ struct DmDeviceFile {
     device: Arc<DmDevice>,
 }
 
+fn read_verity_chunk(
+    current_task: &CurrentTask,
+    block_device: &FileHandle,
+    verifier: &MerkleVerifier,
+    corrupted: &AtomicBool,
+    block_size: usize,
+    chunk_offset: usize,
+    buffer: &mut VecOutputBuffer,
+    data: &mut dyn OutputBuffer,
+) -> Result<usize, Errno> {
+    while buffer.available() > 0 {
+        let read_offset =
+            chunk_offset.checked_add(buffer.data().len()).ok_or_else(|| errno!(EINVAL))?;
+        let read = block_device.ops().read(block_device, current_task, read_offset, buffer)?;
+        if read == 0 {
+            break;
+        }
+    }
+    let chunk = buffer.data();
+    if chunk.is_empty() {
+        return Ok(0);
+    }
+    if !chunk.len().is_multiple_of(block_size) {
+        return error!(EINVAL);
+    }
+    if verifier.verify(chunk_offset, chunk).is_err() {
+        corrupted.store(true, Ordering::Relaxed);
+        return error!(EINVAL);
+    }
+    data.write_all(chunk)
+}
+
+fn read_verity_chunks(
+    current_task: &CurrentTask,
+    block_device: &FileHandle,
+    verifier: &MerkleVerifier,
+    corrupted: &AtomicBool,
+    base_offset: usize,
+    to_read: usize,
+    block_size: usize,
+    data: &mut dyn OutputBuffer,
+) -> Result<usize, Errno> {
+    let chunk_cap = std::cmp::max(block_size, (MAX_DM_READ_CHUNK_SIZE / block_size) * block_size);
+    let mut total_read = 0usize;
+    let mut buffer = VecOutputBuffer::new(std::cmp::min(to_read, chunk_cap));
+    while total_read < to_read {
+        let Some(chunk_offset) = base_offset.checked_add(total_read) else {
+            return if total_read > 0 { Ok(total_read) } else { error!(EINVAL) };
+        };
+        let remaining = to_read - total_read;
+        let chunk_len = std::cmp::min(remaining, chunk_cap);
+        buffer.reset();
+        if buffer.available() > chunk_len {
+            buffer = VecOutputBuffer::new(chunk_len);
+        }
+        match read_verity_chunk(
+            current_task,
+            block_device,
+            verifier,
+            corrupted,
+            block_size,
+            chunk_offset,
+            &mut buffer,
+            data,
+        ) {
+            Ok(0) => break,
+            Ok(written) => {
+                total_read += written;
+                if written < chunk_len {
+                    break;
+                }
+            }
+            Err(_) if total_read > 0 => return Ok(total_read),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total_read)
+}
+
 impl FileOps for DmDeviceFile {
     fileops_impl_seekable!();
 
@@ -501,13 +586,16 @@ impl FileOps for DmDeviceFile {
         offset: usize,
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
-        let device = &self.device;
-        let mut state = device.state.lock();
-        if state.suspended {
-            track_stub!(TODO("https://fxbug.dev/338241090"), "Defer io for suspended devices.");
-            return Ok(0);
-        }
-        if let Some(active_table) = &mut state.active_table {
+        let _guard = DmDelegationGuard::enter(&self.device)?;
+        let (block_device, verifier, corrupted, base_offset, to_read, block_size) = {
+            let state = self.device.state.lock();
+            if state.suspended {
+                track_stub!(TODO("https://fxbug.dev/338241090"), "Defer io for suspended devices.");
+                return Ok(0);
+            }
+            let Some(active_table) = &state.active_table else {
+                return Ok(0);
+            };
             if active_table.targets.is_empty() {
                 return error!(EINVAL);
             }
@@ -518,9 +606,8 @@ impl FileOps for DmDeviceFile {
                 );
                 return error!(ENOTSUP);
             }
-            let table_size = active_table.size();
-            let target = &mut active_table.targets[0];
-            match &mut target.target_type {
+            let target = &active_table.targets[0];
+            match &target.target_type {
                 TargetType::Error => {
                     let start = u128::from(target.sector_start) * u128::from(SECTOR_SIZE);
                     let end = start + u128::from(target.length) * u128::from(SECTOR_SIZE);
@@ -528,43 +615,55 @@ impl FileOps for DmDeviceFile {
                     if offset_u128 < start || offset_u128 >= end || data.available() == 0 {
                         return Ok(0);
                     }
-                    error!(EIO)
+                    return error!(EIO);
                 }
                 TargetType::Verity(verity_target) => {
-                    let mut bytes_read = 0;
-                    let to_read = std::cmp::min(
-                        data.available(),
-                        table_size.checked_sub(offset).ok_or_else(|| errno!(EINVAL))?,
-                    );
-                    let mut buffer = VecOutputBuffer::new(to_read);
-                    let start = (target.sector_start * SECTOR_SIZE) as usize;
-                    debug_assert!(start == 0);
-                    let size = (target.length * SECTOR_SIZE) as usize;
-                    if offset >= start && offset < start + size {
-                        if to_read % verity_target.params.hash_block_size as usize != 0 {
-                            return error!(EINVAL);
-                        }
-                        let read = verity_target.block_device.ops().read(
-                            &verity_target.block_device,
-                            current_task,
-                            offset - start,
-                            &mut buffer,
-                        )?;
-                        bytes_read += read;
-                        if let Err(_) = verity_target.verifier.verify(offset - start, buffer.data())
-                        {
-                            verity_target.corrupted = true;
-                            return error!(EINVAL);
-                        }
+                    let start = target
+                        .sector_start
+                        .checked_mul(SECTOR_SIZE)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or_else(|| errno!(EINVAL))?;
+                    let size = target
+                        .length
+                        .checked_mul(SECTOR_SIZE)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or_else(|| errno!(EINVAL))?;
+                    let end = start.checked_add(size).ok_or_else(|| errno!(EINVAL))?;
+                    if offset < start || offset >= end || data.available() == 0 {
+                        return Ok(0);
                     }
-                    let read = data.write_all(buffer.data())?;
-                    debug_assert!(read == bytes_read);
-                    Ok(bytes_read)
+                    let to_read = std::cmp::min(data.available(), end - offset);
+                    let block_size = usize::try_from(verity_target.params.hash_block_size)
+                        .map_err(|_| errno!(EINVAL))?;
+                    let base_offset = offset - start;
+                    if block_size == 0
+                        || !to_read.is_multiple_of(block_size)
+                        || !base_offset.is_multiple_of(block_size)
+                    {
+                        return error!(EINVAL);
+                    }
+                    (
+                        verity_target.block_device.clone(),
+                        Arc::clone(&verity_target.verifier),
+                        Arc::clone(&verity_target.corrupted),
+                        base_offset,
+                        to_read,
+                        block_size,
+                    )
                 }
             }
-        } else {
-            Ok(0)
-        }
+        };
+
+        read_verity_chunks(
+            current_task,
+            &block_device,
+            &verifier,
+            &corrupted,
+            base_offset,
+            to_read,
+            block_size,
+            data,
+        )
     }
 
     fn get_memory(
@@ -600,22 +699,10 @@ impl FileOps for DmDeviceFile {
         request: u32,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
-        let device = &self.device;
-        let mut state = device.state.lock();
-        if !state.suspended {
-            if let Some(active_table) = &mut state.active_table {
-                if active_table.targets.len() == 1 {
-                    let target = &mut active_table.targets[0];
-                    if let TargetType::Verity(args) = &mut target.target_type {
-                        return args.block_device.ops().ioctl(
-                            &*args.block_device,
-                            current_task,
-                            request,
-                            arg,
-                        );
-                    }
-                }
-            }
+        let _guard = DmDelegationGuard::enter(&self.device)?;
+        let block_device = self.device.state.lock().active_verity_block_device().ok().cloned();
+        if let Some(block_device) = block_device {
+            return block_device.ops().ioctl(&block_device, current_task, request, arg);
         }
 
         error!(ENOTTY)
@@ -623,7 +710,7 @@ impl FileOps for DmDeviceFile {
 
     fn close(self: Box<Self>, _file: &FileObjectState, _current_task: &CurrentTask) {
         let mut state = self.device.state.lock();
-        state.open_count -= 1;
+        state.open_count = state.open_count.saturating_sub(1);
     }
 }
 #[derive(Debug)]
@@ -945,7 +1032,11 @@ fn encode_target_status_payload(
             Ok(std::borrow::Cow::Owned(param_cstring.into_bytes_with_nul()))
         }
         TargetType::Verity(args) => {
-            Ok(std::borrow::Cow::Borrowed(if args.corrupted { b"C\0" } else { b"V\0" }))
+            Ok(std::borrow::Cow::Borrowed(if args.corrupted.load(Ordering::Relaxed) {
+                b"C\0"
+            } else {
+                b"V\0"
+            }))
         }
     }
 }
@@ -1019,10 +1110,10 @@ enum TargetType {
 
 #[derive(Debug, Clone)]
 struct VerityTarget {
-    verifier: MerkleVerifier,
+    verifier: Arc<MerkleVerifier>,
     params: DmVerityTargetParams,
     block_device: FileHandle,
-    corrupted: bool,
+    corrupted: Arc<AtomicBool>,
 }
 
 impl VerityTarget {
@@ -1051,7 +1142,12 @@ impl VerityTarget {
                 errno!(EINVAL)
             }
         })?;
-        Ok(Self { verifier, params, block_device, corrupted: false })
+        Ok(Self {
+            verifier: Arc::new(verifier),
+            params,
+            block_device,
+            corrupted: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     fn parameter_string(&self) -> String {
@@ -1680,6 +1776,7 @@ mod tests {
     use starnix_core::mm::{PAGE_SIZE, ProcSmapsFile, VMEX_RESOURCE};
     use starnix_core::task::TaskContainer;
     use starnix_core::testing::{anon_test_file, map_memory_anywhere, spawn_kernel_and_run};
+    use starnix_core::vfs::buffers::UserBuffersOutputBuffer;
     use starnix_core::vfs::{
         Anon, DirectoryMode, FdFlags, FdNumber, FileMapping, FileWriteGuardMode, Namespace,
         UnlinkKind, WeakFileHandle, WhatToMount,
@@ -1689,7 +1786,6 @@ mod tests {
     use starnix_uapi::personality::PersonalityFlags;
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::{MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct OverPermissiveBackingOps {
         memory: Arc<MemoryObject>,
@@ -1859,6 +1955,33 @@ mod tests {
         let mut state = dm_device.state.lock();
         state.set_inactive_table(table);
         dm_device.resume(&mut state);
+    }
+
+    fn resume_verity_with_backing(
+        dm_device: &DmDevice,
+        template: &VerityTarget,
+        sectors: u64,
+        block_device: FileHandle,
+    ) {
+        let target = VerityTarget {
+            verifier: Arc::clone(&template.verifier),
+            params: template.params.clone(),
+            block_device,
+            corrupted: Arc::new(AtomicBool::new(false)),
+        };
+        resume_with_table(
+            dm_device,
+            DmDeviceTable {
+                targets: vec![DmDeviceTarget {
+                    sector_start: 0,
+                    length: sectors,
+                    status: 0,
+                    name: [0; DM_MAX_TYPE_NAME as usize],
+                    target_type: TargetType::Verity(Box::new(target)),
+                }],
+                readonly: true,
+            },
+        );
     }
 
     fn new_noexec_tmpfs_file(
@@ -2626,38 +2749,6 @@ mod tests {
 
     #[::fuchsia::test]
     async fn dm_device_rejects_cyclic_and_overly_deep_backing_chains() {
-        struct LateBoundDelegatingOps {
-            target: Arc<std::sync::OnceLock<FileHandle>>,
-        }
-
-        impl FileOps for LateBoundDelegatingOps {
-            fileops_impl_dataless!();
-            fileops_impl_seekable!();
-            fileops_impl_noop_sync!();
-
-            fn get_memory(
-                &self,
-                _file: &FileObject,
-                current_task: &CurrentTask,
-                length: Option<usize>,
-                prot: ProtectionFlags,
-            ) -> Result<Arc<MemoryObject>, Errno> {
-                self.target.get().ok_or_else(|| errno!(EBADF))?.get_memory(
-                    current_task,
-                    length,
-                    prot,
-                )
-            }
-
-            fn get_file_token(
-                &self,
-                _file: &FileObject,
-                current_task: &CurrentTask,
-            ) -> Result<FileToken, Errno> {
-                self.target.get().ok_or_else(|| errno!(EBADF))?.get_file_token(current_task)
-            }
-        }
-
         spawn_kernel_and_run(async |current_task| {
             // 1. Direct self-cycle (`dm -> dm`): rejected by both table-load validation and
             // runtime delegation guards.
@@ -2727,26 +2818,116 @@ mod tests {
                 dm_a.remove_active_table(&mut state);
             }
 
-            // 4. Bounded nesting depth: `MAX_DM_DELEGATION_DEPTH` nested devices succeed, while
-            // `MAX_DM_DELEGATION_DEPTH + 1` fails both table-load validation and runtime
-            // delegation with `ELOOP`.
+            // 4. Bounded nesting depth: `MAX_DM_DELEGATION_DEPTH` nested devices succeed across
+            // `get_memory`, `get_file_token`, `read`, and `ioctl`, while
+            // `MAX_DM_DELEGATION_DEPTH + 1` fails both table-load validation and all runtime
+            // delegation paths with `ELOOP`.
+            struct DeepChainLeafOps {
+                backing: OverPermissiveBackingOps,
+                page_size: usize,
+            }
+
+            impl FileOps for DeepChainLeafOps {
+                fileops_impl_seekable!();
+                fileops_impl_noop_sync!();
+
+                fn read(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    offset: usize,
+                    data: &mut dyn OutputBuffer,
+                ) -> Result<usize, Errno> {
+                    if offset >= self.page_size {
+                        return Ok(0);
+                    }
+                    let to_copy = std::cmp::min(data.available(), self.page_size - offset);
+                    data.write_all(&vec![0u8; to_copy])
+                }
+
+                fn write(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    _offset: usize,
+                    _data: &mut dyn InputBuffer,
+                ) -> Result<usize, Errno> {
+                    error!(EACCES)
+                }
+
+                fn ioctl(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    request: u32,
+                    _arg: SyscallArg,
+                ) -> Result<SyscallResult, Errno> {
+                    assert_eq!(request, 0x1234);
+                    Ok(42usize.into())
+                }
+
+                fn can_map_executable(&self) -> bool {
+                    self.backing.can_map_executable()
+                }
+
+                fn get_memory(
+                    &self,
+                    file: &FileObject,
+                    current_task: &CurrentTask,
+                    length: Option<usize>,
+                    prot: ProtectionFlags,
+                ) -> Result<Arc<MemoryObject>, Errno> {
+                    self.backing.get_memory(file, current_task, length, prot)
+                }
+
+                fn get_file_token(
+                    &self,
+                    file: &FileObject,
+                    current_task: &CurrentTask,
+                ) -> Result<FileToken, Errno> {
+                    self.backing.get_file_token(file, current_task)
+                }
+            }
+
             let token_event = zx::Event::create();
             let expected_koid = token_event.koid().expect("depth token event koid");
             let mut chain_file = anon_test_file(
                 current_task,
-                Box::new(
-                    OverPermissiveBackingOps::new(new_full_rights_memory())
+                Box::new(DeepChainLeafOps {
+                    backing: OverPermissiveBackingOps::new(new_full_rights_memory())
                         .with_file_token(token_event, *PAGE_SIZE),
-                ),
+                    page_size: *PAGE_SIZE as usize,
+                }),
                 OpenFlags::RDONLY,
             );
+            let zero_page = vec![0u8; *PAGE_SIZE as usize];
+            let mut sha256 = Sha256::default();
+            sha256.update(&zero_page);
+            let zero_digest = sha256.finish().bytes();
+            let zero_params = DmVerityTargetParams {
+                version: "1".to_string(),
+                block_device_path: "7:0".to_string(),
+                hash_device_path: "7:0".to_string(),
+                data_block_size: *PAGE_SIZE,
+                hash_block_size: *PAGE_SIZE,
+                num_data_blocks: 1,
+                hash_start_block: 1,
+                hash_algorithm: HashAlgorithm::Sha256,
+                root_digest: zero_digest.to_vec(),
+                salt: Vec::new(),
+                optional_params: DmVerityTargetOptionalParams::default(),
+            };
+            let leaf_template = VerityTarget::create_and_verify(
+                zero_params,
+                chain_file.clone(),
+                zero_digest.to_vec().into_boxed_slice(),
+            )
+            .expect("create_and_verify deep-chain template");
+            let chain_sectors = *PAGE_SIZE / SECTOR_SIZE;
             for _ in 0..MAX_DM_DELEGATION_DEPTH {
                 let next_device = new_dm_device(None, false);
                 assert_eq!(validate_verity_block_device(&next_device, &chain_file), Ok(()));
-                resume_with_table(
-                    &next_device,
-                    DmDeviceTable { targets: vec![new_verity_target(chain_file)], readonly: true },
-                );
+                resume_verity_with_backing(&next_device, &leaf_template, chain_sectors, chain_file);
                 chain_file = open_dm_device_file(current_task, &next_device, OpenFlags::RDONLY);
             }
             let max_depth_mem =
@@ -2754,13 +2935,20 @@ mod tests {
             assert!(max_depth_mem.get_rights().contains(zx::Rights::READ));
             let max_depth_token = chain_file.get_file_token(current_task).unwrap();
             assert_eq!(max_depth_token.token.koid().unwrap(), expected_koid);
+            let mut chain_out = VecOutputBuffer::new(*PAGE_SIZE as usize);
+            assert_eq!(
+                chain_file.ops().read(&chain_file, current_task, 0, &mut chain_out),
+                Ok(*PAGE_SIZE as usize)
+            );
+            assert_eq!(chain_out.data(), zero_page.as_slice());
+            assert_eq!(
+                chain_file.ops().ioctl(&chain_file, current_task, 0x1234, 0usize.into()),
+                Ok(42usize.into())
+            );
 
             let too_deep_device = new_dm_device(None, false);
             assert_eq!(validate_verity_block_device(&too_deep_device, &chain_file), error!(ELOOP));
-            resume_with_table(
-                &too_deep_device,
-                DmDeviceTable { targets: vec![new_verity_target(chain_file)], readonly: true },
-            );
+            resume_verity_with_backing(&too_deep_device, &leaf_template, chain_sectors, chain_file);
             let too_deep_file =
                 open_dm_device_file(current_task, &too_deep_device, OpenFlags::RDONLY);
             assert_eq!(
@@ -2768,6 +2956,15 @@ mod tests {
                 errno!(ELOOP)
             );
             assert_eq!(too_deep_file.get_file_token(current_task).err(), Some(errno!(ELOOP)));
+            let mut too_deep_out = VecOutputBuffer::new(*PAGE_SIZE as usize);
+            assert_eq!(
+                too_deep_file.ops().read(&too_deep_file, current_task, 0, &mut too_deep_out),
+                error!(ELOOP)
+            );
+            assert_eq!(
+                too_deep_file.ops().ioctl(&too_deep_file, current_task, 0x1234, 0usize.into()),
+                error!(ELOOP)
+            );
         })
         .await;
     }
@@ -2798,6 +2995,64 @@ mod tests {
         .await;
     }
 
+    struct LateBoundDelegatingOps {
+        target: Arc<std::sync::OnceLock<FileHandle>>,
+    }
+
+    impl FileOps for LateBoundDelegatingOps {
+        fileops_impl_seekable!();
+        fileops_impl_noop_sync!();
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            current_task: &CurrentTask,
+            offset: usize,
+            data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            let target = self.target.get().ok_or_else(|| errno!(EBADF))?;
+            target.ops().read(target, current_task, offset, data)
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            error!(EACCES)
+        }
+
+        fn get_memory(
+            &self,
+            _file: &FileObject,
+            current_task: &CurrentTask,
+            length: Option<usize>,
+            prot: ProtectionFlags,
+        ) -> Result<Arc<MemoryObject>, Errno> {
+            self.target.get().ok_or_else(|| errno!(EBADF))?.get_memory(current_task, length, prot)
+        }
+
+        fn get_file_token(
+            &self,
+            _file: &FileObject,
+            current_task: &CurrentTask,
+        ) -> Result<FileToken, Errno> {
+            self.target.get().ok_or_else(|| errno!(EBADF))?.get_file_token(current_task)
+        }
+
+        fn ioctl(
+            &self,
+            _file: &FileObject,
+            current_task: &CurrentTask,
+            request: u32,
+            arg: SyscallArg,
+        ) -> Result<SyscallResult, Errno> {
+            let target = self.target.get().ok_or_else(|| errno!(EBADF))?;
+            target.ops().ioctl(target, current_task, request, arg)
+        }
+    }
     struct InMemoryBlockOps {
         data: Arc<Vec<u8>>,
         corrupt_first_byte: Arc<AtomicBool>,
@@ -4118,6 +4373,33 @@ mod tests {
         TestVeritySetup { registry, dm_control, created_io, data, root_hex, corrupt_flags }
     }
 
+    fn query_dm_verity_status(
+        current_task: &CurrentTask,
+        dm_control: &FileHandle,
+        dev_name: &str,
+    ) -> (uapi::dm_target_spec, String) {
+        let ioctl_size = std::mem::size_of::<uapi::dm_ioctl>() as u32;
+        let spec_size = std::mem::size_of::<uapi::dm_target_spec>() as u32;
+        let mut io = init_dm_ioctl(dev_name);
+        io.data_start = ioctl_size;
+        io.data_size = ioctl_size + 256;
+        let mut buf = io.as_bytes().to_vec();
+        buf.resize(io.data_size as usize, 0);
+        dm_ioctl_call(current_task, dm_control, DM_TABLE_STATUS, &mut buf)
+            .expect("DM_TABLE_STATUS");
+        let spec = uapi::dm_target_spec::read_from_bytes(
+            &buf[ioctl_size as usize..(ioctl_size + spec_size) as usize],
+        )
+        .expect("status spec");
+        let status =
+            std::ffi::CStr::from_bytes_until_nul(&buf[(ioctl_size + spec_size) as usize..])
+                .expect("status cstr")
+                .to_str()
+                .expect("status utf8")
+                .to_string();
+        (spec, status)
+    }
+
     #[::fuchsia::test]
     async fn test_dm_table_load_validation() {
         spawn_kernel_and_run(async |current_task| {
@@ -4573,7 +4855,6 @@ mod tests {
             let dm_device = registry.devices.lock().get(&dm_minor).expect("dm device").clone();
 
             let ioctl_size = std::mem::size_of::<uapi::dm_ioctl>() as u32;
-            let spec_size = std::mem::size_of::<uapi::dm_target_spec>() as u32;
             let sectors = (data.len() as u64) / SECTOR_SIZE;
             let valid_params = format!("1 7:0 7:1 4096 4096 2 0 sha256 {root_hex} aabb");
 
@@ -4646,28 +4927,13 @@ mod tests {
             assert_eq!(out.data(), data.as_slice());
 
             // Query DM_TABLE_STATUS -> "V".
-            let mut table_status_io = init_dm_ioctl(dev_name);
-            table_status_io.data_start = ioctl_size;
-            table_status_io.data_size = ioctl_size + 256;
-            let mut table_status_buf = table_status_io.as_bytes().to_vec();
-            table_status_buf.resize(table_status_io.data_size as usize, 0);
-            dm_ioctl_call(current_task, &dm_control, DM_TABLE_STATUS, &mut table_status_buf)
-                .expect("DM_TABLE_STATUS valid");
-            let status_spec = uapi::dm_target_spec::read_from_bytes(
-                &table_status_buf[ioctl_size as usize..(ioctl_size + spec_size) as usize],
-            )
-            .expect("status spec");
+            let (status_spec, status_str) =
+                query_dm_verity_status(current_task, &dm_control, dev_name);
             let mut expected_target_type = [0 as std::ffi::c_char; DM_MAX_TYPE_NAME as usize];
             for (dst, &b) in expected_target_type.iter_mut().zip(b"verity") {
                 *dst = b as std::ffi::c_char;
             }
             assert_eq!(status_spec.target_type, expected_target_type);
-            let status_str = std::ffi::CStr::from_bytes_until_nul(
-                &table_status_buf[(ioctl_size + spec_size) as usize..],
-            )
-            .expect("status cstr")
-            .to_str()
-            .expect("status utf8");
             assert_eq!(status_str, "V");
 
             // Corrupt backing data block 0 -> read fails with EINVAL and status becomes "C".
@@ -4678,16 +4944,7 @@ mod tests {
                 error!(EINVAL)
             );
 
-            let mut table_status_buf = table_status_io.as_bytes().to_vec();
-            table_status_buf.resize(table_status_io.data_size as usize, 0);
-            dm_ioctl_call(current_task, &dm_control, DM_TABLE_STATUS, &mut table_status_buf)
-                .expect("DM_TABLE_STATUS corrupt");
-            let status_str = std::ffi::CStr::from_bytes_until_nul(
-                &table_status_buf[(ioctl_size + spec_size) as usize..],
-            )
-            .expect("status cstr")
-            .to_str()
-            .expect("status utf8");
+            let (_, status_str) = query_dm_verity_status(current_task, &dm_control, dev_name);
             assert_eq!(status_str, "C");
         })
         .await;
@@ -5751,6 +6008,799 @@ mod tests {
                 ],
                 &[("dm-a", created_a.dev), ("dm-bb", created_b.dev)],
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_device_read_bounds_sector_start_and_error_target() {
+        spawn_kernel_and_run(async |current_task| {
+            let block_size = 4096usize;
+            let data: Vec<u8> = (0..(block_size * 2)).map(|i| ((i * 7) % 251) as u8).collect();
+            let salt = b"\xaa\xbb";
+            let (tree, root_hex) = build_sha256_merkle_tree(&data, block_size, salt);
+            install_test_block_devices(current_task, vec![(0, data.clone()), (1, tree)]);
+            device_mapper_init(current_task.kernel()).expect("device_mapper_init");
+
+            // Valid length with non-zero sector_start returns Ok(0) before `start`, reads and
+            // verifies data at `offset = start`, and returns Ok(0) at `offset = end`.
+            let sectors = (data.len() as u64) / SECTOR_SIZE;
+            let params = format!("1 7:0 7:1 4096 4096 2 0 sha256 {root_hex} aabb");
+            let shifted_dm = Arc::new(DmDevice::default());
+            let shifted_target_type = parse_parameter_string(
+                current_task,
+                &shifted_dm,
+                "verity",
+                &params,
+                sectors,
+                DeviceMapperFlags::READONLY,
+            )
+            .expect("shifted verity target");
+            let shifted_target = DmDeviceTarget {
+                sector_start: 8,
+                length: sectors,
+                status: 0,
+                name: [0; DM_MAX_TYPE_NAME as usize],
+                target_type: shifted_target_type,
+            };
+            let start_bytes = 8usize * SECTOR_SIZE as usize;
+            let shifted_file = new_dm_device_file(
+                current_task,
+                Some(DmDeviceTable { targets: vec![shifted_target], readonly: true }),
+                false,
+                OpenFlags::RDONLY,
+            );
+            let mut out = VecOutputBuffer::new(block_size);
+            assert_eq!(shifted_file.ops().read(&shifted_file, current_task, 0, &mut out), Ok(0));
+            let mut in_range_out = VecOutputBuffer::new(data.len());
+            assert_eq!(
+                shifted_file.ops().read(
+                    &shifted_file,
+                    current_task,
+                    start_bytes,
+                    &mut in_range_out
+                ),
+                Ok(data.len())
+            );
+            assert_eq!(in_range_out.data(), data.as_slice());
+            let mut at_end_out = VecOutputBuffer::new(block_size);
+            assert_eq!(
+                shifted_file.ops().read(
+                    &shifted_file,
+                    current_task,
+                    start_bytes + data.len(),
+                    &mut at_end_out,
+                ),
+                Ok(0)
+            );
+
+            // Overflowing Verity target length returns EINVAL cleanly.
+            let backing = anon_test_file(
+                current_task,
+                Box::new(InMemoryBlockOps {
+                    data: Arc::new(data.clone()),
+                    corrupt_first_byte: Arc::new(AtomicBool::new(false)),
+                    max_read_len: None,
+                }),
+                OpenFlags::RDONLY,
+            );
+            let mut overflow_target = new_verity_target(backing);
+            overflow_target.length = u64::MAX;
+            let overflow_table = DmDeviceTable { targets: vec![overflow_target], readonly: true };
+            assert_eq!(overflow_table.size(), usize::MAX);
+            let overflow_file =
+                new_dm_device_file(current_task, Some(overflow_table), false, OpenFlags::RDONLY);
+            let mut out = VecOutputBuffer::new(block_size);
+            assert_eq!(
+                overflow_file.ops().read(&overflow_file, current_task, 0, &mut out),
+                error!(EINVAL)
+            );
+
+            // Error target with u64::MAX length returns EIO at offset 0, and shifted Error target
+            // returns Ok(0) before sector_start.
+            let mut max_err_target = new_error_target();
+            max_err_target.length = u64::MAX;
+            let max_err_file = new_dm_device_file(
+                current_task,
+                Some(DmDeviceTable { targets: vec![max_err_target], readonly: true }),
+                false,
+                OpenFlags::RDONLY,
+            );
+            let mut out = VecOutputBuffer::new(block_size);
+            assert_eq!(
+                max_err_file.ops().read(&max_err_file, current_task, 0, &mut out),
+                error!(EIO)
+            );
+
+            let mut shifted_err_target = new_error_target();
+            shifted_err_target.sector_start = 8;
+            let shifted_err_file = new_dm_device_file(
+                current_task,
+                Some(DmDeviceTable { targets: vec![shifted_err_target], readonly: true }),
+                false,
+                OpenFlags::RDONLY,
+            );
+            let mut out = VecOutputBuffer::new(block_size);
+            assert_eq!(
+                shifted_err_file.ops().read(&shifted_err_file, current_task, 0, &mut out),
+                Ok(0)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_device_nested_read_without_state_lock() {
+        struct ReadLockCheckingOps {
+            backing: FileHandle,
+            devices_to_lock: Vec<Arc<DmDevice>>,
+            checked: Arc<AtomicBool>,
+        }
+
+        impl FileOps for ReadLockCheckingOps {
+            fileops_impl_seekable!();
+            fileops_impl_noop_sync!();
+
+            fn read(
+                &self,
+                _file: &FileObject,
+                current_task: &CurrentTask,
+                offset: usize,
+                data: &mut dyn OutputBuffer,
+            ) -> Result<usize, Errno> {
+                // Re-locking both devices verifies `DmDeviceFile::read` released
+                // `DmDeviceStateLock` before delegating in both debug and release builds.
+                for device in &self.devices_to_lock {
+                    let _state = device.state.lock();
+                }
+                self.checked.store(true, Ordering::Relaxed);
+                self.backing.ops().read(&*self.backing, current_task, offset, data)
+            }
+
+            fn write(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+                _offset: usize,
+                _data: &mut dyn InputBuffer,
+            ) -> Result<usize, Errno> {
+                error!(EACCES)
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let block_size = 4096usize;
+            let data: Vec<u8> = (0..(block_size * 2)).map(|i| ((i * 7) % 251) as u8).collect();
+            let salt = b"\xaa\xbb";
+            let (tree, root_hex) = build_sha256_merkle_tree(&data, block_size, salt);
+            install_test_block_devices(current_task, vec![(0, data.clone()), (1, tree)]);
+            device_mapper_init(current_task.kernel()).expect("device_mapper_init");
+
+            let sectors = (data.len() as u64) / SECTOR_SIZE;
+            let params = format!("1 7:0 7:1 4096 4096 2 0 sha256 {root_hex} aabb");
+            let inner_dm = Arc::new(DmDevice::default());
+            let outer_dm = Arc::new(DmDevice::default());
+            let checked = Arc::new(AtomicBool::new(false));
+            let TargetType::Verity(inner_template) = parse_parameter_string(
+                current_task,
+                &inner_dm,
+                "verity",
+                &params,
+                sectors,
+                DeviceMapperFlags::READONLY,
+            )
+            .expect("inner verity target") else {
+                panic!("expected verity target");
+            };
+            let lock_checking_backing = anon_test_file(
+                current_task,
+                Box::new(ReadLockCheckingOps {
+                    backing: Arc::clone(&inner_template.block_device),
+                    devices_to_lock: vec![Arc::clone(&outer_dm), Arc::clone(&inner_dm)],
+                    checked: Arc::clone(&checked),
+                }),
+                OpenFlags::RDONLY,
+            );
+            resume_verity_with_backing(&inner_dm, &inner_template, sectors, lock_checking_backing);
+            let inner_file = open_dm_device_file(current_task, &inner_dm, OpenFlags::RDONLY);
+
+            let TargetType::Verity(outer_template) = parse_parameter_string(
+                current_task,
+                &outer_dm,
+                "verity",
+                &params,
+                sectors,
+                DeviceMapperFlags::READONLY,
+            )
+            .expect("outer verity template") else {
+                panic!("expected verity target");
+            };
+            resume_verity_with_backing(&outer_dm, &outer_template, sectors, inner_file);
+
+            let outer_file = open_dm_device_file(current_task, &outer_dm, OpenFlags::RDONLY);
+            let mut nested_out = VecOutputBuffer::new(data.len());
+            let read = outer_file
+                .ops()
+                .read(&outer_file, current_task, 0, &mut nested_out)
+                .expect("nested dm -> dm read");
+            assert_eq!(read, data.len());
+            assert_eq!(nested_out.data(), data.as_slice());
+            assert!(checked.load(Ordering::Relaxed));
+        })
+        .await;
+    }
+
+    struct MultichunkVeritySetup {
+        dm_control: FileHandle,
+        registry: Arc<DeviceMapperRegistry>,
+        template_verity: Box<VerityTarget>,
+        data: Vec<u8>,
+        block_size: usize,
+        sectors: u64,
+    }
+
+    fn setup_multichunk_verity(current_task: &CurrentTask) -> MultichunkVeritySetup {
+        let block_size = 4096usize;
+        let salt = b"\xaa\xbb";
+        let large_blocks = (MAX_DM_READ_CHUNK_SIZE / block_size) + 4;
+        let data: Vec<u8> =
+            (0..(block_size * large_blocks)).map(|i| ((i * 13) % 251) as u8).collect();
+        let (large_tree, large_root_hex) = build_sha256_merkle_tree(&data, block_size, salt);
+
+        // Minor 0 serves `data` with a 5000-byte per-read cap (non-block-aligned) to
+        // exercise multi-chunk verified reads and partial backing-read reassembly.
+        install_test_block_devices_with_caps(
+            current_task,
+            vec![(0, data.clone(), Some(5000)), (1, large_tree, None)],
+        );
+        device_mapper_init(current_task.kernel()).expect("device_mapper_init");
+
+        let registry = current_task.kernel().expando.get::<DeviceMapperRegistry>();
+        let dm_control = anon_test_file(
+            current_task,
+            Box::new(DeviceMapper::new(registry.clone())),
+            OpenFlags::RDWR,
+        );
+        let sectors = (data.len() as u64) / SECTOR_SIZE;
+        let large_params = format!(
+            "1 7:0 7:1 {block_size} {block_size} {large_blocks} 0 sha256 {large_root_hex} aabb"
+        );
+        assert!(data.len() > MAX_DM_READ_CHUNK_SIZE);
+
+        let clean_dm = Arc::new(DmDevice::default());
+        let TargetType::Verity(template_verity) = parse_parameter_string(
+            current_task,
+            &clean_dm,
+            "verity",
+            &large_params,
+            sectors,
+            DeviceMapperFlags::READONLY,
+        )
+        .expect("large verity target") else {
+            panic!("expected verity target");
+        };
+        MultichunkVeritySetup { dm_control, registry, template_verity, data, block_size, sectors }
+    }
+
+    fn install_multichunk_verity_device(
+        current_task: &CurrentTask,
+        setup: &MultichunkVeritySetup,
+        name: &str,
+        backing: FileHandle,
+    ) -> (Arc<DmDevice>, FileHandle) {
+        let mut create_buf = init_dm_ioctl(name).as_bytes().to_vec();
+        dm_ioctl_call(current_task, &setup.dm_control, DM_DEV_CREATE, &mut create_buf)
+            .expect("DM_DEV_CREATE");
+        let created_minor = DeviceId::from_bits(
+            uapi::dm_ioctl::read_from_bytes(&create_buf).expect("create ioctl").dev,
+        )
+        .minor();
+        let dm = setup.registry.devices.lock().get(&created_minor).expect("dm device").clone();
+        resume_verity_with_backing(&dm, &setup.template_verity, setup.sectors, backing);
+        let file = open_dm_device_file(current_task, &dm, OpenFlags::RDONLY);
+        (dm, file)
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_device_read_multichunk_partial_and_later_chunk_failures() {
+        struct BackingFailAfterOffsetOps {
+            data: Arc<Vec<u8>>,
+            fail_from: usize,
+            err: Errno,
+        }
+
+        impl FileOps for BackingFailAfterOffsetOps {
+            fileops_impl_seekable!();
+            fileops_impl_noop_sync!();
+
+            fn read(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+                offset: usize,
+                data: &mut dyn OutputBuffer,
+            ) -> Result<usize, Errno> {
+                if offset >= self.fail_from {
+                    return Err(self.err.clone());
+                }
+                let avail_end = std::cmp::min(self.data.len(), self.fail_from);
+                if offset >= avail_end {
+                    return Ok(0);
+                }
+                let to_copy = std::cmp::min(data.available(), avail_end - offset);
+                data.write_all(&self.data[offset..offset + to_copy])
+            }
+
+            fn write(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+                _offset: usize,
+                _data: &mut dyn InputBuffer,
+            ) -> Result<usize, Errno> {
+                error!(EACCES)
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let setup = setup_multichunk_verity(current_task);
+
+            // Clean multi-chunk read over partial 5000-byte backing reads succeeds completely.
+            let (_clean_dm, clean_file) = install_multichunk_verity_device(
+                current_task,
+                &setup,
+                "dm-c2-clean",
+                setup.template_verity.block_device.clone(),
+            );
+            let mut large_out = VecOutputBuffer::new(setup.data.len());
+            let large_read = clean_file
+                .ops()
+                .read(&clean_file, current_task, 0, &mut large_out)
+                .expect("multi-chunk read over partial backing");
+            assert_eq!(large_read, setup.data.len());
+            assert_eq!(large_out.data(), setup.data.as_slice());
+
+            let chunk1_len = MAX_DM_READ_CHUNK_SIZE;
+            let mid_chunk_len = chunk1_len + 2 * setup.block_size;
+            let mut corrupt_c2_data = setup.data.clone();
+            corrupt_c2_data[chunk1_len] ^= 0xff;
+            let in_mem_backing = |bytes: Vec<u8>| {
+                anon_test_file(
+                    current_task,
+                    Box::new(InMemoryBlockOps {
+                        data: Arc::new(bytes),
+                        corrupt_first_byte: Arc::new(AtomicBool::new(false)),
+                        max_read_len: None,
+                    }),
+                    OpenFlags::RDONLY,
+                )
+            };
+
+            struct Chunk2Case {
+                name: &'static str,
+                backing: FileHandle,
+                expected_read_len: usize,
+                expected_status: &'static str,
+                tail_offset: usize,
+                expected_tail_result: Result<usize, Errno>,
+            }
+            let chunk2_cases = [
+                Chunk2Case {
+                    name: "dm-c2-corrupt",
+                    backing: in_mem_backing(corrupt_c2_data),
+                    expected_read_len: chunk1_len,
+                    expected_status: "C",
+                    tail_offset: chunk1_len,
+                    expected_tail_result: error!(EINVAL),
+                },
+                Chunk2Case {
+                    name: "dm-c2-short-eof",
+                    backing: in_mem_backing(setup.data[..chunk1_len + 100].to_vec()),
+                    expected_read_len: chunk1_len,
+                    expected_status: "V",
+                    tail_offset: chunk1_len,
+                    expected_tail_result: error!(EINVAL),
+                },
+                Chunk2Case {
+                    name: "dm-c2-backing-err",
+                    backing: anon_test_file(
+                        current_task,
+                        Box::new(BackingFailAfterOffsetOps {
+                            data: Arc::new(setup.data.clone()),
+                            fail_from: chunk1_len,
+                            err: errno!(EIO),
+                        }),
+                        OpenFlags::RDONLY,
+                    ),
+                    expected_read_len: chunk1_len,
+                    expected_status: "V",
+                    tail_offset: chunk1_len,
+                    expected_tail_result: error!(EIO),
+                },
+                Chunk2Case {
+                    name: "dm-c2-aligned-boundary-eof",
+                    backing: in_mem_backing(setup.data[..chunk1_len].to_vec()),
+                    expected_read_len: chunk1_len,
+                    expected_status: "V",
+                    tail_offset: chunk1_len,
+                    expected_tail_result: Ok(0),
+                },
+                Chunk2Case {
+                    name: "dm-c2-aligned-mid-eof",
+                    backing: in_mem_backing(setup.data[..mid_chunk_len].to_vec()),
+                    expected_read_len: mid_chunk_len,
+                    expected_status: "V",
+                    tail_offset: mid_chunk_len,
+                    expected_tail_result: Ok(0),
+                },
+            ];
+            for case in chunk2_cases {
+                let (_dm, file) =
+                    install_multichunk_verity_device(current_task, &setup, case.name, case.backing);
+                let mut out = VecOutputBuffer::new(setup.data.len());
+                assert_eq!(
+                    file.ops().read(&file, current_task, 0, &mut out),
+                    Ok(case.expected_read_len),
+                    "{}",
+                    case.name
+                );
+                assert_eq!(out.data(), &setup.data[..case.expected_read_len], "{}", case.name);
+                assert_eq!(
+                    query_dm_verity_status(current_task, &setup.dm_control, case.name).1,
+                    case.expected_status,
+                    "{}",
+                    case.name
+                );
+                let mut tail_out = VecOutputBuffer::new(setup.block_size);
+                assert_eq!(
+                    file.ops().read(&file, current_task, case.tail_offset, &mut tail_out),
+                    case.expected_tail_result,
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    query_dm_verity_status(current_task, &setup.dm_control, case.name).1,
+                    case.expected_status,
+                    "{}",
+                    case.name
+                );
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_device_read_multichunk_user_buffer_efault() {
+        spawn_kernel_and_run(async |current_task| {
+            let setup = setup_multichunk_verity(current_task);
+            let total_len = setup.data.len();
+            let chunk1_len = MAX_DM_READ_CHUNK_SIZE;
+            assert!(total_len > chunk1_len);
+
+            let (_dm, file) = install_multichunk_verity_device(
+                current_task,
+                &setup,
+                "dm-user-efault",
+                setup.template_verity.block_device.clone(),
+            );
+
+            // Multi-chunk `UserBuffersOutputBuffer` read across a full mapped range advances
+            // across chunks and writes all bytes.
+            let full_addr = map_memory_anywhere(current_task, total_len as u64);
+            let mut full_user_out =
+                UserBuffersOutputBuffer::unified_new_at(current_task, full_addr, total_len)
+                    .expect("full UserBuffersOutputBuffer");
+            assert_eq!(file.ops().read(&file, current_task, 0, &mut full_user_out), Ok(total_len));
+            assert_eq!(full_user_out.bytes_written(), total_len);
+            assert_eq!(full_user_out.available(), 0);
+            let written = current_task.read_memory_to_vec(full_addr, total_len).expect("read full");
+            assert_eq!(written, setup.data);
+            current_task.mm().expect("mm").unmap(full_addr, total_len).expect("unmap full");
+
+            // Unmapping the second chunk (`[chunk1_len .. total_len)`) lets chunk 1 succeed and
+            // advance `UserBuffersOutputBuffer`, then returns `Ok(chunk1_len)` on chunk 2 `EFAULT`
+            // while preserving `"V"` status.
+            let partial_addr = map_memory_anywhere(current_task, total_len as u64);
+            let chunk2_addr = (partial_addr + chunk1_len).expect("chunk2 addr");
+            current_task
+                .mm()
+                .expect("mm")
+                .unmap(chunk2_addr, total_len - chunk1_len)
+                .expect("unmap chunk2");
+            let mut partial_user_out =
+                UserBuffersOutputBuffer::unified_new_at(current_task, partial_addr, total_len)
+                    .expect("partial UserBuffersOutputBuffer");
+            assert_eq!(
+                file.ops().read(&file, current_task, 0, &mut partial_user_out),
+                Ok(chunk1_len)
+            );
+            assert_eq!(partial_user_out.bytes_written(), chunk1_len);
+            assert_eq!(partial_user_out.available(), total_len - chunk1_len);
+            let partial_written =
+                current_task.read_memory_to_vec(partial_addr, chunk1_len).expect("read chunk1");
+            assert_eq!(partial_written, setup.data[..chunk1_len]);
+            assert_eq!(
+                query_dm_verity_status(current_task, &setup.dm_control, "dm-user-efault").1,
+                "V"
+            );
+
+            // Reading directly into the unmapped range with zero prior progress returns `EFAULT`
+            // and still preserves `"V"` status.
+            let mut unmapped_out = UserBuffersOutputBuffer::unified_new_at(
+                current_task,
+                chunk2_addr,
+                setup.block_size,
+            )
+            .expect("unmapped UserBuffersOutputBuffer");
+            assert_eq!(
+                file.ops().read(&file, current_task, chunk1_len, &mut unmapped_out),
+                error!(EFAULT)
+            );
+            assert_eq!(
+                query_dm_verity_status(current_task, &setup.dm_control, "dm-user-efault").1,
+                "V"
+            );
+            current_task.mm().expect("mm").unmap(partial_addr, chunk1_len).expect("unmap chunk1");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_device_read_short_eof_vs_corrupted_status() {
+        spawn_kernel_and_run(async |current_task| {
+            let block_size = 4096usize;
+            let data: Vec<u8> = (0..(block_size * 2)).map(|i| ((i * 7) % 251) as u8).collect();
+            let salt = b"\xaa\xbb";
+            let (tree, root_hex) = build_sha256_merkle_tree(&data, block_size, salt);
+            let short_unaligned_data = data[..block_size + 100].to_vec();
+            let corrupt_flags = install_test_block_devices_with_corrupt_flags(
+                current_task,
+                vec![(0, data.clone()), (1, tree), (2, short_unaligned_data)],
+            );
+            device_mapper_init(current_task.kernel()).expect("device_mapper_init");
+
+            let registry = current_task.kernel().expando.get::<DeviceMapperRegistry>();
+            let dm_control = anon_test_file(
+                current_task,
+                Box::new(DeviceMapper::new(registry.clone())),
+                OpenFlags::RDWR,
+            );
+            let ioctl_size = std::mem::size_of::<uapi::dm_ioctl>() as u32;
+            let sectors = (data.len() as u64) / SECTOR_SIZE;
+
+            let setup_verity_dev = |name: &str, data_minor: u32| -> FileHandle {
+                let mut create_buf = init_dm_ioctl(name).as_bytes().to_vec();
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, &mut create_buf)
+                    .expect("DM_DEV_CREATE");
+                let minor = DeviceId::from_bits(
+                    uapi::dm_ioctl::read_from_bytes(&create_buf).expect("parse create").dev,
+                )
+                .minor();
+                let params = format!("1 7:{data_minor} 7:1 4096 4096 2 0 sha256 {root_hex} aabb");
+                let payload =
+                    build_single_target_payload(0, sectors, b"verity", params.as_bytes(), None);
+                let mut load_buf =
+                    build_table_load_buf(name, DM_READONLY_FLAG, 1, ioctl_size, None, &payload);
+                dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut load_buf)
+                    .expect("DM_TABLE_LOAD");
+                let mut resume_buf = init_dm_ioctl(name).as_bytes().to_vec();
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_SUSPEND, &mut resume_buf)
+                    .expect("DM_DEV_SUSPEND");
+                let dm = registry.devices.lock().get(&minor).expect("dm").clone();
+                open_dm_device_file(current_task, &dm, OpenFlags::RDONLY)
+            };
+
+            // Unaligned short EOF returns EINVAL without marking the target corrupted (`"V"`).
+            let short_file = setup_verity_dev("dm-short-eof", 2);
+            let mut out = VecOutputBuffer::new(data.len());
+            assert_eq!(
+                short_file.ops().read(&short_file, current_task, 0, &mut out),
+                error!(EINVAL)
+            );
+            assert_eq!(query_dm_verity_status(current_task, &dm_control, "dm-short-eof").1, "V");
+
+            // Actual corrupted full block returns EINVAL and transitions status to `"C"`.
+            let corrupt_file = setup_verity_dev("dm-corrupt-block", 0);
+            corrupt_flags.get(&0).expect("flag 0").store(true, Ordering::Relaxed);
+            let mut corrupt_out = VecOutputBuffer::new(block_size);
+            assert_eq!(
+                corrupt_file.ops().read(&corrupt_file, current_task, 0, &mut corrupt_out),
+                error!(EINVAL)
+            );
+            assert_eq!(
+                query_dm_verity_status(current_task, &dm_control, "dm-corrupt-block").1,
+                "C"
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_device_read_cycle_returns_eloop() {
+        spawn_kernel_and_run(async |current_task| {
+            let block_size = 4096usize;
+            let data: Vec<u8> = (0..(block_size * 2)).map(|i| ((i * 7) % 251) as u8).collect();
+            let salt = b"\xaa\xbb";
+            let (tree, root_hex) = build_sha256_merkle_tree(&data, block_size, salt);
+            install_test_block_devices(current_task, vec![(0, data.clone()), (1, tree)]);
+            device_mapper_init(current_task.kernel()).expect("device_mapper_init");
+
+            let sectors = (data.len() as u64) / SECTOR_SIZE;
+            let params = format!("1 7:0 7:1 4096 4096 2 0 sha256 {root_hex} aabb");
+            let read_cycle_slot = Arc::new(std::sync::OnceLock::new());
+            let late_read_wrapper = anon_test_file(
+                current_task,
+                Box::new(LateBoundDelegatingOps { target: Arc::clone(&read_cycle_slot) }),
+                OpenFlags::RDONLY,
+            );
+            let cycle_dm = new_dm_device(None, false);
+            let TargetType::Verity(cycle_template) = parse_parameter_string(
+                current_task,
+                &cycle_dm,
+                "verity",
+                &params,
+                sectors,
+                DeviceMapperFlags::READONLY,
+            )
+            .expect("cycle template") else {
+                panic!("expected verity target");
+            };
+            resume_verity_with_backing(&cycle_dm, &cycle_template, sectors, late_read_wrapper);
+            let cycle_file = open_dm_device_file(current_task, &cycle_dm, OpenFlags::RDONLY);
+            read_cycle_slot.set(cycle_file.clone()).expect("bind read cycle");
+            let mut out = VecOutputBuffer::new(block_size);
+            assert_eq!(
+                cycle_file.ops().read(&cycle_file, current_task, 0, &mut out),
+                error!(ELOOP)
+            );
+            let mut state = cycle_dm.state.lock();
+            cycle_dm.remove_active_table(&mut state);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_device_ioctl_delegation_cycles_and_errors() {
+        struct IoctlLockCheckingOps {
+            devices_to_lock: Vec<Arc<DmDevice>>,
+            expected_request: u32,
+            return_value: usize,
+        }
+
+        impl FileOps for IoctlLockCheckingOps {
+            fileops_impl_dataless!();
+            fileops_impl_seekable!();
+            fileops_impl_noop_sync!();
+
+            fn ioctl(
+                &self,
+                _file: &FileObject,
+                _current_task: &CurrentTask,
+                request: u32,
+                _arg: SyscallArg,
+            ) -> Result<SyscallResult, Errno> {
+                assert_eq!(request, self.expected_request);
+                // Re-locking these `DmDevice`s succeeds only if `DmDeviceFile::ioctl` dropped
+                // `DmDeviceStateLock` before delegating.
+                for device in &self.devices_to_lock {
+                    let _state = device.state.lock();
+                }
+                Ok(self.return_value.into())
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            // 1. Nested `dm -> dm` delegation works without holding `DmDeviceStateLock`.
+            let inner_dm = new_dm_device(None, false);
+            let outer_dm = new_dm_device(None, false);
+            let backing = anon_test_file(
+                current_task,
+                Box::new(IoctlLockCheckingOps {
+                    devices_to_lock: vec![Arc::clone(&inner_dm), Arc::clone(&outer_dm)],
+                    expected_request: 0x1234,
+                    return_value: 42,
+                }),
+                OpenFlags::RDONLY,
+            );
+            resume_with_table(
+                &inner_dm,
+                DmDeviceTable { targets: vec![new_verity_target(backing.clone())], readonly: true },
+            );
+            let inner_file = open_dm_device_file(current_task, &inner_dm, OpenFlags::RDONLY);
+            resume_with_table(
+                &outer_dm,
+                DmDeviceTable {
+                    targets: vec![new_verity_target(inner_file.clone())],
+                    readonly: true,
+                },
+            );
+            let outer_file = open_dm_device_file(current_task, &outer_dm, OpenFlags::RDONLY);
+            assert_eq!(
+                outer_file.ops().ioctl(&outer_file, current_task, 0x1234, 0usize.into()),
+                Ok(42.into())
+            );
+
+            // 2. `ENOTTY` when suspended, when no active table, when multiple targets, or on an
+            // "error" target.
+            {
+                let mut state = outer_dm.state.lock();
+                outer_dm.suspend(&mut state);
+            }
+            assert_eq!(
+                outer_file.ops().ioctl(&outer_file, current_task, 0x1234, 0usize.into()),
+                error!(ENOTTY)
+            );
+            {
+                let mut state = outer_dm.state.lock();
+                outer_dm.remove_active_table(&mut state);
+                outer_dm.resume(&mut state);
+            }
+            assert_eq!(
+                outer_file.ops().ioctl(&outer_file, current_task, 0x1234, 0usize.into()),
+                error!(ENOTTY)
+            );
+            let err_file = new_dm_device_file(
+                current_task,
+                Some(DmDeviceTable { targets: vec![new_error_target()], readonly: true }),
+                false,
+                OpenFlags::RDONLY,
+            );
+            assert_eq!(
+                err_file.ops().ioctl(&err_file, current_task, 0x1234, 0usize.into()),
+                error!(ENOTTY)
+            );
+            let multi_file = new_dm_device_file(
+                current_task,
+                Some(DmDeviceTable {
+                    targets: vec![new_verity_target(backing.clone()), new_verity_target(backing)],
+                    readonly: true,
+                }),
+                false,
+                OpenFlags::RDONLY,
+            );
+            assert_eq!(
+                multi_file.ops().ioctl(&multi_file, current_task, 0x1234, 0usize.into()),
+                error!(ENOTTY)
+            );
+
+            // 3. Direct and 2-device cycles fail with `ELOOP`.
+            let self_dm = new_dm_device(None, false);
+            let self_file = open_dm_device_file(current_task, &self_dm, OpenFlags::RDONLY);
+            resume_with_table(
+                &self_dm,
+                DmDeviceTable {
+                    targets: vec![new_verity_target(self_file.clone())],
+                    readonly: true,
+                },
+            );
+            assert_eq!(
+                self_file.ops().ioctl(&self_file, current_task, 0x1234, 0usize.into()),
+                error!(ELOOP)
+            );
+            {
+                let mut state = self_dm.state.lock();
+                self_dm.remove_active_table(&mut state);
+            }
+
+            let target_slot = Arc::new(std::sync::OnceLock::new());
+            let late_wrapper = anon_test_file(
+                current_task,
+                Box::new(LateBoundDelegatingOps { target: Arc::clone(&target_slot) }),
+                OpenFlags::RDONLY,
+            );
+            let dm_a = new_verity_dm_device(late_wrapper);
+            let dm_a_file = open_dm_device_file(current_task, &dm_a, OpenFlags::RDONLY);
+            let dm_b = new_verity_dm_device(dm_a_file.clone());
+            let dm_b_file = open_dm_device_file(current_task, &dm_b, OpenFlags::RDONLY);
+            target_slot.set(dm_b_file).expect("set cycle target");
+            assert_eq!(
+                dm_a_file.ops().ioctl(&dm_a_file, current_task, 0x1234, 0usize.into()),
+                error!(ELOOP)
+            );
+            {
+                let mut state = dm_a.state.lock();
+                dm_a.remove_active_table(&mut state);
+            }
         })
         .await;
     }
