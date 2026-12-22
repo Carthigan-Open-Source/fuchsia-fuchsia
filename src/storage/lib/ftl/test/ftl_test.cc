@@ -840,4 +840,148 @@ TEST(FtlTest, GetWearLagCountersCountsSaturatedBlocks) {
   EXPECT_EQ(2u, counters.wear_lag_ge_255_blocks);
 }
 
+TEST(FtlTest, NdmRamDriverUnpersistedBadBlockTracking) {
+  TestOptions options = kBoringTestOptions;
+  options.bad_block_interval = 0;
+  options.bad_block_burst = 1;
+
+  NdmRamDriver driver(kDefaultOptions, options);
+  ASSERT_EQ(nullptr, driver.Init());
+
+  // Use a separate block for each simulated bad block, plus one manually marked bad block and
+  // one block for writing synthetic NDM control-commit pages.
+  constexpr uint32_t kBlock0Page = 0;
+  constexpr uint32_t kBlock1Page = kPagesPerBlock;
+  constexpr uint32_t kFactoryBadPage = 2 * kPagesPerBlock;
+  constexpr uint32_t kCtrlPage0 = 3 * kPagesPerBlock;
+  constexpr uint32_t kCtrlPage1 = (3 * kPagesPerBlock) + 1;
+  constexpr uint32_t kPowerCutPage = 4 * kPagesPerBlock;
+
+  uint8_t ctrl_data[kPageSize] = {};
+  uint8_t ctrl_spare[kSpareSize];
+  memset(ctrl_spare, 0xFF, sizeof(ctrl_spare));
+  memcpy(&ctrl_spare[1], "NDMTA01", 7);
+  ctrl_spare[15] = 0;
+  // Version 2 header: major=2, minor=0, curr_page=1, last_page=1.
+  ctrl_data[0] = 2;
+  ctrl_data[4] = 1;
+  ctrl_data[6] = 1;
+
+  // Manually marked (or factory) bad blocks are never treated as unpersisted.
+  driver.SetBadBlock(kFactoryBadPage, true);
+  EXPECT_TRUE(driver.BadBlock(kFactoryBadPage));
+  EXPECT_FALSE(driver.UnpersistedBadBlock(kFactoryBadPage));
+
+  // Trigger a simulated bad block on block 0 without a power failure.
+  EXPECT_EQ(ftl::kNdmError, driver.NandErase(kBlock0Page));
+  EXPECT_TRUE(driver.BadBlock(kBlock0Page));
+  EXPECT_FALSE(driver.UnpersistedBadBlock(kBlock0Page));
+
+  // Detaching without a power failure must not allow retrying block 0.
+  driver.Detach();
+  EXPECT_FALSE(driver.UnpersistedBadBlock(kBlock0Page));
+
+  // Trigger a power failure before any control-block commit.
+  driver.SetPowerFailureDelay(0);
+  EXPECT_FALSE(driver.power_failure_triggered());
+  EXPECT_EQ(ftl::kNdmFatalError, driver.NandErase(kPowerCutPage));
+  EXPECT_TRUE(driver.power_failure_triggered());
+
+  // Restoring power clears power_failure_triggered(), while Detach() promotes block 0 (but not
+  // the factory bad block) into the unpersisted state.
+  driver.SetPowerFailureDelay(-1);
+  EXPECT_FALSE(driver.power_failure_triggered());
+  driver.Detach();
+  EXPECT_TRUE(driver.UnpersistedBadBlock(kBlock0Page));
+  EXPECT_FALSE(driver.UnpersistedBadBlock(kFactoryBadPage));
+
+  // A control-block commit in the next mount persists block 1 (discovered in this mount), while
+  // leaving block 0 unpersisted because NDM has not rediscovered block 0 yet.
+  EXPECT_EQ(ftl::kNdmError, driver.NandErase(kBlock1Page));
+  EXPECT_TRUE(driver.BadBlock(kBlock1Page));
+  EXPECT_FALSE(driver.UnpersistedBadBlock(kBlock1Page));
+  EXPECT_EQ(ftl::kNdmOk, driver.NandWrite(kCtrlPage0, 1, ctrl_data, ctrl_spare));
+  EXPECT_TRUE(driver.UnpersistedBadBlock(kBlock0Page));
+
+  // A power failure after committing block 1 must not make block 1 unpersisted again.
+  driver.SetPowerFailureDelay(0);
+  EXPECT_EQ(ftl::kNdmFatalError, driver.NandErase(kPowerCutPage));
+  driver.SetPowerFailureDelay(-1);
+  driver.Detach();
+  EXPECT_FALSE(driver.UnpersistedBadBlock(kBlock1Page));
+  EXPECT_TRUE(driver.UnpersistedBadBlock(kBlock0Page));
+
+  // Rediscovering block 0 returns kNdmError once and transitions it back to pending persistence.
+  EXPECT_EQ(ftl::kNdmError, driver.NandErase(kBlock0Page));
+  EXPECT_FALSE(driver.UnpersistedBadBlock(kBlock0Page));
+
+  // Committing a control page persists block 0 permanently, even across a later power failure.
+  EXPECT_EQ(ftl::kNdmOk, driver.NandWrite(kCtrlPage1, 1, ctrl_data, ctrl_spare));
+  driver.SetPowerFailureDelay(0);
+  EXPECT_EQ(ftl::kNdmFatalError, driver.NandErase(kPowerCutPage));
+  driver.SetPowerFailureDelay(-1);
+  driver.Detach();
+  EXPECT_FALSE(driver.UnpersistedBadBlock(kBlock0Page));
+}
+
+TEST(FtlTest, PowerCutBeforeBadBlockPersistAllowsRediscoveryThenPersists) {
+  // Format a clean base volume and clone it with bad-block simulation enabled.
+  auto base_driver_owned = std::make_unique<NdmRamDriver>(kDefaultOptions, kBoringTestOptions);
+  ASSERT_EQ(nullptr, base_driver_owned->Init());
+  NdmRamDriver* base_driver = base_driver_owned.get();
+  FtlShell base_shell;
+  ASSERT_TRUE(base_shell.InitWithDriver(std::move(base_driver_owned)));
+
+  TestOptions fault_options = kBoringTestOptions;
+  fault_options.bad_block_interval = 0;
+  fault_options.bad_block_burst = 1;
+  auto driver_owned = base_driver->Clone(fault_options);
+  NdmRamDriver* driver = driver_owned.get();
+
+  FtlShell ftl_shell;
+  ASSERT_TRUE(ftl_shell.InitWithDriver(std::move(driver_owned)));
+  ftl::Volume* volume = ftl_shell.volume();
+
+  // Delay 1 allows the first erase/write to hit SimulateBadBlock(), then cuts power on the next
+  // mutation inside ndmMarkBadBlockImpl() before NDM can write a control block.
+  driver->SetPowerFailureDelay(1);
+  uint8_t buf[kPageSize] = {};
+  ASSERT_NE(ZX_OK, volume->Write(0, 1, buf));
+  ASSERT_TRUE(driver->power_failure_triggered());
+  ASSERT_EQ(1u, driver->num_bad_blocks());
+
+  // Restore power and remount. The bad block interrupted before control commit is now unpersisted.
+  driver->SetPowerFailureDelay(-1);
+  ASSERT_FALSE(driver->power_failure_triggered());
+  ASSERT_EQ(nullptr, volume->ReAttach());
+
+  uint32_t unpersisted_block = kInvalidPage;
+  for (uint32_t b = 0; b < kDefaultOptions.num_blocks; ++b) {
+    if (driver->UnpersistedBadBlock(b * kPagesPerBlock)) {
+      unpersisted_block = b;
+      break;
+    }
+  }
+  ASSERT_NE(kInvalidPage, unpersisted_block);
+
+  // Erasing the block again lets NDM rediscover and persist it via ndmWrCtrl().
+  FTLN ftl = reinterpret_cast<FTLN>(
+      reinterpret_cast<ftl::VolumeImpl*>(volume)->GetInternalVolumeForTest());
+  ASSERT_EQ(0, FtlnEraseBlk(ftl, unpersisted_block));
+  EXPECT_TRUE(driver->BadBlock(unpersisted_block * kPagesPerBlock));
+  EXPECT_FALSE(driver->UnpersistedBadBlock(unpersisted_block * kPagesPerBlock));
+
+  ftl::Volume::Counters counters;
+  ASSERT_EQ(ZX_OK, volume->GetCounters(&counters));
+  EXPECT_GE(counters.running_bad_blocks, 1u);
+
+  // A subsequent power failure and remount must not revert the persisted bad block to unpersisted.
+  driver->SetPowerFailureDelay(0);
+  ASSERT_NE(ZX_OK, volume->Write(0, 1, buf));
+  ASSERT_TRUE(driver->power_failure_triggered());
+  driver->SetPowerFailureDelay(-1);
+  ASSERT_EQ(nullptr, volume->ReAttach());
+  EXPECT_FALSE(driver->UnpersistedBadBlock(unpersisted_block * kPagesPerBlock));
+}
+
 }  // namespace
