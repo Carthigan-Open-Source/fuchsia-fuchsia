@@ -24,6 +24,7 @@ mod device_mapper_test {
     const DM_VERSION0: u32 = 4;
     const DM_VERSION1: u32 = 0;
     const DM_VERSION2: u32 = 0;
+    const DM_IOCTL_DATA_SIZE_MIN: u32 = std::mem::offset_of!(dm_ioctl, data) as u32;
     const SECTOR_SIZE: u64 = 512;
     const LOOP_MAJOR: u32 = 7;
     const DATA_BLOCK_SIZE: usize = 4096;
@@ -375,6 +376,11 @@ mod device_mapper_test {
         fn remove(self) -> dm_ioctl {
             let mut this = std::mem::ManuallyDrop::new(self);
             this.remove_internal()
+        }
+
+        fn disarm(self) {
+            let mut this = std::mem::ManuallyDrop::new(self);
+            drop(std::mem::take(&mut this.name));
         }
 
         fn remove_internal(&mut self) -> dm_ioctl {
@@ -2732,5 +2738,302 @@ mod device_mapper_test {
         let mut baseline_buf =
             build_table_load_buf(&name, DM_READONLY_FLAG, 1, ioctl_size, None, &baseline_payload);
         assert_eq!(dm_table_load(&dm_control, &mut baseline_buf), Ok(()));
+    }
+
+    fn dm_ioctl_req(
+        dm_control: &std::fs::File,
+        request: u32,
+        io: &mut dm_ioctl,
+    ) -> Result<(), i32> {
+        // SAFETY: `dm_control` is a valid open file descriptor and `io` is an initialized
+        // `dm_ioctl` struct.
+        let ret = unsafe { libc::ioctl(dm_control.as_raw_fd(), request.try_into().unwrap(), io) };
+        if ret == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().raw_os_error().unwrap()) }
+    }
+
+    #[test]
+    #[serial]
+    fn dm_dev_create_name_and_uuid_validation() {
+        let dm_control = open_dm_control();
+
+        // Name starting with NUL followed by non-zero bytes must fail with EINVAL.
+        let mut nul_prefix = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut nul_prefix, vec![]);
+        nul_prefix.name[0] = 0;
+        nul_prefix.name[1] = b'a' as std::ffi::c_char;
+        assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_CREATE, &mut nul_prefix), Err(libc::EINVAL));
+
+        // Names containing '/' or matching reserved entries must fail with EINVAL.
+        for bad_name in ["a/b", "control", ".", ".."] {
+            let mut bad_io = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut bad_io, make_c_name(bad_name));
+            assert_eq!(
+                dm_ioctl_req(&dm_control, DM_DEV_CREATE, &mut bad_io),
+                Err(libc::EINVAL),
+                "expected EINVAL for bad_name={bad_name:?}"
+            );
+        }
+
+        // Non-NUL-terminated name succeeds and truncates the final byte to NUL (matching Linux).
+        {
+            let mut non_nul_name = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut non_nul_name, vec![]);
+            non_nul_name.name = [b'x' as std::ffi::c_char; DM_NAME_LEN as usize];
+            assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_CREATE, &mut non_nul_name), Ok(()));
+            let mut expected_name = [b'x' as std::ffi::c_char; DM_NAME_LEN as usize];
+            expected_name[DM_NAME_LEN as usize - 1] = 0;
+            let _trunc_name_guard = DmDeviceGuard::new(&dm_control, expected_name.to_vec());
+            assert_eq!(non_nul_name.name, expected_name);
+
+            // Subsequent DM_DEV_STATUS lookup with non-NUL-terminated name must also match.
+            let mut query = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut query, vec![]);
+            query.name = [b'x' as std::ffi::c_char; DM_NAME_LEN as usize];
+            assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_STATUS, &mut query), Ok(()));
+            assert_eq!(query.name, expected_name);
+        }
+
+        // Non-NUL-terminated uuid succeeds and truncates the final byte to NUL (matching Linux).
+        {
+            let trunc_uuid_name = make_c_name("dm-test-trunc-uuid");
+            let mut non_nul_uuid = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut non_nul_uuid, trunc_uuid_name.clone());
+            non_nul_uuid.uuid = [b'u' as std::ffi::c_char; DM_UUID_LEN as usize];
+            assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_CREATE, &mut non_nul_uuid), Ok(()));
+            let _trunc_uuid_guard = DmDeviceGuard::new(&dm_control, trunc_uuid_name);
+            let mut expected_uuid = [b'u' as std::ffi::c_char; DM_UUID_LEN as usize];
+            expected_uuid[DM_UUID_LEN as usize - 1] = 0;
+            assert_eq!(non_nul_uuid.uuid, expected_uuid);
+
+            // Subsequent DM_DEV_STATUS lookup by non-NUL uuid must also match.
+            let mut query = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut query, vec![]);
+            query.uuid = [b'u' as std::ffi::c_char; DM_UUID_LEN as usize];
+            assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_STATUS, &mut query), Ok(()));
+            assert_eq!(query.uuid, expected_uuid);
+        }
+
+        // Valid NUL-terminated name and uuid with non-zero trailing garbage after NUL succeed
+        // and store only the NUL-terminated prefix; subsequent lookups with trailing garbage also
+        // succeed, while duplicate names or non-empty UUIDs fail with EBUSY.
+        let clean_name = make_c_name("dm-test-clean-create");
+        let clean_uuid = make_c_name("clean-uuid-create");
+        let mut trailing_create = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut trailing_create, clean_name.clone());
+        trailing_create.name[clean_name.len()] = b'X' as std::ffi::c_char;
+        trailing_create.uuid[..clean_uuid.len()].copy_from_slice(&clean_uuid);
+        trailing_create.uuid[clean_uuid.len()] = b'Y' as std::ffi::c_char;
+        let dirty_name = trailing_create.name;
+        let dirty_uuid = trailing_create.uuid;
+        assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_CREATE, &mut trailing_create), Ok(()));
+        let _guard = DmDeviceGuard::new(&dm_control, clean_name.clone());
+
+        let status = dm_dev_status_by_name(&dm_control, &clean_name);
+        let mut expected_name = [0 as std::ffi::c_char; DM_NAME_LEN as usize];
+        expected_name[..clean_name.len()].copy_from_slice(&clean_name);
+        let mut expected_uuid = [0 as std::ffi::c_char; DM_UUID_LEN as usize];
+        expected_uuid[..clean_uuid.len()].copy_from_slice(&clean_uuid);
+        assert_eq!(status.name, expected_name);
+        assert_eq!(status.uuid, expected_uuid);
+
+        // Sending non-zero trailing garbage after NUL in name/uuid still finds the device on
+        // DM_DEV_STATUS. On Linux, `DM_DEV_STATUS` copies up to the first NUL byte without
+        // zero-padding trailing bytes, so verify the NUL-terminated prefix and the other field.
+        {
+            let mut query_name = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut query_name, vec![]);
+            query_name.name = dirty_name;
+            assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_STATUS, &mut query_name), Ok(()));
+            assert_eq!(
+                std::ffi::CStr::from_bytes_until_nul(query_name.name.as_bytes()).unwrap(),
+                std::ffi::CStr::from_bytes_until_nul(clean_name.as_bytes()).unwrap()
+            );
+            assert_eq!(query_name.uuid, expected_uuid);
+
+            let mut query_uuid = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut query_uuid, vec![]);
+            query_uuid.uuid = dirty_uuid;
+            assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_STATUS, &mut query_uuid), Ok(()));
+            assert_eq!(
+                std::ffi::CStr::from_bytes_until_nul(query_uuid.uuid.as_bytes()).unwrap(),
+                std::ffi::CStr::from_bytes_until_nul(clean_uuid.as_bytes()).unwrap()
+            );
+            assert_eq!(query_uuid.name, expected_name);
+        }
+
+        // Incompatible versions must fail with EINVAL before creation or device lookup across
+        // all guarded single-device control ioctls.
+        {
+            let missing_name = make_c_name("dm-test-missing-bad-version");
+            for name in [&clean_name, &missing_name] {
+                for bad_version in [[0, 0, 0], [DM_VERSION0 + 1, 0, 0], [DM_VERSION0, u32::MAX, 0]]
+                {
+                    for req in
+                        [DM_DEV_CREATE, DM_TABLE_LOAD, DM_DEV_SUSPEND, DM_DEV_STATUS, DM_DEV_REMOVE]
+                    {
+                        let mut bad_io = linux_uapi::dm_ioctl { ..Default::default() };
+                        init_io(&mut bad_io, name.clone());
+                        bad_io.version = bad_version;
+                        assert_eq!(
+                            dm_ioctl_req(&dm_control, req, &mut bad_io),
+                            Err(libc::EINVAL),
+                            "expected EINVAL for req={req:#x} version={bad_version:?}"
+                        );
+                    }
+                }
+            }
+            let _ = dm_dev_status_by_name(&dm_control, &clean_name);
+            let mut missing_status = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut missing_status, missing_name);
+            assert_eq!(
+                dm_ioctl_req(&dm_control, DM_DEV_STATUS, &mut missing_status),
+                Err(libc::ENXIO)
+            );
+        }
+
+        // Duplicate name or duplicate non-empty uuid must fail with EBUSY.
+        {
+            let mut dup_name = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut dup_name, clean_name.clone());
+            let other_uuid = make_c_name("other-uuid-create");
+            dup_name.uuid[..other_uuid.len()].copy_from_slice(&other_uuid);
+            assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_CREATE, &mut dup_name), Err(libc::EBUSY));
+
+            let other_name = make_c_name("dm-test-other-name");
+            let mut dup_uuid = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut dup_uuid, other_name);
+            dup_uuid.uuid[..clean_uuid.len()].copy_from_slice(&clean_uuid);
+            assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_CREATE, &mut dup_uuid), Err(libc::EBUSY));
+        }
+
+        // Two distinct devices both with empty UUID succeed.
+        {
+            let (_a_name, _guard_a) =
+                create_dm_device_with_name(&dm_control, "dm-test-empty-uuid-a");
+            let (_b_name, _guard_b) =
+                create_dm_device_with_name(&dm_control, "dm-test-empty-uuid-b");
+        }
+
+        // Two distinct devices whose `uuid` fields begin with NUL followed by non-zero trailing
+        // bytes normalize to empty UUIDs and both succeed. On Linux, `DM_DEV_CREATE` writes only
+        // byte 0 = NUL without clearing trailing input bytes, so verify empty CStr prefixes on
+        // the outputs and all-zero stored UUIDs via `dm_dev_status_by_name`.
+        {
+            let name_a = make_c_name("dm-test-nul-uuid-a");
+            let mut create_a = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut create_a, name_a.clone());
+            create_a.uuid[0] = 0;
+            create_a.uuid[1] = b'a' as std::ffi::c_char;
+            assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_CREATE, &mut create_a), Ok(()));
+            let _guard_a = DmDeviceGuard::new(&dm_control, name_a.clone());
+            assert!(
+                std::ffi::CStr::from_bytes_until_nul(create_a.uuid.as_bytes()).unwrap().is_empty()
+            );
+
+            let name_b = make_c_name("dm-test-nul-uuid-b");
+            let mut create_b = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut create_b, name_b.clone());
+            create_b.uuid[0] = 0;
+            create_b.uuid[1] = b'b' as std::ffi::c_char;
+            assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_CREATE, &mut create_b), Ok(()));
+            let _guard_b = DmDeviceGuard::new(&dm_control, name_b.clone());
+            assert!(
+                std::ffi::CStr::from_bytes_until_nul(create_b.uuid.as_bytes()).unwrap().is_empty()
+            );
+
+            let status_a = dm_dev_status_by_name(&dm_control, &name_a);
+            assert_eq!(status_a.uuid, [0; DM_UUID_LEN as usize]);
+            let status_b = dm_dev_status_by_name(&dm_control, &name_b);
+            assert_eq!(status_b.uuid, [0; DM_UUID_LEN as usize]);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn dm_control_data_size_bounds() {
+        let dm_control = open_dm_control();
+        let (existing_name, _guard) =
+            create_dm_device_with_name(&dm_control, "dm-test-data-size-bounds");
+        let missing_name = make_c_name("dm-test-missing-undersized");
+
+        // Control and load ioctls reject `data_size < DM_IOCTL_DATA_SIZE_MIN` (EINVAL) before
+        // device lookup.
+        for name in [&existing_name, &missing_name] {
+            for req in [DM_DEV_CREATE, DM_TABLE_LOAD, DM_DEV_SUSPEND, DM_DEV_STATUS, DM_DEV_REMOVE]
+            {
+                let mut undersized = linux_uapi::dm_ioctl { ..Default::default() };
+                init_io(&mut undersized, name.clone());
+                undersized.data_size = DM_IOCTL_DATA_SIZE_MIN - 1;
+                assert_eq!(
+                    dm_ioctl_req(&dm_control, req, &mut undersized),
+                    Err(libc::EINVAL),
+                    "expected EINVAL for data_size = DM_IOCTL_DATA_SIZE_MIN - 1 on req={req:#x}"
+                );
+            }
+        }
+
+        // `data_size == DM_IOCTL_DATA_SIZE_MIN` succeeds across single-device lifecycle ioctls.
+        let exact_name = make_c_name("dm-test-exact-min");
+        let mut exact_io = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut exact_io, exact_name.clone());
+        exact_io.data_size = DM_IOCTL_DATA_SIZE_MIN;
+        assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_CREATE, &mut exact_io), Ok(()));
+        let exact_guard = DmDeviceGuard::new(&dm_control, exact_name.clone());
+        for req in [DM_DEV_SUSPEND, DM_DEV_STATUS, DM_DEV_REMOVE] {
+            let mut req_io = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut req_io, exact_name.clone());
+            req_io.data_size = DM_IOCTL_DATA_SIZE_MIN;
+            assert_eq!(dm_ioctl_req(&dm_control, req, &mut req_io), Ok(()));
+        }
+        exact_guard.disarm();
+    }
+
+    #[test]
+    #[serial]
+    fn dm_dev_lookup_enxio() {
+        let dm_control = open_dm_control();
+        let (live_name, _guard) = create_dm_device_with_name(&dm_control, "dm-test-enxio-live");
+        let status = dm_dev_status_by_name(&dm_control, &live_name);
+        let dm_minor = libc::minor(status.dev);
+
+        // Missing device name -> ENXIO.
+        let mut missing_name = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut missing_name, make_c_name("dm-test-nonexistent-name"));
+        assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_STATUS, &mut missing_name), Err(libc::ENXIO));
+
+        // Missing UUID -> ENXIO.
+        let mut missing_uuid = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut missing_uuid, vec![]);
+        let bogus_uuid = make_c_name("dm-test-nonexistent-uuid");
+        missing_uuid.uuid[..bogus_uuid.len()].copy_from_slice(&bogus_uuid);
+        assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_STATUS, &mut missing_uuid), Err(libc::ENXIO));
+
+        // Empty name + empty uuid with zero `dev` -> ENXIO.
+        let mut zero_dev = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut zero_dev, vec![]);
+        assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_STATUS, &mut zero_dev), Err(libc::ENXIO));
+
+        // Empty name + empty uuid with non-DM major -> ENXIO.
+        let mut non_dm_dev = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut non_dm_dev, vec![]);
+        non_dm_dev.dev = libc::makedev(LOOP_MAJOR, dm_minor);
+        assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_STATUS, &mut non_dm_dev), Err(libc::ENXIO));
+
+        // Empty name + empty uuid with valid DM major and removed minor -> ENXIO.
+        let removed_dev = {
+            let (temp_name, _temp_guard) =
+                create_dm_device_with_name(&dm_control, "dm-test-enxio-removed");
+            dm_dev_status_by_name(&dm_control, &temp_name).dev
+        };
+        let mut unused_dm_dev = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut unused_dm_dev, vec![]);
+        unused_dm_dev.dev = removed_dev;
+        assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_STATUS, &mut unused_dm_dev), Err(libc::ENXIO));
+
+        // Live DM major:minor succeeds cleanly.
+        let mut valid_dm_dev = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut valid_dm_dev, vec![]);
+        valid_dm_dev.dev = status.dev;
+        assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_STATUS, &mut valid_dm_dev), Ok(()));
     }
 }

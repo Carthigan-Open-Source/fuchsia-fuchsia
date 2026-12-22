@@ -36,7 +36,7 @@ use starnix_uapi::device_id::{DEVICE_MAPPER_MAJOR, DeviceId, LOOP_MAJOR};
 use starnix_uapi::errors::{ENOTSUP, Errno};
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::user_address::UserRef;
+use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::ResolveFlags;
 use starnix_uapi::{
     DM_ACTIVE_PRESENT_FLAG, DM_BUFFER_FULL_FLAG, DM_DEV_ARM_POLL, DM_DEV_CREATE, DM_DEV_REMOVE,
@@ -52,7 +52,7 @@ use std::cell::RefCell;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::ops::Sub;
 use std::sync::{Arc, Weak};
-use zerocopy::FromBytes;
+use zerocopy::{FromBytes, IntoBytes};
 
 const MAX_DM_DELEGATION_DEPTH: usize = 8;
 
@@ -131,7 +131,7 @@ const MAX_DM_IOCTL_DATA_SIZE: usize = 1024 * 1024;
 const MAX_VERITY_LEAF_NODES_SIZE: usize = 64 * 1024 * 1024;
 // The value of the data_size field in the output dm_ioctl struct when no data is returned as per
 // Linux 6.6.15.
-const DATA_SIZE: u32 = 305;
+const DATA_SIZE: u32 = std::mem::offset_of!(uapi::dm_ioctl, data) as u32;
 // Observed version values for the dm-verity target as per Linux 6.6.15.
 const DM_VERITY_VERSION_MAJOR: u32 = 1;
 const DM_VERITY_VERSION_MINOR: u32 = 9;
@@ -194,6 +194,21 @@ pub fn device_mapper_init(kernel: &Kernel) -> Result<(), Errno> {
     Ok(())
 }
 
+fn normalize_cstr_array<const N: usize>(raw: [std::ffi::c_char; N]) -> [std::ffi::c_char; N] {
+    const { assert!(N > 0) };
+    let mut out = [0 as std::ffi::c_char; N];
+    let len = raw[..N - 1].iter().position(|&c| c == 0).unwrap_or(N - 1);
+    out[..len].copy_from_slice(&raw[..len]);
+    out
+}
+
+fn is_valid_dm_name(name: &[std::ffi::c_char; DM_NAME_LEN as usize]) -> bool {
+    let bytes = name.as_bytes();
+    let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let prefix = &bytes[..len];
+    !prefix.is_empty() && !prefix.contains(&b'/') && !matches!(prefix, b"control" | b"." | b"..")
+}
+
 #[derive(Debug, Default)]
 pub struct DeviceMapperRegistry {
     devices: LockDepMutex<BTreeMap<u32, Arc<DmDevice>>, DeviceMapperRegistryDevicesLock>,
@@ -202,22 +217,25 @@ pub struct DeviceMapperRegistry {
 impl DeviceMapperRegistry {
     /// Looks up a dm-device based on strictly one of the following: name, uuid, or dev number.
     fn get(&self, io: &uapi::dm_ioctl) -> Result<Arc<DmDevice>, Errno> {
-        if io.name != [0; DM_NAME_LEN as usize] {
-            if io.uuid != [0; DM_UUID_LEN as usize] || io.dev > 0 {
+        let name = normalize_cstr_array(io.name);
+        let uuid = normalize_cstr_array(io.uuid);
+        if name[0] != 0 {
+            if uuid[0] != 0 || io.dev > 0 {
                 return error!(EINVAL);
-            } else {
-                return self.get_by_name(io.name);
             }
+            return self.get_by_name(name);
         }
-        if io.uuid != [0; DM_UUID_LEN as usize] {
+        if uuid[0] != 0 {
             if io.dev > 0 {
                 return error!(EINVAL);
-            } else {
-                return self.get_by_uuid(io.uuid);
             }
+            return self.get_by_uuid(uuid);
         }
-        let dev_minor = ((io.dev >> 12 & 0xffffff00) | (io.dev & 0xff)) as u32;
-        self.devices.lock().get(&dev_minor).ok_or_else(|| errno!(ENODEV)).cloned()
+        let dev = DeviceId::from_bits(io.dev);
+        if dev.major() != DEVICE_MAPPER_MAJOR {
+            return error!(ENXIO);
+        }
+        self.devices.lock().get(&dev.minor()).ok_or_else(|| errno!(ENXIO)).cloned()
     }
 
     fn get_by_name(
@@ -229,7 +247,7 @@ impl DeviceMapperRegistry {
             let state = device.state.lock();
             state.name == name
         });
-        if let Some((_, device)) = entry { Ok(device.clone()) } else { error!(ENODEV) }
+        if let Some((_, device)) = entry { Ok(device.clone()) } else { error!(ENXIO) }
     }
 
     fn get_by_uuid(
@@ -241,7 +259,7 @@ impl DeviceMapperRegistry {
             let state = device.state.lock();
             state.uuid == uuid
         });
-        if let Some((_, device)) = entry { Ok(device.clone()) } else { error!(ENODEV) }
+        if let Some((_, device)) = entry { Ok(device.clone()) } else { error!(ENXIO) }
     }
 
     fn get_or_create_by_minor(
@@ -256,16 +274,34 @@ impl DeviceMapperRegistry {
             .cloned()
     }
 
-    /// Finds a free minor number in the DeviceMapperRegistry. Returns that minor number along with
-    /// a new DmDevice associated with that minor number.
-    fn find(&self, current_task: &CurrentTask) -> Result<Arc<DmDevice>, Errno> {
+    /// Finds a free minor number in the DeviceMapperRegistry, registers a newly initialized
+    /// DmDevice under it, and returns both the device handle and initial `dm_ioctl` header.
+    fn create(
+        &self,
+        current_task: &CurrentTask,
+        name: [std::ffi::c_char; DM_NAME_LEN as usize],
+        uuid: [std::ffi::c_char; DM_UUID_LEN as usize],
+    ) -> Result<(Arc<DmDevice>, uapi::dm_ioctl), Errno> {
         let mut devices = self.devices.lock();
+        if devices.values().any(|existing| {
+            let state = existing.state.lock();
+            state.name == name || (uuid[0] != 0 && state.uuid == uuid)
+        }) {
+            return error!(EBUSY);
+        }
         for minor in 0..u32::MAX {
             match devices.entry(minor) {
                 Entry::Vacant(e) => {
                     let device = DmDevice::new(current_task, minor)?;
+                    let io = {
+                        let mut state = device.state.lock();
+                        state.set_version();
+                        state.set_name(name);
+                        state.set_uuid(uuid);
+                        state.to_ioctl(device.number, DATA_SIZE, 0, DeviceMapperFlags::empty())
+                    };
                     e.insert(device.clone());
-                    return Ok(device);
+                    return Ok((device, io));
                 }
                 Entry::Occupied(_) => {}
             }
@@ -273,23 +309,35 @@ impl DeviceMapperRegistry {
         error!(ENODEV)
     }
 
-    /// Removes `device` from both the Device and DeviceMapper registries.
+    /// Removes `device` from both the Device and DeviceMapper registries and returns the
+    /// resulting `dm_ioctl` state for `DM_DEV_REMOVE`.
     fn remove(
         &self,
         current_task: &CurrentTask,
-        devices: &mut BTreeMap<u32, Arc<DmDevice>>,
-        minor: u32,
-        k_device: &Option<Device>,
-    ) -> Result<(), Errno> {
-        devices.remove(&minor).ok_or_else(|| errno!(ENODEV))?;
-        let kernel = current_task.kernel();
-        let registry = &kernel.device_registry;
-        if let Some(dev) = &k_device {
-            registry.remove_device(current_task, dev.clone());
-        } else {
-            return error!(EINVAL);
+        device: &Arc<DmDevice>,
+    ) -> Result<uapi::dm_ioctl, Errno> {
+        let minor = device.number.minor();
+        let mut devices = self.devices.lock();
+        if !matches!(devices.get(&minor), Some(existing) if Arc::ptr_eq(existing, device)) {
+            return error!(ENXIO);
         }
-        Ok(())
+        let (k_device, io) = {
+            let mut state = device.state.lock();
+            if state.open_count > 0 {
+                return error!(ENOTSUP);
+            }
+            let k_device = state.k_device.take().ok_or_else(|| errno!(EINVAL))?;
+            devices.remove(&minor);
+            device.remove_active_table(&mut state);
+            let io =
+                state.to_ioctl(device.number, DATA_SIZE, 0, DeviceMapperFlags::UEVENT_GENERATED);
+            // Clear `inactive_table` after `to_ioctl` so the removal response intentionally
+            // preserves `DM_INACTIVE_PRESENT_FLAG` (matching observable Linux behavior).
+            state.inactive_table = None;
+            (k_device, io)
+        };
+        current_task.kernel().device_registry.remove_device(current_task, k_device);
+        Ok(io)
     }
 }
 #[derive(Debug, Default)]
@@ -661,6 +709,26 @@ impl DmDeviceState {
 
     fn set_k_device(&mut self, k_device: Device) {
         self.k_device = Some(k_device);
+    }
+
+    fn to_ioctl(
+        &self,
+        dev: DeviceId,
+        data_size: u32,
+        data_start: u32,
+        extra_flags: DeviceMapperFlags,
+    ) -> uapi::dm_ioctl {
+        uapi::dm_ioctl {
+            name: self.name,
+            version: self.version,
+            uuid: self.uuid,
+            dev: dev.bits(),
+            data_size,
+            data_start,
+            flags: (self.get_flags() | extra_flags).bits(),
+            target_count: self.get_target_count(),
+            ..Default::default()
+        }
     }
 }
 
@@ -1136,6 +1204,15 @@ fn check_version_compatibility(major: u32, minor: u32) -> Result<(), Errno> {
     return Ok(());
 }
 
+fn write_dm_ioctl_header(
+    current_task: &CurrentTask,
+    info_addr: UserAddress,
+    io: &uapi::dm_ioctl,
+) -> Result<(), Errno> {
+    current_task.write_memory(info_addr, &io.as_bytes()[..DATA_SIZE as usize])?;
+    Ok(())
+}
+
 impl FileOps for DeviceMapper {
     fileops_impl_seekless!();
     fileops_impl_dataless!();
@@ -1150,32 +1227,33 @@ impl FileOps for DeviceMapper {
     ) -> Result<SyscallResult, Errno> {
         security::check_task_capable(current_task, CAP_SYS_ADMIN).map_err(|_| errno!(EACCES))?;
         let user_info = UserRef::<uapi::dm_ioctl>::from(arg);
-        let info_addr: starnix_uapi::user_address::UserAddress = user_info.addr();
-        let info = current_task.read_object(user_info)?;
+        let info_addr: UserAddress = user_info.addr();
+        let info = current_task.read_object_partial(user_info, DATA_SIZE as usize)?;
+        if matches!(
+            request,
+            DM_DEV_CREATE | DM_TABLE_LOAD | DM_DEV_SUSPEND | DM_DEV_STATUS | DM_DEV_REMOVE
+        ) {
+            if info.data_size < DATA_SIZE {
+                return error!(EINVAL);
+            }
+            check_version_compatibility(info.version[0], info.version[1])?;
+        }
         let flags = DeviceMapperFlags::from_bits_truncate(info.flags);
         match request {
             DM_DEV_CREATE => {
-                // Expect name and version to be set. This should not fail if uuid is not set.
-                if info.name == [0; DM_NAME_LEN as usize] || info.version == [0; 3] {
+                // Force the final byte to NUL (truncating non-NUL-terminated inputs like Linux)
+                // and reject empty, slash-containing, or reserved names.
+                let name = normalize_cstr_array(info.name);
+                if !is_valid_dm_name(&name) {
                     return error!(EINVAL);
                 }
-                let dm_device = self.registry.find(current_task)?;
-                let mut state = dm_device.state.lock();
-                check_version_compatibility(info.version[0], info.version[1])?;
-                state.set_version();
-                state.set_name(info.name);
-                state.set_uuid(info.uuid);
-                let i = uapi::dm_ioctl {
-                    name: state.name,
-                    version: state.version,
-                    uuid: state.uuid,
-                    dev: dm_device.number.bits(),
-                    data_size: DATA_SIZE,
-                    data_start: 0,
-                    ..Default::default()
-                };
+                let uuid = normalize_cstr_array(info.uuid);
+                let (dm_device, i) = self.registry.create(current_task, name, uuid)?;
+                if let Err(e) = write_dm_ioctl_header(current_task, info_addr, &i) {
+                    let _ = self.registry.remove(current_task, &dm_device);
+                    return Err(e);
+                }
                 log_trace!("DM_DEV_CREATE returned dm_ioctl: {:?}", i);
-                current_task.write_object(user_info, &i)?;
                 Ok(SUCCESS)
             }
             DM_TABLE_LOAD => {
@@ -1241,95 +1319,54 @@ impl FileOps for DeviceMapper {
                 // Update the metadata of the dm device only after the target validates.
                 let i = {
                     let mut state = dm_device.state.lock();
-                    state.set_inactive_table(table);
-                    uapi::dm_ioctl {
-                        name: state.name,
-                        version: state.version,
-                        uuid: state.uuid,
-                        dev: dm_device.number.bits(),
-                        data_size: DATA_SIZE,
-                        data_start: 0,
-                        flags: state.get_flags().bits(),
-                        target_count: state.get_target_count(),
-                        ..Default::default()
+                    if state.k_device.is_none() {
+                        return error!(ENXIO);
                     }
+                    state.set_inactive_table(table);
+                    state.to_ioctl(dm_device.number, DATA_SIZE, 0, DeviceMapperFlags::empty())
                 };
+                write_dm_ioctl_header(current_task, info_addr, &i)?;
                 log_trace!("DM_TABLE_LOAD returned dm_ioctl: {:?}", i);
-                current_task.write_object(user_info, &i)?;
                 Ok(SUCCESS)
             }
             DM_DEV_SUSPEND => {
                 let dm_device = self.registry.get(&info)?;
-                let mut state = dm_device.state.lock();
-                if flags.contains(DeviceMapperFlags::SUSPEND) {
-                    dm_device.suspend(&mut state);
-                } else {
-                    dm_device.resume(&mut state);
-                }
-                let mut out_flags = state.get_flags();
-                if !flags.contains(DeviceMapperFlags::SUSPEND) {
-                    out_flags |= DeviceMapperFlags::UEVENT_GENERATED;
-                }
-                let i = uapi::dm_ioctl {
-                    name: state.name,
-                    version: state.version,
-                    uuid: state.uuid,
-                    dev: dm_device.number.bits(),
-                    data_size: DATA_SIZE,
-                    data_start: 0,
-                    flags: out_flags.bits(),
-                    target_count: state.get_target_count(),
-                    ..Default::default()
+                let i = {
+                    let mut state = dm_device.state.lock();
+                    if state.k_device.is_none() {
+                        return error!(ENXIO);
+                    }
+                    let extra_flags = if flags.contains(DeviceMapperFlags::SUSPEND) {
+                        dm_device.suspend(&mut state);
+                        DeviceMapperFlags::empty()
+                    } else {
+                        dm_device.resume(&mut state);
+                        DeviceMapperFlags::UEVENT_GENERATED
+                    };
+                    state.to_ioctl(dm_device.number, DATA_SIZE, 0, extra_flags)
                 };
+                write_dm_ioctl_header(current_task, info_addr, &i)?;
                 log_trace!("DM_DEV_SUSPEND returned dm_ioctl: {:?}", i);
-                current_task.write_object(user_info, &i)?;
                 Ok(SUCCESS)
             }
             DM_DEV_STATUS => {
                 let dm_device = self.registry.get(&info)?;
-                let state = dm_device.state.lock();
-                let i = uapi::dm_ioctl {
-                    name: state.name,
-                    version: state.version,
-                    uuid: state.uuid,
-                    dev: dm_device.number.bits(),
-                    data_size: DATA_SIZE,
-                    data_start: 0,
-                    flags: state.get_flags().bits(),
-                    target_count: state.get_target_count(),
-                    ..Default::default()
+                let i = {
+                    let state = dm_device.state.lock();
+                    if state.k_device.is_none() {
+                        return error!(ENXIO);
+                    }
+                    state.to_ioctl(dm_device.number, DATA_SIZE, 0, DeviceMapperFlags::empty())
                 };
+                write_dm_ioctl_header(current_task, info_addr, &i)?;
                 log_trace!("DM_DEV_STATUS returned dm_ioctl: {:?}", i);
-                current_task.write_object(user_info, &i)?;
                 Ok(SUCCESS)
             }
             DM_DEV_REMOVE => {
                 let dm_device = self.registry.get(&info)?;
-                let mut devices = self.registry.devices.lock();
-                let mut state = dm_device.state.lock();
-                if state.open_count > 0 {
-                    return error!(ENOTSUP);
-                }
-                self.registry.remove(
-                    current_task,
-                    &mut devices,
-                    dm_device.number.minor(),
-                    &state.k_device,
-                )?;
-                dm_device.remove_active_table(&mut state);
-                let i = uapi::dm_ioctl {
-                    name: state.name,
-                    version: state.version,
-                    uuid: state.uuid,
-                    dev: dm_device.number.bits(),
-                    data_size: DATA_SIZE,
-                    data_start: 0,
-                    flags: (state.get_flags() | DeviceMapperFlags::UEVENT_GENERATED).bits(),
-                    target_count: state.get_target_count(),
-                    ..Default::default()
-                };
+                let i = self.registry.remove(current_task, &dm_device)?;
+                write_dm_ioctl_header(current_task, info_addr, &i)?;
                 log_trace!("DM_DEV_REMOVE returned dm_ioctl: {:?}", i);
-                current_task.write_object(user_info, &i)?;
                 Ok(SUCCESS)
             }
             DM_LIST_DEVICES => {
@@ -1613,10 +1650,8 @@ mod tests {
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::personality::PersonalityFlags;
     use starnix_uapi::seal_flags::SealFlags;
-    use starnix_uapi::user_address::UserAddress;
     use starnix_uapi::{MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use zerocopy::IntoBytes;
 
     struct OverPermissiveBackingOps {
         memory: Arc<MemoryObject>,
@@ -4143,7 +4178,7 @@ mod tests {
             }
 
             // Malformed `data_size` on a missing device must fail with EINVAL before device lookup,
-            // while a well-sized header on a missing device fails lookup (`ENODEV`).
+            // while a well-sized header on a missing device fails lookup (`ENXIO`).
             for (label, data_size_override, expected_err) in [
                 ("missing device data_size < sizeof(dm_ioctl)", Some(ioctl_size - 8), errno!(EINVAL)),
                 (
@@ -4151,7 +4186,7 @@ mod tests {
                     Some((MAX_DM_IOCTL_DATA_SIZE + 8) as u32),
                     errno!(EINVAL),
                 ),
-                ("missing device valid data_size", None, errno!(ENODEV)),
+                ("missing device valid data_size", None, errno!(ENXIO)),
             ] {
                 let mut missing_buf = build_table_load_buf(
                     "dm-nonexistent",
@@ -4616,6 +4651,525 @@ mod tests {
             .to_str()
             .expect("status utf8");
             assert_eq!(status_str, "C");
+        })
+        .await;
+    }
+
+    fn create_test_dm_control(
+        current_task: &CurrentTask,
+    ) -> (Arc<DeviceMapperRegistry>, FileHandle) {
+        device_mapper_init(current_task.kernel()).expect("device_mapper_init");
+        let registry = current_task.kernel().expando.get::<DeviceMapperRegistry>();
+        let dm_control = anon_test_file(
+            current_task,
+            Box::new(DeviceMapper::new(registry.clone())),
+            OpenFlags::RDWR,
+        );
+        (registry, dm_control)
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_dev_create_validation_and_version_failure_cleanup() {
+        spawn_kernel_and_run(async |current_task| {
+            let (registry, dm_control) = create_test_dm_control(current_task);
+
+            // Empty name (all zeroes).
+            let mut empty_name = init_dm_ioctl("");
+            assert_eq!(
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, empty_name.as_mut_bytes(),),
+                error!(EINVAL)
+            );
+
+            // Name starting with NUL followed by non-zero trailing bytes.
+            let mut nul_prefix_name = init_dm_ioctl("");
+            nul_prefix_name.name[0] = 0;
+            nul_prefix_name.name[1] = b'a' as std::ffi::c_char;
+            assert_eq!(
+                dm_ioctl_call(
+                    current_task,
+                    &dm_control,
+                    DM_DEV_CREATE,
+                    nul_prefix_name.as_mut_bytes(),
+                ),
+                error!(EINVAL)
+            );
+
+            // Slash-containing and reserved names must be rejected with EINVAL.
+            for bad_name in ["a/b", "control", ".", ".."] {
+                let mut bad_io = init_dm_ioctl(bad_name);
+                assert_eq!(
+                    dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, bad_io.as_mut_bytes()),
+                    error!(EINVAL),
+                    "expected EINVAL for name={bad_name:?}"
+                );
+            }
+
+            // Zero version and incompatible major/minor versions must fail without leaking a
+            // registered device in `DeviceMapperRegistry` (and before device lookup on other
+            // single-device control ioctls).
+            for bad_version in [
+                [0, 0, 0],
+                [DM_VERSION_MAJOR + 1, 0, 0],
+                [DM_VERSION_MAJOR, DM_VERSION_MINOR + 1, 0],
+            ] {
+                for req in
+                    [DM_DEV_CREATE, DM_TABLE_LOAD, DM_DEV_SUSPEND, DM_DEV_STATUS, DM_DEV_REMOVE]
+                {
+                    let mut bad_io = init_dm_ioctl("bad-ver-dev");
+                    bad_io.version = bad_version;
+                    assert_eq!(
+                        dm_ioctl_call(current_task, &dm_control, req, bad_io.as_mut_bytes()),
+                        error!(EINVAL),
+                        "expected EINVAL for req={req:#x} version={bad_version:?}"
+                    );
+                }
+            }
+
+            assert!(
+                registry.devices.lock().is_empty(),
+                "failed DM_DEV_CREATE calls must not leak registered devices"
+            );
+
+            // EFAULT while writing back DM_DEV_CREATE output removes the newly created device.
+            let mut valid_create = init_dm_ioctl("fault-on-write");
+            valid_create.uuid[0] = b'u' as std::ffi::c_char;
+            let addr = map_memory_anywhere(current_task, *PAGE_SIZE);
+            current_task.write_memory(addr, valid_create.as_bytes()).expect("write ioctl to page");
+            protect_page(current_task, addr, ProtectionFlags::READ).expect("protect ro");
+            assert_eq!(
+                dm_control.ops().ioctl(&dm_control, current_task, DM_DEV_CREATE, addr.into()),
+                error!(EFAULT)
+            );
+            unmap_page(current_task, addr);
+            assert!(
+                registry.devices.lock().is_empty(),
+                "DM_DEV_CREATE must remove device if write_dm_ioctl_header fails"
+            );
+            let mut recreate_io = init_dm_ioctl("fault-on-write");
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, recreate_io.as_mut_bytes())
+                .expect("writable DM_DEV_CREATE retry must succeed after EFAULT cleanup");
+            assert_eq!(DeviceId::from_bits(recreate_io.dev).minor(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_dev_create_string_normalization_and_lookup() {
+        spawn_kernel_and_run(async |current_task| {
+            let (_registry, dm_control) = create_test_dm_control(current_task);
+
+            // Non-NUL-terminated name is truncated at the final byte (matching Linux) and echoed
+            // back cleanly.
+            {
+                let mut non_nul_name = init_dm_ioctl("");
+                non_nul_name.name = [b'x' as std::ffi::c_char; DM_NAME_LEN as usize];
+                let mut buf = non_nul_name.as_bytes().to_vec();
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, &mut buf)
+                    .expect("DM_DEV_CREATE non-NUL name");
+                let out_io = uapi::dm_ioctl::read_from_bytes(&buf).expect("parse ioctl");
+                let mut expected_name = [b'x' as std::ffi::c_char; DM_NAME_LEN as usize];
+                expected_name[DM_NAME_LEN as usize - 1] = 0;
+                assert_eq!(out_io.name, expected_name);
+
+                // Querying with a non-NUL-terminated lookup buffer finds the truncated name.
+                let mut status_buf = non_nul_name.as_bytes().to_vec();
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_STATUS, &mut status_buf)
+                    .expect("DM_DEV_STATUS non-NUL lookup");
+                let status_io = uapi::dm_ioctl::read_from_bytes(&status_buf).expect("parse status");
+                assert_eq!(status_io.name, expected_name);
+
+                let mut rm = init_dm_ioctl("");
+                rm.name = expected_name;
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_REMOVE, rm.as_mut_bytes())
+                    .expect("DM_DEV_REMOVE truncated name");
+            }
+
+            // Non-NUL-terminated uuid is truncated at the final byte (matching Linux).
+            {
+                let mut non_nul_uuid = init_dm_ioctl("trunc-uuid-dev");
+                non_nul_uuid.uuid = [b'u' as std::ffi::c_char; DM_UUID_LEN as usize];
+                let mut buf = non_nul_uuid.as_bytes().to_vec();
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, &mut buf)
+                    .expect("DM_DEV_CREATE non-NUL uuid");
+                let out_io = uapi::dm_ioctl::read_from_bytes(&buf).expect("parse ioctl");
+                let mut expected_uuid = [b'u' as std::ffi::c_char; DM_UUID_LEN as usize];
+                expected_uuid[DM_UUID_LEN as usize - 1] = 0;
+                assert_eq!(out_io.uuid, expected_uuid);
+
+                let mut rm = init_dm_ioctl("trunc-uuid-dev");
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_REMOVE, rm.as_mut_bytes())
+                    .expect("DM_DEV_REMOVE trunc-uuid-dev");
+            }
+
+            // Trailing non-zero bytes after NUL in name/uuid must be stripped when stored and
+            // echoed back.
+            let mut padded_create = init_dm_ioctl("clean-name");
+            padded_create.name[11] = b'X' as std::ffi::c_char;
+            padded_create.name[20] = b'Y' as std::ffi::c_char;
+            padded_create.uuid[0..11]
+                .copy_from_slice(&b"clean-uuid\0".map(|b| b as std::ffi::c_char));
+            padded_create.uuid[12] = b'Z' as std::ffi::c_char;
+
+            let mut create_buf = padded_create.as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, &mut create_buf)
+                .expect("DM_DEV_CREATE with trailing bytes after NUL");
+            let out_io = uapi::dm_ioctl::read_from_bytes(&create_buf).expect("parse ioctl");
+            let expected = init_dm_ioctl("clean-name");
+            assert_eq!(out_io.name, expected.name);
+            let expected_uuid = copy_cstr_to_char_array(c"clean-uuid");
+            assert_eq!(out_io.uuid, expected_uuid);
+
+            let mut status_buf = init_dm_ioctl("clean-name").as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_STATUS, &mut status_buf)
+                .expect("DM_DEV_STATUS by clean name");
+            let status_io = uapi::dm_ioctl::read_from_bytes(&status_buf).expect("parse status");
+            assert_eq!(status_io.name, expected.name);
+            assert_eq!(status_io.uuid, expected_uuid);
+
+            // Querying with trailing garbage after NUL in `name` or `uuid` must still match
+            // the stored NUL-terminated device strings and ignore trailing bytes after a leading NUL
+            // in the unused field.
+            let mut trailing_name_io = padded_create;
+            trailing_name_io.uuid = [0; DM_UUID_LEN as usize];
+            trailing_name_io.uuid[1] = b'x' as std::ffi::c_char;
+            trailing_name_io.dev = 0;
+            let mut trailing_name_status = trailing_name_io.as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_STATUS, &mut trailing_name_status)
+                .expect("DM_DEV_STATUS with trailing name garbage");
+            let trailing_name_out =
+                uapi::dm_ioctl::read_from_bytes(&trailing_name_status).expect("parse status");
+            assert_eq!(trailing_name_out.name, expected.name);
+            assert_eq!(trailing_name_out.uuid, expected_uuid);
+            assert_eq!(trailing_name_out.dev, out_io.dev);
+
+            let mut trailing_uuid_status = init_dm_ioctl("");
+            trailing_uuid_status.name[1] = b'y' as std::ffi::c_char;
+            trailing_uuid_status.uuid = padded_create.uuid;
+            let mut trailing_uuid_status_buf = trailing_uuid_status.as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_STATUS, &mut trailing_uuid_status_buf)
+                .expect("DM_DEV_STATUS with trailing uuid garbage");
+            let trailing_uuid_out =
+                uapi::dm_ioctl::read_from_bytes(&trailing_uuid_status_buf).expect("parse status");
+            assert_eq!(trailing_uuid_out.name, expected.name);
+            assert_eq!(trailing_uuid_out.uuid, expected_uuid);
+            assert_eq!(trailing_uuid_out.dev, out_io.dev);
+
+            // Lookup with empty name, empty uuid, and zero `io.dev` or non-DM major must fail
+            // with ENXIO even when a device exists, while valid DM major:minor succeeds.
+            let mut zero_dev = init_dm_ioctl("");
+            assert_eq!(
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_STATUS, zero_dev.as_mut_bytes()),
+                error!(ENXIO)
+            );
+            let mut non_dm_dev = init_dm_ioctl("");
+            non_dm_dev.dev =
+                DeviceId::new(LOOP_MAJOR, DeviceId::from_bits(out_io.dev).minor()).bits();
+            assert_eq!(
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_STATUS, non_dm_dev.as_mut_bytes(),),
+                error!(ENXIO)
+            );
+            let mut dm_major_dev = init_dm_ioctl("");
+            dm_major_dev.dev = out_io.dev;
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_STATUS, dm_major_dev.as_mut_bytes())
+                .expect("DM_DEV_STATUS with valid DM major:minor");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_ioctl_data_size_bounds() {
+        spawn_kernel_and_run(async |current_task| {
+            let (_registry, dm_control) = create_test_dm_control(current_task);
+
+            let mut create_existing = init_dm_ioctl("bound-dev");
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, create_existing.as_mut_bytes())
+                .expect("create bound-dev");
+
+            // Control and load ioctls reject `data_size < DATA_SIZE` (EINVAL) before lookup.
+            for name in ["bound-dev", "nonexistent-device"] {
+                for req in
+                    [DM_DEV_CREATE, DM_TABLE_LOAD, DM_DEV_SUSPEND, DM_DEV_STATUS, DM_DEV_REMOVE]
+                {
+                    let mut undersized = init_dm_ioctl(name);
+                    undersized.data_size = DATA_SIZE - 1;
+                    assert_eq!(
+                        dm_ioctl_call(current_task, &dm_control, req, undersized.as_mut_bytes(),),
+                        error!(EINVAL),
+                        "expected EINVAL for data_size = DATA_SIZE - 1 on req={req:#x}, name={name}"
+                    );
+                }
+            }
+
+            // A `DATA_SIZE`-byte dm_ioctl buffer placed immediately before an unmapped guard
+            // page must succeed without faulting on the 7-byte trailing padding, and when
+            // followed by sentinel bytes, must not overwrite bytes past `DATA_SIZE`.
+            let page_size = *PAGE_SIZE;
+            let base = map_memory_anywhere(current_task, 2 * page_size);
+            let guard_addr = (base + page_size).expect("guard addr");
+            current_task
+                .mm()
+                .expect("mm")
+                .unmap(guard_addr, page_size as usize)
+                .expect("unmap guard page");
+            let boundary_addr =
+                (base + (page_size as usize - DATA_SIZE as usize)).expect("boundary addr");
+            let mut exact_boundary_io = init_dm_ioctl("page-boundary-305");
+            exact_boundary_io.data_size = DATA_SIZE;
+            for req in [DM_DEV_CREATE, DM_DEV_SUSPEND, DM_DEV_STATUS, DM_DEV_REMOVE] {
+                current_task
+                    .write_memory(
+                        boundary_addr,
+                        &exact_boundary_io.as_bytes()[..DATA_SIZE as usize],
+                    )
+                    .expect("write boundary ioctl");
+                dm_control
+                    .ops()
+                    .ioctl(&dm_control, current_task, req, boundary_addr.into())
+                    .unwrap_or_else(|e| {
+                        panic!("page-boundary DATA_SIZE ioctl failed on req={req:#x}: {e:?}")
+                    });
+            }
+            for name in ["bound-dev", "nonexistent-device"] {
+                let mut load_boundary_io = init_dm_ioctl(name);
+                load_boundary_io.data_size = DATA_SIZE;
+                current_task
+                    .write_memory(boundary_addr, &load_boundary_io.as_bytes()[..DATA_SIZE as usize])
+                    .expect("write boundary DM_TABLE_LOAD ioctl");
+                assert_eq!(
+                    dm_control.ops().ioctl(
+                        &dm_control,
+                        current_task,
+                        DM_TABLE_LOAD,
+                        boundary_addr.into(),
+                    ),
+                    error!(EINVAL),
+                );
+            }
+
+            // Sentinel bytes immediately after DATA_SIZE must stay untouched.
+            let mut sentinel_io = init_dm_ioctl("sentinel-305");
+            sentinel_io.data_size = DATA_SIZE;
+            current_task
+                .write_memory(base, &sentinel_io.as_bytes()[..DATA_SIZE as usize])
+                .expect("write sentinel ioctl");
+            let tail_addr = (base + DATA_SIZE as usize).expect("tail addr");
+            current_task.write_memory(tail_addr, &[0xaau8; 7]).expect("write tail");
+            dm_control
+                .ops()
+                .ioctl(&dm_control, current_task, DM_DEV_CREATE, base.into())
+                .expect("DM_DEV_CREATE sentinel");
+            let mut tail = [0u8; 7];
+            current_task.read_memory_to_slice(tail_addr, &mut tail).expect("read tail");
+            assert_eq!(tail, [0xaau8; 7]);
+            current_task
+                .write_memory(base, &sentinel_io.as_bytes()[..DATA_SIZE as usize])
+                .expect("rewrite sentinel ioctl");
+            dm_control
+                .ops()
+                .ioctl(&dm_control, current_task, DM_DEV_REMOVE, base.into())
+                .expect("DM_DEV_REMOVE sentinel");
+            current_task.read_memory_to_slice(tail_addr, &mut tail).expect("read tail");
+            assert_eq!(tail, [0xaau8; 7]);
+            unmap_page(current_task, base);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_dev_create_duplicates_and_empty_uuids() {
+        spawn_kernel_and_run(async |current_task| {
+            let (_registry, dm_control) = create_test_dm_control(current_task);
+
+            let mut create_clean = init_dm_ioctl("clean-name");
+            create_clean.uuid = copy_cstr_to_char_array(c"clean-uuid");
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, create_clean.as_mut_bytes())
+                .expect("create clean-name");
+
+            // Duplicate name or duplicate non-empty uuid must fail with EBUSY.
+            let mut dup_name = init_dm_ioctl("clean-name");
+            dup_name.uuid = copy_cstr_to_char_array(c"other-uid");
+            assert_eq!(
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, dup_name.as_mut_bytes()),
+                error!(EBUSY)
+            );
+
+            let mut dup_uuid = init_dm_ioctl("other-name");
+            dup_uuid.uuid = copy_cstr_to_char_array(c"clean-uuid");
+            assert_eq!(
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, dup_uuid.as_mut_bytes()),
+                error!(EBUSY)
+            );
+
+            // Duplicate name with trailing bytes after NUL must fail with EBUSY.
+            let mut dup_trailing = init_dm_ioctl("clean-name");
+            dup_trailing.name[11] = b'X' as std::ffi::c_char;
+            dup_trailing.uuid = copy_cstr_to_char_array(c"trailing-dup-uid");
+            assert_eq!(
+                dm_ioctl_call(
+                    current_task,
+                    &dm_control,
+                    DM_DEV_CREATE,
+                    dup_trailing.as_mut_bytes(),
+                ),
+                error!(EBUSY)
+            );
+
+            // Names longer than DM_NAME_LEN - 1 truncate at NUL, so distinct trailing bytes
+            // in the final slot collide with the truncated stored name (EBUSY).
+            let mut max_name = init_dm_ioctl("");
+            max_name.name = [b'x' as std::ffi::c_char; DM_NAME_LEN as usize];
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, max_name.as_mut_bytes())
+                .expect("create max-length name device");
+            let mut dup_max_exact = init_dm_ioctl("");
+            dup_max_exact.name[..DM_NAME_LEN as usize - 1].fill(b'x' as std::ffi::c_char);
+            assert_eq!(
+                dm_ioctl_call(
+                    current_task,
+                    &dm_control,
+                    DM_DEV_CREATE,
+                    dup_max_exact.as_mut_bytes(),
+                ),
+                error!(EBUSY)
+            );
+            let mut dup_max_last_byte = init_dm_ioctl("");
+            dup_max_last_byte.name = [b'x' as std::ffi::c_char; DM_NAME_LEN as usize];
+            dup_max_last_byte.name[DM_NAME_LEN as usize - 1] = b'y' as std::ffi::c_char;
+            assert_eq!(
+                dm_ioctl_call(
+                    current_task,
+                    &dm_control,
+                    DM_DEV_CREATE,
+                    dup_max_last_byte.as_mut_bytes(),
+                ),
+                error!(EBUSY)
+            );
+
+            // Two distinct devices both with empty UUID succeed.
+            let mut empty_uuid_a = init_dm_ioctl("empty-uuid-a");
+            let mut empty_uuid_b = init_dm_ioctl("empty-uuid-b");
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, empty_uuid_a.as_mut_bytes())
+                .expect("first empty-uuid device");
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, empty_uuid_b.as_mut_bytes())
+                .expect("second empty-uuid device");
+
+            // Two distinct devices whose `uuid` fields begin with NUL followed by non-zero
+            // trailing bytes normalize to empty UUIDs and both succeed.
+            for (name, trailing_byte) in [("nul-uuid-a", b'a'), ("nul-uuid-b", b'b')] {
+                let mut nul_uuid = init_dm_ioctl(name);
+                nul_uuid.uuid[0] = 0;
+                nul_uuid.uuid[1] = trailing_byte as std::ffi::c_char;
+                let mut create_buf = nul_uuid.as_bytes().to_vec();
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, &mut create_buf)
+                    .expect("nul-prefixed uuid device");
+                let out_io = uapi::dm_ioctl::read_from_bytes(&create_buf).expect("parse ioctl");
+                assert_eq!(out_io.uuid, [0; DM_UUID_LEN as usize]);
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_registry_remove_guards() {
+        spawn_kernel_and_run(async |current_task| {
+            let (registry, dm_control) = create_test_dm_control(current_task);
+
+            // Removing a device with no registered `k_device` must return EINVAL without
+            // dropping its entry from `registry.devices`.
+            let missing_kdev = Arc::new(DmDevice {
+                number: DeviceId::new(DEVICE_MAPPER_MAJOR, 99),
+                ..Default::default()
+            });
+            registry.devices.lock().insert(99, Arc::clone(&missing_kdev));
+            assert_eq!(registry.remove(current_task, &missing_kdev).map(|_| ()), error!(EINVAL));
+            assert!(registry.devices.lock().contains_key(&99));
+
+            // Single-device control ioctls must return ENXIO when `state.k_device.is_none()`
+            // without mutating state (guarding against concurrent `DM_DEV_REMOVE`).
+            let mut missing_status = init_dm_ioctl("");
+            missing_status.dev = missing_kdev.number.bits();
+            assert_eq!(
+                dm_ioctl_call(
+                    current_task,
+                    &dm_control,
+                    DM_DEV_STATUS,
+                    missing_status.as_mut_bytes(),
+                ),
+                error!(ENXIO)
+            );
+            let mut missing_suspend = init_dm_ioctl("");
+            missing_suspend.dev = missing_kdev.number.bits();
+            missing_suspend.flags = DM_SUSPEND_FLAG;
+            assert_eq!(
+                dm_ioctl_call(
+                    current_task,
+                    &dm_control,
+                    DM_DEV_SUSPEND,
+                    missing_suspend.as_mut_bytes(),
+                ),
+                error!(ENXIO)
+            );
+            assert!(!missing_kdev.state.lock().suspended);
+            let error_payload = build_single_target_payload(0, 8, b"error", b"", None);
+            let mut missing_load = build_table_load_buf(
+                "",
+                0,
+                1,
+                std::mem::size_of::<uapi::dm_ioctl>() as u32,
+                None,
+                &error_payload,
+            );
+            let ioctl_size = std::mem::size_of::<uapi::dm_ioctl>();
+            let mut load_hdr =
+                uapi::dm_ioctl::read_from_bytes(&missing_load[..ioctl_size]).expect("load header");
+            load_hdr.dev = missing_kdev.number.bits();
+            missing_load[..ioctl_size].copy_from_slice(load_hdr.as_bytes());
+            assert_eq!(
+                dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut missing_load),
+                error!(ENXIO)
+            );
+            assert!(missing_kdev.state.lock().inactive_table.is_none());
+
+            // Removing a stale `Arc<DmDevice>` after another device replaced the same minor
+            // must fail with ENXIO, keep `stale_dev.state.k_device` intact, and leave the
+            // replacement registered.
+            let mut create_buf = init_dm_ioctl("stale-dev").as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, &mut create_buf)
+                .expect("create stale-dev");
+            let minor = DeviceId::from_bits(
+                uapi::dm_ioctl::read_from_bytes(&create_buf).expect("parse ioctl").dev,
+            )
+            .minor();
+            let stale_dev = registry.devices.lock().get(&minor).expect("registered minor").clone();
+            let replacement_dev = Arc::new(DmDevice::default());
+            registry.devices.lock().insert(minor, Arc::clone(&replacement_dev));
+            assert_eq!(registry.remove(current_task, &stale_dev).map(|_| ()), error!(ENXIO));
+            assert!(stale_dev.state.lock().k_device.is_some());
+            assert!(Arc::ptr_eq(
+                registry.devices.lock().get(&minor).expect("replacement still registered"),
+                &replacement_dev,
+            ));
+
+            // Moving `stale_dev` back into the registry, opening it via `DmDeviceFile`, and
+            // verifying removal fails with ENOTSUP while `open_count > 0` without clearing
+            // the registry entry or `k_device`, before closing it and removing cleanly.
+            registry.devices.lock().insert(minor, Arc::clone(&stale_dev));
+            let dm_file = open_dm_device_file(current_task, &stale_dev, OpenFlags::RDONLY);
+            assert_eq!(stale_dev.state.lock().open_count, 1);
+            assert_eq!(registry.remove(current_task, &stale_dev).map(|_| ()), error!(ENOTSUP));
+            assert!(Arc::ptr_eq(
+                registry.devices.lock().get(&minor).expect("open device still registered"),
+                &stale_dev,
+            ));
+            assert!(stale_dev.state.lock().k_device.is_some());
+            drop(dm_file);
+            current_task.trigger_delayed_releaser();
+            assert_eq!(stale_dev.state.lock().open_count, 0);
+            stale_dev.state.lock().set_inactive_table(DmDeviceTable::default());
+            let removed_io = registry.remove(current_task, &stale_dev).expect("remove stale_dev");
+            assert_eq!(removed_io.flags, DM_UEVENT_GENERATED_FLAG | DM_INACTIVE_PRESENT_FLAG);
+            assert!(stale_dev.state.lock().inactive_table.is_none());
+            assert!(stale_dev.state.lock().k_device.is_none());
+            assert!(!registry.devices.lock().contains_key(&minor));
         })
         .await;
     }
