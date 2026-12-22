@@ -9,10 +9,5 @@ package(default_applicable_licenses = ["//:license"])
 cml_shard(
     name = "fxfs_crypt_test.shard",
     shard = "fxfs_crypt_test.shard.cml",
-    visibility = [
-        "//src/storage/fs_test:__pkg__",
-        "//src/storage/fxfs/test:__pkg__",
-        "//src/storage/fxfs/test-fxfs:__pkg__",
-        "//src/storage/tests/e2e:__pkg__",
-    ],
+    visibility = ["//src/storage:__subpackages__"],
 )

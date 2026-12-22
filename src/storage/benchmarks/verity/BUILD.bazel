@@ -1,0 +1,106 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "framework",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    crate_name = "storage_verity_benchmarks_lib",
+    edition = "2024",
+    deps = [
+        "//src/performance/lib/fuchsiaperf",
+        "//src/starnix/lib/linux_uapi",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+rustc_binary(
+    name = "verity-storage-benchmarks",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    crate_name = "storage_verity_benchmarks",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":framework",
+        ":fuchsia.fxfs.test_rust",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/lib/device-watcher/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/performance/lib/fuchsiaperf",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+fidl_library(
+    name = "fuchsia.fxfs.test",
+    testonly = True,
+    srcs = ["src/test.fxfs.test.fidl"],
+    deps = [
+        "//sdk/fidl/fuchsia.io",
+        "//zircon/vdso/zx",
+    ],
+)
+
+# The GN build uses `fuchsia_component_manifest("verity-benchmarks-test-fxfs-component-manifest")`
+# defined above the bazel2gn sentinel in BUILD.gn instead, because GN's
+# `fuchsia_component("test_fxfs")` calls `get_target_outputs()` on it.
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "verity-benchmarks-test-fxfs-component-manifest",
+    component_name = "test_fxfs",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/storage/fs_test/meta:fxfs_crypt_test.shard",
+        "//src/storage/lib/fs_management:client.shard",
+    ],
+    manifest = "meta/test_fxfs.cml",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "verity-benchmarks-test-fxfs-config",
+    cm_label = ":verity-benchmarks-test-fxfs-component-manifest",
+    crate_name = "verity_benchmarks_test_fxfs_config",
+)
+
+rustc_binary(
+    name = "setup_verity_bin",
+    testonly = True,
+    srcs = ["src/setup_verity.rs"],
+    crate_root = "src/setup_verity.rs",
+    disable_instrumentation = True,
+    edition = "2024",
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    deps = [":framework"],
+)
+
+rustc_binary(
+    name = "read_verified_file_bin",
+    testonly = True,
+    srcs = ["src/read_verified_file.rs"],
+    crate_root = "src/read_verified_file.rs",
+    disable_instrumentation = True,
+    edition = "2024",
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    deps = [":framework"],
+)
