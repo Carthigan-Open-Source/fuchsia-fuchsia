@@ -305,6 +305,7 @@ struct ScannedStore<'a> {
     is_encrypted: bool,
     current_object: Option<CurrentObject>,
     root_dir_id: u64,
+    graveyard_dir_id: u64,
     project_usages: UsageTracker<ProjectId>,
     /// The most recently unwrapped fscrypt directory cipher, keyed by directory object ID, used to
     /// verify casefold hashes of encrypted children.  Child records for a directory are contiguous
@@ -332,6 +333,7 @@ impl<'a> ScannedStore<'a> {
         is_root_store: bool,
         is_encrypted: bool,
         root_dir_id: u64,
+        graveyard_dir_id: u64,
     ) -> Self {
         Self {
             fsck,
@@ -343,6 +345,7 @@ impl<'a> ScannedStore<'a> {
             is_encrypted,
             current_object: None,
             root_dir_id,
+            graveyard_dir_id,
             project_usages: UsageTracker::new(),
             casefold_dir_cipher: None,
             unavailable_wrapping_keys: HashSet::default(),
@@ -962,9 +965,21 @@ impl<'a> ScannedStore<'a> {
                     ))?;
                 }
             },
-            ObjectKeyData::GraveyardEntry { .. } => {}
-            ObjectKeyData::GraveyardAttributeEntry { .. } => {}
-            ObjectKeyData::GraveyardTrimEntry { .. } => {}
+            ObjectKeyData::GraveyardEntry { .. }
+            | ObjectKeyData::GraveyardAttributeEntry { .. }
+            | ObjectKeyData::GraveyardTrimEntry { .. } => {
+                // Valid graveyard entries belong to the store's graveyard object and are
+                // processed via `Graveyard::iter` after the main scan completes (once all
+                // target objects have been discovered). Reject graveyard keys attached to any
+                // other object ID, since `Graveyard::iter` will not visit them.
+                if key.object_id != self.graveyard_dir_id {
+                    self.fsck.error(FsckError::UnexpectedRecordInObjectStore(
+                        self.store_id,
+                        key.into(),
+                        value.into(),
+                    ))?;
+                }
+            }
             ObjectKeyData::AllocatedSize => match value {
                 ObjectValue::None => {}
                 ObjectValue::AllocatedSize(size) => match self.objects.get_mut(&key.object_id) {
@@ -1782,6 +1797,7 @@ pub(super) async fn scan_store(
         store.is_root(),
         store.is_encrypted(),
         store.root_directory_object_id(),
+        store.graveyard_directory_object_id(),
     );
 
     let mut highest_object_id = INVALID_OBJECT_ID;

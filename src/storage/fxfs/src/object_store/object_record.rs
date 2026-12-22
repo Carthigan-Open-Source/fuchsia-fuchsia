@@ -106,6 +106,11 @@ pub enum PosixOwnerV63 {
 
 pub type ObjectKeyData = ObjectKeyDataV68;
 
+/// The key-specific payload of an [`ObjectKey`].
+///
+/// Each variant documents its valid [`ObjectValue`] pairings (enforced by `fsck::store_scanner`).
+/// Unless noted otherwise, `ObjectValue::None` is also valid as a deletion/tombstone marker that is
+/// dropped during major compaction.
 #[derive(
     Clone,
     Debug,
@@ -123,55 +128,101 @@ pub type ObjectKeyData = ObjectKeyDataV68;
 pub enum ObjectKeyDataV68 {
     /// A generic, untyped object.  This must come first and sort before all other keys for a given
     /// object because it's also used as a tombstone and it needs to merge with all following keys.
+    ///
+    /// Values: `ObjectValue::Object` or `ObjectValue::None` (tombstones the entire `object_id`).
     Object,
-    /// Encryption keys for an object.
+    /// Encryption keys for an object (files, directories, and symlinks).
+    ///
+    /// Values: `ObjectValue::Keys` or `ObjectValue::None`.
     Keys,
     /// An attribute associated with an object.  It has a 64-bit ID.
+    ///
+    /// Values:
+    /// - `AttributeKey::Attribute`: `ObjectValue::Attribute`, `ObjectValue::VerifiedAttribute`
+    ///   (files only), `ObjectValue::BlobMetadataAttribute` (files only,
+    ///   `AttributeId::BLOB_METADATA`), or `ObjectValue::None`.
+    /// - `AttributeKey::Extent`: `ObjectValue::Extent` (`ExtentValue::None` is used instead of
+    ///   `ObjectValue::None` as the deletion marker).
     Attribute(AttributeId, AttributeKeyV32),
-    /// A child of a directory.
+    /// A child of a `DirType::Normal` directory.
+    ///
+    /// Values: `ObjectValue::Child` (`ObjectDescriptor::Volume` in root store only) or
+    /// `ObjectValue::None`.
     Child { name: String },
-    /// A graveyard entry for an entire object.
+    /// A graveyard entry for an entire object (on the store's `graveyard_directory_object_id`
+    /// only).
+    ///
+    /// Values: `ObjectValue::Some` (tombstone), legacy `< V68` `ObjectValue::Trim` (trim), or
+    /// `ObjectValue::None`.
     GraveyardEntry { object_id: u64 },
     /// Project ID info. This should only be attached to the volume's root node. Used to address the
     /// configured limit and the usage tracking which are ordered after the `project_id` to provide
     /// locality of the two related values.
+    ///
+    /// Values: `ObjectValue::BytesAndNodes` (merged as additive deltas for `ProjectProperty::Usage`
+    /// and dropped when zero) or `ObjectValue::None`.
     Project { project_id: ProjectId, property: ProjectPropertyV32 },
     /// An extended attribute associated with an object. It stores the name used for the extended
     /// attribute, which has a maximum size of 255 bytes enforced by fuchsia.io.
+    ///
+    /// Values: `ObjectValue::ExtendedAttribute` (`AttributeId` must be in
+    /// `AttributeId::XATTR_RANGE_START..AttributeId::XATTR_RANGE_END`) or `ObjectValue::None`.
     ExtendedAttribute {
         #[serde(with = "crate::zerocopy_serialization")]
         name: Vec<u8>,
     },
-    /// A graveyard entry for an attribute.
+    /// A graveyard entry for an attribute (on the store's `graveyard_directory_object_id` only).
+    ///
+    /// Values: `ObjectValue::Some` or `ObjectValue::None` (`ObjectValue::Trim` is invalid).
     GraveyardAttributeEntry { object_id: u64, attribute_id: AttributeId },
     /// A child of an encrypted directory.  We store the filename in its encrypted form.  hash_code
     /// is the hash of the casefolded human-readable name if a directory is also casefolded.  In
     /// some legacy cases, this is also used in non-casefolded cases, and in some of those cases the
     /// hash code can be 0.  Going forward, these cases are covered by `EncryptedChild` below.
+    ///
+    /// Values: `ObjectValue::Child` (`ObjectDescriptor::Volume` in root store only) or
+    /// `ObjectValue::None`.
     EncryptedCasefoldChild(EncryptedCasefoldChild),
-    /// Case-insensitive child (legacy).
+    /// Case-insensitive child of a `DirType::LegacyCasefold` directory (legacy).
+    ///
+    /// Values: `ObjectValue::Child` (`ObjectDescriptor::Volume` in root store only) or
+    /// `ObjectValue::None`.
     LegacyCasefoldChild(CasefoldString),
-    /// An encrypted child that does not use case folding.
+    /// An encrypted child of a `DirType::Encrypted` directory that does not use case folding.
+    ///
+    /// Values: `ObjectValue::Child` (`ObjectDescriptor::Volume` in root store only) or
+    /// `ObjectValue::None`.
     EncryptedChild(EncryptedChild),
-    /// A child of a directory that uses the casefold feature.
-    /// (i.e. case insensitive, case preserving names)
+    /// A child of a `DirType::Casefold` directory (i.e. case insensitive, case preserving names).
+    ///
+    /// Values: `ObjectValue::Child` (`ObjectDescriptor::Volume` in root store only) or
+    /// `ObjectValue::None`.
     CasefoldChild { hash_code: u32, name: String },
     /// Storage usage tracked for a POSIX user or group id.  Like `Project`, these records are only
     /// ever attached to the volume's root node, and their values are deltas that the merger sums.
+    ///
+    /// Values: `ObjectValue::BytesAndNodes` (merged as additive deltas and dropped when zero) or
+    /// `ObjectValue::None`.
     PosixOwner { owner: PosixOwnerV63 },
-    /// A graveyard entry tracking pending extent trimming for a shrunk live object.
+    /// A graveyard entry tracking pending extent trimming for a shrunk live object (on the store's
+    /// `graveyard_directory_object_id` only).
     ///
     /// With a remote volume, the server and client must manipulate completely disjoint sets of
     /// keys so their transactions can commit without colliding: the server drives trimming (because
     /// it manages data writeback and extent allocation), while the client drives unlinking and
     /// linking (via `GraveyardEntry`).
+    ///
+    /// Values: `ObjectValue::Some` or `ObjectValue::None` (`ObjectValue::Trim` is invalid).
     GraveyardTrimEntry { object_id: u64 },
-    /// An object's `allocated_size` stored separately from `Object`.
+    /// An object's `allocated_size` stored separately from `Object` (files, directories, and
+    /// symlinks; not the graveyard).
     ///
     /// With a remote volume, the server and client must manipulate completely disjoint sets of
     /// keys so their transactions can commit without colliding: the server manages data writeback,
     /// extent allocation, and trimming (which update `allocated_size`), while the client owns
     /// `ObjectKeyData::Object` metadata (timestamps, refs, POSIX attributes, etc.).
+    ///
+    /// Values: `ObjectValue::AllocatedSize` or `ObjectValue::None`.
     AllocatedSize,
 }
 
@@ -1303,6 +1354,8 @@ impl std::ops::Deref for EncryptionKeys {
 /// ObjectValue is the value of an item in the object store.
 /// Note that the tree stores deltas on objects, so these values describe deltas. Unless specified
 /// otherwise, a value indicates an insert/replace mutation.
+///
+/// See the variants of [`ObjectKeyDataV68`] for the valid `(ObjectKeyData, ObjectValue)` pairings.
 pub type ObjectValue = ObjectValueV70;
 impl Value for ObjectValue {
     const DELETED_MARKER: Self = Self::None;
@@ -1333,7 +1386,7 @@ pub enum ObjectValueV70 {
     },
     /// Specifies encryption keys to use for an object.
     Keys(EncryptionKeysV70),
-    /// An attribute associated with a file object. |size| is the size of the attribute in bytes.
+    /// An attribute associated with an object. |size| is the size of the attribute in bytes.
     Attribute { size: u64, has_overwrite_extents: bool },
     /// An extent associated with an object.
     Extent(ExtentValueV65),
@@ -1347,7 +1400,8 @@ pub enum ObjectValueV70 {
     /// migrates `ObjectValue::Trim`), and this variant can be dropped in a follow-up `ObjectValue`
     /// version bump (cannot be deleted in-place without shifting subsequent variant discriminants).
     Trim,
-    /// Added to support tracking Project ID usage and limits.
+    /// Byte and node counts used for project ID limits/usage (`ObjectKeyData::Project`) and POSIX
+    /// user/group usage (`ObjectKeyData::PosixOwner`).
     BytesAndNodes(BytesAndNodes),
     /// A value for an extended attribute. Either inline or a redirection to an attribute with
     /// extents.
@@ -1792,6 +1846,8 @@ mod tests {
             ObjectKey::child(10, "a", DirType::Casefold),
             ObjectKey::posix_owner_usage(10, PosixOwner::User(0)),
             ObjectKey::posix_owner_usage(10, PosixOwner::Group(0)),
+            ObjectKey::graveyard_trim_entry(10, 1),
+            ObjectKey::allocated_size(10),
         ];
         for key in &other_keys_same_obj {
             assert!(obj < *key, "{obj:?} must sort before {key:?}");
