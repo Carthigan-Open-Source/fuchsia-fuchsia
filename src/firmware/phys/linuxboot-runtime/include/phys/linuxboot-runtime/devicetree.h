@@ -199,7 +199,7 @@ class BootShimHelper {
           InitMemory(boot_payload, {}, maybe_aspace_.Get());
           EarlyBootZbiBytes early_zbi_bytes{gDevicetreeBoot.ramdisk};
           EarlyBootZbi early_zbi{&early_zbi_bytes};
-          ArchSetUpZbi(early_zbi);
+          ArchInitFromZbi(early_zbi);
           return devicetree::Devicetree(devicetree::ByteView(
               static_cast<const uint8_t*>(boot_payload), ktl::numeric_limits<uintptr_t>::max()));
         }()) {

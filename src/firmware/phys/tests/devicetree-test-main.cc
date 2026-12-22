@@ -39,7 +39,7 @@ void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
   EarlyBootZbi early_zbi{&early_zbi_bytes};
   SetBootOptions(boot_options, early_zbi, chosen.cmdline().value_or(""));
   gPhysStdout.set_uart(boot_options.serial);
-  ArchSetUpZbi(early_zbi);
+  ArchInitFromZbi(early_zbi);
 
   // Early boot may have filled the screen with logs. Add a newline to
   // terminate any previous line, and another newline to leave a blank.

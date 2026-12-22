@@ -9,7 +9,7 @@
 
 #include <phys/linuxboot-runtime/devicetree.h>
 #include <phys/runtime/main.h>
-#include <phys/runtime/riscv64/info.h>
+#include <phys/runtime/riscv64/init-info.h>
 
 #include <ktl/enforce.h>
 
