@@ -34,6 +34,7 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/lib/productbundle"
 	"go.fuchsia.dev/fuchsia/tools/lib/retry"
 	"go.fuchsia.dev/fuchsia/tools/lib/serial"
+	serialconstants "go.fuchsia.dev/fuchsia/tools/lib/serial/constants"
 	"go.fuchsia.dev/fuchsia/tools/net/sshutil"
 
 	"golang.org/x/crypto/ssh"
@@ -55,6 +56,11 @@ const (
 	serialTermReadyMarker   = "TERM_IS_dumb"
 	serialDataMountedMarker = "DATA_MOUNTED /data"
 	sshKeyProvisionedMarker = "SSH_KEY_PROVISIONED"
+
+	// Stage-1 GCE netboot fetcher serial markers emitted by
+	// //src/developer/gce-netboot-fetcher.
+	stage1HandoffPrefix = "[gce-netboot] HANDOFF "
+	stage1ErrorPrefix   = "[gce-netboot] ERROR:"
 
 	// Artifact bounds matching //src/developer/gce-netboot-fetcher/src/metadata.rs.
 	maxStaticBootZBIBytes     int64 = 256 * 1024 * 1024
@@ -379,7 +385,12 @@ func (g *GCE) newCreateInstanceBackoff() *createInstanceBackoff {
 	}
 }
 
-func (g *GCE) initTarget(ctx context.Context) error {
+func (g *GCE) initTarget(ctx context.Context) (retErr error) {
+	defer func() {
+		if retErr != nil {
+			g.closeBootHTTPServer()
+		}
+	}()
 	connectFn := g.connectToSerialFn
 	if connectFn == nil {
 		connectFn = g.connectToSerial
@@ -639,6 +650,20 @@ func (g *GCE) runSerialCommandWithRetry(
 	}, nil)
 }
 
+func (g *GCE) readAuthorizedPubkey() (string, error) {
+	p, err := os.ReadFile(g.opts.AuthorizedKey)
+	if err != nil {
+		return "", err
+	}
+	var pubkey string
+	if parsedKey, _, _, _, err := ssh.ParseAuthorizedKey(p); err == nil {
+		pubkey = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(parsedKey)))
+	} else {
+		pubkey = strings.TrimSpace(string(p))
+	}
+	return fmt.Sprintf("%s %s", pubkey, g.currentUser), nil
+}
+
 // Provisions an SSH key over the serial connection.
 func (g *GCE) provisionSSHKey(ctx context.Context) error {
 	if g.serial == nil {
@@ -647,28 +672,33 @@ func (g *GCE) provisionSSHKey(ctx context.Context) error {
 	if err := g.StartSerialServer(); err != nil {
 		return err
 	}
-	p, err := os.ReadFile(g.opts.AuthorizedKey)
+	pubkey, err := g.readAuthorizedPubkey()
 	if err != nil {
 		return err
 	}
-	var pubkey string
-	if parsedKey, _, _, _, err := ssh.ParseAuthorizedKey(p); err == nil {
-		pubkey = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(parsedKey)))
-	} else {
-		pubkey = strings.TrimSpace(string(p))
-	}
-	pubkey = fmt.Sprintf("%s %s", pubkey, g.currentUser)
 
 	bootTimeout, readTimeout, retryDelay := g.serialTimeouts()
 	socket, err := g.waitForSerialReady(ctx, bootTimeout, readTimeout, retryDelay)
 	if err != nil {
 		return err
 	}
+	return g.provisionSSHKeyWithSocket(ctx, socket, pubkey, readTimeout, retryDelay)
+}
+
+func (g *GCE) provisionSSHKeyWithSocket(ctx context.Context, socket *serial.SerialSocket, pubkey string, readTimeout, retryDelay time.Duration) error {
 	defer func() {
 		if socket != nil {
 			socket.Close()
 		}
 	}()
+
+	if pubkey == "" {
+		var err error
+		pubkey, err = g.readAuthorizedPubkey()
+		if err != nil {
+			return err
+		}
+	}
 
 	logger.Infof(g.loggerCtx, "disabling serial echo (TERM=dumb)")
 	// Switch zxsh (sh:console) from UartEcho (TERM=uart) to PromptOnly
@@ -786,6 +816,10 @@ func isPermanentCreateInstanceError(stderr string) bool {
 		"failed to read pubkey file",
 		"failed to parse public key",
 		"-machine-shape cannot be empty",
+		"-static-loader-image",
+		"-boot-metadata",
+		"invalid fuchsia-boot",
+		"invalid boot_metadata",
 	} {
 		if strings.Contains(stderr, substr) {
 			return true
@@ -1231,25 +1265,7 @@ func (g *GCE) startBootHTTPServer(artifacts *staticBootArtifacts) ([]byte, error
 	return manifestJSON, nil
 }
 
-func (g *GCE) createInstance(ctx context.Context) error {
-	taskID := os.Getenv("SWARMING_TASK_ID")
-	if taskID == "" {
-		return retry.Fatal(errors.New("task did not specify SWARMING_TASK_ID"))
-	}
-
-	invocation := []string{
-		gcemClientBinary,
-		"create-instance",
-		"-host", g.config.MediatorURL,
-		"-project", g.config.CloudProject,
-		"-build-id", g.config.BuildID,
-		"-task-id", taskID,
-		"-swarming-host", g.config.SwarmingServer,
-		"-machine-shape", g.config.MachineShape,
-		"-user", g.currentUser,
-		"-pubkey", g.opts.AuthorizedKey,
-	}
-
+func (g *GCE) runCreateInstance(ctx context.Context, invocation []string) error {
 	logger.Infof(g.loggerCtx, "GCE Mediator client command: %s", invocation)
 	cmd := g.commandContext(ctx, invocation[0], invocation[1:]...)
 	var stdout, stderr bytes.Buffer
@@ -1279,6 +1295,85 @@ func (g *GCE) createInstance(ctx context.Context) error {
 	g.zone = res.Zone
 	g.createdMachineShape = res.MachineShape
 	return nil
+}
+
+func (g *GCE) createStaticLoaderInstance(ctx context.Context) (retErr error) {
+	g.closeBootHTTPServer()
+	artifacts, err := g.prepareStaticBootArtifacts()
+	if err != nil {
+		return err
+	}
+	taskID := os.Getenv("SWARMING_TASK_ID")
+	if taskID == "" {
+		return retry.Fatal(errors.New("task did not specify SWARMING_TASK_ID"))
+	}
+	manifestJSON, err := g.startBootHTTPServer(artifacts)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if retErr != nil {
+			g.closeBootHTTPServer()
+		}
+	}()
+	tmpFile, err := os.CreateTemp("", "fuchsia-boot-*.json")
+	if err != nil {
+		return retry.Fatal(fmt.Errorf("failed to create fuchsia-boot metadata file: %w", err))
+	}
+	metadataPath := tmpFile.Name()
+	defer os.Remove(metadataPath)
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return retry.Fatal(fmt.Errorf("failed to chmod fuchsia-boot metadata file: %w", err))
+	}
+	if _, err := tmpFile.Write(manifestJSON); err != nil {
+		_ = tmpFile.Close()
+		return retry.Fatal(fmt.Errorf("failed to write fuchsia-boot metadata file: %w", err))
+	}
+	if err := tmpFile.Close(); err != nil {
+		return retry.Fatal(fmt.Errorf("failed to close fuchsia-boot metadata file: %w", err))
+	}
+
+	invocation := []string{
+		gcemClientBinary,
+		"create-instance",
+		"-host", g.config.MediatorURL,
+		"-project", g.config.CloudProject,
+		"-static-loader-image", g.staticLoaderImage(),
+		"-boot-metadata", "fuchsia-boot=@" + metadataPath,
+		"-task-id", taskID,
+		"-swarming-host", g.config.SwarmingServer,
+		"-machine-shape", g.config.MachineShape,
+	}
+	if g.opts.AuthorizedKey != "" {
+		invocation = append(invocation, "-user", g.currentUser, "-pubkey", g.opts.AuthorizedKey)
+	}
+	return g.runCreateInstance(ctx, invocation)
+}
+
+func (g *GCE) createInstance(ctx context.Context) error {
+	if g.usesStaticLoader() {
+		return g.createStaticLoaderInstance(ctx)
+	}
+
+	taskID := os.Getenv("SWARMING_TASK_ID")
+	if taskID == "" {
+		return retry.Fatal(errors.New("task did not specify SWARMING_TASK_ID"))
+	}
+
+	invocation := []string{
+		gcemClientBinary,
+		"create-instance",
+		"-host", g.config.MediatorURL,
+		"-project", g.config.CloudProject,
+		"-build-id", g.config.BuildID,
+		"-task-id", taskID,
+		"-swarming-host", g.config.SwarmingServer,
+		"-machine-shape", g.config.MachineShape,
+		"-user", g.currentUser,
+		"-pubkey", g.opts.AuthorizedKey,
+	}
+	return g.runCreateInstance(ctx, invocation)
 }
 
 // generatePrivateKey generates a 2048 bit RSA private key, writes it to
@@ -1389,7 +1484,274 @@ func (g *GCE) UseProductBundles() bool {
 	return g.usesStaticLoader()
 }
 
+func readStage1ErrorReason(ctx context.Context, socket *serial.SerialSocket, afterPrefix []byte, readTimeout time.Duration) string {
+	const maxReasonBytes = 4096
+	var reasonBuf []byte
+	if nl := bytes.IndexByte(afterPrefix, '\n'); nl >= 0 {
+		reasonBuf = afterPrefix[:nl]
+	} else {
+		reasonBuf = append([]byte(nil), afterPrefix...)
+		step := min(readTimeout, 500*time.Millisecond)
+		if step <= 0 {
+			step = 200 * time.Millisecond
+		}
+		socket.SetIOTimeout(step)
+		chunk := make([]byte, 512)
+		for len(reasonBuf) < maxReasonBytes && ctx.Err() == nil {
+			n, err := socket.Read(chunk)
+			if n > 0 {
+				reasonBuf = append(reasonBuf, chunk[:n]...)
+				if nl := bytes.IndexByte(reasonBuf, '\n'); nl >= 0 {
+					reasonBuf = reasonBuf[:nl]
+					break
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+		if len(reasonBuf) > maxReasonBytes {
+			reasonBuf = reasonBuf[:maxReasonBytes]
+		}
+	}
+	trimmed := bytes.TrimSpace(reasonBuf)
+	// Archivist serial logs format tagged errors as:
+	// "[gce-netboot] ERROR: [gce-netboot] ERROR: <err>", so strip an optional
+	// duplicate inner prefix after matching the outer one.
+	trimmed = bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte(stage1ErrorPrefix)))
+	return string(trimmed)
+}
+
+type serialMarkerWaitConfig struct {
+	initial       []byte
+	targetMarker  []byte
+	readTimeout   time.Duration
+	nudgeInterval time.Duration
+	onStage1Error func()
+	wrapCtxErr    func(err error) error
+	wrapIOErr     func(err error) error
+}
+
+func waitForSerialMarker(ctx context.Context, socket *serial.SerialSocket, cfg serialMarkerWaitConfig) ([]byte, error) {
+	errorMarker := []byte(stage1ErrorPrefix)
+	keepTail := max(len(cfg.targetMarker), len(errorMarker)) - 1
+
+	scanBuf := func(buf []byte) ([]byte, bool, error) {
+		errIdx := bytes.Index(buf, errorMarker)
+		targetIdx := bytes.Index(buf, cfg.targetMarker)
+		if errIdx >= 0 && (targetIdx < 0 || errIdx < targetIdx) {
+			if cfg.onStage1Error != nil {
+				cfg.onStage1Error()
+			}
+			reason := readStage1ErrorReason(ctx, socket, buf[errIdx+len(errorMarker):], cfg.readTimeout)
+			if reason == "" {
+				return nil, false, errors.New("stage-1 static bootloader failed")
+			}
+			return nil, false, fmt.Errorf("stage-1 static bootloader failed: %s", reason)
+		}
+		if targetIdx >= 0 {
+			return append([]byte(nil), buf[targetIdx+len(cfg.targetMarker):]...), true, nil
+		}
+		return nil, false, nil
+	}
+
+	var buf []byte
+	if len(cfg.initial) > 0 {
+		if leftover, matched, err := scanBuf(cfg.initial); err != nil {
+			return nil, err
+		} else if matched {
+			return leftover, nil
+		}
+		if len(cfg.initial) > keepTail {
+			// Retain enough trailing bytes in case either marker straddles
+			// initial leftover bytes and the next Read chunk.
+			buf = append(buf, cfg.initial[len(cfg.initial)-keepTail:]...)
+		} else {
+			buf = append(buf, cfg.initial...)
+		}
+	}
+
+	if ctx.Err() != nil {
+		return nil, cfg.wrapCtxErr(ctx.Err())
+	}
+
+	stepTimeout := cfg.readTimeout
+	if cfg.nudgeInterval > 0 && (stepTimeout <= 0 || cfg.nudgeInterval < stepTimeout) {
+		stepTimeout = cfg.nudgeInterval
+	}
+	if stepTimeout <= 0 {
+		stepTimeout = 100 * time.Millisecond
+	}
+	socket.SetIOTimeout(stepTimeout)
+	if stepTimeout != cfg.readTimeout && cfg.readTimeout > 0 {
+		defer socket.SetIOTimeout(cfg.readTimeout)
+	}
+
+	sendNudge := func() error {
+		if _, err := io.WriteString(socket, "\r\n"); err != nil {
+			if ctx.Err() != nil {
+				return cfg.wrapCtxErr(ctx.Err())
+			}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				return nil
+			}
+			return cfg.wrapIOErr(err)
+		}
+		return nil
+	}
+
+	var lastNudge time.Time
+	if cfg.nudgeInterval > 0 {
+		if err := sendNudge(); err != nil {
+			return nil, err
+		}
+		lastNudge = time.Now()
+	}
+
+	chunk := make([]byte, 4096)
+	for {
+		if ctx.Err() != nil {
+			return nil, cfg.wrapCtxErr(ctx.Err())
+		}
+		if cfg.nudgeInterval > 0 && time.Since(lastNudge) >= cfg.nudgeInterval {
+			if err := sendNudge(); err != nil {
+				return nil, err
+			}
+			lastNudge = time.Now()
+		}
+		n, err := socket.Read(chunk)
+		if n > 0 {
+			buf = append(buf, chunk[:n]...)
+			if leftover, matched, scanErr := scanBuf(buf); scanErr != nil {
+				return nil, scanErr
+			} else if matched {
+				return leftover, nil
+			}
+			if len(buf) > keepTail {
+				buf = append(buf[:0], buf[len(buf)-keepTail:]...)
+			}
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, cfg.wrapCtxErr(ctx.Err())
+			}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				continue
+			}
+			return nil, cfg.wrapIOErr(err)
+		}
+	}
+}
+
+func (g *GCE) waitForStage1Handoff(ctx context.Context, socket *serial.SerialSocket, readTimeout time.Duration) ([]byte, error) {
+	logger.Infof(g.loggerCtx, "waiting for stage-1 static bootloader handoff on serial console")
+
+	g.bootHTTPMu.Lock()
+	bootNonce := g.bootNonce
+	g.bootHTTPMu.Unlock()
+	if bootNonce == "" {
+		return nil, errors.New("static bootloader boot_nonce is not initialized")
+	}
+
+	return waitForSerialMarker(ctx, socket, serialMarkerWaitConfig{
+		targetMarker:  []byte(stage1HandoffPrefix + bootNonce),
+		readTimeout:   readTimeout,
+		onStage1Error: g.closeBootHTTPServer,
+		wrapCtxErr: func(err error) error {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return fmt.Errorf("timed out waiting for stage-1 static bootloader handoff: %w", err)
+			}
+			return fmt.Errorf("waiting for stage-1 static bootloader handoff: %w", err)
+		},
+		wrapIOErr: func(err error) error {
+			return fmt.Errorf("failed reading stage-1 serial output: %w", err)
+		},
+	})
+}
+
+func (g *GCE) waitForStage2ConsoleReady(ctx context.Context, socket *serial.SerialSocket, leftover []byte, readTimeout, retryDelay time.Duration) error {
+	logger.Infof(g.loggerCtx, "waiting for stage-2 GCE serial console to be ready")
+
+	const consoleCursor = "$ "
+	nudgeInterval := retryDelay
+	if nudgeInterval <= 0 {
+		nudgeInterval = defaultSerialRetryDelay
+	}
+	wrapCursorErr := func(err error) error {
+		return fmt.Errorf("%s: %w", serialconstants.FailedToFindCursorMsg, err)
+	}
+	_, err := waitForSerialMarker(ctx, socket, serialMarkerWaitConfig{
+		initial:       leftover,
+		targetMarker:  []byte(consoleCursor),
+		readTimeout:   readTimeout,
+		nudgeInterval: nudgeInterval,
+		wrapCtxErr:    wrapCursorErr,
+		wrapIOErr:     wrapCursorErr,
+	})
+	return err
+}
+
+func (g *GCE) startStaticLoader(ctx context.Context) error {
+	defer g.closeBootHTTPServer()
+	if g.serial == nil {
+		return fmt.Errorf("serial is not connected")
+	}
+	g.bootHTTPMu.Lock()
+	bootNonce := g.bootNonce
+	g.bootHTTPMu.Unlock()
+	if bootNonce == "" {
+		return errors.New("static bootloader boot_nonce is not initialized")
+	}
+	if err := g.StartSerialServer(); err != nil {
+		return err
+	}
+
+	bootTimeout, readTimeout, retryDelay := g.serialTimeouts()
+	bootCtx, cancelBoot := context.WithTimeout(ctx, bootTimeout)
+	defer cancelBoot()
+
+	socket, err := serial.NewSocketWithIOTimeout(bootCtx, g.SerialSocketPath(), readTimeout, false)
+	if err != nil {
+		return err
+	}
+	closeSocket := true
+	defer func() {
+		if closeSocket && socket != nil {
+			_ = socket.Close()
+		}
+	}()
+
+	stopClose := context.AfterFunc(bootCtx, func() {
+		_ = socket.Close()
+	})
+
+	leftover, err := g.waitForStage1Handoff(bootCtx, socket, readTimeout)
+	if err != nil {
+		stopClose()
+		return err
+	}
+	g.closeBootHTTPServer()
+
+	if err := g.waitForStage2ConsoleReady(bootCtx, socket, leftover, readTimeout, retryDelay); err != nil {
+		stopClose()
+		return err
+	}
+
+	if !stopClose() {
+		return fmt.Errorf("%s: %w", serialconstants.FailedToFindCursorMsg, wrapContextErr(ctx, bootCtx.Err()))
+	}
+
+	if g.opts.ExpectsSSH {
+		closeSocket = false
+		return g.provisionSSHKeyWithSocket(ctx, socket, "", readTimeout, retryDelay)
+	}
+	return nil
+}
+
 func (g *GCE) Start(ctx context.Context, _ []string, _ string, _ bool) error {
+	if g.usesStaticLoader() {
+		return g.startStaticLoader(ctx)
+	}
 	// If we're running a non-bringup configuration, we need to provision an SSH key.
 	if g.opts.ExpectsSSH {
 		return g.provisionSSHKey(ctx)

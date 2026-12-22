@@ -594,11 +594,13 @@ func (r *RunCommand) setupEnvironment(ctx context.Context, s *runSession) error 
 	s.session.Cleanup(s.cancelTargets)
 	// Parse targets out from the target configuration file.
 	baseTargets, fuchsiaTargets, err := r.deriveTargetsFromFile(s.targetCtx, targets.Options{
-		Netboot:       r.netboot,
-		ExpectsSSH:    r.expectsSSH,
-		SSHKey:        sshKey,
-		AuthorizedKey: authorizedKey,
-		SerialLogDir:  r.serialLogDir,
+		Netboot:           r.netboot,
+		ExpectsSSH:        r.expectsSSH,
+		SSHKey:            sshKey,
+		AuthorizedKey:     authorizedKey,
+		SerialLogDir:      r.serialLogDir,
+		ProductBundles:    r.productBundles,
+		ProductBundleName: r.productBundleName,
 	})
 	if err != nil {
 		return err
@@ -1409,6 +1411,9 @@ func (r *RunCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...any) sub
 }
 
 func (r *RunCommand) deriveTargetsFromFile(ctx context.Context, targetOpts targets.Options) ([]targets.Base, []targets.FuchsiaTarget, error) {
+	targetOpts.ProductBundles = cmp.Or(targetOpts.ProductBundles, r.productBundles)
+	targetOpts.ProductBundleName = cmp.Or(targetOpts.ProductBundleName, r.productBundleName)
+
 	data, err := os.ReadFile(r.configFile)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", constants.ReadConfigFileErrorMsg, err)
