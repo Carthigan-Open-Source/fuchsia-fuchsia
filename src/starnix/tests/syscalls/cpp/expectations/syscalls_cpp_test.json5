@@ -163,6 +163,19 @@
                 // `fs_node_impl_dir_readonly!()`, which rejects `utimensat`
                 // (`CheckAccessReason::ChangeTimestamps`) with `EROFS`.
                 "TracefsTest.DirectoryUtimensatUpdatesCtime",
+
+                // TODO(https://fxbug.dev/568892309): Implement cgroup v2 memory controller
+                // interface files.
+                "CgroupMemoryTest.PresenceAndHierarchyIsolation",
+                "CgroupMemoryTest.OwnershipFollowsSubtreeControlWriter",
+                "CgroupMemoryTest.PermissionsChownAndChmod",
+                "CgroupMemoryTest.DeactivationRevokesFdsAndReactivationResets",
+                "CgroupMemoryTest.DefaultValues",
+                "CgroupMemoryTest.LimitsParsingAndRounding",
+                "CgroupMemoryTest.LimitFilesTruncateWrite",
+                "CgroupMemoryTest.OomGroup",
+                "CgroupMemoryTest.Reclaim",
+                "CgroupMemoryTest.EventsInotifyAndEpoll",
             ],
         },
     ],
