@@ -85,7 +85,6 @@ source_set("common") {
   deps = [
     "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_cpp",
     "//sdk/lib/fdio",
-    "//sdk/lib/memory_barriers",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//zircon/system/ulib/sync",
   ]
@@ -117,6 +116,7 @@ source_set("common") {
     "//sdk/lib/driver/platform-device/cpp",
     "//sdk/lib/fit",
     "//sdk/lib/inspect/component/cpp",
+    "//sdk/lib/memory_barriers",
     "//src/devices/lib/dma-buffer",
     "//src/devices/usb/lib/usb:descriptors",
     "//src/devices/usb/lib/usb:usb-fidl-sdk",
@@ -204,6 +204,8 @@ cc_test_executable("dwc3-fifo-test-bin") {
   deps = [
     "//sdk/lib/driver/fake-bti/cpp",
     "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+    "//sdk/lib/memory_barriers",
     "//src/devices/lib/dma-buffer",
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gtest",
@@ -225,6 +227,7 @@ cc_test_executable("dwc3-trb-fifo-test-bin") {
   deps = [
     "//sdk/lib/driver/fake-bti/cpp",
     "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/memory_barriers",
     "//src/devices/lib/dma-buffer",
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gtest",

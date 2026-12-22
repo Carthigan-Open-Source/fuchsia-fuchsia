@@ -151,6 +151,7 @@ class Dwc3 : public fdf::DriverBase2,
   bool supports_gfladj() const { return supports_gfladj_; }
   std::optional<uint32_t> fladj() const { return fladj_; }
   bool fladj_refclk_lpm_sel() const { return fladj_refclk_lpm_sel_; }
+  bool io_coherent_dma() const { return io_coherent_dma_; }
   void SetEnableEnqueueManyTrbs(bool enable) { enable_enqueue_many_trbs_ = enable; }
 
  private:
@@ -519,6 +520,8 @@ class Dwc3 : public fdf::DriverBase2,
 
   // EP0 stuff
   zx_status_t Ep0Init();
+  zx_status_t Ep0ReadBuffer(size_t length, void* dest);
+  zx_status_t Ep0WriteBuffer(const void* src, size_t length);
   // This method is safe to call with the core powered down.
   void Ep0Reset();
   // Resets EP0 software state to Setup phase for USB bus reset / disconnect events while
@@ -741,11 +744,16 @@ class Dwc3 : public fdf::DriverBase2,
   fdf_metadata::MetadataServer<fuchsia_boot_metadata::SerialNumberMetadata>
       serial_number_metadata_server_;
 
+  DmaCacheMode CachedFifoMode() const {
+    return io_coherent_dma_ ? DmaCacheMode::kCachedCoherent : DmaCacheMode::kCachedNonCoherent;
+  }
+
   std::shared_ptr<fdf::Namespace> incoming_;
   std::optional<dwc3_config::Config> config_;
   uint32_t interrupt_moderation_ = 0;
   std::optional<uint32_t> fladj_;
   bool fladj_refclk_lpm_sel_ = false;
+  bool io_coherent_dma_ = false;
   bool supports_gfladj_ = false;
 
   std::optional<inspect::ComponentInspector> inspector_;
