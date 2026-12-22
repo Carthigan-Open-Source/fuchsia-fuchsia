@@ -34,6 +34,17 @@ verify_host_test_info(
     test = ":fake_mobly_test_environments",
 )
 
+# Like GN, `timeout_secs` is also the infra timeout in `tests.json`.
+verify_host_test_info(
+    name = "verify_fake_mobly_test_all_options",
+    testonly = True,
+    expected_environments = ["//build/testing/environments:emu_env"],
+    expected_expects_ssh = True,
+    expected_timeout_secs = 600,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test = ":fake_mobly_test_all_options",
+)
+
 host_py_test(
     name = "fake_mobly_test_e2e_test",
     srcs = ["fake_mobly_test_e2e_test.py"],
@@ -53,6 +64,7 @@ host_py_test(
         ":fake_mobly_test_custom",
         ":fake_mobly_test_default",
         ":fake_mobly_test_params_source",
+        ":verify_fake_mobly_test_all_options",
         ":verify_fake_mobly_test_default",
         ":verify_fake_mobly_test_environments",
     ],

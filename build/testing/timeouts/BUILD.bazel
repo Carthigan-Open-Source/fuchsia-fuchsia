@@ -23,6 +23,9 @@ package_group(
     packages = [
         # Rule tests verifying `host_test(timeout_secs = ...)` allowlist enforcement.
         "//build/bazel/rules/host_tests/tests/timeout_allowlist",
+        # Rule tests verifying that `python_mobly_test(timeout_secs = ...)`
+        # reaches `host_test()`.
+        "//build/bazel/rules/host_tests/tests/python_mobly_test",
         # Formal verification host tests that invoke Lean/Aeneas/Charon proofs.
         "//src/starnix/lib/ebpf/verification",
         "//src/sys/pkg/lib/fuchsia-merkle/verification",

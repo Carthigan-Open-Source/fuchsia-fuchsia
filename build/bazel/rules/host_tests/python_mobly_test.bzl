@@ -103,7 +103,10 @@ def python_mobly_test(
       test_data_deps: Optional. Other runtime data of the host test.
       test_cases: Optional. The Mobly test cases to run. Defaults to all.
       extra_args: Optional. Extra arguments passed to the Mobly driver.
-      timeout_secs: Optional. The timeout of the Mobly test, in seconds.
+      timeout_secs: Optional. The timeout of the Mobly test, in seconds. Must
+        be positive. Like GN, it's also the test's infra timeout in
+        `tests.json`, so the package must be in
+        `//build/testing/timeouts:per_test_timeout_allowlist`.
       cleanup_period_secs: Optional. If set, the Mobly test is sent SIGTERM
         this many seconds before it times out. Requires `timeout_secs`.
       multi_fuchsia_device: Optional. Whether the test needs 2+ Fuchsia devices.
@@ -142,6 +145,8 @@ def python_mobly_test(
             _VALID_TARGET_ADDRESS_TYPES,
             target_address_type,
         ))
+    if timeout_secs != None and timeout_secs <= 0:
+        fail("`timeout_secs` must be positive, got: {}".format(timeout_secs))
     if cleanup_period_secs != None and timeout_secs == None:
         fail("`cleanup_period_secs` requires `timeout_secs`.")
     if ":" in main:
@@ -287,6 +292,7 @@ def python_mobly_test(
         require_environments = True,
         product_bundle = product_bundle or "",
         tags = test_tags,
+        timeout_secs = timeout_secs or 0,
         target_compatible_with = target_compatible_with,
         # Like all test targets, the host test itself is implicitly testonly.
         visibility = visibility,

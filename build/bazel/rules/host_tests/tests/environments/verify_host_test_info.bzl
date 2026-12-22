@@ -22,11 +22,13 @@ def _verify_host_test_info_impl(ctx):
         "environments": info.environments,
         "expects_ssh": info.expects_ssh,
         "product_bundle": info.product_bundle,
+        "timeout_secs": info.timeout_secs,
     }
     expected = {
         "environments": expected_environments,
         "expects_ssh": ctx.attr.expected_expects_ssh,
         "product_bundle": ctx.attr.expected_product_bundle,
+        "timeout_secs": ctx.attr.expected_timeout_secs,
     }
     for field, expected_value in expected.items():
         if actual[field] != expected_value:
@@ -40,7 +42,7 @@ def _verify_host_test_info_impl(ctx):
 
 verify_host_test_info = rule(
     doc = """Fails analysis unless a host test's FuchsiaHostTestInfo has the expected
-    `environments`, `expects_ssh` and `product_bundle`.
+    `environments`, `expects_ssh`, `product_bundle` and `timeout_secs`.
 
     It has no outputs: building it is the test.
     """,
@@ -62,6 +64,10 @@ verify_host_test_info = rule(
         "expected_product_bundle": attr.string(
             doc = "The expected value of `FuchsiaHostTestInfo.product_bundle`.",
             default = "",
+        ),
+        "expected_timeout_secs": attr.int(
+            doc = "The expected value of `FuchsiaHostTestInfo.timeout_secs`.",
+            default = 0,
         ),
     },
 )
