@@ -4,9 +4,8 @@
 
 use bitflags::bitflags;
 use chrono::naive::NaiveDateTime;
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::fmt;
-use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 use xml::EventWriter;
 use xml::attribute::OwnedAttribute;
@@ -79,7 +78,7 @@ impl FromStr for Permission {
 }
 
 // Naive date time object with format string to use for formatting.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FormattedDateTimeObj(NaiveDateTime, String);
 
 impl FormattedDateTimeObj {
@@ -117,7 +116,7 @@ impl fmt::Display for FormattedDateTimeObj {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FolderListingAttribute {
     Name(String),
     Size(String),
@@ -133,21 +132,7 @@ pub enum FolderListingAttribute {
     Type(String),
 }
 
-impl Hash for FolderListingAttribute {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.xml_attribute_name().hash(state);
-    }
-}
-
-impl PartialEq for FolderListingAttribute {
-    fn eq(&self, other: &FolderListingAttribute) -> bool {
-        self.xml_attribute_name() == other.xml_attribute_name()
-    }
-}
-
-impl Eq for FolderListingAttribute {}
-
-pub type Attributes = HashSet<FolderListingAttribute>;
+pub(crate) type Attributes = BTreeMap<&'static str, FolderListingAttribute>;
 
 impl FolderListingAttribute {
     fn try_from_xml_attribute(a: &OwnedAttribute) -> Result<Self, Error> {
@@ -201,8 +186,19 @@ impl FolderListingAttribute {
     }
 }
 
+fn parse_attributes(attributes: &[OwnedAttribute]) -> Result<Attributes, Error> {
+    let mut attrs = Attributes::new();
+    for a in attributes {
+        let attr = FolderListingAttribute::try_from_xml_attribute(a)?;
+        if attrs.insert(attr.xml_attribute_name(), attr).is_some() {
+            return Err(Error::InvalidData(format!("duplicate \"{}\"", a.name.local_name)));
+        }
+    }
+    Ok(attrs)
+}
+
 /// See OBEX v1.4 section 9.1.1.2.2 for attributes for File elements.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct File {
     data: Option<String>,
     attributes: Attributes,
@@ -214,7 +210,7 @@ impl File {
         let mut builder = XmlWriteEvent::start_element(FILE_ELEM);
         let attrs: Vec<(&str, String)> = self
             .attributes
-            .iter()
+            .values()
             .map(|a| (a.xml_attribute_name(), a.xml_attribute_value()))
             .collect();
         for a in &attrs {
@@ -232,7 +228,7 @@ impl File {
 
     fn validate(&self) -> Result<(), Error> {
         // Name is a required field.
-        if !self.attributes.contains(&FolderListingAttribute::Name("".to_string())) {
+        if !self.attributes.contains_key(NAME_ATTR) {
             return Err(Error::MissingData(NAME_ATTR.to_string()));
         }
         Ok(())
@@ -248,21 +244,15 @@ impl TryFrom<XmlEvent> for File {
         if name.local_name.as_str() != FILE_ELEM {
             return Err(Error::InvalidData(name.local_name.clone()));
         }
-        let mut attrs = HashSet::new();
-        for a in attributes {
-            if !attrs.insert(FolderListingAttribute::try_from_xml_attribute(a)?) {
-                return Err(Error::InvalidData(format!("duplicate \"{}\"", a.name.local_name)));
-            }
-        }
 
-        let file = File { data: None, attributes: attrs };
+        let file = File { data: None, attributes: parse_attributes(attributes)? };
         file.validate()?;
         Ok(file)
     }
 }
 
 /// See OBEX v1.4 section 9.1.1.2.2 for attributes for Folder elements.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
     data: Option<String>,
     attributes: Attributes,
@@ -274,7 +264,7 @@ impl Folder {
         let mut builder = XmlWriteEvent::start_element(FOLDER_ELEM);
         let attrs: Vec<(&str, String)> = self
             .attributes
-            .iter()
+            .values()
             .map(|a| (a.xml_attribute_name(), a.xml_attribute_value()))
             .collect();
         for a in &attrs {
@@ -292,11 +282,11 @@ impl Folder {
 
     fn validate(&self) -> Result<(), Error> {
         // Name is a required field.
-        if !self.attributes.contains(&FolderListingAttribute::Name("".to_string())) {
+        if !self.attributes.contains_key(NAME_ATTR) {
             return Err(Error::MissingData(NAME_ATTR.to_string()));
         }
         // Type field only applies to File elements.
-        if self.attributes.contains(&FolderListingAttribute::Type("".to_string())) {
+        if self.attributes.contains_key(TYPE_ATTR) {
             return Err(Error::InvalidData(TYPE_ATTR.to_string()));
         }
         Ok(())
@@ -312,15 +302,8 @@ impl TryFrom<XmlEvent> for Folder {
         if name.local_name.as_str() != FOLDER_ELEM {
             return Err(Error::InvalidData(name.local_name.clone()));
         }
-        let mut attrs = HashSet::new();
-        attributes.iter().try_for_each(|a| {
-            if !attrs.insert(FolderListingAttribute::try_from_xml_attribute(a)?) {
-                return Err(Error::InvalidData(format!("duplicate \"{}\"", a.name.local_name)));
-            }
-            Ok(())
-        })?;
 
-        let folder = Folder { data: None, attributes: attrs };
+        let folder = Folder { data: None, attributes: parse_attributes(attributes)? };
         folder.validate()?;
         Ok(folder)
     }
@@ -337,7 +320,7 @@ enum ParsedXmlEvent {
 /// FolderListing struct represents the list of the objects in the current folder.
 /// See OBEX v1.4 section 9.1.4 for XML Document Definition for OBEX folder listing.
 /// Version field is not stated explicitly since we only support version 1.0.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderListing {
     // Whether or current folder has a parent folder.
     parent_folder: bool,
@@ -530,6 +513,10 @@ mod tests {
 
     use std::io::Cursor;
 
+    fn attrs(items: impl IntoIterator<Item = FolderListingAttribute>) -> Attributes {
+        items.into_iter().map(|a| (a.xml_attribute_name(), a)).collect()
+    }
+
     #[test]
     fn parse_empty_folder_listing_success() {
         const EMPTY_FOLDER_LISTING_TEST_BYTES: &[u8] =
@@ -552,14 +539,14 @@ mod tests {
                 files: vec![
                     File {
                         data: Some("Jumar Handling Guide".to_string()),
-                        attributes: HashSet::from([
+                        attributes: attrs([
                             FolderListingAttribute::Name("Jumar.txt".to_string()),
                             FolderListingAttribute::Size("6672".to_string()),
                         ]),
                     },
                     File {
                         data: Some("OBEX Specification v1.0".to_string()),
-                        attributes: HashSet::from([
+                        attributes: attrs([
                             FolderListingAttribute::Name("Obex.doc".to_string()),
                             FolderListingAttribute::Type("application/msword".to_string()),
                         ]),
@@ -568,15 +555,11 @@ mod tests {
                 folders: vec![
                     Folder {
                         data: None,
-                        attributes: HashSet::from([FolderListingAttribute::Name(
-                            "System".to_string()
-                        ),])
+                        attributes: attrs([FolderListingAttribute::Name("System".to_string())])
                     },
                     Folder {
                         data: None,
-                        attributes: HashSet::from([FolderListingAttribute::Name(
-                            "IR Inbox".to_string()
-                        ),])
+                        attributes: attrs([FolderListingAttribute::Name("IR Inbox".to_string())])
                     },
                 ],
             }
@@ -596,7 +579,7 @@ mod tests {
                 files: vec![
                     File {
                         data: None,
-                        attributes: HashSet::from([
+                        attributes: attrs([
                             FolderListingAttribute::Name("Jumar.txt".to_string()),
                             FolderListingAttribute::Created(FormattedDateTimeObj(
                                 NaiveDateTime::new(
@@ -618,7 +601,7 @@ mod tests {
                     },
                     File {
                         data: None,
-                        attributes: HashSet::from([
+                        attributes: attrs([
                             FolderListingAttribute::Name("Obex.doc".to_string()),
                             FolderListingAttribute::Created(FormattedDateTimeObj(
                                 NaiveDateTime::new(
@@ -642,7 +625,7 @@ mod tests {
                 folders: vec![
                     Folder {
                         data: None,
-                        attributes: HashSet::from([
+                        attributes: attrs([
                             FolderListingAttribute::Name("System".to_string()),
                             FolderListingAttribute::Created(FormattedDateTimeObj(
                                 NaiveDateTime::new(
@@ -655,7 +638,7 @@ mod tests {
                     },
                     Folder {
                         data: None,
-                        attributes: HashSet::from([
+                        attributes: attrs([
                             FolderListingAttribute::Name("IR Inbox".to_string()),
                             FolderListingAttribute::Created(FormattedDateTimeObj(
                                 NaiveDateTime::new(
@@ -709,14 +692,14 @@ mod tests {
             parent_folder: true,
             files: vec![File {
                 data: Some("Jumar Handling Guide".to_string()),
-                attributes: HashSet::from([
+                attributes: attrs([
                     FolderListingAttribute::Name("Jumar.txt".to_string()),
                     FolderListingAttribute::Size("6672".to_string()),
                 ]),
             }],
             folders: vec![Folder {
                 data: None,
-                attributes: HashSet::from([FolderListingAttribute::Name("System".to_string())]),
+                attributes: attrs([FolderListingAttribute::Name("System".to_string())]),
             }],
         };
         let mut buf = Vec::new();
@@ -733,7 +716,7 @@ mod tests {
             parent_folder: true,
             files: vec![File {
                 data: None,
-                attributes: HashSet::from([
+                attributes: attrs([
                     FolderListingAttribute::Name("Jumar.txt".to_string()),
                     FolderListingAttribute::Created(FormattedDateTimeObj(
                         NaiveDateTime::new(
@@ -755,7 +738,7 @@ mod tests {
             }],
             folders: vec![Folder {
                 data: None,
-                attributes: HashSet::from([
+                attributes: attrs([
                     FolderListingAttribute::Name("System".to_string()),
                     FolderListingAttribute::Created(FormattedDateTimeObj(
                         NaiveDateTime::new(
@@ -775,5 +758,66 @@ mod tests {
             detailed_folder_listing,
             FolderListing::parse(Cursor::new(buf)).expect("should be valid xml")
         );
+    }
+
+    #[test]
+    fn partial_eq_compares_values() {
+        use std::collections::HashSet;
+
+        let name_a = FolderListingAttribute::Name("a".to_string());
+        let name_b = FolderListingAttribute::Name("b".to_string());
+        assert_ne!(name_a, name_b);
+        assert_eq!(HashSet::from([name_a, name_b]).len(), 2);
+
+        let dt = NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(1997, 12, 09).unwrap(),
+            NaiveTime::from_hms_opt(09, 03, 00).unwrap(),
+        );
+        assert_ne!(
+            FolderListingAttribute::Created(FormattedDateTimeObj::new(dt)),
+            FolderListingAttribute::Created(FormattedDateTimeObj::new_utc(dt)),
+        );
+        assert_ne!(
+            FolderListingAttribute::UserPerm(Permission::READ),
+            FolderListingAttribute::UserPerm(Permission::WRITE),
+        );
+
+        let base = FolderListing::parse(Cursor::new(
+            br#"<folder-listing version="1.0"><folder name="inbox"/><file name="a.txt" size="1"/></folder-listing>"#,
+        ))
+        .expect("should parse");
+        let diff_folder = FolderListing::parse(Cursor::new(
+            br#"<folder-listing version="1.0"><folder name="outbox"/><file name="a.txt" size="1"/></folder-listing>"#,
+        ))
+        .expect("should parse");
+        let diff_file = FolderListing::parse(Cursor::new(
+            br#"<folder-listing version="1.0"><folder name="inbox"/><file name="a.txt" size="2"/></folder-listing>"#,
+        ))
+        .expect("should parse");
+        assert_ne!(base, diff_folder);
+        assert_ne!(base, diff_file);
+        assert_eq!(base, base.clone());
+    }
+
+    #[test]
+    fn parse_attributes_rejects_duplicate_and_build_order_is_deterministic() {
+        let dup_attrs = [
+            OwnedAttribute::new(OwnedName::local(NAME_ATTR), "a"),
+            OwnedAttribute::new(OwnedName::local(NAME_ATTR), "b"),
+        ];
+        assert!(matches!(parse_attributes(&dup_attrs), Err(Error::InvalidData(_))));
+
+        let a = FolderListing::parse(Cursor::new(
+            br#"<folder-listing version="1.0"><file size="10" name="a.txt" created="19971209T090300"/></folder-listing>"#,
+        ))
+        .expect("should parse");
+        let b = FolderListing::parse(Cursor::new(
+            br#"<folder-listing version="1.0"><file created="19971209T090300" name="a.txt" size="10"/></folder-listing>"#,
+        ))
+        .expect("should parse");
+        let (mut buf_a, mut buf_b) = (Vec::new(), Vec::new());
+        a.build(&mut buf_a).expect("build a");
+        b.build(&mut buf_b).expect("build b");
+        assert_eq!(buf_a, buf_b);
     }
 }
