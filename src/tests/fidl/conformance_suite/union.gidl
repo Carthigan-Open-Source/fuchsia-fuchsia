@@ -987,8 +987,7 @@ encode_failure("OptionalFlexibleResourceUnionDefaultInitialized") {
 
 decode_failure("EnvelopeByteCountExceedsMessageByteCount") {
     // TODO(https://fxbug.dev/42169965) Fix in Rust.
-    // TODO(https://fxbug.dev/42169966) Fix in Dart.
-    bindings_denylist = [rust, dart, rust_next],
+    bindings_denylist = [rust, rust_next],
     type = EnvelopeInliningTestUnionStruct,
     bytes = {
         v2 = [
@@ -1000,8 +999,7 @@ decode_failure("EnvelopeByteCountExceedsMessageByteCount") {
 }
 
 decode_failure("EnvelopeHandleCountExceedsMessageHandleCount") {
-    // TODO(https://fxbug.dev/42169966) Fix in Dart.
-    bindings_denylist = [dart, rust_next],
+    bindings_denylist = [rust_next],
     type = EnvelopeInliningTestUnionStruct,
     bytes = {
         v2 = [
@@ -1014,8 +1012,7 @@ decode_failure("EnvelopeHandleCountExceedsMessageHandleCount") {
 
 decode_failure("EnvelopeHandleCountExceedsMessageHandleCountUnknown") {
     // TODO(https://fxbug.dev/42169965) Fix in Rust.
-    // TODO(https://fxbug.dev/42169966) Fix in Dart.
-    bindings_denylist = [rust, dart, rust_next],
+    bindings_denylist = [rust, rust_next],
     type = EnvelopeInliningTestUnionStruct,
     bytes = {
         v2 = [

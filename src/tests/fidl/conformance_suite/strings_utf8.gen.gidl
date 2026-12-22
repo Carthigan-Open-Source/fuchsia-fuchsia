@@ -928,8 +928,6 @@ success("StringsValidCase22") {
 
 // UTF-8 BOM
 success("StringsValidCase23") {
-    // TODO(https://fxbug.dev/42129370): Dart consumes the UTF-8 BOM.
-    bindings_denylist = [dart],
     value = StringWrapper{
         str: "\xef\xbb\xbf",
     },
@@ -1223,8 +1221,6 @@ success("StringsValidCase30") {
 
 // UTF-8 BOM
 success("StringsValidCase31") {
-    // TODO(https://fxbug.dev/42129370): Dart consumes the UTF-8 BOM.
-    bindings_denylist = [dart],
     value = StringWrapper{
         str: "\xef\xbb\xbf",
     },

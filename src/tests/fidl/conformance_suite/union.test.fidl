@@ -39,12 +39,10 @@ type ReverseOrdinalUnionStruct = struct {
     u ReverseOrdinalUnion;
 };
 
-@bindings_denylist("dart")
 type RecursiveVectorUnion = strict union {
     1: vec vector<RecursiveVectorUnion:optional>;
 };
 
-@bindings_denylist("dart")
 type RecursiveVectorUnionStruct = struct {
     u RecursiveVectorUnion;
 };

@@ -81,8 +81,6 @@ decode_failure("NonEmptyOptionalVectorWithNullPtrBody") {
 }
 
 decode_failure("VectorWrongPointerValue") {
-    // TODO(https://fxbug.dev/42170063) Fix this on dart.
-    bindings_denylist = [dart],
     type = VectorWrapper,
     bytes = {
         v2 = [
@@ -94,8 +92,6 @@ decode_failure("VectorWrongPointerValue") {
 }
 
 decode_failure("OptionalVectorWrongPointerValue") {
-    // TODO(https://fxbug.dev/42170063) Fix this on dart.
-    bindings_denylist = [dart],
     type = OptionalVectorWrapper,
     bytes = {
         v2 = [
