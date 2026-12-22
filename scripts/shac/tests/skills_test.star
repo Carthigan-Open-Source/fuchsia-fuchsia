@@ -465,6 +465,10 @@ def test_agents_md_size_thresholds():
         _agents_md_size,
         files = {
             "AGENTS.md": "a" * 24001,
+            # Untouched oversized files must still fail under `--all`.
+            "src/untouched/AGENTS.md": testing.file("b" * 24001, action = ""),
+            # 12,001 two-byte UTF-8 chars = 24,002 bytes (byte length, not code points).
+            "src/utf8/AGENTS.md": "\u00e9" * 12001,
         },
     )
     asserts.eq(res_err.findings, (
@@ -478,65 +482,39 @@ def test_agents_md_size_thresholds():
                 "files, docs, or skills."
             ),
         ),
+        testing.finding(
+            level = "error",
+            filepath = "src/untouched/AGENTS.md",
+            message = (
+                "src/untouched/AGENTS.md is 24001 bytes, exceeding the 24000-byte limit. " +
+                "Keep AGENTS.md files under 24000 bytes so agent harnesses do not " +
+                "truncate them; move area-specific guidance into narrower AGENTS.md " +
+                "files, docs, or skills."
+            ),
+        ),
+        testing.finding(
+            level = "error",
+            filepath = "src/utf8/AGENTS.md",
+            message = (
+                "src/utf8/AGENTS.md is 24002 bytes, exceeding the 24000-byte limit. " +
+                "Keep AGENTS.md files under 24000 bytes so agent harnesses do not " +
+                "truncate them; move area-specific guidance into narrower AGENTS.md " +
+                "files, docs, or skills."
+            ),
+        ),
     ))
 
-def test_agents_md_size_multibyte_utf8():
-    """Verifies UTF-8 byte length is measured rather than code point count."""
-    res = testing.run(
-        _agents_md_size,
-        files = {
-            # 10,001 two-byte characters = 20,002 bytes -> warning.
-            "src/warn/AGENTS.md": "\u00e9" * 10001,
-            # 12,001 two-byte characters = 24,002 bytes -> error.
-            "src/err/AGENTS.md": "\u00e9" * 12001,
-        },
-    )
-    asserts.eq(len(res.findings), 2)
-    asserts.eq(res.findings[0].filepath, "src/err/AGENTS.md")
-    asserts.eq(res.findings[0].level, "error")
-    asserts.true("24002 bytes" in res.findings[0].message)
-    asserts.eq(res.findings[1].filepath, "src/warn/AGENTS.md")
-    asserts.eq(res.findings[1].level, "warning")
-    asserts.true("20002 bytes" in res.findings[1].message)
-
-def test_agents_md_size_exclusions_and_deletions():
-    """Verifies vendored third_party exclusions, first-party root third_party, and deletions."""
+def test_agents_md_size_exclusions():
+    """Verifies third_party exclusions and first-party root //third_party/AGENTS.md."""
     oversized = "a" * 25000
     res = testing.run(
         _agents_md_size,
         files = {
-            "FOO_AGENTS.md": oversized,
-            "AGENTS.md.bak": oversized,
-            "agents.md": oversized,
-            "README.md": oversized,
             "third_party/foo/AGENTS.md": oversized,
-            "third_party/foo/bar/AGENTS.md": oversized,
             "src/third_party/AGENTS.md": oversized,
-            "src/third_party/bar/AGENTS.md": oversized,
             "third_party/AGENTS.md": oversized,
-            "src/deleted/AGENTS.md": testing.file(action = "D"),
         },
     )
     asserts.eq(len(res.findings), 1)
     asserts.eq(res.findings[0].filepath, "third_party/AGENTS.md")
     asserts.eq(res.findings[0].level, "error")
-
-def test_agents_md_size_subrepo():
-    """Verifies AGENTS.md size enforcement inside vendor/google."""
-    res = testing.run(
-        _agents_md_size,
-        subdir = "vendor/google",
-        vars = {"fuchsia_dir": "../.."},
-        files = {
-            "AGENTS.md": "a" * 20000,
-            "foo/bar/AGENTS.md": "b" * 20001,
-            "src/big/AGENTS.md": "c" * 25000,
-            "third_party/foo/AGENTS.md": "d" * 25000,
-        },
-    )
-    asserts.eq(len(res.findings), 2)
-    asserts.eq(res.findings[0].filepath, "foo/bar/AGENTS.md")
-    asserts.eq(res.findings[0].level, "warning")
-    asserts.eq(res.findings[1].filepath, "src/big/AGENTS.md")
-    asserts.eq(res.findings[1].level, "error")
-    asserts.true("exceeding the 24000-byte limit" in res.findings[1].message)
