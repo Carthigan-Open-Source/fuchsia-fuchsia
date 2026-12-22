@@ -2,13 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <fidl/fuchsia.web/cpp/fidl.h>
 #include <fuchsia/accessibility/semantics/cpp/fidl.h>
 #include <fuchsia/logger/cpp/fidl.h>
 #include <fuchsia/media/cpp/fidl.h>
 #include <fuchsia/posix/socket/cpp/fidl.h>
 #include <fuchsia/ui/composition/cpp/fidl.h>
 #include <fuchsia/ui/input/cpp/fidl.h>
-#include <fuchsia/web/cpp/fidl.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 #include <lib/sys/component/cpp/testing/realm_builder_types.h>
 #include <lib/syslog/cpp/macros.h>
@@ -91,9 +91,9 @@ class WebRunnerPixelTest : public ui_testing::PortableUITest,
 
  private:
   void ExtendRealm() override {
-    auto features = fuchsia::web::ContextFeatureFlags::NETWORK;
+    auto features = fuchsia_web::ContextFeatureFlags::kNetwork;
     if (use_vulkan()) {
-      features |= fuchsia::web::ContextFeatureFlags::VULKAN;
+      features |= fuchsia_web::ContextFeatureFlags::kVulkan;
     }
     ui_testing::WebViewClient::AddToRealm(realm_builder().root(), dispatcher(), &web_client_,
                                           features);
