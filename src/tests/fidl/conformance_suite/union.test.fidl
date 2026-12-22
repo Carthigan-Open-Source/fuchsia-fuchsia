@@ -49,12 +49,10 @@ type RecursiveVectorUnionStruct = struct {
     u RecursiveVectorUnion;
 };
 
-@bindings_denylist("dart")
 type MutualRecursionUnion = strict union {
     1: s MutualRecursionUnionStruct;
 };
 
-@bindings_denylist("dart")
 type MutualRecursionUnionStruct = struct {
     u MutualRecursionUnion:optional;
 };

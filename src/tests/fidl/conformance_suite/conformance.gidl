@@ -392,8 +392,6 @@ success("RecursiveVectorUnionStruct") {
 }
 
 success("MutualRecursionUnionStruct") {
-    // TODO(https://fxbug.dev/42156344): Fix self-references and enable for Dart.
-    bindings_denylist = [dart],
     value = MutualRecursionUnionStruct{
         u: MutualRecursionUnion{
             s: MutualRecursionUnionStruct{

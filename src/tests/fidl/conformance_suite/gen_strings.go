@@ -221,8 +221,6 @@ encode_failure("StringsInvalidCase{{ .index }}") {
 
 {{ if .comment }}// {{ .comment }}{{ end }}
 decode_failure("StringsInvalidCase{{ .index }}") {
-    // TODO(https://fxbug.dev/42129370): UTF8 encoding and decoding is not conformant in Dart.
-    bindings_denylist = [dart],
     type = StringWrapper,
     bytes = {
         v2 = [
