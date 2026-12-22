@@ -340,7 +340,7 @@ generated_file("gn_build_variables_for_bazel") {
 
   # LINT.ThenChange(//build/config/compilation_modes.gni:compilation_mode)
 
-  # LINT.IfChange
+  # LINT.IfChange(sdk_config)
   declaration = "//sdk/config.gni"
   import(declaration)
   contents += [
@@ -350,9 +350,17 @@ generated_file("gn_build_variables_for_bazel") {
       type = "string"
       location = declaration
     },
+    {
+      # Exposed under the Bazel-side `idk_` name while the GN arg remains
+      # `sdk_cross_compile_host_tools`.
+      name = "idk_cross_compile_host_tools"
+      value = sdk_cross_compile_host_tools
+      type = "bool"
+      location = declaration
+    },
   ]
 
-  # LINT.ThenChange(//sdk/config.gni)
+  # LINT.ThenChange(//sdk/config.gni:sdk_config)
 
   # LINT.IfChange
   declaration = "//build/sdk/config.gni"
