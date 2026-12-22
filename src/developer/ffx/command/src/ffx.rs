@@ -457,7 +457,7 @@ enum StrictCheckErrorEnum {
         "ffx strict requires that the target be explicitly specified. Specify `--target <target>`."
     )]
     MustHaveTarget,
-    #[error("ffx strict requires that the Target be specified by address or have the prefix \"id:<serial-number>\", \"usb:cid:\", \"vsock:cid:\", or \"uart:\". Actually passed: \"{}\"", .0)]
+    #[error("ffx strict requires that the Target be specified by address or have the prefix \"id:<serial-number>\", \"name:<nodename>\", \"usb:cid:\", \"vsock:cid:\", or \"uart:\". Actually passed: \"{}\"", .0)]
     TargetSpecificationInvalid(String),
     #[error("When running in strict mode, config flags must be list of Key Value Pairs or valid JSON. Passed: \"{}\"", .0)]
     ConfigArgMustBeJsonOrKeyValuePair(String),
@@ -479,10 +479,12 @@ fn format_strict_check_error_enums(errors: &Vec<StrictCheckErrorEnum>) -> String
 }
 
 // Symbolic target query prefixes that are valid in `--strict` mode even though
-// they are not direct transport addresses (`TargetAddr`). ID queries must be
-// resolved via the target registry (`target.registered_targets`) to avoid active
-// discovery.
-const VALID_STRICT_PREFIXES: &[&str] = &["id:", "serial:"];
+// they are not direct transport addresses (`TargetAddr`). Allowing `name:` here
+// does not weaken strict mode's no-active-discovery invariant: `name:` queries
+// resolve exclusively from the target registry (`target.registered_targets`,
+// defaulting to `$SHARED_DATA/targets.json`) and fail immediately if no registry
+// is configured or present, without falling back to active discovery.
+const VALID_STRICT_PREFIXES: &[&str] = &["id:", "serial:", "name:"];
 
 /// Describes whether an ffx subtool requires a target specifier in `--strict` mode.
 ///
@@ -1014,6 +1016,22 @@ mod test {
                     "--log-output",
                     "/tmp/out.log",
                     "--target",
+                    "name:fuchsia-5254-0063-5e7a",
+                    "--machine",
+                    "json",
+                    "target",
+                    "echo",
+                ],
+                name: "name prefix is okay".into(),
+                expected_errors: vec![],
+            },
+            TestCase {
+                inputs: vec![
+                    "ffx",
+                    "--strict",
+                    "--log-output",
+                    "/tmp/out.log",
+                    "--target",
                     "uart:user",
                     "--machine",
                     "json",
@@ -1088,6 +1106,27 @@ mod test {
                 }
             }
         }
+    }
+
+    #[fuchsia::test]
+    fn test_is_valid_strict_target_and_error_message() {
+        for valid in ["id:SER123", "serial:SER123", "name:fuchsia-node", "192.168.1.1:8022"] {
+            assert!(is_valid_strict_target(valid), "expected valid: {valid:?}");
+        }
+        for invalid in [
+            "",
+            "id:",
+            "serial:",
+            "name:",
+            "fuchsia-node",
+            "1234567890ABCD",
+            "nodename:foo",
+            "usb:123",
+        ] {
+            assert!(!is_valid_strict_target(invalid), "expected invalid: {invalid:?}");
+        }
+        let msg = StrictCheckErrorEnum::TargetSpecificationInvalid("name:".into()).to_string();
+        assert!(msg.contains("\"name:<nodename>\""), "unexpected error message: {msg}");
     }
 
     #[test]

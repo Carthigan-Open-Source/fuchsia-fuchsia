@@ -18,6 +18,9 @@ pub enum OpenTargetError {
     /// When resolving the target, the discovery of potentially matching
     /// targets failed.
     FailedDiscovery = 3,
+    /// No target registry is configured or present in strict mode for a query
+    /// that requires registry lookup.
+    NoTargetRegistry = 4,
 }
 
 /// Describes the source of a target specifier.
@@ -168,6 +171,10 @@ fn format_open_target_error(
                 }
             }
         }
+        OpenTargetError::NoTargetRegistry => format!(
+            "Cannot resolve target {target_str} in strict mode because no target registry is configured or present (set '{}' or provide targets.json in 'shared_data').",
+            ffx_config::keys::REGISTERED_TARGETS_CONFIG
+        ),
     }
 }
 
@@ -439,6 +446,19 @@ mod tests {
             assert!(rendered.contains("\"t\\u{1b}[31m\""));
             assert!(rendered.contains("target configured by $MY_VAR\\u{1b}[2J"));
         }
+
+        let no_registry = FfxTargetError::OpenTargetError {
+            err: OpenTargetError::NoTargetRegistry,
+            target: Some("name:t\x1b[31m".to_string()),
+            targets: vec![],
+            target_source: None,
+        };
+        let rendered = no_registry.to_string();
+        assert!(!rendered.contains('\x1b'));
+        assert!(rendered.contains("\"name:t\\u{1b}[31m\""));
+        assert!(rendered.contains("no target registry is configured or present"));
+        assert!(rendered.contains(ffx_config::keys::REGISTERED_TARGETS_CONFIG));
+        assert_eq!(no_registry.exit_code(), 4);
     }
 
     #[fuchsia::test]
