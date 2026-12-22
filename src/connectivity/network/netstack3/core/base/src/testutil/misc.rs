@@ -60,3 +60,12 @@ where
     let vec = into_iter.into_iter().collect::<Vec<_>>();
     assert!(vec.is_empty(), "vec={vec:?}");
 }
+
+/// Generates a deterministic byte payload of length `len` for tests.
+///
+/// Cycles through `0..251` (251 is the largest prime that fits in a `u8`) so
+/// that misaligned slicing, fragmentation, or segmentation is unlikely to go
+/// unnoticed.
+pub fn test_payload(len: usize) -> Vec<u8> {
+    (0u8..251).cycle().take(len).collect()
+}

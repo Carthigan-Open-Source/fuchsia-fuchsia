@@ -5529,7 +5529,7 @@ mod tests {
     #[test_case(65_516; "exceeds_ipv4_max")]
     #[test_case(70_000; "large")]
     fn tx_packet_raw_ip_body_partial_serialize_oversized<I: TestIpExt>(body_len: usize) {
-        let body_bytes: Vec<u8> = (0..body_len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let body_bytes = netstack3_base::testutil::test_payload(body_len);
         let mut body = RawIpBody::new(
             IpProto::Udp.into(),
             I::SRC_IP,

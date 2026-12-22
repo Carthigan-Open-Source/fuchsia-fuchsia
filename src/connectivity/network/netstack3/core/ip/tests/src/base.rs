@@ -1292,7 +1292,7 @@ fn forward_coalesced_gso<I: TestIpExt + IpExt>(proto: GsoForwardingProtocol) {
     // Construct a coalesced packet carrying `NUM_SEGMENTS` segments, the last
     // of which is shorter than the rest.
     let payload_len = usize::from((NUM_SEGMENTS - 1) * GSO_SIZE + LAST_SEGMENT_LEN);
-    let payload: Vec<u8> = (0u8..251).cycle().take(payload_len).collect();
+    let payload = netstack3_base::testutil::test_payload(payload_len);
     let frame = build_coalesced_gso_frame::<I>(
         proto,
         *remote_mac,
