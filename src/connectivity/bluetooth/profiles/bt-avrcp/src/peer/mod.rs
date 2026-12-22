@@ -1108,6 +1108,7 @@ async fn get_supported_events_internal(
 #[derive(Debug, Clone)]
 pub struct RemotePeerHandle {
     peer: Arc<RwLock<RemotePeer>>,
+    _state_watcher: Arc<fasync::Task<()>>,
 }
 
 impl Inspect for &mut RemotePeerHandle {
@@ -1131,9 +1132,9 @@ impl RemotePeerHandle {
         let remote_peer =
             Arc::new(RwLock::new(RemotePeer::new(peer_id, target_delegate, profile_proxy)));
 
-        fasync::Task::spawn(tasks::state_watcher(remote_peer.clone())).detach();
+        let state_watcher = fasync::Task::spawn(tasks::state_watcher(remote_peer.clone()));
 
-        RemotePeerHandle { peer: remote_peer }
+        RemotePeerHandle { peer: remote_peer, _state_watcher: Arc::new(state_watcher) }
     }
 
     pub fn set_control_connection(&self, peer: AvcPeer) {
