@@ -64,7 +64,7 @@ rustc_library("rust") {
     "//src/graphics/*",
     "//src/ui/*",
     "//tools/create/goldens/my-driver-rust:*",
-    "//vendor/google/*",
+    "//vendor/*",
   ]
   deps = [
     "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_next",
