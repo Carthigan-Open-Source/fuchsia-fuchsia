@@ -4,6 +4,7 @@
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
@@ -24,6 +25,13 @@ fx_cc_binary(
         "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/zx",
     ],
+)
+
+fx_packaged_binary(
+    name = "sdio_packaged",
+    binary = ":sdio",
+    binary_name = "sdio",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 # Binaries do not export public headers in GN.

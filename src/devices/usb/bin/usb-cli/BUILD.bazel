@@ -80,4 +80,7 @@ resource(
     src = "usb-cli-wrapper.sh",
     allow_binary_output_dir = True,
     dest = "bin/usb-cli",
+    # Visibility for Bazel assembly; GN consumes :wrapper_script locally via :bootfs.
+    # @bazel2gn:skip
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

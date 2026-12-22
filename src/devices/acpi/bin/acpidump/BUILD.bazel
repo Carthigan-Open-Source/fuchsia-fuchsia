@@ -5,6 +5,7 @@
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 
 package(default_applicable_licenses = ["//:license"])
@@ -37,6 +38,13 @@ fx_cc_binary(
     gn_output_name = "acpidump",
     visibility = ["//visibility:private"],
     deps = [":src"],
+)
+
+fx_packaged_binary(
+    name = "acpidump_packaged",
+    binary = ":acpidump",
+    binary_name = "acpidump",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 # @bazel2gn:skip

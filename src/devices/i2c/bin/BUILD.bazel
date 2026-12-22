@@ -4,6 +4,7 @@
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
@@ -29,6 +30,13 @@ fx_cc_binary(
     ],
 )
 
+fx_packaged_binary(
+    name = "i2cutil2_packaged",
+    binary = ":i2cutil2",
+    binary_name = "i2cutil2",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_cc_binary(
     name = "i2cutil",
     srcs = ["i2cutil.cc"],
@@ -41,6 +49,13 @@ fx_cc_binary(
         "//src/zircon/lib/zircon",
         "//zircon/system/ulib/zx",
     ],
+)
+
+fx_packaged_binary(
+    name = "i2cutil_packaged",
+    binary = ":i2cutil",
+    binary_name = "i2cutil",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 # TODO(https://fxbug.dev/457605523): bazel2gn does not map `includes` to GN `include_dirs`.

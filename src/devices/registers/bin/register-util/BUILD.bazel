@@ -94,3 +94,10 @@ fx_cc_binary(
         "//zircon/system/ulib/pretty",
     ],
 )
+
+fx_packaged_binary(
+    name = "register-util_packaged",
+    binary = ":register-util",
+    binary_name = "register-util",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

@@ -4,6 +4,7 @@
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load(
     "//build/bazel/rules/testing:fx_unittest_package.bzl",
     "fx_unittest_package",
@@ -31,6 +32,13 @@ fx_cc_binary(
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zx",
     ],
+)
+
+fx_packaged_binary(
+    name = "gpioutil_packaged",
+    binary = ":gpioutil",
+    binary_name = "gpioutil",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 # //src/lib/ddk remains GN-only (TODO(b/572590277)) and is not used by gpioutil.
