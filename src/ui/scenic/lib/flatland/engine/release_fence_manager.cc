@@ -118,9 +118,10 @@ void ReleaseFenceManager::OnSkippedFrame(
   }
 }
 
-void ReleaseFenceManager::OnVsync(uint64_t frame_number, zx::time_monotonic timestamp) {
-  FLATLAND_VERBOSE_LOG << "ReleaseFenceManager::OnVsync() frame_number=" << frame_number
-                       << "  timestamp=" << timestamp.get();
+void ReleaseFenceManager::OnDisplayConfigLatched(uint64_t frame_number,
+                                                 zx::time_monotonic timestamp) {
+  FLATLAND_VERBOSE_LOG << "ReleaseFenceManager::OnDisplayConfigLatched() frame_number="
+                       << frame_number << "  timestamp=" << timestamp.get();
 #ifndef NDEBUG
   FX_DCHECK(frame_number >= last_vsync_frame_number_);
   last_vsync_frame_number_ = frame_number;
@@ -187,7 +188,7 @@ void ReleaseFenceManager::MarkAllFramesPresented(zx::time_monotonic timestamp) {
   if (frame_records_.empty()) {
     return;
   }
-  OnVsync(frame_records_.rbegin()->first, timestamp);
+  OnDisplayConfigLatched(frame_records_.rbegin()->first, timestamp);
 }
 
 void ReleaseFenceManager::ClearDirectScanoutOnScreen(zx::time_monotonic timestamp) {

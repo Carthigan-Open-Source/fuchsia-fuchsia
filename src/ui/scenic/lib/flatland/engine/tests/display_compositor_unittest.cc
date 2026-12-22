@@ -368,7 +368,7 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
 
   void SendOnVsyncEventAt(display::DisplayId display_id, display::WireConfigStamp stamp,
                           zx::time_monotonic timestamp) {
-    display_compositor_->OnVsync(display_id, timestamp, stamp);
+    display_compositor_->OnConfigLatched(display_id, timestamp, stamp);
   }
 
   std::deque<DisplayCompositor::ApplyConfigInfo> GetPendingApplyConfigs() {
@@ -2219,7 +2219,7 @@ TEST_F(DisplayCompositorTest, RenderAfterSkippedDarkFrame) {
   EXPECT_FALSE(display_compositor_->IsDisplayDark(kDisplayId));
 
   // Frame 3 after power-on (config stamp 3): must succeed cleanly after the skipped dark frame,
-  // signaling its release fence immediately and invoking its callback on VSync.
+  // signaling its release fence immediately and invoking its callback on `OnConfigLatched`.
   auto frame_3_fences = utils::CreateEventArray(1);
   flatland_presenter->ScheduleUpdateForSession(zx::time(0), {session_id, 3}, /*unsquashable=*/false,
                                                utils::CopyZxHandleVector(frame_3_fences), {}, {},
@@ -4183,10 +4183,10 @@ TEST_F(DisplayCompositorTest, RenderFrame_DeduplicatesRepeatedImageAcrossLayers)
 }
 
 TEST_F(DisplayCompositorTest,
-       OnVsync_ForwardsRepeatedConfigStampsToImageImporterForIdleTransition) {
+       OnConfigLatched_IdleTimerDispatchesDeferredImportWithoutRepeatedLatch) {
   RebuildCompositor(ImageImporterImpl::Config{
       .never_shown_imports = NeverShownImports::kWhenIdle,
-      .idle_after = zx::msec(100),
+      .idle_after = zx::sec(10),
       .worker_pool_size = 0,
   });
 
@@ -4196,6 +4196,11 @@ TEST_F(DisplayCompositorTest,
   display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
                            kMaxDisplayLayersCount);
   AddDisplayWithExpectations(&display, kDisplayInfo);
+
+  // Pre-allocate the sysmem collection before `RenderFrame()` arms the real-time `idle_after`
+  // timer so collection setup latency cannot race with the initial `kQueued` assertion.
+  const auto kCollectionId = allocation::GenerateUniqueBufferCollectionId();
+  ImportClientCollectionForTest(kCollectionId, /*display_capable=*/true, /*buffer_count=*/1);
 
   EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(1).WillOnce(Return());
   EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
@@ -4215,15 +4220,14 @@ TEST_F(DisplayCompositorTest,
       DisplayCompositor::RenderFrameResult::kDirectToDisplay);
   image_importer_->OnCpuWorkDone();
 
-  // First vsync for `kConfigStamp1` marks the config presented while `idle_after` has not elapsed.
+  // First config latch for `kConfigStamp1` marks the config presented while `idle_after` has not
+  // elapsed.
   static constexpr display::WireConfigStamp kConfigStamp1(1);
   SendOnVsyncEventAt(kConfigStamp1, t0);
   PumpLoops();
 
   // Import a never-shown client image (`frame_stamp == 0`). Under `kWhenIdle`, its display import
   // stays queued while Scenic is not yet idle.
-  const auto kCollectionId = allocation::GenerateUniqueBufferCollectionId();
-  ImportClientCollectionForTest(kCollectionId, /*display_capable=*/true, /*buffer_count=*/1);
   ImageMetadata metadata = {
       .collection_id = kCollectionId,
       .identifier = allocation::GenerateUniqueImageId(),
@@ -4235,9 +4239,8 @@ TEST_F(DisplayCompositorTest,
   PumpLoops();
   EXPECT_EQ(never_shown_image->display_state(), ImportState::kQueued);
 
-  // A repeated vsync with the same `kConfigStamp1` after `idle_after` must still reach
-  // `image_importer_->OnVsync()` even when `DisplayCompositor::OnVsync()` takes its repeated-stamp
-  // early return, so `ImageImporterImpl` enters idle and dispatches the stamp-0 import.
+  // Without any further latch or VSync events, firing the idle timer past `idle_after` transitions
+  // `ImageImporterImpl` to idle and dispatches the deferred stamp-0 import deterministically.
   EXPECT_CALL(*renderer_, CreateGpuImage(metadata, _, _))
       .WillRepeatedly(
           [](const ImageMetadata&, Renderer::GpuCollection&,
@@ -4246,8 +4249,14 @@ TEST_F(DisplayCompositorTest,
           });
   ExpectDisplayImportAndRelease(display::ToDisplayFidlBufferCollectionId(kCollectionId),
                                 /*buffer_index=*/0, metadata.identifier.ToFidl());
-  SendOnVsyncEventAt(kConfigStamp1, t0 + zx::msec(200));
-  PumpLoops();
+  const zx::time_monotonic last_frame_time =
+      flatland::ImageImporterImplTestPeer::LastFrameTime(*image_importer_);
+  flatland::ImageImporterImplTestPeer::RunIdleTimer(*image_importer_,
+                                                    last_frame_time + zx::sec(15));
+  RunLoopUntil([this, &never_shown_image] {
+    reply_loop_.RunUntilIdle();
+    return never_shown_image->display_state() == ImportState::kReady;
+  });
   EXPECT_EQ(never_shown_image->display_state(), ImportState::kReady);
 
   ExpectDisplayCleanup();
@@ -4273,9 +4282,9 @@ TEST_F(DisplayCompositorTest, OnVsyncNotifiesImageImporterAfterFramePresentedCal
       inner_->PrepareForGpuComposition(images);
     }
     void OnFrameCommitted(const FrameReport& report) override { inner_->OnFrameCommitted(report); }
-    void OnVsync(display::WireConfigStamp stamp, zx::time_monotonic timestamp) override {
+    void OnDisplayConfigLatched(display::WireConfigStamp stamp) override {
       events_->push_back("importer_on_vsync");
-      inner_->OnVsync(stamp, timestamp);
+      inner_->OnDisplayConfigLatched(stamp);
     }
 
    private:
@@ -7622,6 +7631,76 @@ TEST_F(DisplayCompositorTest, FailedGpuImportRebindForcesFullRenderAndRecordsOmi
 
   ClearSyntheticRenderTargets(setup->display_id);
   ExpectDisplayCleanup();
+}
+
+TEST_F(DisplayCompositorTest, AddDisplayRegistersConfigLatchedWithoutTickDemand) {
+  const display::DisplayId kDisplayId(1);
+  const glm::uvec2 kResolution(1024, 768);
+  const DisplayInfo kDisplayInfo = {kResolution, {kPixelFormat}, kMaxDisplayLayersCount};
+  const display::WireDisplayMode kVrrMode{
+      .active_area = {.width = kResolution.x, .height = kResolution.y},
+      .refresh_rate_millihertz = 120'000,
+      .flags = fuchsia_hardware_display_types::wire::ModeFlags::kVariableRefreshRate,
+  };
+  fuchsia_hardware_display_types::VrrConfig vrr_config;
+  vrr_config.min_frame_interval(8'333'333);
+  vrr_config.vsync_period(8'333'333);
+  display::Display display({kDisplayId.ToFidl()}, kVrrMode, /*width_in_mm=*/0, /*height_in_mm=*/0,
+                           kMaxDisplayLayersCount, {kPixelFormat}, std::move(vrr_config));
+
+  std::vector<bool> vsync_enabled_requests;
+  display.SetVsyncEnabledRequester(
+      [&vsync_enabled_requests](bool enabled) { vsync_enabled_requests.push_back(enabled); });
+  EXPECT_THAT(vsync_enabled_requests, testing::ElementsAre(false));
+
+  AddDisplayWithExpectations(&display, kDisplayInfo);
+  EXPECT_FALSE(display.vsync_ticks_requested());
+  EXPECT_THAT(vsync_enabled_requests, testing::ElementsAre(false));
+
+  display::WireConfigStamp committed_stamp = {
+      .value = fuchsia_hardware_display::kInvalidConfigStampValue};
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .Times(1)
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _))
+      .Times(1)
+      .WillOnce(testing::Invoke(
+          [&committed_stamp](
+              fidl::WireServer<fuchsia_hardware_display::Coordinator>::CommitConfigRequestView req,
+              MockDisplayCoordinator::CommitConfigCompleter::Sync&) {
+            committed_stamp = req->stamp();
+          }));
+
+  bool callback_fired = false;
+  zx::event release_fence = utils::CreateEvent();
+  zx::event release_fence_copy;
+  ASSERT_EQ(release_fence.duplicate(ZX_RIGHT_SAME_RIGHTS, &release_fence_copy), ZX_OK);
+  std::vector<zx::event> release_fences;
+  release_fences.push_back(std::move(release_fence));
+
+  display_compositor_->RenderFrame(
+      /*frame_number=*/1, zx::time_monotonic(1), std::span<const RenderData>(),
+      std::move(release_fences), {}, {},
+      [&callback_fired](const scheduling::Timestamps&) { callback_fired = true; });
+  PumpLoops();
+  ASSERT_NE(committed_stamp.value, fuchsia_hardware_display::kInvalidConfigStampValue);
+  ASSERT_EQ(GetPendingApplyConfigs().size(), 1u);
+  EXPECT_FALSE(callback_fired);
+
+  // Dispatching `OnConfigLatched` on `display` retires the rendered frame and signals its
+  // presentation callback and release fence.
+  display.OnConfigLatched(zx::time_monotonic(100), committed_stamp);
+  EXPECT_TRUE(callback_fired);
+  EXPECT_TRUE(utils::IsEventSignalled(release_fence_copy, ZX_EVENT_SIGNALED));
+  EXPECT_TRUE(GetPendingApplyConfigs().empty());
+
+  // Destroying `DisplayCompositor` leaves an expired weak pointer in `display`'s callback table,
+  // so subsequent `OnConfigLatched` calls safely no-op.
+  ExpectDisplayCleanup();
+  display_compositor_.reset();
+  display.OnConfigLatched(zx::time_monotonic(200), {.value = committed_stamp.value + 1});
 }
 
 }  // namespace flatland::test

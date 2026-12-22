@@ -162,6 +162,31 @@ class ImageImporterImplTestPeer {
     importer.current_frame_display_sent_wait_ = display_sent;
     importer.current_frame_display_inflight_wait_ = display_inflight;
   }
+
+  static void RunIdleTimer(ImageImporterImpl& importer, zx::time_monotonic now) {
+    importer.idle_timer_task_.Cancel();
+    importer.OnIdleTimer(now);
+  }
+
+  static bool IsIdleTimerPending(const ImageImporterImpl& importer) {
+    return importer.idle_timer_task_.is_pending();
+  }
+
+  static zx::time_monotonic IdleTimerDeadline(const ImageImporterImpl& importer) {
+    return importer.idle_timer_task_.last_deadline();
+  }
+
+  static bool IsIdle(const ImageImporterImpl& importer) {
+    return importer.idle_.load(std::memory_order_acquire);
+  }
+
+  static zx::time_monotonic LastFrameTime(const ImageImporterImpl& importer) {
+    return importer.last_frame_time_;
+  }
+
+  static void SetLastFrameTime(ImageImporterImpl& importer, zx::time_monotonic t) {
+    importer.last_frame_time_ = t;
+  }
 };
 
 }  // namespace flatland

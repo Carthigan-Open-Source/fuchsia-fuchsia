@@ -471,6 +471,7 @@ ImageImporterImpl::ImageImporterImpl(Config config, async_dispatcher_t* main_dis
   }
 
   wakeup_retry_task_.set_handler([this] { ScheduleDispatcher(); });
+  idle_timer_task_.set_handler([this] { OnIdleTimer(async::Now(main_dispatcher_)); });
 
   if (!config_.display_reply_thread && coordinator_) {
     coordinator_->SetOnFidlErrorCallback(
@@ -501,6 +502,7 @@ ImageImporterImpl::ImageImporterImpl(Config config, async_dispatcher_t* main_dis
   for (uint8_t i = 0; i < config_.worker_pool_size; ++i) {
     gpu_workers_.emplace_back([this, i] { GpuWorkerLoop(i); });
   }
+  ArmIdleTimer();
 }
 
 ImageImporterImpl::~ImageImporterImpl() {
@@ -766,6 +768,7 @@ void ImageImporterImpl::StopOnMain() {
 
   dispatch_posted_.store(false, std::memory_order_relaxed);
   wakeup_retry_task_.Cancel();
+  idle_timer_task_.Cancel();
   undisplayed_frame_deferral_.Clear();
   watch_state_->channel_closed.store(true, std::memory_order_relaxed);
   watch_state_->readable_wait.Cancel();
@@ -2851,6 +2854,9 @@ void ImageImporterImpl::OnFrameCommitted(const FrameReport& report) {
   if (idle_.load(std::memory_order_relaxed)) {
     idle_.store(false, std::memory_order_relaxed);
   }
+  if (!idle_timer_task_.is_pending()) {
+    ArmIdleTimer();
+  }
 
   if (report.config_stamp.value != fuchsia_hardware_display::wire::kInvalidConfigStampValue &&
       config_.enable_direct_to_display) {
@@ -2911,10 +2917,10 @@ void ImageImporterImpl::OnCpuWorkDone() {
   ScheduleDispatcher();
 }
 
-void ImageImporterImpl::OnVsync(display::WireConfigStamp stamp, zx::time_monotonic timestamp) {
+void ImageImporterImpl::OnDisplayConfigLatched(display::WireConfigStamp stamp) {
   FX_DCHECK(utils::IsOnMainThread());
-  // Zero the counter at the first vsync after a blocked frame, so in a trace the nonzero sample
-  // spans only that frame's render and target vsync instead of lasting until the next frame.
+  // Zero the counter at the first config latch after a blocked frame, so in a trace the nonzero
+  // sample spans only that frame's render and latch instead of lasting until the next frame.
   if (frame_blocked_counter_nonzero_) {
     frame_blocked_counter_nonzero_ = false;
     TRACE_COUNTER("gfx", "ImageImporter::FrameBlockedUs", 0, "display_sent_us", uint64_t{0},
@@ -2922,33 +2928,59 @@ void ImageImporterImpl::OnVsync(display::WireConfigStamp stamp, zx::time_monoton
   }
 
   const bool stamp_released = undisplayed_frame_deferral_.OnStampDisplayed(stamp);
+  if (!stamp_released || !HasEligibleQueuedJobs(std::memory_order_seq_cst)) {
+    return;
+  }
 
   bool schedule_main = false;
-  bool wake_gpu = false;
-
-  bool idle_became_true = false;
-  if (config_.never_shown_imports == NeverShownImports::kWhenIdle &&
-      !idle_.load(std::memory_order_relaxed) &&
-      timestamp - last_frame_time_ >= config_.idle_after) {
-    idle_.store(true, std::memory_order_seq_cst);
-    idle_became_true = true;
-  }
-
-  if ((stamp_released && HasEligibleQueuedJobs(std::memory_order_seq_cst)) ||
-      (idle_became_true && queued_jobs_.load(std::memory_order_seq_cst) > 0)) {
+  {
     std::scoped_lock lock(queue_mutex_);
-    if (stamp_released && CanStartKindNextLocked(JobKind::kDisplay)) {
+    if (CanStartKindNextLocked(JobKind::kDisplay)) {
       schedule_main = true;
     }
-    if (idle_became_true) {
-      if (HasQueuedStampZeroJobLocked()) {
-        // `idle_` makes class-3 jobs eligible, which may allow deferred GPU jobs to start.
-        wake_gpu = RefreshGpuCanStartLocked();
-        schedule_main = true;
-      }
-    }
+  }
+  if (schedule_main) {
+    ScheduleDispatcher();
+  }
+}
+
+void ImageImporterImpl::ArmIdleTimer() {
+  FX_DCHECK(utils::IsOnMainThread());
+  if (config_.never_shown_imports != NeverShownImports::kWhenIdle || stopped_) {
+    return;
+  }
+  const zx_status_t status =
+      idle_timer_task_.PostForTime(main_dispatcher_, last_frame_time_ + config_.idle_after);
+  FX_DCHECK(status == ZX_OK || status == ZX_ERR_BAD_STATE) << zx_status_get_string(status);
+}
+
+void ImageImporterImpl::OnIdleTimer(zx::time_monotonic now) {
+  FX_DCHECK(utils::IsOnMainThread());
+  if (stopped_ || config_.never_shown_imports != NeverShownImports::kWhenIdle ||
+      idle_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  const zx::time_monotonic deadline = last_frame_time_ + config_.idle_after;
+  if (now < deadline) {
+    // Lazy re-arming: `OnFrameCommitted()` avoids cancelling/reposting a timer on every frame at
+    // 120 Hz, so a timer armed for an earlier frame re-arms itself once here if newer frames
+    // arrived since it was posted.
+    const zx_status_t status = idle_timer_task_.PostForTime(main_dispatcher_, deadline);
+    FX_DCHECK(status == ZX_OK || status == ZX_ERR_BAD_STATE) << zx_status_get_string(status);
+    return;
   }
 
+  idle_.store(true, std::memory_order_seq_cst);
+  bool schedule_main = false;
+  bool wake_gpu = false;
+  if (queued_jobs_.load(std::memory_order_seq_cst) > 0) {
+    std::scoped_lock lock(queue_mutex_);
+    if (HasQueuedStampZeroJobLocked()) {
+      // `idle_` makes class-3 jobs eligible, which may allow deferred GPU jobs to start.
+      wake_gpu = RefreshGpuCanStartLocked();
+      schedule_main = true;
+    }
+  }
   if (wake_gpu) {
     WakeGpuRunner();
   }

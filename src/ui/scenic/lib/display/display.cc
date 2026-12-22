@@ -10,6 +10,7 @@
 #include <fidl/fuchsia.ui.input.internal/cpp/fidl.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/trace/event.h>
+#include <lib/zx/clock.h>
 #include <zircon/syscalls.h>
 
 #include <algorithm>
@@ -123,6 +124,12 @@ Display::Display(WireDisplayId id, const WireDisplayMode& mode, uint32_t width_i
       max_layer_count_(max_layer_count),
       vsync_period_(ComputeVsyncPeriod(mode, vrr_config)),
       vrr_config_(ComputeSingletonVrrConfig(mode, vrr_config)),
+      vsync_tick_mode_(vrr_config_.has_value() ? VsyncTickMode::kOnDemand
+                                               : VsyncTickMode::kContinuous),
+      vsync_ticks_requested_(vsync_tick_mode_ == VsyncTickMode::kContinuous),
+      vsync_ticks_requested_since_(vsync_tick_mode_ == VsyncTickMode::kContinuous
+                                       ? zx::clock::get_monotonic()
+                                       : zx::time_monotonic::infinite_past()),
       vsync_interval_estimator_(CreateVsyncIntervalEstimator(vrr_config_, vsync_period_)),
       pixel_formats_(std::move(pixel_formats)) {
   zx_status_t status = zx::event::create(0, &ownership_event_);
@@ -168,16 +175,34 @@ void Display::Unclaim() {
   claimed_ = false;
 }
 
-Display::VsyncCallbackId Display::AddVsyncCallback(VsyncCallback callback) {
-  const VsyncCallbackId id = ++next_vsync_callback_id_;
+Display::CallbackId Display::AddVsyncCallback(VsyncCallback callback) {
+  FX_CHECK(callback);
+  const CallbackId id = ++next_callback_id_;
   FX_DCHECK(!vsync_callbacks_.contains(id));
   vsync_callbacks_[id] = std::move(callback);
+  UpdateVsyncEnabledRequest();
   return id;
 }
 
-void Display::RemoveVsyncCallback(VsyncCallbackId id) {
+void Display::RemoveVsyncCallback(CallbackId id) {
   if (!vsync_callbacks_.erase(id)) {
     FX_LOGS(ERROR) << "Removing an unregistered vsync callback.";
+    return;
+  }
+  UpdateVsyncEnabledRequest();
+}
+
+Display::CallbackId Display::AddConfigLatchedCallback(ConfigLatchedCallback callback) {
+  FX_CHECK(callback);
+  const CallbackId id = ++next_callback_id_;
+  FX_DCHECK(!config_latched_callbacks_.contains(id));
+  config_latched_callbacks_[id] = std::move(callback);
+  return id;
+}
+
+void Display::RemoveConfigLatchedCallback(CallbackId id) {
+  if (!config_latched_callbacks_.erase(id)) {
+    FX_LOGS(ERROR) << "Removing an unregistered config latched callback.";
   }
 }
 
@@ -187,17 +212,71 @@ void Display::SetHardwareVsyncEdgeCallback(HardwareVsyncEdgeCallback callback) {
   hardware_vsync_edge_callback_ = std::move(callback);
 }
 
-void Display::OnVsync(zx::time_monotonic timestamp, WireConfigStamp displayed_config_stamp) {
-  if (vsync_timing_->last_vsync_time() > zx::time(0)) {
-    const zx::duration time_since_last_vsync = timestamp - vsync_timing_->last_vsync_time();
+void Display::SetVsyncEnabledRequester(VsyncEnabledRequester requester) {
+  vsync_enabled_requester_ = std::move(requester);
+  last_requested_vsync_enabled_.reset();
+  UpdateVsyncEnabledRequest();
+}
+
+void Display::UpdateVsyncEnabledRequest() {
+  const bool requested =
+      (vsync_tick_mode_ == VsyncTickMode::kContinuous) || !vsync_callbacks_.empty();
+  if (requested != vsync_ticks_requested_) {
+    vsync_ticks_requested_ = requested;
+    if (requested) {
+      vsync_ticks_requested_since_ = zx::clock::get_monotonic();
+    }
+  }
+  if (!vsync_enabled_requester_ || last_requested_vsync_enabled_ == requested) {
+    return;
+  }
+  last_requested_vsync_enabled_ = requested;
+  TRACE_INSTANT("gfx", "Display::RequestVsyncEnabled", TRACE_SCOPE_PROCESS, "enabled", requested);
+  vsync_enabled_requester_(requested);
+}
+
+void Display::UpdateVrrVsyncInterval(zx::time_monotonic timestamp,
+                                     std::optional<zx::time_monotonic>& baseline) {
+  FX_DCHECK(vrr_config_.has_value());
+  if (timestamp <= zx::time_monotonic(0)) {
+    return;
+  }
+  if (baseline.has_value() && timestamp > *baseline) {
+    const zx::duration time_since_last = timestamp - *baseline;
     if (const std::optional<zx::duration> estimated_interval =
-            vsync_interval_estimator_->EstimateInterval(time_since_last_vsync,
+            vsync_interval_estimator_->EstimateInterval(time_since_last,
                                                         vsync_timing_->vsync_interval());
         estimated_interval.has_value()) {
       vsync_timing_->AddVsyncInterval(*estimated_interval);
     }
   }
-  vsync_timing_->set_last_vsync_time(timestamp);
+  if (!baseline.has_value() || timestamp > *baseline) {
+    baseline = timestamp;
+  }
+}
+
+void Display::OnVsync(zx::time_monotonic timestamp) {
+  if (vrr_config_.has_value()) {
+    UpdateVrrVsyncInterval(timestamp, last_vrr_tick_time_);
+  } else {
+    if (vsync_interval_baseline_.has_value() && timestamp > *vsync_interval_baseline_) {
+      const zx::duration time_since_last_vsync = timestamp - *vsync_interval_baseline_;
+      if (const std::optional<zx::duration> estimated_interval =
+              vsync_interval_estimator_->EstimateInterval(time_since_last_vsync,
+                                                          vsync_timing_->vsync_interval());
+          estimated_interval.has_value()) {
+        vsync_timing_->AddVsyncInterval(*estimated_interval);
+      }
+    }
+    if (!vsync_interval_baseline_.has_value() || timestamp > *vsync_interval_baseline_) {
+      vsync_interval_baseline_ = timestamp;
+    }
+  }
+
+  last_vsync_tick_time_ = std::max(last_vsync_tick_time_, timestamp);
+  if (timestamp > vsync_timing_->last_vsync_time()) {
+    vsync_timing_->set_last_vsync_time(timestamp);
+  }
 
   TRACE_INSTANT("gfx", "Display::OnVsync", TRACE_SCOPE_PROCESS, "Timestamp", timestamp.get(),
                 "Vsync interval", vsync_timing_->vsync_interval().get());
@@ -205,9 +284,42 @@ void Display::OnVsync(zx::time_monotonic timestamp, WireConfigStamp displayed_co
   for (const auto& [id, callback] : vsync_callbacks_) {
     FLATLAND_VERBOSE_LOG << "Display::OnVsync(): display_id=" << display_id_.value()
                          << "  callback_id=" << id << "  timestamp=" << timestamp.get()
-                         << "  displayed_config_stamp=" << displayed_config_stamp.value
                          << "  ... invoking vsync callback";
-    callback(display_id_, timestamp, displayed_config_stamp);
+    callback(display_id_, timestamp);
+  }
+  // Notify `FrameScheduler::OnHardwareVsyncEdge()` on pure VSync ticks as well
+  // as config latches (matching pre-split `OnVsync` behavior): future-target
+  // barriers have no accompanying latch, and `DefaultFrameScheduler`
+  // intentionally handles hardware edges arriving while a prior frame is still
+  // in flight via `deferred_render_` (and Coordinator orders `OnConfigLatched`
+  // strictly before `OnVsync2` when both occur on the same hardware edge).
+  if (hardware_vsync_edge_callback_) {
+    hardware_vsync_edge_callback_(timestamp);
+  }
+}
+
+void Display::OnConfigLatched(zx::time_monotonic timestamp, WireConfigStamp latched_config_stamp) {
+  // On VRR displays, `VrrVsyncEstimator` normalizes bounded TE-grid multiples (`k in [1, 16]`),
+  // so hardware latch edges keep VRR drift tracking alive even when `OnVsync2` ticks are off.
+  // On fixed-rate displays, latches update the phase anchor only so sub-refresh cadences never
+  // corrupt `FixedRateVsyncEstimator`.
+  if (vrr_config_.has_value()) {
+    UpdateVrrVsyncInterval(timestamp, last_vrr_latch_time_);
+  }
+  if (timestamp > vsync_timing_->last_vsync_time()) {
+    vsync_timing_->set_last_vsync_time(timestamp);
+  }
+  last_latched_config_stamp_ = latched_config_stamp;
+
+  TRACE_INSTANT("gfx", "Display::OnConfigLatched", TRACE_SCOPE_PROCESS, "Timestamp",
+                timestamp.get(), "config_stamp", latched_config_stamp.value);
+
+  for (const auto& [id, callback] : config_latched_callbacks_) {
+    FLATLAND_VERBOSE_LOG << "Display::OnConfigLatched(): display_id=" << display_id_.value()
+                         << "  callback_id=" << id << "  timestamp=" << timestamp.get()
+                         << "  latched_config_stamp=" << latched_config_stamp.value
+                         << "  ... invoking config latched callback";
+    callback(display_id_, timestamp, latched_config_stamp);
   }
   if (hardware_vsync_edge_callback_) {
     hardware_vsync_edge_callback_(timestamp);

@@ -21,3 +21,21 @@ cc_test_executable("unittests") {
     "//zircon/system/ulib/inspect",
   ]
 }
+
+cc_test_executable("vsync_mode_integration_test_bin") {
+  output_name = "scenic_vsync_mode_integration_test"
+  testonly = true
+  sources = [ "vsync_mode_integration_test.cc" ]
+  deps = [
+    "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+    "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+    "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/diagnostics/reader/cpp:archive_reader",
+    "//sdk/lib/ui/scenic/cpp",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/loop_fixture",
+    "//src/ui/testing/ui_test_realm",
+    "//third_party/googletest:gtest",
+  ]
+}

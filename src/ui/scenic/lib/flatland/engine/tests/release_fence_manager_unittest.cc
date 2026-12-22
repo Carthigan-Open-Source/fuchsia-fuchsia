@@ -30,7 +30,8 @@
 //    - `SignalingWhenPreviousFrameWasGpuComposited`
 //    - `SignalingWhenPreviousFrameWasDirectScanout`
 //
-// 2) Dropped frames.  `OnVsync()` for later frame causes frame callback of earlier frames
+// 2) Dropped frames.  `OnDisplayConfigLatched()` for later frame causes frame callback of earlier
+// frames
 //    to be invoked (assuming that all `render_finished_fences` are signaled for earlier
 //    GPU-composited frames).
 //
@@ -43,14 +44,16 @@
 //    Tests:
 //    - `ImmediateErasure`
 //
-// 4) Repeated `OnVsync()` calls with the same frame number are OK.  This is an expected use case:
+// 4) Repeated `OnDisplayConfigLatched()` calls with the same frame number are OK.  This is an
+// expected use case:
 //    this is what will be received from the display controller and someone needs to handle it, so
 //    might as well be `ReleaseFenceManager`.
 //
 //    Tests:
 //    - `RepeatedOnVsyncFrameNumbers`
 //
-// 5) Edge-case where `OnVsync()` is received before `render_finished_fence` is signaled (or at
+// 5) Edge-case where `OnDisplayConfigLatched()` is received before `render_finished_fence` is
+// signaled (or at
 //    least before the signal is handled).
 //
 //    Tests:
@@ -84,7 +87,7 @@
 //
 // 9) `HasInFlightGpuRender()` and `OnReusedGpuFrame()`: reused GPU frames with no in-flight GPU
 //    work signal release fences immediately, stamp `render_done_time`, and preserve in-order
-//    `FramePresentedCallback` invocation on `OnVsync()`.
+//    `FramePresentedCallback` invocation on `OnDisplayConfigLatched()`.
 //
 //    Tests:
 //    - `HasInFlightGpuRenderTracksPendingGpuFrames`
@@ -208,7 +211,7 @@ TEST_F(ReleaseFenceManagerTest, SignalingWhenPreviousFrameWasDirectScanout) {
         /*frame_number*/ 1, {}, {}, {}, [](scheduling::Timestamps) {});
 
     // These fences will be passed along with the second frame, and signaled when the second frame
-    // is displayed on screen (as evidenced by receiving an `OnVsync()`).
+    // is displayed on screen (as evidenced by receiving an `OnDisplayConfigLatched()`).
     std::vector<zx::event> release_fences = utils::CreateEventArray(2);
     std::vector<zx::counter> release_counters = utils::CreateCounterArray(2);
 
@@ -236,7 +239,7 @@ TEST_F(ReleaseFenceManagerTest, SignalingWhenPreviousFrameWasDirectScanout) {
     }
 
     // The fences are signaled when the second frame is displayed, not the first.
-    manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(1));
+    manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(1));
     for (auto& fence : release_fences) {
       EXPECT_FALSE(utils::IsEventSignalled(fence, ZX_EVENT_SIGNALED));
     }
@@ -245,7 +248,7 @@ TEST_F(ReleaseFenceManagerTest, SignalingWhenPreviousFrameWasDirectScanout) {
     }
 
     const zx::time_monotonic kVsyncTime(10);
-    manager.OnVsync(/*frame_number*/ 2, kVsyncTime);
+    manager.OnDisplayConfigLatched(/*frame_number*/ 2, kVsyncTime);
     for (auto& fence : release_fences) {
       EXPECT_TRUE(utils::IsEventSignalled(fence, ZX_EVENT_SIGNALED));
     }
@@ -257,7 +260,8 @@ TEST_F(ReleaseFenceManagerTest, SignalingWhenPreviousFrameWasDirectScanout) {
 }
 
 TEST_F(ReleaseFenceManagerTest, FramePresentedCallbackForGpuCompositedFrame) {
-  // Test common case, where `render_finished_fence` is signaled before the `OnVsync()` is received.
+  // Test common case, where `render_finished_fence` is signaled before the
+  // `OnDisplayConfigLatched()` is received.
   {
     ReleaseFenceManager manager(dispatcher());
     zx::event render_finished_fence = utils::CreateEvent();
@@ -277,16 +281,16 @@ TEST_F(ReleaseFenceManagerTest, FramePresentedCallbackForGpuCompositedFrame) {
     EXPECT_FALSE(callback_invoked);
 
     const zx::time_monotonic kVsyncTime(zx_clock_get_monotonic());
-    manager.OnVsync(/*frame_number*/ 1, kVsyncTime);
+    manager.OnDisplayConfigLatched(/*frame_number*/ 1, kVsyncTime);
     EXPECT_TRUE(callback_invoked);
     EXPECT_GE(callback_timestamps.render_done_time, kRenderFinishedLowerBoundTime);
     EXPECT_LE(callback_timestamps.render_done_time, kVsyncTime);
     EXPECT_EQ(callback_timestamps.actual_presentation_time, kVsyncTime);
   }
 
-  // Test rare edge case, where `render_finished_fence` is signaled before the `OnVsync()` is
-  // received, but we don't process is until afterward (unclear whether this will ever happen in
-  // practice).
+  // Test rare edge case, where `render_finished_fence` is signaled before the
+  // `OnDisplayConfigLatched()` is received, but we don't process is until afterward (unclear
+  // whether this will ever happen in practice).
   {
     ReleaseFenceManager manager(dispatcher());
     zx::event render_finished_fence = utils::CreateEvent();
@@ -304,7 +308,7 @@ TEST_F(ReleaseFenceManagerTest, FramePresentedCallbackForGpuCompositedFrame) {
     render_finished_fence.signal(0u, ZX_EVENT_SIGNALED);
 
     const zx::time_monotonic kVsyncTime(zx_clock_get_monotonic());
-    manager.OnVsync(/*frame_number*/ 1, kVsyncTime);
+    manager.OnDisplayConfigLatched(/*frame_number*/ 1, kVsyncTime);
     EXPECT_FALSE(callback_invoked);
 
     // This is where we process the event's signal.
@@ -331,7 +335,7 @@ TEST_F(ReleaseFenceManagerTest, FramePresentedCallbackForDirectScanoutFrame) {
         callback_timestamps = timestamps;
       });
 
-  manager.OnVsync(/*frame_number*/ 1, kVsyncTime);
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, kVsyncTime);
   EXPECT_TRUE(callback_invoked);
   // TODO(https://fxbug.dev/42154139): what should the `render_done_time` be?
   EXPECT_EQ(callback_timestamps.render_done_time, kFrameStartTime);
@@ -409,7 +413,7 @@ TEST_F(ReleaseFenceManagerTest, OutOfOrderRenderFinished) {
   RunLoopUntilIdle();
   EXPECT_FALSE(callback_invoked4);
   const zx::time_monotonic kVsyncTime(zx_clock_get_monotonic());
-  manager.OnVsync(/*frame_number*/ 4, kVsyncTime);
+  manager.OnDisplayConfigLatched(/*frame_number*/ 4, kVsyncTime);
 
   // Even though frame 4 has been presented, we can only invoke the first callback.  This is because
   // of `scheduling::FrameRenderer`'s requirement that: "Frames must be rendered in the order they
@@ -452,7 +456,7 @@ TEST_F(ReleaseFenceManagerTest, ImmediateErasure) {
 
     // First frame can't be erased even after presented.
     manager.OnDirectScanoutFrame(/*frame_number*/ 1, {}, {}, {}, [](scheduling::Timestamps) {});
-    manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(100));
+    manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(100));
     EXPECT_EQ(manager.frame_record_count(), 1u);
 
     // Adding the next frame causes the first to be erased.
@@ -465,7 +469,7 @@ TEST_F(ReleaseFenceManagerTest, ImmediateErasure) {
     // Second frame can't be erased even after render-finished and presented.
     render_finished_fence.signal(0u, ZX_EVENT_SIGNALED);
     RunLoopUntilIdle();
-    manager.OnVsync(/*frame_number*/ 2, zx::time_monotonic(200));
+    manager.OnDisplayConfigLatched(/*frame_number*/ 2, zx::time_monotonic(200));
     EXPECT_EQ(manager.frame_record_count(), 1u);
 
     // Adding the next frame causes the second to be erased.
@@ -488,19 +492,20 @@ TEST_F(ReleaseFenceManagerTest, ImmediateErasure) {
         /*frame_number*/ 2, utils::CopyZxHandle(render_finished_fence2), {}, {}, {},
         [](scheduling::Timestamps) {});
 
-    // First frame has fence signaled before `OnVsync()`.  The other way works too, as we see below.
+    // First frame has fence signaled before `OnDisplayConfigLatched()`.  The other way works too,
+    // as we see below.
     render_finished_fence1.signal(0u, ZX_EVENT_SIGNALED);
     RunLoopUntilIdle();
     EXPECT_EQ(manager.frame_record_count(), 2u);
-    manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(100));
+    manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(100));
     EXPECT_EQ(manager.frame_record_count(), 1u);
 
     // Add a third frame, so the second can be erased immediately after its callback is invoked.
     manager.OnDirectScanoutFrame(/*frame_number*/ 3, {}, {}, {}, [](scheduling::Timestamps) {});
 
-    // Second frame has `OnVsync()` before fence signal is received.
+    // Second frame has `OnDisplayConfigLatched()` before fence signal is received.
     render_finished_fence2.signal(0u, ZX_EVENT_SIGNALED);
-    manager.OnVsync(/*frame_number*/ 2, zx::time_monotonic(200));
+    manager.OnDisplayConfigLatched(/*frame_number*/ 2, zx::time_monotonic(200));
     EXPECT_EQ(manager.frame_record_count(), 2u);
     RunLoopUntilIdle();  // handle the signaling of `render_finished_fence2`
     EXPECT_EQ(manager.frame_record_count(), 1u);
@@ -515,7 +520,7 @@ TEST_F(ReleaseFenceManagerTest, ImmediateErasure) {
     manager.OnDirectScanoutFrame(/*frame_number*/ 2, {}, {}, {}, [](scheduling::Timestamps) {});
 
     EXPECT_EQ(manager.frame_record_count(), 2u);
-    manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(100));
+    manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(100));
     EXPECT_EQ(manager.frame_record_count(), 1u);
   }
 }
@@ -527,12 +532,12 @@ TEST_F(ReleaseFenceManagerTest, RepeatedOnVsyncFrameNumbers) {
   manager.OnDirectScanoutFrame(/*frame_number*/ 1, {}, {}, {},
                                [&](scheduling::Timestamps) { ++callback_count1; });
 
-  manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(100));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(100));
   EXPECT_EQ(callback_count1, 1u);
-  manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(200));
-  manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(300));
-  manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(400));
-  manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(500));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(200));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(300));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(400));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(500));
   EXPECT_EQ(callback_count1, 1u);
 
   // Register another frame, but have more Vsyncs for the first frame arrive before the second is
@@ -541,11 +546,11 @@ TEST_F(ReleaseFenceManagerTest, RepeatedOnVsyncFrameNumbers) {
   manager.OnDirectScanoutFrame(/*frame_number*/ 2, {}, {}, {},
                                [&](scheduling::Timestamps) { ++callback_count2; });
 
-  manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(600));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(600));
   EXPECT_EQ(callback_count1, 1u);
   EXPECT_EQ(callback_count2, 0u);
 
-  manager.OnVsync(/*frame_number*/ 2, zx::time_monotonic(700));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 2, zx::time_monotonic(700));
   EXPECT_EQ(callback_count1, 1u);
   EXPECT_EQ(callback_count2, 1u);
 }
@@ -574,7 +579,7 @@ TEST_F(ReleaseFenceManagerTest, SignalPresentFencesForGpuCompositedFrame) {
 
   // Vsync occurs. Now signaled with the vsync timestamp.
   const zx::time_monotonic kVsyncTime(123456789);
-  manager.OnVsync(/*frame_number*/ 1, kVsyncTime);
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, kVsyncTime);
   EXPECT_TRUE(callback_invoked);
   for (auto& c : present_fences) {
     EXPECT_TRUE(utils::IsCounterSignalled(c, ZX_COUNTER_SIGNALED));
@@ -598,7 +603,7 @@ TEST_F(ReleaseFenceManagerTest, SignalPresentFencesForDirectScanoutFrame) {
 
   // Vsync occurs. Now signaled with the vsync timestamp.
   const zx::time_monotonic kVsyncTime(987654321);
-  manager.OnVsync(/*frame_number*/ 1, kVsyncTime);
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, kVsyncTime);
   EXPECT_TRUE(callback_invoked);
   for (auto& c : present_fences) {
     EXPECT_TRUE(utils::IsCounterSignalled(c, ZX_COUNTER_SIGNALED));
@@ -624,7 +629,7 @@ TEST_F(ReleaseFenceManagerTest, SignalPresentFencesForSkippedFrames) {
 
   // Vsync for frame 2 arrives. This skips frame 1.
   const zx::time_monotonic kVsyncTime(1000);
-  manager.OnVsync(/*frame_number*/ 2, kVsyncTime);
+  manager.OnDisplayConfigLatched(/*frame_number*/ 2, kVsyncTime);
 
   // Both should be signaled with the vsync time.
   EXPECT_TRUE(callback_invoked1);
@@ -656,7 +661,7 @@ TEST_F(ReleaseFenceManagerTest, SignalPresentFencesStrictOrderingWhenGpuFinishes
 
   // Vsync for frame 2 arrives.
   const zx::time_monotonic kVsyncTime(2000);
-  manager.OnVsync(/*frame_number*/ 2, kVsyncTime);
+  manager.OnDisplayConfigLatched(/*frame_number*/ 2, kVsyncTime);
 
   // Frame 2 is technically presented, but frame 1 hasn't finished rendering.
   // Neither callback should be invoked yet, and neither fence should be signaled.
@@ -730,7 +735,7 @@ TEST_F(ReleaseFenceManagerTest, SignalPresentFencesWithMultipleCounters) {
   manager.OnDirectScanoutFrame(/*frame_number*/ 1, {}, {},
                                utils::CopyZxHandleVector(present_fences),
                                [](scheduling::Timestamps) {});
-  manager.OnVsync(/*frame_number*/ 1, kVsyncTime);
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, kVsyncTime);
 
   for (auto& c : present_fences) {
     EXPECT_TRUE(utils::IsCounterSignalled(c, ZX_COUNTER_SIGNALED));
@@ -765,7 +770,7 @@ TEST_F(ReleaseFenceManagerTest, ReleaseCountersOfSameFrameHaveIdenticalTimestamp
       RunLoopUntilIdle();
     } else {
       const zx::time_monotonic kVsyncTime(55555);
-      manager.OnVsync(/*frame_number*/ 2, kVsyncTime);
+      manager.OnDisplayConfigLatched(/*frame_number*/ 2, kVsyncTime);
     }
 
     EXPECT_TRUE(utils::IsCounterSignalled(release_counters[0], ZX_COUNTER_SIGNALED));
@@ -835,7 +840,7 @@ TEST_F(ReleaseFenceManagerTest, DirectScanoutFrameBeforeSkipCarriesFencesUntilNe
   manager.OnDirectScanoutFrame(
       /*frame_number*/ 1, {}, {}, {},
       [&frame1_callback_ran](scheduling::Timestamps) { frame1_callback_ran = true; });
-  manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(100));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(100));
   EXPECT_TRUE(frame1_callback_ran);
   EXPECT_EQ(manager.frame_record_count(), 1u);
 
@@ -878,7 +883,7 @@ TEST_F(ReleaseFenceManagerTest, DirectScanoutFrameBeforeSkipCarriesFencesUntilNe
   EXPECT_EQ(manager.frame_record_count(), 1u);
 
   const zx::time_monotonic kFrame3VsyncTime(200);
-  manager.OnVsync(/*frame_number*/ 3, kFrame3VsyncTime);
+  manager.OnDisplayConfigLatched(/*frame_number*/ 3, kFrame3VsyncTime);
   EXPECT_TRUE(frame3_callback_ran);
   EXPECT_TRUE(utils::IsEventSignalled(frame2_release_fences[0], ZX_EVENT_SIGNALED));
   EXPECT_TRUE(utils::IsCounterSignalled(frame2_release_counters[0], ZX_COUNTER_SIGNALED));
@@ -951,7 +956,7 @@ TEST_F(ReleaseFenceManagerTest, SkippedFrameWhileDarkSignalsFencesImmediately) {
   EXPECT_FALSE(frame3_callback_ran);
   EXPECT_EQ(manager.frame_record_count(), 1u);
 
-  manager.OnVsync(/*frame_number*/ 3, zx::time_monotonic(2000));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 3, zx::time_monotonic(2000));
   EXPECT_TRUE(frame3_callback_ran);
   EXPECT_EQ(manager.frame_record_count(), 1u);
 }
@@ -996,7 +1001,7 @@ TEST_F(ReleaseFenceManagerTest, MultipleConsecutiveSkippedFrames) {
   EXPECT_FALSE(frame4_callback_ran);
   EXPECT_EQ(manager.frame_record_count(), 1u);
 
-  manager.OnVsync(/*frame_number*/ 4, zx::time_monotonic(100));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 4, zx::time_monotonic(100));
   EXPECT_TRUE(frame4_callback_ran);
   EXPECT_EQ(manager.frame_record_count(), 1u);
 }
@@ -1015,7 +1020,7 @@ TEST_F(ReleaseFenceManagerTest, SkippedFrameWhileGpuFrameInFlight) {
       });
 
   // Vsync arrives for Frame 1, but GPU rendering has not finished yet.
-  manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(100));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(100));
   EXPECT_TRUE(callback_order.empty());
   EXPECT_EQ(manager.frame_record_count(), 1u);
 
@@ -1135,7 +1140,7 @@ TEST_F(ReleaseFenceManagerTest, ReusedGpuFrameSignalsReleaseFencesAndInvokesCall
       [&frame1_callback_ran](scheduling::Timestamps) { frame1_callback_ran = true; });
   frame1_render_finished.signal(0u, ZX_EVENT_SIGNALED);
   RunLoopUntilIdle();
-  manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(100));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(100));
   EXPECT_TRUE(frame1_callback_ran);
   EXPECT_FALSE(manager.HasInFlightGpuRender());
 
@@ -1143,7 +1148,7 @@ TEST_F(ReleaseFenceManagerTest, ReusedGpuFrameSignalsReleaseFencesAndInvokesCall
   // render-finished fence signal or loop dispatch, keeps `HasInFlightGpuRender() == false`,
   // stamps `render_done_time` at submission, lets Frame 3's release fences fire immediately with
   // Frame 2's `render_done_time`, and invokes `frame_presented_callback` + signals
-  // `present_fences` on `OnVsync()`.
+  // `present_fences` on `OnDisplayConfigLatched()`.
   const zx::duration kFrame2TimeOffset = zx::nsec(150);
   RunLoopFor(kFrame2TimeOffset);
   const zx::time_monotonic kFrame2Time = Now();
@@ -1175,8 +1180,8 @@ TEST_F(ReleaseFenceManagerTest, ReusedGpuFrameSignalsReleaseFencesAndInvokesCall
   // counter timestamp below proves Frame 2 recorded `FrameType::kGpuComposition`.
   RunLoopFor(zx::nsec(10));
 
-  // Frame 3 arrives before Frame 2's `OnVsync()`: because Frame 2 is a completed GPU frame,
-  // Frame 3's release fences/counters signal immediately with Frame 2's `render_done_time`.
+  // Frame 3 arrives before Frame 2's `OnDisplayConfigLatched()`: because Frame 2 is a completed GPU
+  // frame, Frame 3's release fences/counters signal immediately with Frame 2's `render_done_time`.
   zx::event frame3_render_finished = utils::CreateEvent();
   std::vector<zx::event> frame3_release_fences = utils::CreateEventArray(1);
   std::vector<zx::counter> frame3_release_counters = utils::CreateCounterArray(1);
@@ -1189,7 +1194,7 @@ TEST_F(ReleaseFenceManagerTest, ReusedGpuFrameSignalsReleaseFencesAndInvokesCall
   EXPECT_EQ(utils::ReadCounter(frame3_release_counters[0]), kFrame2Time.get());
 
   const zx::time_monotonic kFrame2VsyncTime(200);
-  manager.OnVsync(/*frame_number*/ 2, kFrame2VsyncTime);
+  manager.OnDisplayConfigLatched(/*frame_number*/ 2, kFrame2VsyncTime);
   EXPECT_TRUE(frame2_callback_ran);
   EXPECT_EQ(frame2_timestamps.render_done_time, kFrame2Time);
   EXPECT_EQ(frame2_timestamps.actual_presentation_time, kFrame2VsyncTime);
@@ -1217,7 +1222,7 @@ TEST_F(ReleaseFenceManagerTest, ReusedGpuFramePreservesCallbackOrderWhenEarlierF
   EXPECT_TRUE(utils::IsEventSignalled(frame2_release_fences[0], ZX_EVENT_SIGNALED));
   EXPECT_TRUE(callback_order.empty());
 
-  manager.OnVsync(/*frame_number*/ 2, zx::time_monotonic(200));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 2, zx::time_monotonic(200));
   EXPECT_THAT(callback_order, testing::ElementsAre(1u, 2u));
 }
 
@@ -1227,11 +1232,11 @@ TEST_F(ReleaseFenceManagerTest,
 
   // Frame 1: direct scanout sets `direct_scanout_on_screen_ = true`.
   manager.OnDirectScanoutFrame(/*frame_number*/ 1, {}, {}, {}, [](scheduling::Timestamps) {});
-  manager.OnVsync(/*frame_number*/ 1, zx::time_monotonic(100));
+  manager.OnDisplayConfigLatched(/*frame_number*/ 1, zx::time_monotonic(100));
 
   // Frame 2: reused GPU frame after direct scanout must defer its release fences/counters until
-  // `OnVsync(2)` (since Frame 1's direct-scanout client buffer is still on screen until Frame 2
-  // swaps in) and clear `direct_scanout_on_screen_`.
+  // `OnDisplayConfigLatched(2)` (since Frame 1's direct-scanout client buffer is still on screen
+  // until Frame 2 swaps in) and clear `direct_scanout_on_screen_`.
   std::vector<zx::event> frame2_release_fences = utils::CreateEventArray(1);
   std::vector<zx::counter> frame2_release_counters = utils::CreateCounterArray(1);
   manager.OnReusedGpuFrame(/*frame_number*/ 2, utils::CopyZxHandleVector(frame2_release_fences),
@@ -1256,12 +1261,12 @@ TEST_F(ReleaseFenceManagerTest,
   EXPECT_TRUE(utils::IsEventSignalled(frame4_release_fences[0], ZX_EVENT_SIGNALED));
   EXPECT_TRUE(utils::IsCounterSignalled(frame4_release_counters[0], ZX_COUNTER_SIGNALED));
 
-  // Frame 2's fences remain deferred until `OnVsync(2)`.
+  // Frame 2's fences remain deferred until `OnDisplayConfigLatched(2)`.
   EXPECT_FALSE(utils::IsEventSignalled(frame2_release_fences[0], ZX_EVENT_SIGNALED));
   EXPECT_FALSE(utils::IsCounterSignalled(frame2_release_counters[0], ZX_COUNTER_SIGNALED));
 
   const zx::time_monotonic kFrame2VsyncTime(250);
-  manager.OnVsync(/*frame_number*/ 2, kFrame2VsyncTime);
+  manager.OnDisplayConfigLatched(/*frame_number*/ 2, kFrame2VsyncTime);
   RunLoopUntilIdle();
   EXPECT_TRUE(utils::IsEventSignalled(frame2_release_fences[0], ZX_EVENT_SIGNALED));
   EXPECT_TRUE(utils::IsCounterSignalled(frame2_release_counters[0], ZX_COUNTER_SIGNALED));

@@ -53,8 +53,7 @@ void VsyncSource::GetLastVsync(GetLastVsyncCompleter::Sync& completer) {
       zx::time_monotonic(timestamp.get()), vsync_period.get())));
 }
 
-void VsyncSource::OnVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
-                          display::WireConfigStamp displayed_config_stamp) {
+void VsyncSource::OnVsync(display::DisplayId display_id, zx::time_monotonic timestamp) {
   TRACE_DURATION("gfx", "VsyncSource::OnVsync");
   if (!vsync_enabled())
     return;

@@ -332,4 +332,9 @@ TEST_F(CoordinatorProxyDeathTest, OverwritePendingOnFidlErrorCallbackAborts) {
   coordinator_proxy_->SetOnFidlErrorCallback(nullptr);
 }
 
+TEST_F(CoordinatorProxyDeathTest, SetVsyncEnabledInvalidDisplayId) {
+  EXPECT_DEATH(coordinator_proxy_->SetVsyncEnabled(kInvalidDisplayId, /*enabled=*/true),
+               "display_id != kInvalidDisplayId");
+}
+
 }  // namespace display::test

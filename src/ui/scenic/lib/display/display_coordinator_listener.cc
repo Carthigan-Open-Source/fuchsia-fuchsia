@@ -13,10 +13,13 @@ namespace display {
 DisplayCoordinatorListener::DisplayCoordinatorListener(
     fidl::ServerEnd<fuchsia_hardware_display::CoordinatorListener> coordinator_listener_server,
     OnDisplaysChangedCallback on_displays_changed, OnVsyncCallback on_vsync,
-    OnClientOwnershipChangeCallback on_client_ownership_change)
+    OnClientOwnershipChangeCallback on_client_ownership_change, OnVsync2Callback on_vsync2,
+    OnConfigLatchedCallback on_config_latched)
     : on_displays_changed_(std::move(on_displays_changed)),
       on_vsync_(std::move(on_vsync)),
       on_client_ownership_change_(std::move(on_client_ownership_change)),
+      on_vsync2_(std::move(on_vsync2)),
+      on_config_latched_(std::move(on_config_latched)),
       binding_(fidl::BindServer(async_get_default_dispatcher(),
                                 std::move(coordinator_listener_server), this)) {}
 
@@ -34,6 +37,21 @@ void DisplayCoordinatorListener::OnVsync(OnVsyncRequestView request,
   if (on_vsync_) {
     on_vsync_(request->display_id, zx::time_monotonic(request->timestamp),
               request->displayed_config_stamp, request->cookie);
+  }
+}
+
+void DisplayCoordinatorListener::OnVsync2(OnVsync2RequestView request,
+                                          OnVsync2Completer::Sync& completer) {
+  if (on_vsync2_) {
+    on_vsync2_(request->display_id, zx::time_monotonic(request->timestamp), request->cookie);
+  }
+}
+
+void DisplayCoordinatorListener::OnConfigLatched(OnConfigLatchedRequestView request,
+                                                 OnConfigLatchedCompleter::Sync& completer) {
+  if (on_config_latched_) {
+    on_config_latched_(request->display_id, zx::time_monotonic(request->timestamp),
+                       request->latched_config_stamp);
   }
 }
 

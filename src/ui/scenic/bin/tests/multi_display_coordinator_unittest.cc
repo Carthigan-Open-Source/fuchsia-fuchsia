@@ -212,51 +212,54 @@ TEST_F(MultiDisplayCoordinatorTest, HardwareVsyncEdgeCallbackFollowsActiveDispla
     auto coordinator = MakeCoordinator();
     coordinator.MarkFrameSchedulerInitialized(d1);
 
-    // Initially attached to d1; d2 VSyncs are ignored.
-    d1->OnVsync(zx::time_monotonic(10), display::WireConfigStamp{.value = 1});
-    d2->OnVsync(zx::time_monotonic(20), display::WireConfigStamp{.value = 1});
-    EXPECT_THAT(vsync_edges_, ::testing::ElementsAre(zx::time_monotonic(10)));
+    // Initially attached to d1; d2 VSyncs and latches are ignored.
+    d1->OnVsync(zx::time_monotonic(10));
+    d1->OnConfigLatched(zx::time_monotonic(15), display::WireConfigStamp{.value = 1});
+    d2->OnVsync(zx::time_monotonic(20));
+    d2->OnConfigLatched(zx::time_monotonic(25), display::WireConfigStamp{.value = 1});
+    EXPECT_THAT(vsync_edges_,
+                ::testing::ElementsAre(zx::time_monotonic(10), zx::time_monotonic(15)));
 
     // Redundant update on the same active display does not trigger re-registration DCHECK.
     coordinator.UpdateActiveFrameSchedulerTiming();
-    d1->OnVsync(zx::time_monotonic(30), display::WireConfigStamp{.value = 2});
-    EXPECT_THAT(vsync_edges_,
-                ::testing::ElementsAre(zx::time_monotonic(10), zx::time_monotonic(30)));
+    d1->OnVsync(zx::time_monotonic(30));
+    EXPECT_THAT(vsync_edges_, ::testing::ElementsAre(zx::time_monotonic(10), zx::time_monotonic(15),
+                                                     zx::time_monotonic(30)));
 
     // Power off d1 (fold to d2): d1 is cleared (stale VSync ignored) and d2 receives the callback.
     vsync_edges_.clear();
     EXPECT_EQ(coordinator.SetDisplayPowerMode(display::DisplayId(1), PowerMode::kOff), ZX_OK);
-    d1->OnVsync(zx::time_monotonic(40), display::WireConfigStamp{.value = 3});
-    d2->OnVsync(zx::time_monotonic(50), display::WireConfigStamp{.value = 2});
+    d1->OnVsync(zx::time_monotonic(40));
+    d2->OnConfigLatched(zx::time_monotonic(50), display::WireConfigStamp{.value = 2});
     EXPECT_THAT(vsync_edges_, ::testing::ElementsAre(zx::time_monotonic(50)));
 
     // Wake d1 (unfold): callback returns cleanly to d1 without tripping DCHECK on d1 or d2.
     vsync_edges_.clear();
     EXPECT_EQ(coordinator.SetDisplayPowerMode(display::DisplayId(1), PowerMode::kOn), ZX_OK);
-    d2->OnVsync(zx::time_monotonic(60), display::WireConfigStamp{.value = 3});
-    d1->OnVsync(zx::time_monotonic(70), display::WireConfigStamp{.value = 4});
+    d2->OnVsync(zx::time_monotonic(60));
+    d1->OnVsync(zx::time_monotonic(70));
     EXPECT_THAT(vsync_edges_, ::testing::ElementsAre(zx::time_monotonic(70)));
 
     // Power off both displays: callback is cleared on both until one wakes.
     vsync_edges_.clear();
     EXPECT_EQ(coordinator.SetDisplayPowerMode(display::DisplayId(1), PowerMode::kOff), ZX_OK);
     EXPECT_EQ(coordinator.SetDisplayPowerMode(display::DisplayId(2), PowerMode::kOff), ZX_OK);
-    d1->OnVsync(zx::time_monotonic(80), display::WireConfigStamp{.value = 5});
-    d2->OnVsync(zx::time_monotonic(90), display::WireConfigStamp{.value = 4});
+    d1->OnVsync(zx::time_monotonic(80));
+    d2->OnConfigLatched(zx::time_monotonic(90), display::WireConfigStamp{.value = 4});
     EXPECT_TRUE(vsync_edges_.empty());
 
     // Wake d2, then remove d2 while a local shared_ptr keeps it alive: callback is cleared.
     EXPECT_EQ(coordinator.SetDisplayPowerMode(display::DisplayId(2), PowerMode::kOn), ZX_OK);
     displays_.erase(display::DisplayId(2));
     coordinator.OnDisplayRemoved();
-    d2->OnVsync(zx::time_monotonic(100), display::WireConfigStamp{.value = 5});
+    d2->OnVsync(zx::time_monotonic(100));
     EXPECT_TRUE(vsync_edges_.empty());
 
     // Hotplug d3, destroy d3 (expiring weak_ptr), then remove d3 and re-add the same d2 instance.
     auto d3 = MakeDisplay(3, 800, 600);
     displays_.emplace(display::DisplayId(3), d3);
     coordinator.OnDisplayAdded();
-    d3->OnVsync(zx::time_monotonic(110), display::WireConfigStamp{.value = 1});
+    d3->OnConfigLatched(zx::time_monotonic(110), display::WireConfigStamp{.value = 1});
     EXPECT_THAT(vsync_edges_, ::testing::ElementsAre(zx::time_monotonic(110)));
 
     displays_.erase(display::DisplayId(3));
@@ -266,13 +269,13 @@ TEST_F(MultiDisplayCoordinatorTest, HardwareVsyncEdgeCallbackFollowsActiveDispla
     vsync_edges_.clear();
     displays_.emplace(display::DisplayId(2), d2);
     coordinator.OnDisplayAdded();
-    d2->OnVsync(zx::time_monotonic(120), display::WireConfigStamp{.value = 6});
+    d2->OnVsync(zx::time_monotonic(120));
     EXPECT_THAT(vsync_edges_, ::testing::ElementsAre(zx::time_monotonic(120)));
   }
 
   // Destroying MultiDisplayCoordinator clears the callback on the remaining active display.
   vsync_edges_.clear();
-  d2->OnVsync(zx::time_monotonic(130), display::WireConfigStamp{.value = 7});
+  d2->OnVsync(zx::time_monotonic(130));
   EXPECT_TRUE(vsync_edges_.empty());
 }
 

@@ -371,7 +371,6 @@ class DisplayCompositorPixelTest : public gtest::RealLoopFixture {
   std::unique_ptr<async::Executor> executor_;
   async::Loop reply_loop_{&kAsyncLoopConfigNeverAttachToThread};
   std::unique_ptr<display::DisplayManager> display_manager_;
-  display::Display::VsyncCallbackId vsync_callback_id_{};
 
   // Run promise on this test case's executor.
   // Return true if result `is_ok()`.
@@ -413,36 +412,44 @@ class DisplayCompositorPixelTest : public gtest::RealLoopFixture {
     auto display = display_manager_->default_display();
     auto& display_coordinator = raw_display_coordinator();
 
-    // Get the latest applied config stamp. This will be used to compare against the config
-    // stamp in the `OnSync` callback function used by the display. If the two stamps match,
-    // then we know that the vsync has completed and it is safe to do readbacks.
+    // Get the latest committed config stamp and compare it against the stamp delivered by
+    // `OnConfigLatched`. Once the two stamps match, the config has latched on the display and it
+    // is safe to do readbacks.
     const auto config_stamp_result = display_coordinator.sync()->GetLatestCommittedConfigStamp();
     ASSERT_TRUE(config_stamp_result.ok())
         << "Failed to call FIDL GetLatestCommittedConfigStamp method: "
         << config_stamp_result.status_string();
     display::WireConfigStamp pending_config_stamp = config_stamp_result->stamp;
 
+    // `OnConfigLatched` fires once per latched stamp, so check
+    // `last_latched_config_stamp_for_testing()` before waiting in case the latch already arrived.
+    if (const auto last = display->last_latched_config_stamp_for_testing();
+        last.has_value() && pending_config_stamp.value == last->value &&
+        last->value != fuchsia_hardware_display::kInvalidConfigStampValue) {
+      return;
+    }
+
     // The callback will switch this bool to true if the two configs match. It is initialized
     // to false and blocks the main thread below.
     bool configs_are_equal = false;
-    auto vsync_callback_id =
-        display->AddVsyncCallback([&pending_config_stamp, &configs_are_equal](
-                                      display::DisplayId, zx::time timestamp,
-                                      display::WireConfigStamp displayed_config_stamp) {
-          if (pending_config_stamp.value == displayed_config_stamp.value &&
-              displayed_config_stamp.value != fuchsia_hardware_display::kInvalidConfigStampValue) {
+    auto callback_id =
+        display->AddConfigLatchedCallback([&pending_config_stamp, &configs_are_equal](
+                                              display::DisplayId, zx::time_monotonic timestamp,
+                                              display::WireConfigStamp latched_config_stamp) {
+          if (pending_config_stamp.value == latched_config_stamp.value &&
+              latched_config_stamp.value != fuchsia_hardware_display::kInvalidConfigStampValue) {
             configs_are_equal = true;
           }
         });
 
+    // Unregister the display callback on all exit paths (including assertion timeout) so a
+    // callback referencing stack variables cannot be invoked after this function returns.
+    auto unregister_callback =
+        fit::defer([display, callback_id] { display->RemoveConfigLatchedCallback(callback_id); });
+
     // Run loop until the configs match.
     ASSERT_TRUE(RunLoopWithTimeoutOrUntil([&configs_are_equal] { return configs_are_equal; },
                                           /*timeout*/ zx::sec(10)));
-
-    // Now that we've finished waiting, we can reset the display callback to null as we do not want
-    // this callback, which makes references to stack variables which will go out of scope once this
-    // function exits, to continue being called on future vsyncs.
-    display->RemoveVsyncCallback(vsync_callback_id);
   }
 
   // Set up the buffer collections and images to be used for capturing the diplay coordinator's

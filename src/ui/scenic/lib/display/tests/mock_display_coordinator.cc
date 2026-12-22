@@ -433,6 +433,16 @@ void MockDisplayCoordinator::NotifyExpectedPresent(
   }
 }
 
+void MockDisplayCoordinator::SetVsyncEnabled(
+    fuchsia_hardware_display::wire::CoordinatorSetVsyncEnabledRequest* request,
+    SetVsyncEnabledCompleter::Sync& completer) {
+  ++set_vsync_enabled_count_;
+  set_vsync_enabled_calls_.emplace_back(request->display_id.value, request->enabled);
+  if (set_vsync_enabled_fn_) {
+    set_vsync_enabled_fn_(request->display_id, request->enabled);
+  }
+}
+
 void MockDisplayCoordinator::SendOnDisplayChangedRequest() {
   FX_CHECK(binding_.has_value());
 

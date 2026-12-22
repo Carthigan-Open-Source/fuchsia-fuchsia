@@ -33,11 +33,14 @@ fx_cc_library(
 
 fx_cc_test_binary(
     name = "death_unittests",
+    srcs = ["display_death_unittest.cc"],
     gn_output_name = "display_death_unittests",
     visibility = ["//src/ui/scenic:__pkg__"],
     deps = [
         "//src/lib/fxl/test:gtest_main",
+        "//src/ui/scenic/lib/display",
         "//src/ui/scenic/lib/display/coordinator_proxy/tests:death_unittests",
+        "@com_google_googletest//:gtest",
     ],
 )
 

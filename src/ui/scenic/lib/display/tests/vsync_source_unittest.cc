@@ -8,6 +8,9 @@
 #include <lib/async-testing/test_loop.h>
 #include <lib/async/default.h>
 
+#include <vector>
+
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "src/lib/testing/loop_fixture/test_loop_fixture.h"
@@ -81,7 +84,7 @@ TEST_F(VsyncSourceTest, EnableAndDisableVsync) {
 
   // Trigger a vsync.
   const zx::time vsync_time = zx::time(12345);
-  display_manager()->default_display()->OnVsync(zx::time_monotonic(vsync_time.get()), {});
+  display_manager()->default_display()->OnVsync(zx::time_monotonic(vsync_time.get()));
   RunLoopUntilIdle();
 
   EXPECT_EQ(mock_handler.vsync_count(), 1);
@@ -93,7 +96,7 @@ TEST_F(VsyncSourceTest, EnableAndDisableVsync) {
   RunLoopUntilIdle();
 
   // Trigger another vsync.
-  display_manager()->default_display()->OnVsync(zx::time_monotonic(vsync_time.get() + 1), {});
+  display_manager()->default_display()->OnVsync(zx::time_monotonic(vsync_time.get() + 1));
   RunLoopUntilIdle();
 
   // No new vsync event should be received.
@@ -120,7 +123,7 @@ TEST_F(VsyncSourceTest, MultipleClients) {
 
   // Trigger a vsync.
   const zx::time vsync_time1 = zx::time(100);
-  display_manager()->default_display()->OnVsync(zx::time_monotonic(vsync_time1.get()), {});
+  display_manager()->default_display()->OnVsync(zx::time_monotonic(vsync_time1.get()));
   RunLoopUntilIdle();
 
   EXPECT_EQ(mock_handler1.vsync_count(), 1);
@@ -134,7 +137,7 @@ TEST_F(VsyncSourceTest, MultipleClients) {
 
   // Trigger another vsync.
   const zx::time vsync_time2 = zx::time(vsync_time1.get() + 100);
-  display_manager()->default_display()->OnVsync(zx::time_monotonic(vsync_time2.get()), {});
+  display_manager()->default_display()->OnVsync(zx::time_monotonic(vsync_time2.get()));
   RunLoopUntilIdle();
 
   EXPECT_EQ(mock_handler1.vsync_count(), 2);
@@ -149,7 +152,7 @@ TEST_F(VsyncSourceTest, MultipleClients) {
 
   // Trigger another vsync.
   const zx::time vsync_time3 = zx::time(vsync_time2.get() + 100);
-  display_manager()->default_display()->OnVsync(zx::time_monotonic(vsync_time3.get()), {});
+  display_manager()->default_display()->OnVsync(zx::time_monotonic(vsync_time3.get()));
   RunLoopUntilIdle();
 
   EXPECT_EQ(mock_handler1.vsync_count(), 2);
@@ -175,8 +178,100 @@ TEST_F(VsyncSourceTest, ClientDisconnects) {
   EXPECT_EQ(NumVsyncSourcesConnected(), 0U);
 
   // Trigger a vsync. No crash should happen.
-  display_manager()->default_display()->OnVsync(zx::time_monotonic(123), {});
+  display_manager()->default_display()->OnVsync(zx::time_monotonic(123));
   RunLoopUntilIdle();
+}
+
+TEST_F(VsyncSourceTest, VsyncSourceDrivesDisplayDemandOnVrrDisplay) {
+  const WireDisplayMode mode{
+      .active_area = {.width = 640, .height = 480},
+      .refresh_rate_millihertz = 120'000,
+      .flags = fuchsia_hardware_display_types::wire::ModeFlags::kVariableRefreshRate,
+  };
+  fuchsia_hardware_display_types::VrrConfig vrr_config;
+  vrr_config.min_frame_interval(8'333'333);
+  vrr_config.vsync_period(8'333'333);
+  display_manager()->SetDefaultDisplayForTests(std::make_shared<Display>(
+      WireDisplayId{.value = 1}, mode, /*width_in_mm=*/0, /*height_in_mm=*/0,
+      /*max_layer_count=*/1,
+      std::vector<fuchsia_images2::PixelFormat>{fuchsia_images2::PixelFormat::kB8G8R8A8},
+      std::move(vrr_config)));
+
+  std::vector<bool> requests;
+  display_manager()->default_display()->SetVsyncEnabledRequester(
+      [&requests](bool enabled) { requests.push_back(enabled); });
+  // Installing the requester sends the initial state (false). Clear it to observe transitions.
+  ASSERT_THAT(requests, testing::ElementsAre(false));
+  requests.clear();
+
+  MockVsyncEventHandler mock_handler1;
+  auto [client_end1, server_end1] =
+      fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+  vsync_listener_manager()->CreateBinding(std::move(server_end1));
+  fidl::WireClient client1(std::move(client_end1), dispatcher(), &mock_handler1);
+
+  MockVsyncEventHandler mock_handler2;
+  auto [client_end2, server_end2] =
+      fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+  vsync_listener_manager()->CreateBinding(std::move(server_end2));
+  fidl::WireClient client2(std::move(client_end2), dispatcher(), &mock_handler2);
+
+  // Client 1 enable -> {true}.
+  EXPECT_TRUE(client1->SetVsyncEnabled(true).ok());
+  RunLoopUntilIdle();
+  EXPECT_THAT(requests, testing::ElementsAre(true));
+
+  // Client 2 enable -> no new request.
+  EXPECT_TRUE(client2->SetVsyncEnabled(true).ok());
+  RunLoopUntilIdle();
+  EXPECT_THAT(requests, testing::ElementsAre(true));
+
+  // Client 1 disable -> no new request while client 2 still active.
+  EXPECT_TRUE(client1->SetVsyncEnabled(false).ok());
+  RunLoopUntilIdle();
+  EXPECT_THAT(requests, testing::ElementsAre(true));
+
+  // Client 2 disconnect -> {true, false}.
+  client2 = {};
+  RunLoopUntilIdle();
+  EXPECT_THAT(requests, testing::ElementsAre(true, false));
+}
+
+TEST_F(VsyncSourceTest, VsyncSourcePreservesContinuousDemandInScenicScheduledMode) {
+  std::vector<bool> requests;
+  display_manager()->default_display()->SetVsyncEnabledRequester(
+      [&requests](bool enabled) { requests.push_back(enabled); });
+  ASSERT_THAT(requests, testing::ElementsAre(true));
+
+  MockVsyncEventHandler mock_handler;
+  auto [client_end, server_end] =
+      fidl::Endpoints<fuchsia_ui_display_singleton::VsyncSource>::Create();
+  vsync_listener_manager()->CreateBinding(std::move(server_end));
+  fidl::WireClient client(std::move(client_end), dispatcher(), &mock_handler);
+
+  // Before client enables VSync, ticks stay requested on the display but client receives none.
+  display_manager()->default_display()->OnVsync(zx::time_monotonic(100));
+  RunLoopUntilIdle();
+  EXPECT_EQ(mock_handler.vsync_count(), 0);
+  EXPECT_THAT(requests, testing::ElementsAre(true));
+
+  // Client enable, tick, disable, and disconnect never turn off display demand.
+  EXPECT_TRUE(client->SetVsyncEnabled(true).ok());
+  RunLoopUntilIdle();
+  display_manager()->default_display()->OnVsync(zx::time_monotonic(200));
+  RunLoopUntilIdle();
+  EXPECT_EQ(mock_handler.vsync_count(), 1);
+
+  EXPECT_TRUE(client->SetVsyncEnabled(false).ok());
+  RunLoopUntilIdle();
+  display_manager()->default_display()->OnVsync(zx::time_monotonic(300));
+  RunLoopUntilIdle();
+  EXPECT_EQ(mock_handler.vsync_count(), 1);
+
+  client = {};
+  RunLoopUntilIdle();
+  EXPECT_TRUE(display_manager()->default_display()->vsync_ticks_requested());
+  EXPECT_THAT(requests, testing::ElementsAre(true));
 }
 
 TEST_F(VsyncSourceTest, GetLastVsync) {
@@ -199,14 +294,28 @@ TEST_F(VsyncSourceTest, GetLastVsync) {
   // Trigger vsyncs without enabling OnVsync notifications.
   constexpr zx_time_t kVsyncTime1 = 100'000'000;
   constexpr zx_duration_t kPeriod = 8'333'333;
-  display_manager()->default_display()->OnVsync(zx::time_monotonic(kVsyncTime1), {});
-  display_manager()->default_display()->OnVsync(zx::time_monotonic(kVsyncTime1 + kPeriod), {});
+  display_manager()->default_display()->OnVsync(zx::time_monotonic(kVsyncTime1));
+  display_manager()->default_display()->OnVsync(zx::time_monotonic(kVsyncTime1 + kPeriod));
 
   got_reply = false;
   client->GetLastVsync().ThenExactlyOnce([&](auto& result) {
     got_reply = true;
     ASSERT_TRUE(result.is_ok()) << result.error_value();
     EXPECT_EQ(result->timestamp(), zx::time_monotonic(kVsyncTime1 + kPeriod));
+    EXPECT_GT(result->vsync_period(), 0);
+  });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(got_reply);
+
+  // `OnConfigLatched` also anchors `GetLastVsync` while VSync ticks are disabled.
+  constexpr zx_time_t kLatchTime = kVsyncTime1 + 2 * kPeriod;
+  display_manager()->default_display()->OnConfigLatched(zx::time_monotonic(kLatchTime),
+                                                        {.value = 1u});
+  got_reply = false;
+  client->GetLastVsync().ThenExactlyOnce([&](auto& result) {
+    got_reply = true;
+    ASSERT_TRUE(result.is_ok()) << result.error_value();
+    EXPECT_EQ(result->timestamp(), zx::time_monotonic(kLatchTime));
     EXPECT_GT(result->vsync_period(), 0);
   });
   RunLoopUntilIdle();
@@ -265,8 +374,8 @@ TEST_F(VsyncSourceTest, DisableAndDestroyAfterDisplayReplacementPreservesOtherCl
   client1 = {};
   RunLoopUntilIdle();
 
-  old_display->OnVsync(zx::time_monotonic(100), {});
-  new_display->OnVsync(zx::time_monotonic(200), {});
+  old_display->OnVsync(zx::time_monotonic(100));
+  new_display->OnVsync(zx::time_monotonic(200));
   RunLoopUntilIdle();
 
   EXPECT_EQ(mock_handler1.vsync_count(), 0);
@@ -296,7 +405,7 @@ TEST_F(VsyncSourceTest, DisableWhileDefaultDisplayNullAllowsReEnableAfterReconne
   ASSERT_TRUE(client->SetVsyncEnabled(true).ok());
   RunLoopUntilIdle();
 
-  reconnected->OnVsync(zx::time_monotonic(555), {});
+  reconnected->OnVsync(zx::time_monotonic(555));
   RunLoopUntilIdle();
   EXPECT_EQ(mock_handler.vsync_count(), 1);
   EXPECT_EQ(mock_handler.last_vsync_timestamp(), zx::time(555));
@@ -340,8 +449,8 @@ TEST_F(VsyncSourceTest, MultiDisplayPerDisplayBindingsIsolationAndRemoval) {
   // ZX_ERR_UNAVAILABLE.
   constexpr zx_time_t kPrimaryT1 = 100'000'000;
   constexpr zx_duration_t kPrimaryPeriod = 8'333'333;
-  primary->OnVsync(zx::time_monotonic(kPrimaryT1), {});
-  primary->OnVsync(zx::time_monotonic(kPrimaryT1 + kPrimaryPeriod), {});
+  primary->OnVsync(zx::time_monotonic(kPrimaryT1));
+  primary->OnVsync(zx::time_monotonic(kPrimaryT1 + kPrimaryPeriod));
   RunLoopUntilIdle();
 
   EXPECT_EQ(primary_handler.vsync_count(), 2);
@@ -369,8 +478,8 @@ TEST_F(VsyncSourceTest, MultiDisplayPerDisplayBindingsIsolationAndRemoval) {
   // Trigger VSync on secondary only -> only client2 receives it and reports its own timestamp.
   constexpr zx_time_t kSecondaryT1 = 200'000'000;
   constexpr zx_duration_t kSecondaryPeriod = 16'666'667;
-  secondary->OnVsync(zx::time_monotonic(kSecondaryT1), {});
-  secondary->OnVsync(zx::time_monotonic(kSecondaryT1 + kSecondaryPeriod), {});
+  secondary->OnVsync(zx::time_monotonic(kSecondaryT1));
+  secondary->OnVsync(zx::time_monotonic(kSecondaryT1 + kSecondaryPeriod));
   RunLoopUntilIdle();
 
   EXPECT_EQ(primary_handler.vsync_count(), 2);
@@ -390,7 +499,7 @@ TEST_F(VsyncSourceTest, MultiDisplayPerDisplayBindingsIsolationAndRemoval) {
   client2 = {};
   RunLoopUntilIdle();
   EXPECT_EQ(NumVsyncSourcesConnected(), 1u);
-  secondary->OnVsync(zx::time_monotonic(kSecondaryT1 + 2 * kSecondaryPeriod), {});
+  secondary->OnVsync(zx::time_monotonic(kSecondaryT1 + 2 * kSecondaryPeriod));
   RunLoopUntilIdle();
   EXPECT_EQ(secondary_handler.vsync_count(), 2);
 
@@ -416,7 +525,7 @@ TEST_F(VsyncSourceTest, MultiDisplayPerDisplayBindingsIsolationAndRemoval) {
   EXPECT_EQ(NumVsyncSourcesConnected(), 2u);
 
   // Verify primary & singleton still deliver VSyncs after secondary removal.
-  primary->OnVsync(zx::time_monotonic(kPrimaryT1 + 2 * kPrimaryPeriod), {});
+  primary->OnVsync(zx::time_monotonic(kPrimaryT1 + 2 * kPrimaryPeriod));
   RunLoopUntilIdle();
   EXPECT_EQ(primary_handler.vsync_count(), 3);
   EXPECT_EQ(singleton_handler.vsync_count(), 1);
@@ -443,14 +552,14 @@ TEST_F(VsyncSourceTest, MultiDisplayPerDisplayBindingsIsolationAndRemoval) {
   // tertiary) then re-enables onto promoted default (tertiary).
   ASSERT_TRUE(singleton_client->SetVsyncEnabled(false).ok());
   RunLoopUntilIdle();
-  tertiary->OnVsync(zx::time_monotonic(300'000'000), {});
+  tertiary->OnVsync(zx::time_monotonic(300'000'000));
   RunLoopUntilIdle();
   EXPECT_EQ(tertiary_handler.vsync_count(), 1);
   EXPECT_EQ(singleton_handler.vsync_count(), 1);
 
   ASSERT_TRUE(singleton_client->SetVsyncEnabled(true).ok());
   RunLoopUntilIdle();
-  tertiary->OnVsync(zx::time_monotonic(316'666'667), {});
+  tertiary->OnVsync(zx::time_monotonic(316'666'667));
   RunLoopUntilIdle();
   EXPECT_EQ(tertiary_handler.vsync_count(), 2);
   EXPECT_EQ(singleton_handler.vsync_count(), 2);
