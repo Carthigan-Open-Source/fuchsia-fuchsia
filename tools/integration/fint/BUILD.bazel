@@ -167,6 +167,7 @@ py_library(
     name = "common",
     srcs = ["common.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/devshell/fx_cli:__subpackages__"],
     deps = [
         ":protobuf_support",
         "//tools/integration/fint/proto",
@@ -237,6 +238,7 @@ py_library(
     name = "set_lib",
     srcs = ["set_lib.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/devshell/fx_cli:__subpackages__"],
     deps = [
         ":common",
         ":should_build",

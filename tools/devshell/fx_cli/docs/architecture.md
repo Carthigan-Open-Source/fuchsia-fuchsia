@@ -38,6 +38,10 @@ must remain decoupled from [`fx_builtins/`](../fx_builtins/README.md).
     -   [`set_prewarm.py`](../set_prewarm.py): Imports `locator` and `registry`.
         Owns `fx set` prewarm configuration (`FX_SET_PREWARM`,
         `.fx/config/prewarm`), provider discovery, and execution.
+    -   [`set_args.py`](../set_args.py): Imports `metadata`, `set_prewarm`,
+        and `set_rbe` (lazily imports `tools.integration.fint.{common,set_lib}`
+        once arguments validate). Owns `fx set` CLI argument parsing, nudges,
+        vendor-overlay GNI resolution, and `fint.Static` construction.
 -   **Layer 2 (Built-in subcommand package)**:
     -   [`fx_builtins/`](../fx_builtins/README.md): Contains `common.py`
         (`builder`, `locator`, `metadata`, `registry`), `use.py` (`common`,

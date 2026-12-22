@@ -21,6 +21,7 @@ _FX_BUILTINS_SRCS = [
 ]
 
 _SET_HELPER_SRCS = [
+    "set_args.py",
     "set_prewarm.py",
     "set_rbe.py",
 ]
@@ -48,6 +49,12 @@ filegroup(
     ],
 )
 # LINT.ThenChange(//tools/devshell/tests/lib/fuchsia-mock.sh:fx_cli_runtime_files)
+
+_SET_FINT_DEPS = [
+    "//tools/integration/fint:common",
+    "//tools/integration/fint:set_lib",
+    "//tools/integration/fint/proto",
+]
 
 fx_script_host_tool(
     name = "registry",
@@ -219,4 +226,27 @@ host_py_test(
     imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = ["//tools/integration/fint/proto"],
+)
+
+host_py_test(
+    name = "set_args_test",
+    srcs = [
+        "locator.py",
+        "metadata.py",
+        "metrics.py",
+        "registry.py",
+        "set_args.py",
+        "set_args_test.py",
+        "set_prewarm.py",
+        "set_rbe.py",
+    ],
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+        "//tools/devshell/lib:platform.sh",
+    ],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = _SET_FINT_DEPS,
 )

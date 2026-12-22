@@ -628,10 +628,15 @@ def _post_payload(
     maybe_log(debug_log_file, (compact_json, f"RESULT={http_code}"))
 
 
+def is_internal_hostname(hostname: str) -> bool:
+    """Return True when hostname matches the known internal host suffixes."""
+    return hostname.endswith(_INTERNAL_HOST_SUFFIXES)
+
+
 def is_internal_user(env: Mapping[str, str] | None = None) -> bool:
     """Return True when the active hostname matches Google corp suffixes."""
     env_map = os.environ if env is None else env
-    return _resolve_hostname(env_map).endswith(_INTERNAL_HOST_SUFFIXES)
+    return is_internal_hostname(_resolve_hostname(env_map))
 
 
 def sanitize_string(
