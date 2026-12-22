@@ -105,11 +105,7 @@ impl MountSpec {
 
         Ok((
             MountSpec { fs_type: fs_type.into(), mount_point: mount_point.into(), flags, nofail },
-            FileSystemOptions {
-                source: fs_src.into(),
-                flags: flags.file_system_flags().into(),
-                params,
-            },
+            FileSystemOptions { source: fs_src.into(), flags: flags.file_system_flags(), params },
         ))
     }
 

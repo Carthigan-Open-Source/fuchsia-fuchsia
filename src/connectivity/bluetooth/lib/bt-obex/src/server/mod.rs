@@ -20,7 +20,7 @@ use crate::transport::max_packet_size_from_transport;
 /// Defines an interface for handling OBEX requests. All profiles & services should implement this
 /// interface.
 mod handler;
-pub use handler::{ObexOperationError, ObexServerHandler, new_operation_error};
+pub use handler::{GetResponse, ObexOperationError, ObexServerHandler, new_operation_error};
 
 /// Implements the OBEX GET operation.
 mod get;
@@ -62,9 +62,8 @@ pub enum ApplicationResponse {
     /// The application responded successfully to get GET information request by providing
     /// informational headers.
     GetInfo(HeaderSet),
-    /// The application responded successfully to the GET request by providing the data payload
-    /// and informational headers.
-    GetData((Vec<u8>, HeaderSet)),
+    /// The application responded successfully to the GET request by providing a [`GetResponse`].
+    GetData(GetResponse),
     /// The application responded successfully to the PUT request with optional response headers.
     Put(HeaderSet),
 }
@@ -72,7 +71,12 @@ pub enum ApplicationResponse {
 impl ApplicationResponse {
     #[cfg(test)]
     fn accept_get(data: Vec<u8>, headers: HeaderSet) -> Result<Self, ObexOperationError> {
-        Ok(ApplicationResponse::GetData((data, headers)))
+        Ok(ApplicationResponse::GetData(GetResponse::new(data, headers)))
+    }
+
+    #[cfg(test)]
+    fn accept_get_headers_only(headers: HeaderSet) -> Result<Self, ObexOperationError> {
+        Ok(ApplicationResponse::GetData(GetResponse::headers_only(headers)))
     }
 
     #[cfg(test)]
@@ -395,11 +399,9 @@ impl<C: Channel> ObexServer<C> {
             Ok(OperationRequest::GetApplicationInfo(info_headers)) => {
                 self.handler.get_info(info_headers).await.map(|x| ApplicationResponse::GetInfo(x))
             }
-            Ok(OperationRequest::GetApplicationData(request_headers)) => self
-                .handler
-                .get_data(request_headers)
-                .await
-                .map(|x| ApplicationResponse::GetData(x)),
+            Ok(OperationRequest::GetApplicationData(request_headers)) => {
+                self.handler.get_data(request_headers).await.map(ApplicationResponse::GetData)
+            }
             Ok(OperationRequest::PutApplicationData(data, request_headers)) => {
                 self.handler.put(data, request_headers).await.map(ApplicationResponse::Put)
             }
@@ -804,7 +806,7 @@ mod tests {
         test_app.set_put_response(Ok(HeaderSet::new()));
         test_app.set_delete_response(Ok(HeaderSet::new()));
         test_app.set_response(Ok(HeaderSet::new()));
-        test_app.set_get_response((vec![1, 2, 3], HeaderSet::new()));
+        test_app.set_get_response(GetResponse::new(vec![1, 2, 3], HeaderSet::new()));
 
         let request = match opcode {
             OpCode::SetPath => RequestPacket::new_set_path(SetPathFlags::BACKUP, HeaderSet::new())
@@ -967,7 +969,8 @@ mod tests {
         // handler to return a static buffer.
         let application_response_buf = vec![1, 2, 3, 4, 5, 6];
         let response_headers = HeaderSet::from_header(Header::Description("foo".into()));
-        test_app.set_get_response((application_response_buf.clone(), response_headers));
+        test_app
+            .set_get_response(GetResponse::new(application_response_buf.clone(), response_headers));
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
 
         let expectation = |response: ResponsePacket| {
@@ -976,6 +979,75 @@ mod tests {
             assert!(headers.contains_header(&HeaderIdentifier::Description));
             let received_body = headers.remove_end_of_body().expect("contains body");
             assert_eq!(received_body, application_response_buf);
+        };
+        expect_response(&mut exec, &mut remote, expectation, OpCode::GetFinal);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn get_request_bodyless_ok_success(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut obex_server, test_app, mut remote) =
+            new_obex_server(transport, /*srm=*/ false);
+        obex_server.set_connection_status(ConnectionStatus::connected_no_id());
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        send_packet(
+            &mut exec,
+            &mut remote,
+            RequestPacket::new_get_final(HeaderSet::from_header(Header::name("listing"))),
+        );
+
+        let response_headers = HeaderSet::from_header(Header::Count(42));
+        test_app.set_get_response(GetResponse::headers_only(response_headers));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        let expectation = |response: ResponsePacket| {
+            assert_eq!(*response.code(), ResponseCode::Ok);
+            let headers = response.headers();
+            assert_eq!(headers.get(&HeaderIdentifier::Count), Some(&Header::Count(42)));
+            assert!(!headers.contains_header(&HeaderIdentifier::Body));
+            assert!(!headers.contains_header(&HeaderIdentifier::EndOfBody));
+        };
+        expect_response(&mut exec, &mut remote, expectation, OpCode::GetFinal);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn get_request_bodyless_ok_with_srm_enabled_success(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut obex_server, test_app, mut remote) =
+            new_obex_server(transport, /*srm=*/ true);
+        obex_server.set_connection_status(ConnectionStatus::connected_no_id());
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        let req_headers = HeaderSet::from_headers(vec![
+            Header::name("listing"),
+            SingleResponseMode::Enable.into(),
+        ])
+        .unwrap();
+        send_packet(&mut exec, &mut remote, RequestPacket::new_get_final(req_headers));
+
+        let response_headers = HeaderSet::from_header(Header::Count(42));
+        test_app.set_get_response(GetResponse::headers_only(response_headers));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        let expectation = |response: ResponsePacket| {
+            assert_eq!(*response.code(), ResponseCode::Ok);
+            let headers = response.headers();
+            assert_eq!(
+                headers.get(&HeaderIdentifier::SingleResponseMode),
+                Some(&Header::SingleResponseMode(SingleResponseMode::Enable))
+            );
+            assert_eq!(headers.get(&HeaderIdentifier::Count), Some(&Header::Count(42)));
+            assert!(!headers.contains_header(&HeaderIdentifier::Body));
+            assert!(!headers.contains_header(&HeaderIdentifier::EndOfBody));
         };
         expect_response(&mut exec, &mut remote, expectation, OpCode::GetFinal);
     }
@@ -1050,7 +1122,7 @@ mod tests {
         // The ObexServer should receive the request and hand it to the profile. Set the profile
         // handler to return a static buffer that must be split across multiple payloads.
         let application_response_buf = (0..50).collect::<Vec<u8>>();
-        test_app.set_get_response((application_response_buf, HeaderSet::new()));
+        test_app.set_get_response(GetResponse::new(application_response_buf, HeaderSet::new()));
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
 
         // Since SRM is enabled, we expect consecutive packets containing the payload - no requests
@@ -1535,7 +1607,7 @@ mod tests {
         // Start a multi-packet GET whose payload does not fit in one response packet.
         let get_request = RequestPacket::new_get_final(HeaderSet::from_header(Header::name("a")));
         send_packet(&mut exec, &mut remote, get_request);
-        test_app.set_get_response(((0..30).collect::<Vec<u8>>(), HeaderSet::new()));
+        test_app.set_get_response(GetResponse::new((0..30).collect(), HeaderSet::new()));
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
         expect_response(
             &mut exec,
@@ -1793,7 +1865,7 @@ mod tests {
         // Because invalid SRM was ignored (disabled), GetFinal must wait for a second GetFinal
         // rather than streaming the remaining chunk automatically.
         send_packet(&mut exec, &mut remote, RequestPacket::new_get_final(HeaderSet::new()));
-        test_app.set_get_response(((0..20).collect(), HeaderSet::new()));
+        test_app.set_get_response(GetResponse::new((0..20).collect(), HeaderSet::new()));
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
         expect_response(
             &mut exec,

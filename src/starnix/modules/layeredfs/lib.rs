@@ -8,9 +8,10 @@ use fs_args::MountParams;
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::{
     CacheMode, DirEntry, DirectoryEntryType, DirentSink, FileHandle, FileObject, FileOps,
-    FileSystem, FileSystemHandle, FileSystemOps, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps,
-    FsStr, FsString, MountInfo, SeekTarget, StatxFlags, ValueOrSize, WhatToMount, XattrOp,
-    fileops_impl_directory, fileops_impl_noop_sync, fs_node_impl_dir_readonly, unbounded_seek,
+    FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode, FsNodeHandle,
+    FsNodeInfo, FsNodeOps, FsStr, FsString, MountInfo, SeekTarget, StatxFlags, ValueOrSize,
+    WhatToMount, XattrOp, fileops_impl_directory, fileops_impl_noop_sync,
+    fs_node_impl_dir_readonly, unbounded_seek,
 };
 use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard, LockDepWriteGuard};
 
@@ -146,7 +147,11 @@ impl LayeredFs {
         base_fs: FileSystemHandle,
         mappings: BTreeMap<FsString, FileSystemHandle>,
     ) -> FileSystemHandle {
-        let options = base_fs.options.clone();
+        let options = FileSystemOptions {
+            source: base_fs.source.clone(),
+            flags: base_fs.flags(),
+            ..Default::default()
+        };
         let layered_fs = Arc::new(LayeredFs { base_fs, mappings });
         let fs = FileSystem::new(
             kernel,
@@ -377,7 +382,6 @@ mod test {
     use super::*;
     use starnix_core::fs::tmpfs::TmpFs;
     use starnix_core::testing::*;
-    use std::sync::atomic::Ordering;
 
     fn get_root_entry_names(current_task: &CurrentTask, fs: &FileSystem) -> Vec<Vec<u8>> {
         struct DirentNameCapturer {
@@ -460,27 +464,21 @@ mod test {
                 ),
                 Err(errno!(EBUSY))
             );
-            assert!(!base.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY));
-            assert!(
-                !layered_fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY)
-            );
+            assert!(!base.flags().contains(FileSystemFlags::RDONLY));
+            assert!(!layered_fs.flags().contains(FileSystemFlags::RDONLY));
             std::mem::drop(writer_guard);
 
             layered_fs
                 .reconfigure(current_task, FileSystemFlags::RDONLY, &MountParams::default())
                 .expect("reconfigure ro");
-            assert!(base.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY));
-            assert!(
-                layered_fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY)
-            );
+            assert!(base.flags().contains(FileSystemFlags::RDONLY));
+            assert!(layered_fs.flags().contains(FileSystemFlags::RDONLY));
 
             layered_fs
                 .reconfigure(current_task, FileSystemFlags::empty(), &MountParams::default())
                 .expect("reconfigure rw");
-            assert!(!base.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY));
-            assert!(
-                !layered_fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY)
-            );
+            assert!(!base.flags().contains(FileSystemFlags::RDONLY));
+            assert!(!layered_fs.flags().contains(FileSystemFlags::RDONLY));
         })
         .await;
     }

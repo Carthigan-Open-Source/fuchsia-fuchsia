@@ -87,21 +87,9 @@ export_kernel_to_bazel("zircon_userdebug_kernel") {
 
 group("embeddable") {
   deps = [
-    ":embeddable.bootfs_files_package.bazel_input",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/critical-services:package",
     "//bundles/assembly/bazel_inputs/src/devices/bus/drivers/platform:package",
   ]
-}
-
-fuchsia_package("embeddable.bootfs_files_package") {
-  deps = [
-    "//build/info/bootfs",
-    "//src/bringup:bootfs",
-  ]
-}
-
-export_fuchsia_package_to_bazel("embeddable.bootfs_files_package.bazel_input") {
-  package = ":embeddable.bootfs_files_package"
 }
 
 group("component_manager") {
@@ -233,24 +221,7 @@ export_fuchsia_package_to_bazel("psutils.bootfs_files_package.bazel_input") {
 }
 
 group("bootstrap_userdebug") {
-  deps = [ ":bootstrap_userdebug.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("bootstrap_userdebug.bootfs_files_package") {
-  deps = [
-    "//src/connectivity/network/bin/ping:bootfs",
-    "//src/devices/block/bin/fvm-check:bootfs",
-    "//src/storage/bin/dd:bootfs",
-    "//src/storage/bin/df:bootfs",
-    "//src/zircon/bin/kstress:bootfs",
-    "//src/zircon/bin/ktrace:bootfs",
-    "//src/zircon/bin/loadgen:bootfs",
-  ]
-}
-
-export_fuchsia_package_to_bazel(
-    "bootstrap_userdebug.bootfs_files_package.bazel_input") {
-  package = ":bootstrap_userdebug.bootfs_files_package"
+  deps = []
 }
 
 group("embeddable_eng") {
@@ -259,7 +230,7 @@ group("embeddable_eng") {
 }
 
 group("bt_transport_uart_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/hci/transport/uart/cpp:uart" ]
+  deps = []
 }
 
 group("bus_pci_driver") {
@@ -310,7 +281,7 @@ group("ufs_pci_driver") {
 }
 
 group("ufs_pdev_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/block/drivers/ufs:ufs-pdev-package" ]
+  deps = []
 }
 
 group("interconnect_driver") {
@@ -380,40 +351,15 @@ group("package_tool") {
 }
 
 group("lspci") {
-  deps = [ ":lspci.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("lspci.bootfs_files_package") {
-  deps = [ "//src/devices/pci/bin:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel("lspci.bootfs_files_package.bazel_input") {
-  package = ":lspci.bootfs_files_package"
+  deps = []
 }
 
 group("spmi-ctl") {
-  deps = [ ":spmi-ctl.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("spmi-ctl.bootfs_files_package") {
-  deps = [ "//src/devices/spmi/bin/spmi-ctl:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel("spmi-ctl.bootfs_files_package.bazel_input") {
-  package = ":spmi-ctl.bootfs_files_package"
+  deps = []
 }
 
 group("batteryutil") {
-  deps = [ ":batteryutil.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("batteryutil.bootfs_files_package") {
-  deps = [ "//src/devices/power/bin/batteryutil:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel(
-    "batteryutil.bootfs_files_package.bazel_input") {
-  package = ":batteryutil.bootfs_files_package"
+  deps = []
 }
 
 group("kernel_debug_broker_userdebug") {

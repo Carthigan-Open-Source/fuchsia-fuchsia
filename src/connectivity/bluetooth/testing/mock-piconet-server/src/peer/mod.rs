@@ -6,7 +6,7 @@ use anyhow::{Error, format_err};
 use detachable_map::DetachableMap;
 use fidl_fuchsia_bluetooth_bredr as bredr;
 use fidl_fuchsia_bluetooth_bredr_test as bredr_test;
-use fuchsia_bluetooth::profile::Psm;
+use fuchsia_bluetooth::profile::{Psm, ServiceDefinition};
 use fuchsia_bluetooth::types::{Channel, PeerId};
 use fuchsia_sync::RwLock;
 use futures::Future;
@@ -20,7 +20,7 @@ pub mod service;
 
 use self::search::SearchSet;
 use self::service::{RegistrationHandle, ServiceSet};
-use crate::profile::{build_l2cap_descriptor, parse_service_definitions};
+use crate::profile::{build_l2cap_descriptor, parse_local_service_definitions};
 use crate::types::ServiceRecord;
 
 /// Default SDU size the peer is capable of accepting. This is chosen as the default
@@ -234,23 +234,26 @@ impl MockPeer {
         ),
         Error,
     > {
-        let service_records = parse_service_definitions(services.clone())?;
-        let registration_handle = self
-            .service_mgr
-            .write()
-            .register_service(service_records)
-            .ok_or_else(|| format_err!("Registration of services failed"))?;
+        let mut local_defs = ServiceDefinition::try_from_fidl(&services)?;
+        let (registration_handle, ids) = {
+            let mut service_mgr = self.service_mgr.write();
+            service_mgr.assign_dynamic_psms(&mut local_defs)?;
+            let service_records = parse_local_service_definitions(&local_defs)?;
+            let registration_handle = service_mgr
+                .register_service(service_records)
+                .ok_or_else(|| format_err!("Registration of services failed"))?;
+            let ids = service_mgr
+                .get_service_ids_for_registration_handle(&registration_handle)
+                .cloned()
+                .unwrap_or_default();
+            (registration_handle, ids)
+        };
+        let registered_services = ServiceDefinition::try_into_fidl(&local_defs)?;
         let event_closed_fut = proxy.take_closed_fut();
 
         if let Some(s) = self.services.insert(registration_handle, proxy) {
             warn!("Replaced a service at {}: {:?}", registration_handle, s);
         }
-        let ids = self
-            .service_mgr
-            .read()
-            .get_service_ids_for_registration_handle(&registration_handle)
-            .cloned()
-            .unwrap_or_default();
         let closed_fut = {
             let peer_id = self.id.clone();
             let reg_handle_clone = registration_handle.clone();
@@ -263,8 +266,7 @@ impl MockPeer {
                 info!(peer_id:%, removed:?; "Unregistered service advertisement");
             }
         };
-        // TODO(b/327758656): Return an updated `services` when the MPS supports dynamic PSMs.
-        Ok((services, ids, closed_fut))
+        Ok((registered_services, ids, closed_fut))
     }
 
     /// Creates a new connection between this peer and the `other` peer.
@@ -335,11 +337,11 @@ mod tests {
     use assert_matches::assert_matches;
     use bt_rfcomm::ServerChannel;
     use bt_rfcomm::profile::{is_rfcomm_protocol, server_channel_from_protocol};
+    use core::task::Poll;
     use fidl::endpoints::{RequestStream, create_proxy_and_stream};
     use fidl_fuchsia_bluetooth as fidl_bt;
     use fuchsia_async as fasync;
-    use fuchsia_bluetooth::profile::ProtocolDescriptor;
-    use futures::task::Poll;
+    use fuchsia_bluetooth::profile::{GOEP_L2CAP_PSM_ATTRIBUTE, ProtocolDescriptor};
     use std::pin::pin;
 
     use crate::profile::tests::{
@@ -717,6 +719,44 @@ mod tests {
         }
     }
 
+    fn expect_l2cap_connected(
+        exec: &mut fasync::TestExecutor,
+        stream: &mut bredr::ConnectionReceiver2RequestStream,
+        expected_peer: PeerId,
+        expected_psm: Psm,
+    ) {
+        match exec.run_until_stalled(&mut stream.next()) {
+            Poll::Ready(Some(Ok(bredr::ConnectionReceiver2Request::Connected {
+                payload,
+                responder,
+                ..
+            }))) => {
+                let _ = responder.send();
+                assert_eq!(expected_peer, payload.peer_id.unwrap().into());
+                assert_eq!(payload.protocol, Some(build_l2cap_descriptor(expected_psm)));
+            }
+            x => panic!("Expected Connected but got: {:?}", x),
+        }
+    }
+
+    fn expect_observer_connected(
+        exec: &mut fasync::TestExecutor,
+        observer_stream: &mut bredr_test::PeerObserverRequestStream,
+        expected_peer: PeerId,
+    ) {
+        match exec.run_until_stalled(&mut observer_stream.next()) {
+            Poll::Ready(Some(Ok(bredr_test::PeerObserverRequest::PeerConnected {
+                peer_id,
+                responder,
+                ..
+            }))) => {
+                assert_eq!(expected_peer, peer_id.into());
+                let _ = responder.send();
+            }
+            x => panic!("Expected PeerConnected but got: {:?}", x),
+        }
+    }
+
     #[test]
     fn goep_l2cap_psm_connection_relayed_to_peer() {
         let mut exec = fasync::TestExecutor::new();
@@ -741,36 +781,133 @@ mod tests {
         let _other_channel =
             mock_peer.new_connection(other_peer, goep_psm).expect("connection should work");
 
-        match exec.run_until_stalled(&mut stream.next()) {
-            Poll::Ready(Some(Ok(bredr::ConnectionReceiver2Request::Connected {
-                payload,
-                responder,
-                ..
-            }))) => {
-                let _ = responder.send();
-                assert_eq!(other_peer, payload.peer_id.unwrap().into());
-                assert_eq!(payload.protocol, Some(build_l2cap_descriptor(goep_psm)));
-            }
-            x => panic!("Expected Connected but got: {:?}", x),
-        }
-
-        match exec.run_until_stalled(&mut observer_stream.next()) {
-            Poll::Ready(Some(Ok(bredr_test::PeerObserverRequest::PeerConnected {
-                peer_id,
-                responder,
-                ..
-            }))) => {
-                assert_eq!(other_peer, peer_id.into());
-                let _ = responder.send();
-            }
-            x => panic!("Expected PeerConnected but got: {:?}", x),
-        }
+        expect_l2cap_connected(&mut exec, &mut stream, other_peer, goep_psm);
+        expect_observer_connected(&mut exec, &mut observer_stream, other_peer);
 
         // Revoking the advertisement unregisters the GOEP L2CAP PSM.
         stream.control_handle().send_on_revoke().expect("valid fidl event");
         drop(stream);
         assert!(exec.run_until_stalled(&mut closed_fut).is_ready());
         assert_matches!(mock_peer.new_connection(other_peer, goep_psm), Err(_));
+    }
+
+    #[test]
+    fn dynamic_psm_obex_advertisement_assigns_psm_and_relays_connection() {
+        let mut exec = fasync::TestExecutor::new();
+
+        let id = PeerId(80);
+        let (mut mock_peer, mut observer_stream) = create_mock_peer(id).expect("valid mock peer");
+
+        let obex_def = obex_rfcomm_service_definition(
+            ServerChannel::try_from(4).expect("valid channel"),
+            Psm::DYNAMIC,
+        );
+        let (receiver, mut stream) = create_proxy_and_stream::<bredr::ConnectionReceiver2Marker>();
+        let (registered, svc_ids, closed_fut) = mock_peer
+            .new_advertisement(vec![obex_def], ConnectionReceiverClient::V2(receiver))
+            .expect("valid advertisement");
+        let mut closed_fut = pin!(closed_fut);
+        assert!(exec.run_until_stalled(&mut closed_fut).is_pending());
+
+        let registered_local = ServiceDefinition::try_from(&registered[0]).expect("valid");
+        let assigned_psm = registered_local.goep_l2cap_psm().expect("GOEP PSM assigned");
+        assert_ne!(assigned_psm, Psm::DYNAMIC);
+
+        let advertised = mock_peer.get_advertised_services(&svc_ids);
+        let found = advertised[&bredr::ServiceClassProfileIdentifier::MessageAccessServer][0]
+            .to_service_found_response()
+            .expect("valid response");
+        assert!(found.attributes.contains(&bredr::Attribute {
+            id: Some(GOEP_L2CAP_PSM_ATTRIBUTE),
+            element: Some(bredr::DataElement::Uint16(assigned_psm.into())),
+            ..Default::default()
+        }));
+
+        let other_peer = PeerId(81);
+        assert_matches!(mock_peer.new_connection(other_peer, Psm::DYNAMIC), Err(_));
+        let _other_channel =
+            mock_peer.new_connection(other_peer, assigned_psm).expect("connection should work");
+
+        expect_l2cap_connected(&mut exec, &mut stream, other_peer, assigned_psm);
+        expect_observer_connected(&mut exec, &mut observer_stream, other_peer);
+
+        stream.control_handle().send_on_revoke().expect("valid fidl event");
+        drop(stream);
+        assert!(exec.run_until_stalled(&mut closed_fut).is_ready());
+        assert_matches!(mock_peer.new_connection(other_peer, assigned_psm), Err(_));
+    }
+
+    #[test]
+    fn dynamic_psm_primary_l2cap_advertisement_assigns_psm_and_relays_connection() {
+        let mut exec = fasync::TestExecutor::new();
+
+        let id = PeerId(82);
+        let (mut mock_peer, _observer_stream) = create_mock_peer(id).expect("valid mock peer");
+
+        let (a2dp_def, _) = a2dp_service_definition(Psm::DYNAMIC);
+        let (receiver, mut stream) = create_proxy_and_stream::<bredr::ConnectionReceiver2Marker>();
+        let (registered, svc_ids, _closed_fut) = mock_peer
+            .new_advertisement(vec![a2dp_def], ConnectionReceiverClient::V2(receiver))
+            .expect("valid advertisement");
+
+        let registered_local = ServiceDefinition::try_from(&registered[0]).expect("valid");
+        let assigned_psm = registered_local.primary_psm().expect("primary PSM assigned");
+        assert_ne!(assigned_psm, Psm::DYNAMIC);
+
+        let advertised = mock_peer.get_advertised_services(&svc_ids);
+        let found = advertised[&bredr::ServiceClassProfileIdentifier::AudioSink][0]
+            .to_service_found_response()
+            .expect("valid response");
+        let found_protocols: Vec<ProtocolDescriptor> = found
+            .protocol
+            .unwrap()
+            .iter()
+            .map(|p| ProtocolDescriptor::try_from(p).unwrap())
+            .collect();
+        assert_eq!(
+            fuchsia_bluetooth::profile::psm_from_protocol(&found_protocols),
+            Some(assigned_psm)
+        );
+
+        let other_peer = PeerId(83);
+        let _other_channel =
+            mock_peer.new_connection(other_peer, assigned_psm).expect("connection should work");
+
+        expect_l2cap_connected(&mut exec, &mut stream, other_peer, assigned_psm);
+    }
+
+    #[test]
+    fn multiple_dynamic_psm_advertisements_assign_distinct_psms() {
+        let mut exec = fasync::TestExecutor::new();
+
+        let id = PeerId(84);
+        let (mut mock_peer, _observer_stream) = create_mock_peer(id).expect("valid mock peer");
+
+        let (a2dp_def1, _) = a2dp_service_definition(Psm::DYNAMIC);
+        let (receiver1, mut stream1) =
+            create_proxy_and_stream::<bredr::ConnectionReceiver2Marker>();
+        let (registered1, _svc_ids1, _closed1) = mock_peer
+            .new_advertisement(vec![a2dp_def1], ConnectionReceiverClient::V2(receiver1))
+            .expect("first advertisement");
+        let psm1 = ServiceDefinition::try_from(&registered1[0]).unwrap().primary_psm().unwrap();
+
+        let (a2dp_def2, _) = a2dp_service_definition(Psm::DYNAMIC);
+        let (receiver2, mut stream2) =
+            create_proxy_and_stream::<bredr::ConnectionReceiver2Marker>();
+        let (registered2, _svc_ids2, _closed2) = mock_peer
+            .new_advertisement(vec![a2dp_def2], ConnectionReceiverClient::V2(receiver2))
+            .expect("second advertisement");
+        let psm2 = ServiceDefinition::try_from(&registered2[0]).unwrap().primary_psm().unwrap();
+
+        assert_ne!(psm1, psm2);
+
+        let remote = PeerId(85);
+        let _ch1 = mock_peer.new_connection(remote, psm1).expect("connect psm1");
+        expect_l2cap_connected(&mut exec, &mut stream1, remote, psm1);
+        assert_matches!(exec.run_until_stalled(&mut stream2.next()), Poll::Pending);
+
+        let _ch2 = mock_peer.new_connection(remote, psm2).expect("connect psm2");
+        expect_l2cap_connected(&mut exec, &mut stream2, remote, psm2);
     }
 
     #[test]

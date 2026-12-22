@@ -2698,4 +2698,34 @@ TEST_F(CoordinatorProxyTest, MultiDisplayHeuristicsPerDisplayActiveArea) {
   EXPECT_EQ(proxy->check_config_calls_skipped(), 1u);
 }
 
+TEST_F(CoordinatorProxyTest, SetVsyncEnabledForwardsImmediatelyAndPreservesValidatedDraft) {
+  const DisplayId kDisplayId(1);
+  const LayerId layer_id = coordinator_proxy_->CreateLayer();
+  coordinator_proxy_->SetLayerColorConfig(
+      layer_id,
+      WireColor{.format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8, .bytes = {1, 2, 3, 4}},
+      Rectangle({.x = 0, .y = 0, .width = 100, .height = 100}));
+  coordinator_proxy_->SetDisplayLayers(kDisplayId, std::span<const LayerId>(&layer_id, 1));
+  ASSERT_EQ(coordinator_proxy_->ValidateDraftLayout().status_value(), ZX_OK);
+  ASSERT_TRUE(coordinator_proxy_->has_validated_layout());
+
+  const uint64_t api_calls_received_before = coordinator_proxy_->api_calls_received();
+  const uint64_t api_calls_sent_before = coordinator_proxy_->api_calls_sent();
+
+  // Also test with a different display ID to verify `SetVsyncEnabled()` does not call
+  // `GetOrCreateDisplay()` or look up/create a tracked `DisplayState` entry in `displays_`.
+  coordinator_proxy_->SetVsyncEnabled(kDisplayId, true);
+  coordinator_proxy_->SetVsyncEnabled(DisplayId(2), false);
+  PingMockDisplayCoordinator();
+
+  const std::vector<MockDisplayCoordinator::SetVsyncEnabledCall> expected = {
+      {kDisplayId.value(), true},
+      {2u, false},
+  };
+  EXPECT_EQ(mock_coordinator_->set_vsync_enabled_calls(), expected);
+  EXPECT_TRUE(coordinator_proxy_->has_validated_layout());
+  EXPECT_EQ(coordinator_proxy_->api_calls_received(), api_calls_received_before);
+  EXPECT_EQ(coordinator_proxy_->api_calls_sent(), api_calls_sent_before);
+}
+
 }  // namespace display::test

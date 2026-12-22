@@ -12,7 +12,6 @@ from typing import TypeVar
 
 from honeydew import errors
 from honeydew.utils.deadline import Deadline
-from mobly import signals
 
 T = TypeVar("T")
 
@@ -73,11 +72,13 @@ async def retry_until_deadline(
             TypeError,
             NameError,
             SyntaxError,
-            signals.TestError,
-            signals.TestFailure,
-            signals.TestAbortSignal,
             errors.FatalDeviceError,
         ):
+            raise
+        except errors.non_retriable_errors():
+            # Test framework signals (e.g. Mobly's `TestAbortAll` on test
+            # timeout) must stop the test, so propagate them instead of
+            # retrying.
             raise
         except Exception as e:  # pylint: disable=broad-exception-caught
             if deadline.is_due_before(retry_delay):
@@ -126,11 +127,13 @@ async def retry(
             TypeError,
             NameError,
             SyntaxError,
-            signals.TestError,
-            signals.TestFailure,
-            signals.TestAbortSignal,
             errors.FatalDeviceError,
         ):
+            raise
+        except errors.non_retriable_errors():
+            # Test framework signals (e.g. Mobly's `TestAbortAll` on test
+            # timeout) must stop the test, so propagate them instead of
+            # retrying.
             raise
         except Exception as e:  # pylint: disable=broad-exception-caught
             attempts += 1

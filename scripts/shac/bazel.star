@@ -578,6 +578,15 @@ _bazel_migration_bazel2gn_overwrites = _make_bazel_lint_check(
     applies_to_globs = _BUILD_AND_BZL_FILES,
 )
 
+# Warns on non-root colon-slash labels (e.g. `//pkg:sub/file`, `:sub/file`) and
+# `exports_files(["sub/file"])` declarations. Emits warnings for soft rollout
+# while pre-existing violations are cleaned up; `//:` root package labels
+# remain enforced as errors by `bazel_no_root_package_labels`.
+_bazel_no_colon_slash_labels = _make_bazel_lint_check(
+    "bazel_no_colon_slash_labels",
+    applies_to_globs = _ALL_BAZEL_FILES,
+)
+
 # Reports an error when `HOST_CONSTRAINTS` is loaded from
 # `@platforms//host:constraints.bzl` or used in `target_compatible_with`.
 _bazel_no_cpu_specific_host_constraints = _make_bazel_lint_check(
@@ -801,6 +810,7 @@ def register_bazel_checks():
     shac.register_check(_bazel_fx_test_unique_package)
     shac.register_check(_bazel_load_visibility)
     shac.register_check(_bazel_migration_bazel2gn_overwrites)
+    shac.register_check(_bazel_no_colon_slash_labels)
     shac.register_check(_bazel_no_cpu_specific_host_constraints)
     shac.register_check(_bazel_no_disallowed_vendor_paths)
     shac.register_check(_bazel_no_implicit_public_target_visibility)

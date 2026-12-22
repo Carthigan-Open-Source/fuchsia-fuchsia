@@ -118,7 +118,10 @@ pub fn handle_request_stream(
                         TreeServerSendPreference::Frozen { ref on_failure } => {
                             match inspector.frozen_blob_vmo_copy(&child_name) {
                                 Ok(vmo) => Ok(vmo),
-                                Err(err @ fuchsia_inspect::Error::VmoMissing) => Err(err),
+                                Err(
+                                    err @ (fuchsia_inspect::Error::VmoMissing
+                                    | fuchsia_inspect::Error::ConcurrentTransaction(_)),
+                                ) => Err(err),
                                 Err(err) => match **on_failure {
                                     TreeServerSendPreference::DeepCopy => {
                                         inspector.copy_blob_vmo(&child_name)
@@ -620,6 +623,81 @@ mod tests {
         release_tx.send(())?;
         let _blob = writer_thread.join().expect("writer thread panicked");
 
+        Ok(())
+    }
+
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    #[fuchsia::test]
+    async fn open_blob_child_unavailable_during_atomic_update() -> Result<(), Error> {
+        let inspector = Inspector::default();
+        let (_s1, tree_cow) =
+            spawn_server_proxy(inspector.clone(), TreeServerSendPreference::default());
+        let (_s2, tree_copy) =
+            spawn_server_proxy(inspector.clone(), TreeServerSendPreference::DeepCopy);
+        let (_s3, tree_live) =
+            spawn_server_proxy(inspector.clone(), TreeServerSendPreference::Live);
+
+        let (created_tx, created_rx) = futures::channel::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_inspector = inspector.clone();
+        let writer_thread = std::thread::spawn(move || {
+            writer_inspector.atomic_update(|root| {
+                let blob = root.create_blob_property("events", 16);
+                created_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                blob.write_at(0, b"initialized_blob").unwrap();
+                blob
+            })
+        });
+        created_rx.await?;
+
+        for tree in [&tree_cow, &tree_copy, &tree_live] {
+            assert_eq!(
+                tree.open_blob_child("events-0").await?,
+                Err(zx::Status::UNAVAILABLE.into_raw())
+            );
+        }
+        assert_matches!(
+            tree_cow.read_blob("events-0").await,
+            Err(ReaderError::Vmo(zx::Status::UNAVAILABLE))
+        );
+
+        release_tx.send(())?;
+        let _blob = writer_thread.join().expect("writer thread panicked");
+
+        let vmo = tree_cow.open_blob_child("events-0").await?.expect("open_blob_child");
+        let mut payload = [0u8; 16];
+        vmo.read(&mut payload, 32)?;
+        assert_eq!(&payload, b"initialized_blob");
+        Ok(())
+    }
+
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    #[fuchsia::test]
+    async fn list_blob_child_names_fails_during_atomic_update() -> Result<(), Error> {
+        let inspector = Inspector::default();
+        let (_server, tree) =
+            spawn_server_proxy(inspector.clone(), TreeServerSendPreference::default());
+
+        let (created_tx, created_rx) = futures::channel::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_inspector = inspector.clone();
+        let writer_thread = std::thread::spawn(move || {
+            writer_inspector.atomic_update(|root| {
+                let blob = root.create_blob_property("events", 16);
+                created_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                blob
+            })
+        });
+        created_rx.await?;
+
+        assert_matches!(tree.blob_names().await, Err(ReaderError::Fidl(_)));
+
+        release_tx.send(())?;
+        let _blob = writer_thread.join().expect("writer thread panicked");
+
+        assert_eq!(tree.blob_names().await?, vec!["events-0".to_string()]);
         Ok(())
     }
 

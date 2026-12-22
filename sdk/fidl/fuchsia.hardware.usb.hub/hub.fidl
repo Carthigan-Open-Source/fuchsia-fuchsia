@@ -1,0 +1,36 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+/// Bus-to-hub control callbacks for USB hub drivers.
+@available(added=HEAD)
+library fuchsia.hardware.usb.hub;
+
+using zx;
+
+/// Hub-side control callbacks invoked by the USB bus driver on behalf of the
+/// host controller.
+///
+/// Registered with the USB bus driver by a bound hub driver via
+/// `fuchsia.hardware.usb.bus/Bus.SetHubInterface`.
+open protocol Callbacks {
+    /// Initiates a USB port reset on the hub for `port`.
+    ///
+    /// Replies after the hub driver completes the `SET_FEATURE(PORT_RESET)`
+    /// control transfer to the hub. Reset signaling completes asynchronously on
+    /// the hub and does not trigger a new device-added notification.
+    ///
+    /// ## Error
+    ///
+    /// * `ZX_ERR_INVALID_ARGS` if `port` is outside the hub's valid
+    ///   1-based port range.
+    /// * `ZX_ERR_IO_NOT_PRESENT` if the hub has been disconnected.
+    /// * `ZX_ERR_CANCELED` if the port-reset control transfer is canceled.
+    /// * `ZX_ERR_IO`, `ZX_ERR_IO_INVALID`, `ZX_ERR_IO_REFUSED`, or
+    ///   `ZX_ERR_TIMED_OUT` if the port-reset control transfer fails on
+    ///   the bus.
+    flexible ResetPort(struct {
+        /// 1-based USB hub port number to reset.
+        port uint32;
+    }) -> () error zx.Status;
+};

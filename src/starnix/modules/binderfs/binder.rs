@@ -18,7 +18,8 @@ use crate::resource_accessor::{
 use crate::shared_memory::{SharedBuffer, SharedMemory, TransactionBuffers};
 use crate::thread::{
     BinderThread, BinderThreadGuard, BinderThreadState, Command, QueuedCommand, RegistrationState,
-    TransactionError, TransactionRole, TransactionSender, WeakBinderPeer,
+    StagedSwapCall, TransactionError, TransactionRole, TransactionSender, WeakBinderPeer,
+    has_normal_scheduling_priority,
 };
 use crate::user_memory_cursor::UserMemoryCursor;
 use fidl::endpoints::ClientEnd;
@@ -45,8 +46,8 @@ use starnix_core::vfs::{
 };
 use starnix_logging::{log_error, log_trace, log_warn, track_stub, with_zx_name};
 use starnix_sync::{
-    BinderContextManagerLevel, BinderProcsLevel, LockDepGuard, LockDepMutex, LockDepRwLock,
-    ordered_lock_vec,
+    BinderContextManagerLevel, BinderProcsLevel, InterruptibleEvent, LockDepGuard, LockDepMutex,
+    LockDepRwLock, ordered_lock_vec,
 };
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::convert::IntoFidl as _;
@@ -83,7 +84,7 @@ use starnix_uapi::{
     transaction_flags_TF_ONE_WAY, uapi,
 };
 use std::borrow::BorrowMut;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -399,6 +400,17 @@ enum DequeueResult {
     Empty,
 }
 
+/// A peer wakeup staged during the write phase of a local `BINDER_WRITE_READ` ioctl, to be
+/// dispatched via `zx_futex_swap` when `handle_thread_read` blocks (or flushed on early return /
+/// drop).
+#[derive(Debug)]
+pub enum StagedSwap {
+    /// A 2-way `Command::Transaction` deferred until `handle_thread_read` prepares to block.
+    Call(StagedSwapCall),
+    /// Target `command_event` for a `Command::Reply` sent with `TF_DEFER_COMPLETE`.
+    Reply(Arc<InterruptibleEvent>),
+}
+
 /// Holds the context for a binder operation, including information about the sending process and
 /// thread.
 pub struct OperationContext<'a> {
@@ -406,9 +418,96 @@ pub struct OperationContext<'a> {
     pub binder_proc: &'a BinderProcess,
     pub binder_thread: &'a BinderThread,
     pub memory_accessor: &'a dyn MemoryAccessor,
+    /// Whether the current write command may stage a peer wake for `zx_futex_swap` in
+    /// `handle_thread_read`: true only for the final command of a local `BINDER_WRITE_READ` ioctl
+    /// that also has a non-empty read buffer.
+    allow_swap_staging: Cell<bool>,
+    /// Whether an earlier command in the current `BINDER_WRITE_READ` write buffer incremented a
+    /// refcount (`BC_INCREFS` / `BC_ACQUIRE`).
+    write_increments_refcount: Cell<bool>,
+    /// Fast-path flag indicating `staged_swap` holds `Some(...)` so un-staged paths avoid borrowing
+    /// `staged_swap`.
+    has_staged_swap: Cell<bool>,
+    /// Peer wakeup staged for `zx_futex_swap` in `handle_thread_read` (or flushed on early return
+    /// / drop).
+    staged_swap: RefCell<Option<StagedSwap>>,
 }
 
 impl<'a> OperationContext<'a> {
+    pub fn new(
+        current_task: &'a CurrentTask,
+        binder_proc: &'a BinderProcess,
+        binder_thread: &'a BinderThread,
+        memory_accessor: &'a dyn MemoryAccessor,
+    ) -> Self {
+        Self {
+            current_task,
+            binder_proc,
+            binder_thread,
+            memory_accessor,
+            allow_swap_staging: Cell::new(false),
+            write_increments_refcount: Cell::new(false),
+            has_staged_swap: Cell::new(false),
+            staged_swap: RefCell::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_allow_swap_staging(&self, allow: bool) {
+        self.allow_swap_staging.set(allow);
+    }
+
+    #[cfg(test)]
+    pub fn set_write_increments_refcount(&self, increments: bool) {
+        self.write_increments_refcount.set(increments);
+    }
+
+    pub fn has_staged_swap_call(&self) -> bool {
+        self.has_staged_swap.get()
+            && matches!(&*self.staged_swap.borrow(), Some(StagedSwap::Call(_)))
+    }
+
+    #[cfg(test)]
+    pub fn has_staged_swap_reply(&self) -> bool {
+        self.has_staged_swap.get()
+            && matches!(&*self.staged_swap.borrow(), Some(StagedSwap::Reply(_)))
+    }
+
+    fn stage_swap(&self, swap: StagedSwap) -> Option<StagedSwap> {
+        self.has_staged_swap.set(true);
+        self.staged_swap.borrow_mut().replace(swap)
+    }
+
+    pub fn take_staged_swap(&self) -> Option<StagedSwap> {
+        if !self.has_staged_swap.get() {
+            return None;
+        }
+        self.has_staged_swap.set(false);
+        self.staged_swap.borrow_mut().take()
+    }
+
+    /// Flushes any staged swap call or reply so the peer is always woken before returning to
+    /// userspace. Must be called without holding `BinderProcess` or `BinderThread` locks.
+    pub fn flush_staged_swaps(&self) {
+        if !self.has_staged_swap.get() {
+            return;
+        }
+        match self.take_staged_swap() {
+            Some(StagedSwap::Call(handoff)) => {
+                BinderProcess::flush_active_swap_call(self.binder_thread, handoff);
+            }
+            Some(StagedSwap::Reply(reply_event)) => {
+                reply_event.notify();
+            }
+            None => {}
+        }
+    }
+
+    /// Returns a drop guard that calls [`Self::flush_staged_swaps`] when dropped.
+    pub fn flush_guard(&self) -> StagedSwapFlushGuard<'_, 'a> {
+        StagedSwapFlushGuard(self)
+    }
+
     fn resource_accessor(&self) -> &dyn ResourceAccessor {
         self.binder_proc.get_resource_accessor(self.current_task)
     }
@@ -419,6 +518,17 @@ impl<'a> OperationContext<'a> {
         let proc_guard = self.binder_proc.lock();
         let thread_guard = self.binder_thread.lock();
         (proc_guard, thread_guard)
+    }
+}
+
+/// Drop guard that flushes any remaining staged swap call or reply on an [`OperationContext`]
+/// when the enclosing `BINDER_WRITE_READ` scope exits.
+#[must_use]
+pub struct StagedSwapFlushGuard<'ctx, 'a>(&'ctx OperationContext<'a>);
+
+impl Drop for StagedSwapFlushGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.0.flush_staged_swaps();
     }
 }
 
@@ -924,14 +1034,18 @@ impl BinderDriver {
                     let mut input = memory_accessor.read_object(user_ref)?;
 
                     log_trace!("binder write/read request start {:?}", input);
+                    let will_read_and_write = remote_ioctl.is_none()
+                        && input.read_size > input.read_consumed
+                        && input.write_size > input.write_consumed;
                     let mut has_consumed_write = false;
                     let result = (|| {
-                        let context = OperationContext {
+                        let context = OperationContext::new(
                             current_task,
                             binder_proc,
-                            binder_thread: &binder_thread,
+                            &binder_thread,
                             memory_accessor,
-                        };
+                        );
+                        let _flush_guard = context.flush_guard();
                         if input.write_size > input.write_consumed {
                             // The calling thread wants to write some data to the binder driver.
                             let mut cursor = UserMemoryCursor::new(
@@ -967,6 +1081,8 @@ impl BinderDriver {
                                         &mut resolved_files,
                                         &mut cursor,
                                         &mut actions,
+                                        will_read_and_write,
+                                        increments_refcount,
                                     ) {
                                         Ok(command) => command,
                                         Err(err) => {
@@ -1137,12 +1253,14 @@ impl BinderDriver {
     /// This method will never block. Returns the command that was handled.
     /// Takes a `RefCountActions` that must be `release`d without holding a lock on
     /// `BinderProcess`.
-    fn handle_thread_write(
+    pub(crate) fn handle_thread_write(
         &self,
         context: &OperationContext<'_>,
         files: &mut ResolvedSourceFiles,
         cursor: &mut UserMemoryCursor,
         actions: &mut RefCountActions,
+        will_read_and_write: bool,
+        increments_refcount: bool,
     ) -> Result<binder_driver_command_protocol, Errno> {
         let command = cursor.read_object::<binder_driver_command_protocol>()?;
         fuchsia_trace::duration!(
@@ -1196,31 +1314,47 @@ impl BinderDriver {
             }
             binder_driver_command_protocol_BC_TRANSACTION => {
                 let data = cursor.read_object::<binder_transaction_data>()?;
-                self.handle_transaction(
+                context.allow_swap_staging.set(will_read_and_write && cursor.is_at_end());
+                let res = self.handle_transaction(
                     context,
                     files,
                     binder_transaction_data_sg { transaction_data: data, buffers_size: 0 },
-                )
-                .or_else(|err| err.dispatch(context.binder_thread))
+                );
+                context.allow_swap_staging.set(false);
+                res.or_else(|err| err.dispatch(context.binder_thread))
             }
             binder_driver_command_protocol_BC_REPLY => {
                 let data = cursor.read_object::<binder_transaction_data>()?;
-                self.handle_reply(
+                context
+                    .allow_swap_staging
+                    .set(will_read_and_write && !increments_refcount && cursor.is_at_end());
+                context.write_increments_refcount.set(increments_refcount);
+                let res = self.handle_reply(
                     context,
                     files,
                     binder_transaction_data_sg { transaction_data: data, buffers_size: 0 },
-                )
-                .or_else(|err| err.dispatch(context.binder_thread))
+                );
+                context.allow_swap_staging.set(false);
+                context.write_increments_refcount.set(false);
+                res.or_else(|err| err.dispatch(context.binder_thread))
             }
             binder_driver_command_protocol_BC_TRANSACTION_SG => {
                 let data = cursor.read_object::<binder_transaction_data_sg>()?;
-                self.handle_transaction(context, files, data)
-                    .or_else(|err| err.dispatch(context.binder_thread))
+                context.allow_swap_staging.set(will_read_and_write && cursor.is_at_end());
+                let res = self.handle_transaction(context, files, data);
+                context.allow_swap_staging.set(false);
+                res.or_else(|err| err.dispatch(context.binder_thread))
             }
             binder_driver_command_protocol_BC_REPLY_SG => {
                 let data = cursor.read_object::<binder_transaction_data_sg>()?;
-                self.handle_reply(context, files, data)
-                    .or_else(|err| err.dispatch(context.binder_thread))
+                context
+                    .allow_swap_staging
+                    .set(will_read_and_write && !increments_refcount && cursor.is_at_end());
+                context.write_increments_refcount.set(increments_refcount);
+                let res = self.handle_reply(context, files, data);
+                context.allow_swap_staging.set(false);
+                context.write_increments_refcount.set(false);
+                res.or_else(|err| err.dispatch(context.binder_thread))
             }
             binder_driver_command_protocol_BC_REQUEST_FREEZE_NOTIFICATION => {
                 let handle = cursor.read_object::<u32>()?.into();
@@ -1266,6 +1400,10 @@ impl BinderDriver {
             "data_size" => data.transaction_data.data_size as u64,
             "offsets_size" => data.transaction_data.offsets_size as u64
         );
+        // Defensive flush if a caller invoked `handle_transaction` directly twice on the same
+        // `OperationContext` with staging enabled (`handle_thread_write` only allows staging on
+        // the final command in `write_buffer`).
+        context.flush_staged_swaps();
         let oneway = data.transaction_data.flags & transaction_flags_TF_ONE_WAY != 0;
         let in_flight_transaction = {
             let mut thread_state = context.binder_thread.lock();
@@ -1359,6 +1497,21 @@ impl BinderDriver {
                     transaction_state.push_guard(guard);
                 }
 
+                // Skip `StagedSwap::Call` when the transaction carries binder objects/handles or
+                // scatter-gather buffers (`BINDER_TYPE_BINDER`, `BINDER_TYPE_HANDLE`,
+                // `BINDER_TYPE_PTR`, `BINDER_TYPE_FDA`): `libbinder` issues `BC_INCREFS`/
+                // `BC_ACQUIRE` before replying (defeating `TF_DEFER_COMPLETE` and turning the call
+                // swap into a one-sided half-swap) and benefits from 2-CPU overlap on post-reply
+                // `BC_RELEASE`/`BC_DECREFS`, while `hwbinder` scatter-gather calls never use
+                // `TF_DEFER_COMPLETE`. Plain `BINDER_TYPE_FD`-only transactions do not increment
+                // binder refcounts and remain eligible for `StagedSwap::Call`.
+                let has_non_fd_objects = data.buffers_size > 0
+                    || transaction_state
+                        .transient_fds
+                        .len()
+                        .checked_mul(std::mem::size_of::<binder_uintptr_t>())
+                        != Some(data.transaction_data.offsets_size as usize);
+
                 let trace_id = fuchsia_trace::Id::new();
 
                 // Re-check `target_proc.freeze_state` while holding `target_proc.state` to avoid
@@ -1446,6 +1599,14 @@ impl BinderDriver {
                     }
                 }
 
+                let mut queued = Some(QueuedCommand::new(
+                    Command::Transaction {
+                        sender: WeakBinderPeer::new(context.binder_proc, context.binder_thread),
+                        data: transaction,
+                    },
+                    trace_id,
+                ));
+
                 // Make the sender thread part of the transaction so it doesn't get scheduled to handle
                 // any other transactions. `TwoWayTransactionComplete` is enqueued before the
                 // transaction is dispatched to the target, so that it is always read before
@@ -1472,16 +1633,41 @@ impl BinderDriver {
                         in_flight_transaction.expect("two-way transaction in flight"),
                         transaction_sender,
                     );
-                    (target_thread, thread_state.transactions.len())
+                    let expected_len = thread_state.transactions.len();
+                    // Deferring the target wake into `handle_thread_read`'s `zx_futex_swap` allows
+                    // fair callers to donate their time slice to a fair server thread and receive
+                    // it back on `TF_DEFER_COMPLETE` replies. Skip staging when either caller or
+                    // target is real-time (`SCHED_FIFO`, waking the server immediately during the
+                    // write phase rather than Call-only half-swapping), when the call carries
+                    // non-FD binder/SG objects, or when `target_proc` has been observed not to use
+                    // `TF_DEFER_COMPLETE` replies.
+                    let defer_for_read = context.allow_swap_staging.get()
+                        && !has_non_fd_objects
+                        && target_proc.remote_resource_accessor.is_none()
+                        && target_proc.deferred_reply_capable.load(Ordering::Relaxed)
+                        && thread_state.command_queue.only_has_two_way_complete()
+                        && has_normal_scheduling_priority(context.current_task)
+                        && target_thread
+                            .as_ref()
+                            .and_then(|t| t.get_task())
+                            .is_none_or(|t| has_normal_scheduling_priority(&t))
+                        && (target_thread.is_some() || !target_proc.available_threads.is_empty());
+                    if defer_for_read {
+                        let prev = context.stage_swap(StagedSwap::Call(StagedSwapCall {
+                            target_proc: target_proc.weak_self.clone(),
+                            target_thread: target_thread.as_ref().map(|t| t.weak_self.clone()),
+                            target_thread_tid: target_thread.as_ref().map(|t| t.tid.clone()),
+                            queued: queued.take().unwrap(),
+                            expected_len,
+                        }));
+                        debug_assert!(prev.is_none());
+                    }
+                    (target_thread, expected_len)
                 };
 
-                let queued = QueuedCommand::new(
-                    Command::Transaction {
-                        sender: WeakBinderPeer::new(context.binder_proc, context.binder_thread),
-                        data: transaction,
-                    },
-                    trace_id,
-                );
+                let Some(queued) = queued else {
+                    return Ok(());
+                };
 
                 if let Some(target_thread) = target_thread {
                     target_thread.lock().enqueue_command(queued);
@@ -1492,22 +1678,11 @@ impl BinderDriver {
                         // If we were able to schedule on a thread's queue (rather than on a
                         // process' queue), we can update the sender record with that
                         // information.
-                        let mut binder_thread_state = context.binder_thread.lock();
-                        // If in the time between us dropping the thread lock and reacquiring
-                        // it, if target has died, generate_dead_replies could have popped the
-                        // transaction from our stack.
-                        if binder_thread_state.transactions.len() == expected_len {
-                            if let Some(TransactionRole::Sender(TransactionSender {
-                                target_proc: id,
-                                is_alive: true,
-                                target_thread_handle,
-                                ..
-                            })) = binder_thread_state.transactions.last_mut()
-                                && *id == target_proc.identifier()
-                            {
-                                *target_thread_handle = Some(thread.thread.clone());
-                            }
-                        }
+                        context.binder_thread.lock().set_sender_target_thread(
+                            expected_len,
+                            target_proc.identifier(),
+                            thread.thread.clone(),
+                        );
                     }
                 }
                 Ok(())
@@ -1542,6 +1717,7 @@ impl BinderDriver {
             "data_size" => data.transaction_data.data_size as u64,
             "offsets_size" => data.transaction_data.offsets_size as u64
         );
+        context.flush_staged_swaps();
         let defer_complete = data.transaction_data.flags & transaction_flags_TF_DEFER_COMPLETE != 0;
         // Find the process and thread that initiated the transaction. This reply is for them.
         let (peer, trace_id, in_flight_reply) = {
@@ -1549,13 +1725,31 @@ impl BinderDriver {
             thread_state.reset_extended_error();
             thread_state.pop_transaction_caller()?
         };
+        if defer_complete {
+            if !context.binder_proc.deferred_reply_capable.load(Ordering::Relaxed) {
+                context.binder_proc.deferred_reply_capable.store(true, Ordering::Relaxed);
+            }
+        } else if data.transaction_data.offsets_size == 0
+            && !context.write_increments_refcount.get()
+            && context.binder_proc.deferred_reply_capable.load(Ordering::Relaxed)
+        {
+            context.binder_proc.deferred_reply_capable.store(false, Ordering::Relaxed);
+        }
         let Some((target_proc, target_thread)) = peer.upgrade() else {
             // The thread that initiated the transaction is dead, so there is nobody to reply to.
             context.binder_thread.lock().complete_reply(in_flight_reply, defer_complete);
             return Ok(());
         };
-        let send_reply = || -> Result<TransactionBuffers, TransactionError> {
+        let send_reply = || -> Result<(TransactionBuffers, bool), TransactionError> {
             let target_task = target_thread.get_task().ok_or(TransactionError::Dead(None))?;
+            // Keep `target_is_normal` gating `StagedSwap::Reply`: Zircon's
+            // `wake_or_switch_for_swap` requires `both_fair` for `local_ok` and `!reply` for
+            // `mixed_call_sync`, so staging a reply to a real-time (`SCHED_FIFO`) caller would
+            // only delay waking it into a guaranteed-declined `zx_futex_swap`.
+            let target_is_normal = defer_complete
+                && context.allow_swap_staging.get()
+                && target_proc.remote_resource_accessor.is_none()
+                && has_normal_scheduling_priority(&target_task);
 
             // Copy the transaction data to the target process.
             let (buffers, transaction_state) = self.copy_transaction_buffers(
@@ -1579,16 +1773,22 @@ impl BinderDriver {
                 .into(),
             );
 
-            Ok(buffers)
+            Ok((buffers, target_is_normal))
         };
         let reply_result = send_reply();
+        let can_defer_reply = defer_complete
+            && context.allow_swap_staging.get()
+            && matches!(&reply_result, Ok((_, true)))
+            && has_normal_scheduling_priority(context.current_task);
         // Atomically enqueue the reply or failure on the target thread and the transaction
         // complete command on the local thread.
-        let (mut target_thread, mut binder_thread) =
+        let (mut target_guard, mut binder_thread) =
             BinderThread::ordered_lock(&target_thread, context.binder_thread);
+        let defer_reply =
+            can_defer_reply && !binder_thread.command_queue.has_non_deferred_commands();
         match reply_result {
-            Ok(buffers) => {
-                target_thread.enqueue_command(QueuedCommand::new(
+            Ok((buffers, _)) => {
+                let reply_cmd = QueuedCommand::new(
                     Command::Reply(TransactionData {
                         peer_pid: Some(context.binder_proc.key.clone()),
                         peer_tid: context.binder_thread.tid.clone(),
@@ -1601,7 +1801,17 @@ impl BinderDriver {
                         buffers,
                     }),
                     trace_id,
-                ));
+                );
+                if defer_reply {
+                    target_guard.enqueue_command_without_notify(reply_cmd);
+                    binder_thread.complete_reply(in_flight_reply, defer_complete);
+                    let prev = context
+                        .stage_swap(StagedSwap::Reply(Arc::clone(&target_thread.command_event)));
+                    debug_assert!(prev.is_none());
+                } else {
+                    target_guard.enqueue_command(reply_cmd);
+                    binder_thread.complete_reply(in_flight_reply, defer_complete);
+                }
             }
             Err(e) => {
                 if let TransactionError::Malformed(err) = &e {
@@ -1611,10 +1821,10 @@ impl BinderDriver {
                         err
                     );
                 }
-                target_thread.deliver_failed_reply(context.binder_proc.identifier(), &e, trace_id);
+                target_guard.deliver_failed_reply(context.binder_proc.identifier(), &e, trace_id);
+                binder_thread.complete_reply(in_flight_reply, defer_complete);
             }
         }
-        binder_thread.complete_reply(in_flight_reply, defer_complete);
         Ok(())
     }
 
@@ -1770,6 +1980,17 @@ impl BinderDriver {
         }
     }
 
+    /// Unlocks `thread_state` and `proc_state`, then flushes any staged swap on `context`.
+    fn flush_staged_swaps(
+        context: &OperationContext<'_>,
+        thread_state: BinderThreadGuard<'_>,
+        proc_state: BinderProcessGuard<'_>,
+    ) {
+        drop(thread_state);
+        drop(proc_state);
+        context.flush_staged_swaps();
+    }
+
     /// Dequeues commands from the thread's commands' queue, or blocks until commands are available.
     ///
     /// Readily available commands are written in batches: a batch is either a single terminal
@@ -1830,12 +2051,17 @@ impl BinderDriver {
 
             let waits_for_work = if bytes_read == 0 {
                 thread_state.transactions.is_empty()
+                    && !context.has_staged_swap_call()
                     && !matches!(
                         thread_state.command_queue.front(),
-                        Some(QueuedCommand { command: Command::DeferredTransactionComplete, .. })
+                        Some(QueuedCommand {
+                            command: Command::DeferredTransactionComplete
+                                | Command::TwoWayTransactionComplete,
+                            ..
+                        })
                     )
             } else {
-                only_idle_deferred_complete_written
+                only_idle_deferred_complete_written && !context.has_staged_swap_call()
             };
             if waits_for_work && proc_state.should_request_thread_locked(&thread_state) {
                 drop(thread_state);
@@ -1846,16 +2072,22 @@ impl BinderDriver {
                     // If a deferred BR_TRANSACTION_COMPLETE has already been written, return it
                     // rather than the error: on error, `read_consumed` is not updated, so
                     // userspace would never see it.
-                    Err(_) if bytes_read > 0 => return Ok(bytes_read),
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        drop(proc_state);
+                        context.flush_staged_swaps();
+                        return if bytes_read > 0 { Ok(bytes_read) } else { Err(err) };
+                    }
                 };
                 debug_assert_eq!(bytes_written, Command::SpawnLooper.required_buffer_size());
                 proc_state.did_request_thread();
+                drop(proc_state);
+                context.flush_staged_swaps();
                 return Ok(bytes_read + bytes_written);
             }
 
             if thread_state.request_kick {
                 thread_state.request_kick = false;
+                Self::flush_staged_swaps(context, thread_state, proc_state);
                 return Ok(bytes_read);
             }
 
@@ -1889,6 +2121,7 @@ impl BinderDriver {
                         }
                         DequeueResult::InsufficientBuffer => {
                             if bytes_read == 0 {
+                                Self::flush_staged_swaps(context, thread_state, proc_state);
                                 return error!(ENOMEM);
                             }
                             end_read = true;
@@ -1936,6 +2169,7 @@ impl BinderDriver {
                             from_process_queue,
                         );
                         if bytes_read == 0 {
+                            Self::flush_staged_swaps(context, thread_state, proc_state);
                             return error!(ENOMEM);
                         }
                         end_read = true;
@@ -1965,6 +2199,7 @@ impl BinderDriver {
                             // the error: they have already been dequeued, and on error
                             // `read_consumed` is not updated, so userspace would never see them.
                             if bytes_read == 0 {
+                                Self::flush_staged_swaps(context, thread_state, proc_state);
                                 return Err(err);
                             }
                             end_read = true;
@@ -2005,15 +2240,33 @@ impl BinderDriver {
                         // push the transaction onto the transaction stack. Once on the thread's
                         // transaction stack, its pending status is tracked by the thread until
                         // BC_REPLY rather than by the buffer entry in `active_transactions`.
+                        // Userspace also owns any delivered BINDER_TYPE_FD FDs.
                         if let Some(active) =
                             proc_state.active_transactions.get_mut(&data.buffers.data.address)
                         {
                             active.is_pending = false;
+                            if data.buffers.offsets.length > 0 {
+                                active.state.undelivered_fds.clear();
+                            }
                         }
                         let tx = TransactionRole::Receiver { peer: sender, trace_id };
                         thread_state.transactions.push(tx);
                     }
-                    Command::Reply(..) => {
+                    Command::OnewayTransaction(ref data) => {
+                        if data.buffers.offsets.length > 0
+                            && let Some(active) =
+                                proc_state.active_transactions.get_mut(&data.buffers.data.address)
+                        {
+                            active.state.undelivered_fds.clear();
+                        }
+                    }
+                    Command::Reply(ref data) => {
+                        if data.buffers.offsets.length > 0
+                            && let Some(active) =
+                                proc_state.active_transactions.get_mut(&data.buffers.data.address)
+                        {
+                            active.state.undelivered_fds.clear();
+                        }
                         // The sender got a reply, pop the sender entry from the transaction stack.
                         let transaction =
                             thread_state.transactions.pop().expect("transaction stack underflow!");
@@ -2051,6 +2304,9 @@ impl BinderDriver {
                     && proc_state.has_runnable_commands();
                 drop(thread_state);
                 drop(proc_state);
+                if !wait_for_next_command {
+                    context.flush_staged_swaps();
+                }
 
                 if wake_process {
                     context.binder_proc.wake_process_and_available_thread();
@@ -2068,6 +2324,7 @@ impl BinderDriver {
             // dequeued, and on error `read_consumed` is not updated, so userspace would never see
             // them.
             if proc_state.closed {
+                Self::flush_staged_swaps(context, thread_state, proc_state);
                 return if bytes_read > 0 { Ok(bytes_read) } else { error!(EBADF) };
             }
             // `kick_all_threads` only locks `thread_pool` (not `proc_state`), so it can set
@@ -2077,8 +2334,45 @@ impl BinderDriver {
             // the kick is not missed.
             if thread_state.request_kick {
                 thread_state.request_kick = false;
+                Self::flush_staged_swaps(context, thread_state, proc_state);
                 return Ok(bytes_read);
             }
+
+            // No commands readily available to read. If a 2-way transaction was staged on
+            // `context`, dispatch it now and block via `notify_and_block_with_optional_owner_until`
+            // (`zx_futex_swap`).
+            let pending_reply = match context.take_staged_swap() {
+                Some(StagedSwap::Call(handoff)) => {
+                    let mut guard = thread_state.begin_wait();
+                    drop(thread_state);
+                    drop(proc_state);
+                    let (target_command_event, resolved_owner) = BinderProcess::prepare_swap_call(
+                        context.binder_thread,
+                        &mut guard,
+                        handoff,
+                    );
+                    let wait_res = if let Some(target_command_event) = target_command_event {
+                        context.current_task.notify_and_block_with_optional_owner_until(
+                            guard,
+                            &target_command_event,
+                            resolved_owner.as_deref(),
+                            zx::MonotonicInstant::INFINITE,
+                        )
+                    } else {
+                        context.current_task.block_with_optional_owner_until(
+                            guard,
+                            resolved_owner.as_deref(),
+                            zx::MonotonicInstant::INFINITE,
+                        )
+                    };
+                    if let Err(err) = wait_res {
+                        return if bytes_read > 0 { Ok(bytes_read) } else { Err(err) };
+                    }
+                    continue;
+                }
+                Some(StagedSwap::Reply(reply_event)) => Some(reply_event),
+                None => None,
+            };
 
             // No commands readily available to read. Wait for work. The thread will wait on both
             // the thread queue and the process queue, and loop back to check whether some work is
@@ -2112,11 +2406,21 @@ impl BinderDriver {
             // Put this thread to sleep. If we know the thread we are sending to, use that to
             // inherit priority. As above, if the wait fails after some commands have been written,
             // return them rather than the error.
-            if let Err(err) = context.current_task.block_with_optional_owner_until(
-                guard,
-                target_thread.as_deref(),
-                zx::MonotonicInstant::INFINITE,
-            ) {
+            let wait_res = if let Some(reply_event) = pending_reply {
+                context.current_task.notify_and_block_with_optional_owner_until(
+                    guard,
+                    &reply_event,
+                    target_thread.as_deref(),
+                    zx::MonotonicInstant::INFINITE,
+                )
+            } else {
+                context.current_task.block_with_optional_owner_until(
+                    guard,
+                    target_thread.as_deref(),
+                    zx::MonotonicInstant::INFINITE,
+                )
+            };
+            if let Err(err) = wait_res {
                 // The wait failed (e.g. the thread was interrupted), so this thread no longer
                 // waits, but may still be queued in `available_threads`. Remove its entry, so that
                 // it does not stay queued below the threads that keep becoming available (see
@@ -2793,5 +3097,461 @@ fn resolve_fidl_file_handle(
         error!(EBADFD)
     } else {
         Ok(new_null_file(current_task, flags))
+    }
+}
+
+#[cfg(test)]
+mod swap_gating_tests {
+    use super::{
+        BinderDevice, BinderDriver, BinderObject, BinderObjectFlags, BinderProcess, BinderThread,
+        Handle, LocalBinderObject, OperationContext, RegistrationState, TransactionRole,
+        TransactionSender, WeakBinderPeer, has_normal_scheduling_priority,
+    };
+    use starnix_core::mm::{
+        DesiredAddress, MappingName, MappingOptions, MemoryAccessor, MemoryAccessorExt, PAGE_SIZE,
+        ProtectionFlags,
+    };
+    use starnix_core::task::{CurrentTask, ExitStatus, Kernel, SchedulerState};
+    use starnix_core::testing::{
+        AutoReleasableTask, create_task, map_memory, spawn_kernel_and_run,
+    };
+    use starnix_types::ownership::{OwnedRef, Releasable};
+    use starnix_uapi::union::struct_with_union_into_bytes;
+    use starnix_uapi::user_address::{UserAddress, UserRef};
+    use starnix_uapi::{
+        BINDER_TYPE_BINDER, BINDER_TYPE_PTR, binder_buffer_object, binder_transaction_data,
+        binder_transaction_data__bindgen_ty_1, binder_transaction_data__bindgen_ty_2,
+        binder_transaction_data__bindgen_ty_2__bindgen_ty_1, binder_transaction_data_sg,
+        binder_uintptr_t, flat_binder_object, transaction_flags_TF_DEFER_COMPLETE,
+    };
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Weak};
+    use zerocopy::IntoBytes;
+
+    const TEST_VMO_LENGTH: usize = 4096;
+
+    struct LocalBinderFixture {
+        device: Weak<BinderDriver>,
+        proc: OwnedRef<BinderProcess>,
+        thread: OwnedRef<BinderThread>,
+        kernel: Arc<Kernel>,
+        task: Option<AutoReleasableTask>,
+    }
+
+    impl LocalBinderFixture {
+        fn new(current_task: &CurrentTask, device: &BinderDevice) -> Self {
+            let task = create_task(current_task.kernel(), "swap_gate_task");
+            let (proc, thread) = device.create_process_and_thread(task.pid.clone(), &task.task);
+            Self::mmap(device, &task, &proc);
+            Self {
+                device: Arc::downgrade(device),
+                proc,
+                thread,
+                kernel: current_task.kernel().clone(),
+                task: Some(task),
+            }
+        }
+
+        fn new_current(current_task: &CurrentTask, device: &BinderDevice) -> Self {
+            let (proc, thread) =
+                device.create_process_and_thread(current_task.pid.clone(), &current_task.task);
+            Self::mmap(device, current_task, &proc);
+            Self {
+                device: Arc::downgrade(device),
+                proc,
+                thread,
+                kernel: current_task.kernel().clone(),
+                task: None,
+            }
+        }
+
+        fn mmap(driver: &BinderDriver, task: &CurrentTask, proc: &BinderProcess) {
+            driver
+                .mmap(
+                    task,
+                    proc,
+                    DesiredAddress::Any,
+                    TEST_VMO_LENGTH,
+                    ProtectionFlags::READ,
+                    MappingOptions::empty(),
+                    MappingName::None,
+                )
+                .expect("mmap");
+        }
+
+        fn context<'a>(&'a self, current_task: &'a CurrentTask) -> OperationContext<'a> {
+            let task = self.task.as_ref().map_or(current_task, |t| t);
+            OperationContext::new(task, &self.proc, &self.thread, task)
+        }
+    }
+
+    impl Drop for LocalBinderFixture {
+        fn drop(&mut self) {
+            OwnedRef::take(&mut self.thread).release(&self.kernel);
+            if let Some(device) = self.device.upgrade() {
+                device.procs.write().remove(&self.proc.identifier()).release(&self.kernel);
+            }
+            OwnedRef::take(&mut self.proc).release(&self.kernel);
+            if let Some(task) = self.task.as_ref() {
+                task.write().set_exiting(ExitStatus::Exit(0));
+            }
+        }
+    }
+
+    fn register_target_handle(
+        sender: &LocalBinderFixture,
+        receiver: &LocalBinderFixture,
+    ) -> Handle {
+        let local = LocalBinderObject {
+            weak_ref_addr: UserAddress::from(0x1000),
+            strong_ref_addr: UserAddress::from(0x2000),
+        };
+        let (object, guard) = BinderObject::new(&receiver.proc, local, BinderObjectFlags::empty());
+        receiver.proc.lock().objects.insert(local.weak_ref_addr, object);
+        let mut actions = crate::objects::RefCountActions::default();
+        let handle = sender.proc.lock().handles.insert_for_transaction(guard, &mut actions);
+        actions.release(());
+        handle
+    }
+
+    fn make_empty_tx(target_handle: Handle, code: u32) -> binder_transaction_data_sg {
+        binder_transaction_data_sg {
+            transaction_data: binder_transaction_data {
+                code,
+                target: binder_transaction_data__bindgen_ty_1 { handle: target_handle.into() },
+                ..binder_transaction_data::default()
+            },
+            buffers_size: 0,
+        }
+    }
+
+    fn push_in_flight_pair(sender: &LocalBinderFixture, receiver: &LocalBinderFixture) {
+        sender.thread.lock().transactions.push(TransactionRole::Sender(TransactionSender {
+            target_proc: receiver.proc.identifier(),
+            target_thread: Some(receiver.thread.tid.clone()),
+            is_alive: true,
+            target_thread_handle: Some(receiver.thread.thread.clone()),
+            trace_id: fuchsia_trace::Id::new(),
+        }));
+        receiver.thread.lock().transactions.push(TransactionRole::Receiver {
+            peer: WeakBinderPeer::new(&sender.proc, &sender.thread),
+            trace_id: fuchsia_trace::Id::new(),
+        });
+    }
+
+    #[fuchsia::test]
+    async fn object_bearing_transaction_skips_staged_swap_call() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = LocalBinderFixture::new_current(current_task, &device);
+            let receiver = LocalBinderFixture::new(current_task, &device);
+            receiver.thread.lock().registration = RegistrationState::Main;
+            let target_handle = register_target_handle(&sender, &receiver);
+
+            // 1. `BC_TRANSACTION` carrying a `BINDER_TYPE_BINDER` object (`offsets_size > 0`)
+            // must NOT stage `StagedSwap::Call` and must wake the receiver immediately.
+            let binder_obj_bytes = struct_with_union_into_bytes!(flat_binder_object {
+                hdr.type_: BINDER_TYPE_BINDER,
+                flags: 0,
+                __bindgen_anon_1.binder: 0x3000,
+                cookie: 0x4000,
+            });
+            let data_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let offsets_addr = (data_addr
+                + current_task
+                    .write_memory(data_addr, &binder_obj_bytes)
+                    .expect("write flat_binder_object"))
+            .unwrap();
+            let offset_zero: binder_uintptr_t = 0;
+            current_task
+                .write_object(UserRef::new(offsets_addr), &offset_zero)
+                .expect("write offsets");
+            let binder_tx = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: 10,
+                    target: binder_transaction_data__bindgen_ty_1 { handle: target_handle.into() },
+                    data_size: binder_obj_bytes.len() as u64,
+                    offsets_size: std::mem::size_of::<binder_uintptr_t>() as u64,
+                    data: binder_transaction_data__bindgen_ty_2 {
+                        ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
+                            buffer: data_addr.ptr() as u64,
+                            offsets: offsets_addr.ptr() as u64,
+                        },
+                    },
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+
+            let wait_guard = receiver.thread.lock().begin_wait();
+            let ctx = sender.context(current_task);
+            ctx.set_allow_swap_staging(true);
+            device
+                .handle_transaction(&ctx, &mut Vec::new(), binder_tx)
+                .expect("handle_transaction with BINDER_TYPE_BINDER");
+            assert!(!ctx.has_staged_swap_call());
+            assert_eq!(wait_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+            receiver.thread.lock().command_queue.commands.clear();
+            sender.thread.lock().command_queue.commands.clear();
+            let _ = sender.thread.lock().transactions.pop();
+
+            // 2. `BC_TRANSACTION_SG` carrying a `BINDER_TYPE_PTR` scatter-gather buffer must NOT
+            // stage `StagedSwap::Call`.
+            let sg_payload: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+            let sg_payload_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            current_task.write_memory(sg_payload_addr, &sg_payload).expect("write sg payload");
+            let buf_obj = binder_buffer_object {
+                hdr: starnix_uapi::binder_object_header { type_: BINDER_TYPE_PTR },
+                flags: 0,
+                buffer: sg_payload_addr.ptr() as u64,
+                length: sg_payload.len() as u64,
+                parent: 0,
+                parent_offset: 0,
+            };
+            let sg_data_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let sg_offsets_addr = (sg_data_addr
+                + current_task
+                    .write_memory(sg_data_addr, buf_obj.as_bytes())
+                    .expect("write binder_buffer_object"))
+            .unwrap();
+            current_task
+                .write_object(UserRef::new(sg_offsets_addr), &offset_zero)
+                .expect("write sg offsets");
+            let sg_tx = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: 11,
+                    target: binder_transaction_data__bindgen_ty_1 { handle: target_handle.into() },
+                    data_size: buf_obj.as_bytes().len() as u64,
+                    offsets_size: std::mem::size_of::<binder_uintptr_t>() as u64,
+                    data: binder_transaction_data__bindgen_ty_2 {
+                        ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
+                            buffer: sg_data_addr.ptr() as u64,
+                            offsets: sg_offsets_addr.ptr() as u64,
+                        },
+                    },
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: sg_payload.len() as u64,
+            };
+
+            let wait_guard = receiver.thread.lock().begin_wait();
+            let ctx = sender.context(current_task);
+            ctx.set_allow_swap_staging(true);
+            device
+                .handle_transaction(&ctx, &mut Vec::new(), sg_tx)
+                .expect("handle_transaction with BINDER_TYPE_PTR");
+            assert!(!ctx.has_staged_swap_call());
+            assert_eq!(wait_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+            receiver.thread.lock().command_queue.commands.clear();
+            sender.thread.lock().command_queue.commands.clear();
+            let _ = sender.thread.lock().transactions.pop();
+
+            // 3. A 0-object `BC_TRANSACTION` still stages `StagedSwap::Call`.
+            let wait_guard = receiver.thread.lock().begin_wait();
+            let ctx = sender.context(current_task);
+            ctx.set_allow_swap_staging(true);
+            device
+                .handle_transaction(&ctx, &mut Vec::new(), make_empty_tx(target_handle, 12))
+                .expect("handle_transaction 0-object");
+            assert!(ctx.has_staged_swap_call());
+            ctx.flush_staged_swaps();
+            assert_eq!(wait_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+            let _ = receiver.thread.lock().command_queue.pop_front();
+            let _ = sender.thread.lock().command_queue.pop_front();
+            let _ = sender.thread.lock().transactions.pop();
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn deferred_reply_capable_gate_latches_without_poisoning_mixed_servers() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = LocalBinderFixture::new_current(current_task, &device);
+            let receiver = LocalBinderFixture::new_current(current_task, &device);
+            receiver.thread.lock().registration = RegistrationState::Main;
+            let target_handle = register_target_handle(&sender, &receiver);
+
+            assert!(receiver.proc.deferred_reply_capable.load(Ordering::Relaxed));
+
+            // 1. An object-bearing reply (`offsets_size > 0`) without `TF_DEFER_COMPLETE` must NOT
+            // poison `deferred_reply_capable` for subsequent 0-object calls.
+            let binder_obj_bytes = struct_with_union_into_bytes!(flat_binder_object {
+                hdr.type_: BINDER_TYPE_BINDER,
+                flags: 0,
+                __bindgen_anon_1.binder: 0x5000,
+                cookie: 0x6000,
+            });
+            let obj_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let offsets_addr = (obj_addr
+                + current_task
+                    .write_memory(obj_addr, &binder_obj_bytes)
+                    .expect("write reply flat_binder_object"))
+            .unwrap();
+            let offset_zero: binder_uintptr_t = 0;
+            current_task
+                .write_object(UserRef::new(offsets_addr), &offset_zero)
+                .expect("write reply offsets");
+            let obj_reply = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: 20,
+                    flags: 0,
+                    data_size: binder_obj_bytes.len() as u64,
+                    offsets_size: std::mem::size_of::<binder_uintptr_t>() as u64,
+                    data: binder_transaction_data__bindgen_ty_2 {
+                        ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
+                            buffer: obj_addr.ptr() as u64,
+                            offsets: offsets_addr.ptr() as u64,
+                        },
+                    },
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+            push_in_flight_pair(&sender, &receiver);
+            let reply_ctx = receiver.context(current_task);
+            device
+                .handle_reply(&reply_ctx, &mut Vec::new(), obj_reply)
+                .expect("handle_reply object-bearing");
+            assert!(receiver.proc.deferred_reply_capable.load(Ordering::Relaxed));
+            sender.thread.lock().command_queue.commands.clear();
+            let _ = sender.thread.lock().transactions.pop();
+            receiver.thread.lock().command_queue.commands.clear();
+
+            // 2. A 0-object reply without `TF_DEFER_COMPLETE` when `write_increments_refcount` is
+            // set (e.g. `[BC_ACQUIRE, BC_REPLY]`) must also NOT poison `deferred_reply_capable`.
+            let plain_reply = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: 21,
+                    flags: 0,
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+            push_in_flight_pair(&sender, &receiver);
+            let reply_ctx = receiver.context(current_task);
+            reply_ctx.set_write_increments_refcount(true);
+            device
+                .handle_reply(&reply_ctx, &mut Vec::new(), plain_reply)
+                .expect("handle_reply with refcount increment");
+            assert!(receiver.proc.deferred_reply_capable.load(Ordering::Relaxed));
+            let _ = sender.thread.lock().command_queue.pop_front();
+            let _ = sender.thread.lock().transactions.pop();
+            let _ = receiver.thread.lock().command_queue.pop_front();
+
+            // 0-object call still stages `StagedSwap::Call`.
+            let wait_guard = receiver.thread.lock().begin_wait();
+            let ctx = sender.context(current_task);
+            ctx.set_allow_swap_staging(true);
+            device
+                .handle_transaction(&ctx, &mut Vec::new(), make_empty_tx(target_handle, 22))
+                .expect("handle_transaction still staged");
+            assert!(ctx.has_staged_swap_call());
+            ctx.flush_staged_swaps();
+            assert_eq!(wait_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+            let _ = receiver.thread.lock().command_queue.pop_front();
+            let _ = sender.thread.lock().command_queue.pop_front();
+            let _ = sender.thread.lock().transactions.pop();
+
+            // 3. A 0-object reply without `TF_DEFER_COMPLETE` and without refcount increments
+            // latches `deferred_reply_capable = false` and suppresses subsequent `StagedSwap::Call`.
+            push_in_flight_pair(&sender, &receiver);
+            let reply_ctx = receiver.context(current_task);
+            device
+                .handle_reply(&reply_ctx, &mut Vec::new(), plain_reply)
+                .expect("handle_reply plain non-deferred");
+            assert!(!receiver.proc.deferred_reply_capable.load(Ordering::Relaxed));
+            let _ = sender.thread.lock().command_queue.pop_front();
+            let _ = sender.thread.lock().transactions.pop();
+            let _ = receiver.thread.lock().command_queue.pop_front();
+
+            let wait_guard = receiver.thread.lock().begin_wait();
+            let ctx = sender.context(current_task);
+            ctx.set_allow_swap_staging(true);
+            device
+                .handle_transaction(&ctx, &mut Vec::new(), make_empty_tx(target_handle, 23))
+                .expect("handle_transaction after non-deferred reply");
+            assert!(!ctx.has_staged_swap_call());
+            assert_eq!(wait_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+            receiver.thread.lock().command_queue.commands.clear();
+            sender.thread.lock().command_queue.commands.clear();
+            let _ = sender.thread.lock().transactions.pop();
+
+            // 4. A subsequent `TF_DEFER_COMPLETE` reply re-enables `deferred_reply_capable`.
+            let deferred_reply = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: 24,
+                    flags: transaction_flags_TF_DEFER_COMPLETE,
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+            push_in_flight_pair(&sender, &receiver);
+            let reply_ctx = receiver.context(current_task);
+            device
+                .handle_reply(&reply_ctx, &mut Vec::new(), deferred_reply)
+                .expect("handle_reply TF_DEFER_COMPLETE");
+            assert!(receiver.proc.deferred_reply_capable.load(Ordering::Relaxed));
+            let _ = sender.thread.lock().command_queue.pop_front();
+            let _ = sender.thread.lock().transactions.pop();
+            let _ = receiver.thread.lock().command_queue.pop_front();
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn sched_fifo_caller_wakes_immediately_without_staging_swap() {
+        spawn_kernel_and_run(async |current_task| {
+            let device = BinderDevice::default();
+            let sender = LocalBinderFixture::new_current(current_task, &device);
+            let receiver = LocalBinderFixture::new(current_task, &device);
+            receiver.thread.lock().registration = RegistrationState::Main;
+            let target_handle = register_target_handle(&sender, &receiver);
+
+            // Promote the caller (`current_task`) to `SCHED_FIFO` while keeping the server worker
+            // at `SCHED_NORMAL`.
+            *current_task.scheduler_state.lock() =
+                SchedulerState::for_tests("SCHED_FIFO", 0, 10, 0).expect("SCHED_FIFO state");
+            assert!(!has_normal_scheduling_priority(current_task));
+            assert!(has_normal_scheduling_priority(receiver.task.as_ref().unwrap()));
+
+            // 1. `SCHED_FIFO` caller does NOT stage `StagedSwap::Call` and wakes the server
+            // immediately during `handle_transaction`.
+            let wait_guard = receiver.thread.lock().begin_wait();
+            let ctx = sender.context(current_task);
+            ctx.set_allow_swap_staging(true);
+            device
+                .handle_transaction(&ctx, &mut Vec::new(), make_empty_tx(target_handle, 30))
+                .expect("SCHED_FIFO handle_transaction");
+            assert!(!ctx.has_staged_swap_call());
+            assert_eq!(wait_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+            let _ = receiver.thread.lock().command_queue.pop_front();
+            let _ = sender.thread.lock().command_queue.pop_front();
+            let _ = sender.thread.lock().transactions.pop();
+
+            // 2. Reply with `TF_DEFER_COMPLETE` from the normal server back to the `SCHED_FIFO`
+            // caller must NOT stage `StagedSwap::Reply` and must notify the caller immediately.
+            push_in_flight_pair(&sender, &receiver);
+            let sender_wait = sender.thread.lock().begin_wait();
+            let deferred_reply = binder_transaction_data_sg {
+                transaction_data: binder_transaction_data {
+                    code: 31,
+                    flags: transaction_flags_TF_DEFER_COMPLETE,
+                    ..binder_transaction_data::default()
+                },
+                buffers_size: 0,
+            };
+            let reply_ctx = receiver.context(current_task);
+            reply_ctx.set_allow_swap_staging(true);
+            device
+                .handle_reply(&reply_ctx, &mut Vec::new(), deferred_reply)
+                .expect("handle_reply to SCHED_FIFO caller");
+            assert!(!reply_ctx.has_staged_swap_reply());
+            assert_eq!(sender_wait.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+            let _ = sender.thread.lock().command_queue.pop_front();
+            let _ = sender.thread.lock().transactions.pop();
+            let _ = receiver.thread.lock().command_queue.pop_front();
+        })
+        .await;
     }
 }

@@ -5,33 +5,11 @@
 import("//build/config/python_interpreter.gni")
 import("//build/fidl/fidl.gni")
 import("//build/python/host.gni")
-import("//build/python/python_host_test.gni")
 import("//build/python/python_wheel.gni")
 import("//sdk/categories/compatibility.gni")
 import("//sdk/fidl/fidl_category_lists.gni")
-import("//src/tests/fidl/conformance_suite/gidl-conformance-suite.gni")
-import("//tools/fidl/gidl/gidl.gni")
 
 if (is_host) {
-  static_conformance_test_source = "$target_gen_dir/static_conformance_test.py"
-
-  gidl("static_conformance_tests_py") {
-    type = "conformance"
-    language = "python"
-    inputs = conformance_suite_gidl_files
-    fidl = conformance_suite_fidl_target
-    output = static_conformance_test_source
-  }
-
-  python_host_test("fuchsia_controller_static_conformance_tests") {
-    libraries = [ ":fuchsia_controller_py" ]
-    deps = [
-      ":static_conformance_tests_py",
-      "//src/tests/fidl/conformance_suite:conformance_fidl_python",
-    ]
-    main_source = static_conformance_test_source
-  }
-
   _fidl_sdk_targets = partner_idk_stable_fidl_libraries_targets_list +
                       partner_idk_unstable_fidl_libraries_targets_list +
                       prebuilt_fidl_libraries_targets_list +
@@ -85,7 +63,6 @@ if (is_host) {
     # because of the infra machines running OSX 10.15
     if (host_os != "mac") {
       deps += [
-        ":fuchsia_controller_static_conformance_tests",
         "tests:fuchsia_controller_encode_test",
         "tests:fuchsia_controller_errors_test",
         "tests:fuchsia_controller_fidl_channel_test",

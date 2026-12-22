@@ -343,6 +343,78 @@ class LoopbackDevice:
             data=b"",
         )
 
+    def clear_halt(self, ep_addr: int) -> None:
+        """Clear a halted endpoint via USBDEVFS_CLEAR_HALT."""
+        self._backend._clear_halt(ep_addr)
+
+    @contextlib.contextmanager
+    def scatter_gather_session(
+        self,
+        out_regions: collections.abc.Sequence[tuple[int, int]],
+        in_regions: collections.abc.Sequence[tuple[int, int]],
+        *,
+        in_short_zlp: bool = False,
+        interrupt: bool = False,
+    ) -> collections.abc.Iterator[None]:
+        """Configures scatter-gather and resets (plus clears halts on error) on exit."""
+        self.configure_scatter_gather(
+            out_regions,
+            in_regions,
+            in_short_zlp=in_short_zlp,
+            interrupt=interrupt,
+        )
+        completed_ok = False
+        try:
+            yield
+            completed_ok = True
+        finally:
+            try:
+                self.reset_scatter_gather(interrupt=interrupt)
+            except OSError as err:
+                if not completed_ok:
+                    _LOGGER.warning(
+                        "Failed to reset %s scatter-gather after test failure: %s",
+                        "interrupt" if interrupt else "bulk",
+                        err,
+                    )
+                else:
+                    raise
+            if not completed_ok:
+                eps = (
+                    (self.ep_intr_out, self.ep_intr_in)
+                    if interrupt
+                    else (self.ep_out, self.ep_in)
+                )
+                for ep in eps:
+                    if ep is not None:
+                        self.clear_halt(ep.bEndpointAddress)
+
+
+def build_interrupt_sg_spec(
+    mps: int,
+) -> tuple[
+    tuple[tuple[int, int], ...],
+    tuple[tuple[int, int], ...],
+    tuple[int, ...],
+]:
+    """Returns standard multi-region interrupt SG (out_regions, in_regions, lengths)."""
+    half = max(1, mps // 2)
+    quarter = max(1, mps // 4)
+    out_regions = (
+        (0, half),
+        (4096, mps - half),
+        (8192, quarter),
+        (12288, mps - quarter),
+    )
+    in_regions = (
+        (16384, quarter),
+        (20480, half),
+        (24576, mps - quarter - half),
+        (28672, mps),
+    )
+    transfer_lengths = (2 * mps, mps + quarter - 1, half, 1)
+    return out_regions, in_regions, transfer_lengths
+
 
 class ZeroFunctionBaseTest(fuchsia_base_test.FuchsiaBaseTest):
     """Base Mobly test class for USB Zero Function test suites."""
@@ -771,6 +843,10 @@ class ZeroFunctionBaseTest(fuchsia_base_test.FuchsiaBaseTest):
                     r.duration_secs,
                 )
         return results
+
+    def get_stress_duration_sec(self, default: float = 120.0) -> float:
+        """Retrieve the configured per-routine stress duration in seconds."""
+        return float(self.user_params.get("stress_duration_sec", default))
 
     def execute_testusb_timed(
         self,

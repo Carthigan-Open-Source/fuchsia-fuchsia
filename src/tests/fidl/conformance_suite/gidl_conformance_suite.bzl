@@ -15,7 +15,6 @@ visibility([
     "//tools/fidl/...",
 ])
 
-# LINT.IfChange
 CONFORMANCE_SUITE_GIDL_FILES = [
     "//src/tests/fidl/conformance_suite:aliases.gidl",
     "//src/tests/fidl/conformance_suite:alignment.gidl",
@@ -51,4 +50,3 @@ CONFORMANCE_SUITE_GIDL_FILES = [
 CONFORMANCE_SUITE_FIDL_TARGET = "//src/tests/fidl/conformance_suite:conformance_fidl"
 
 CONFORMANCE_SUITE_GOLDEN_GIDL_FILES = ["//src/tests/fidl/conformance_suite:golden.gidl"]
-# LINT.ThenChange(//src/tests/fidl/conformance_suite/gidl-conformance-suite.gni)

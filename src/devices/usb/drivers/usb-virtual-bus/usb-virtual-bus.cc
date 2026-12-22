@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <utility>
+
 #include <bind/fuchsia/cpp/bind.h>
 #include <fbl/alloc_checker.h>
 #include <fbl/auto_lock.h>
@@ -166,163 +168,141 @@ zx::result<> UsbVirtualBus::Start(fdf::DriverContext context) {
   return zx::ok();
 }
 
+void UsbVirtualBus::CompleteCallbacks(std::vector<fit::callback<void(zx_status_t)>>& callbacks,
+                                      zx_status_t status) {
+  auto moved = std::move(callbacks);
+  callbacks.clear();
+  for (auto& cb : moved) {
+    if (cb) {
+      cb(status);
+    }
+  }
+}
+
 void UsbVirtualBus::OnStartDci(fit::callback<void(zx_status_t)> callback) {
-  // Trigger the connection sequence in the background.
-  // We don't wait for it to complete before acknowledging the DCI start to avoid deadlocks.
-  ConnectInternal([](zx_status_t status) {});
+  // Trigger the link connection sequence asynchronously when the cable is also connected.
+  // Acknowledge the DCI start immediately to avoid deadlocking the peripheral driver.
+  if (host_ && device_ && disable_callbacks_.empty()) {
+    dci_started_ = true;
+    ReconcileLinkState();
+  }
   if (callback) {
     callback(ZX_OK);
   }
 }
 
 void UsbVirtualBus::OnStopDci(fit::callback<void(zx_status_t)> callback) {
-  // Trigger the disconnection sequence in the background.
-  DisconnectInternal([](zx_status_t status) {});
+  // Drop the peripheral pull-up and tear down the link asynchronously.
+  dci_started_ = false;
+  if (connected_ == ConnectedState::kConnecting || connected_ == ConnectedState::kDisconnecting) {
+    link_reset_pending_ = true;
+  }
+  ReconcileLinkState();
   if (callback) {
     callback(ZX_OK);
   }
 }
 
-void UsbVirtualBus::ConnectInternal(fit::callback<void(zx_status_t)> callback) {
-  if (!disable_callbacks_.empty()) {
-    if (callback) {
-      callback(ZX_ERR_BAD_STATE);
-    }
-    return;
-  }
-
-  if (pending_ops_.empty()) {
-    if (connected_ == ConnectedState::kConnected) {
-      if (callback) {
-        callback(ZX_OK);
-      }
-      return;
-    }
-    if (connected_ != ConnectedState::kDisconnected) {
-      fdf::error("ConnectInternal: failing with BAD_STATE, current state={}", connected_);
-      if (callback) {
-        callback(ZX_ERR_BAD_STATE);
-      }
-      return;
-    }
-  }
-
-  if (!pending_ops_.empty() && pending_ops_.back().type == OpType::kConnect) {
-    if (callback) {
-      pending_ops_.back().callbacks.push_back(std::move(callback));
-    }
-    return;
-  }
-
-  PendingOp op{.type = OpType::kConnect, .callbacks = {}};
-  if (callback) {
-    op.callbacks.push_back(std::move(callback));
-  }
-  pending_ops_.push_back(std::move(op));
-
-  if (pending_ops_.size() == 1) {
-    StartNextPendingOp();
-  }
-}
-
-void UsbVirtualBus::DisconnectInternal(fit::callback<void(zx_status_t)> callback) {
-  if (pending_ops_.empty()) {
-    if (connected_ == ConnectedState::kDisconnected) {
-      if (callback) {
-        callback(ZX_OK);
-      }
-      return;
-    }
-    if (connected_ != ConnectedState::kConnected) {
-      if (callback) {
-        callback(ZX_ERR_BAD_STATE);
-      }
-      return;
-    }
-  }
-
-  if (!pending_ops_.empty() && pending_ops_.back().type == OpType::kDisconnect) {
-    if (callback) {
-      pending_ops_.back().callbacks.push_back(std::move(callback));
-    }
-    return;
-  }
-
-  PendingOp op{.type = OpType::kDisconnect, .callbacks = {}};
-  if (callback) {
-    op.callbacks.push_back(std::move(callback));
-  }
-  pending_ops_.push_back(std::move(op));
-
-  if (pending_ops_.size() == 1) {
-    StartNextPendingOp();
-  }
-}
-
-void UsbVirtualBus::StartNextPendingOp() {
+void UsbVirtualBus::ReconcileLinkState() {
   if (connected_ == ConnectedState::kConnecting || connected_ == ConnectedState::kDisconnecting) {
     return;
   }
 
-  while (!pending_ops_.empty()) {
-    if (pending_ops_.front().type == OpType::kConnect) {
-      if (!disable_callbacks_.empty()) {
-        auto op = std::move(pending_ops_.front());
-        pending_ops_.pop_front();
-        for (auto& cb : op.callbacks) {
-          cb(ZX_ERR_BAD_STATE);
-        }
-        continue;
-      }
-      if (connected_ == ConnectedState::kConnected) {
-        auto op = std::move(pending_ops_.front());
-        pending_ops_.pop_front();
-        for (auto& cb : op.callbacks) {
-          cb(ZX_OK);
-        }
-        continue;
-      }
-      SetConnectedState(ConnectedState::kConnecting);
-      // We connect phases sequentially: DCI first, then HCI.
-      // This ensures the device is ready to handle requests before the host sees it.
-      DciSetConnected();
-      return;
+  if (!disable_callbacks_.empty()) {
+    if (connected_ == ConnectedState::kConnected) {
+      StartDisconnect();
+    } else if (!removing_children_) {
+      FinishDisableDisconnect(ZX_OK);
     }
-
-    if (connected_ == ConnectedState::kDisconnected) {
-      auto op = std::move(pending_ops_.front());
-      pending_ops_.pop_front();
-      for (auto& cb : op.callbacks) {
-        cb(ZX_OK);
-      }
-      continue;
-    }
-    SetConnectedState(ConnectedState::kDisconnecting);
-    for (auto& ep : eps_) {
-      ep.Disconnect(ZX_ERR_IO_NOT_PRESENT);
-    }
-    if (host_) {
-      host_->CancelPendingControls(ZX_ERR_IO_NOT_PRESENT);
-    }
-    HciSetDisconnected();
     return;
+  }
+
+  if (ShouldBeConnected()) {
+    if (connected_ == ConnectedState::kDisconnected) {
+      StartConnect();
+    }
+    return;
+  }
+
+  if (connected_ == ConnectedState::kConnected) {
+    StartDisconnect();
   }
 }
 
-void UsbVirtualBus::CompleteCurrentPendingOp(OpType expected_type, zx_status_t status) {
-  std::vector<fit::callback<void(zx_status_t)>> callbacks;
-  if (!pending_ops_.empty() && pending_ops_.front().type == expected_type) {
-    callbacks = std::move(pending_ops_.front().callbacks);
-    pending_ops_.pop_front();
-  } else {
-    fdf::error("CompleteCurrentPendingOp: unexpected front op (empty={}, expected={})",
-               pending_ops_.empty(), static_cast<uint8_t>(expected_type));
-    ZX_DEBUG_ASSERT_MSG(false, "CompleteCurrentPendingOp state desynchronization");
+void UsbVirtualBus::DisconnectEndpoints() {
+  for (auto& ep : eps_) {
+    ep.Disconnect(ZX_ERR_IO_NOT_PRESENT);
   }
-  for (auto& cb : callbacks) {
-    cb(status);
+  if (host_) {
+    host_->CancelPendingControls(ZX_ERR_IO_NOT_PRESENT);
   }
-  StartNextPendingOp();
+}
+
+void UsbVirtualBus::StartConnect() {
+  if (connected_ != ConnectedState::kDisconnected) {
+    return;
+  }
+  SetConnectedState(ConnectedState::kConnecting);
+  // We connect phases sequentially: DCI first, then HCI.
+  // This ensures the device is ready to handle requests before the host sees it.
+  DciSetConnected();
+}
+
+void UsbVirtualBus::StartDisconnect() {
+  if (connected_ == ConnectedState::kDisconnecting) {
+    return;
+  }
+  SetConnectedState(ConnectedState::kDisconnecting);
+  DisconnectEndpoints();
+  HciSetDisconnected();
+}
+
+void UsbVirtualBus::RollbackDciOnConnectFailure(zx_status_t connect_error) {
+  SetConnectedState(ConnectedState::kDisconnecting);
+  DisconnectEndpoints();
+  if (!dci_intf_.is_valid() || !dci_connected_) {
+    dci_connected_ = false;
+    FinishFailedConnect(connect_error);
+    return;
+  }
+
+  dci_intf_->SetConnected(false).Then(
+      [this, connect_error](fidl::Result<fdci::UsbDciInterface::SetConnected>& result) mutable {
+        if (result.is_error()) {
+          fdf::warn("Failed to roll back DCI connection: {}",
+                    result.error_value().FormatDescription().c_str());
+        }
+        dci_connected_ = false;
+        FinishFailedConnect(connect_error);
+      });
+}
+
+void UsbVirtualBus::FinishFailedConnect(zx_status_t status) {
+  const bool reset_pending = std::exchange(link_reset_pending_, false);
+  SetConnectedState(ConnectedState::kDisconnected);
+  DisconnectEndpoints();
+
+  if (!disable_callbacks_.empty()) {
+    CompleteCallbacks(connect_callbacks_, status);
+    CompleteCallbacks(disconnect_callbacks_, ZX_OK);
+    FinishDisableDisconnect(ZX_OK);
+    return;
+  }
+
+  if (reset_pending && ShouldBeConnected()) {
+    StartConnect();
+    return;
+  }
+
+  if (reset_pending && cable_connected_) {
+    CompleteCallbacks(connect_callbacks_, ZX_OK);
+    return;
+  }
+
+  CompleteCallbacks(connect_callbacks_, status);
+  if (!cable_connected_) {
+    CompleteCallbacks(disconnect_callbacks_, ZX_OK);
+  }
 }
 
 void UsbVirtualBus::HciSetDisconnected() {
@@ -375,24 +355,38 @@ void UsbVirtualBus::OnDciDisconnectCompleted(zx_status_t status) {
     fdf::warn("Failed to disconnect DCI: {}", zx_status_get_string(status));
   }
   dci_connected_ = false;
-
+  link_reset_pending_ = false;
   SetConnectedState(ConnectedState::kDisconnected);
-  CompleteCurrentPendingOp(OpType::kDisconnect, status);
+
+  CompleteCallbacks(disconnect_callbacks_, status);
+
+  if (!disable_callbacks_.empty()) {
+    FinishDisableDisconnect(status);
+    return;
+  }
+
+  if (ShouldBeConnected()) {
+    StartConnect();
+    return;
+  }
+
+  // If DCI dropped while Bus.Connect() was waiting on a bounce, complete the cable connect now so
+  // the caller does not wait indefinitely on the peripheral pull-up.
+  if (cable_connected_) {
+    CompleteCallbacks(connect_callbacks_, ZX_OK);
+  }
 }
 
 void UsbVirtualBus::DciSetConnected() {
   if (!dci_intf_.is_valid()) {
     SetConnectedState(ConnectedState::kDisconnected);
-    CompleteCurrentPendingOp(OpType::kConnect, ZX_ERR_BAD_STATE);
+    CompleteCallbacks(connect_callbacks_, ZX_ERR_BAD_STATE);
     return;
   }
-  if (dci_connected_) {
-    OnDciConnectCompleted(ZX_OK);
-    return;
-  }
+  ZX_DEBUG_ASSERT(!dci_connected_);
 
   // Set the flag early to prevent multiple SetConnected calls if we're called concurrently.
-  // If it fails, we'll reset it in the error block below or in OnDciConnectCompleted.
+  // If it fails, we'll reset it in OnDciConnectCompleted.
   dci_connected_ = true;
 
   dci_intf_->SetConnected(true).Then(
@@ -416,20 +410,16 @@ void UsbVirtualBus::OnDciConnectCompleted(zx_status_t status) {
       zx_status_get_string(status), connected_, dci_connected_, hci_connected_);
 
   if (status != ZX_OK) {
-    SetConnectedState(ConnectedState::kDisconnected);
     dci_connected_ = false;
-    CompleteCurrentPendingOp(OpType::kConnect, status);
+    FinishFailedConnect(status);
     return;
   }
 
   dci_connected_ = true;
 
-  if (connected_ != ConnectedState::kConnecting) {
-    CompleteCurrentPendingOp(OpType::kConnect, ZX_OK);
-    return;
-  }
-  if (hci_connected_) {
-    OnHciConnectCompleted(ZX_OK);
+  if (!ShouldBeConnected() || link_reset_pending_) {
+    link_reset_pending_ = false;
+    StartDisconnect();
     return;
   }
 
@@ -459,17 +449,24 @@ void UsbVirtualBus::HciSetConnected() {
 }
 
 void UsbVirtualBus::OnHciConnectCompleted(zx_status_t status) {
-  if (status == ZX_OK) {
-    fdf::debug("HCI device added successfully");
-    hci_connected_ = true;
-    SetConnectedState(ConnectedState::kConnected);
-  } else {
+  if (status != ZX_OK) {
     fdf::warn("Failed to add HCI device: {}", zx_status_get_string(status));
     hci_connected_ = false;
-    SetConnectedState(ConnectedState::kDisconnected);
+    RollbackDciOnConnectFailure(status);
+    return;
   }
 
-  CompleteCurrentPendingOp(OpType::kConnect, status);
+  fdf::debug("HCI device added successfully");
+  hci_connected_ = true;
+  SetConnectedState(ConnectedState::kConnected);
+
+  if (!ShouldBeConnected() || link_reset_pending_) {
+    link_reset_pending_ = false;
+    StartDisconnect();
+    return;
+  }
+
+  CompleteCallbacks(connect_callbacks_, ZX_OK);
 }
 
 void UsbVirtualBus::Stop(fdf::StopCompleter completer) {
@@ -543,83 +540,54 @@ void UsbVirtualBus::Disable(DisableCompleter::Sync& completer) {
 }
 
 void UsbVirtualBus::Disable(fit::callback<void(zx_status_t)> callback) {
-  std::vector<fit::callback<void(zx_status_t)>> cancelled_connect_callbacks;
-  for (auto it = pending_ops_.begin(); it != pending_ops_.end();) {
-    if (it->type == OpType::kConnect) {
-      for (auto& cb : it->callbacks) {
-        cancelled_connect_callbacks.push_back(std::move(cb));
-      }
-      if (it == pending_ops_.begin()) {
-        // Keep the in-flight front entry so OnDciConnectCompleted / OnHciConnectCompleted
-        // can pop it cleanly when it finishes, then transition into the queued kDisconnect.
-        it->callbacks.clear();
-        ++it;
-      } else {
-        it = pending_ops_.erase(it);
-      }
-    } else {
-      ++it;
-    }
-  }
-  // Coalesce adjacent kDisconnect entries if erasing a middle kConnect brought two together.
-  for (auto it = pending_ops_.begin(); it != pending_ops_.end();) {
-    auto next = std::next(it);
-    if (next != pending_ops_.end() && it->type == next->type) {
-      for (auto& cb : next->callbacks) {
-        it->callbacks.push_back(std::move(cb));
-      }
-      pending_ops_.erase(next);
-    } else {
-      ++it;
-    }
-  }
-  for (auto& cb : cancelled_connect_callbacks) {
-    cb(ZX_ERR_BAD_STATE);
-  }
+  cable_connected_ = false;
+  dci_started_ = false;
+  link_reset_pending_ = false;
 
+  const bool already_disabling = !disable_callbacks_.empty();
   if (callback) {
     disable_callbacks_.push_back(std::move(callback));
   }
+  CompleteCallbacks(connect_callbacks_, ZX_ERR_BAD_STATE);
 
-  if (disable_callbacks_.size() > 1) {
+  if (already_disabling) {
     // Already in progress. The completion of the first request will notify us.
     return;
   }
 
-  // We want to perform hardware cleanup after the bus has fully disconnected.
-  DisconnectInternal([this](zx_status_t status) {
-    for (auto& ep : eps_) {
-      ep.Disconnect(ZX_ERR_IO_NOT_PRESENT);
-    }
-    if (host_) {
-      host_->CancelPendingControls(ZX_ERR_IO_NOT_PRESENT);
-    }
-    hci_intf_ = {};
-    dci_intf_ = {};
-    disable_status_ = status;
+  ReconcileLinkState();
+}
 
-    zx::result host_result = RemoveChild<UsbVirtualHost>();
-    if (host_result.is_error()) {
-      fdf::error("Failed to remove host {}", host_result.status_string());
-      if (disable_status_ == ZX_OK) {
-        disable_status_ = host_result.error_value();
-      }
-    }
+void UsbVirtualBus::FinishDisableDisconnect(zx_status_t status) {
+  if (removing_children_) {
+    return;
+  }
+  DisconnectEndpoints();
+  hci_intf_ = {};
+  dci_intf_ = {};
+  disable_status_ = status;
 
-    zx::result device_result = RemoveChild<UsbVirtualDevice>();
-    if (device_result.is_error()) {
-      fdf::error("Failed to remove device {}", device_result.status_string());
-      if (disable_status_ == ZX_OK) {
-        disable_status_ = device_result.error_value();
-      }
+  zx::result host_result = RemoveChild<UsbVirtualHost>();
+  if (host_result.is_error()) {
+    fdf::error("Failed to remove host {}", host_result.status_string());
+    if (disable_status_ == ZX_OK) {
+      disable_status_ = host_result.error_value();
     }
+  }
 
-    // Defer destroying |host_| and |device_| (and completing |disable_callbacks_|) until their
-    // NodeController channels close in FinishRemove(), ensuring bound child drivers (e.g. usb-bus)
-    // have finished Stop() before the Banjo/FIDL servers they reference are freed.
-    removing_children_ = true;
-    MaybeCompleteDisable();
-  });
+  zx::result device_result = RemoveChild<UsbVirtualDevice>();
+  if (device_result.is_error()) {
+    fdf::error("Failed to remove device {}", device_result.status_string());
+    if (disable_status_ == ZX_OK) {
+      disable_status_ = device_result.error_value();
+    }
+  }
+
+  // Defer destroying |host_| and |device_| (and completing |disable_callbacks_|) until their
+  // NodeController channels close in FinishRemove(), ensuring bound child drivers (e.g. usb-bus)
+  // have finished Stop() before the Banjo/FIDL servers they reference are freed.
+  removing_children_ = true;
+  MaybeCompleteDisable();
 }
 
 void UsbVirtualBus::MaybeCompleteDisable() {
@@ -629,32 +597,51 @@ void UsbVirtualBus::MaybeCompleteDisable() {
   removing_children_ = false;
   zx_status_t status = disable_status_;
   disable_status_ = ZX_OK;
-  auto callbacks = std::move(disable_callbacks_);
-  for (auto& cb : callbacks) {
-    cb(status);
-  }
+  CompleteCallbacks(disable_callbacks_, status);
 }
 
 void UsbVirtualBus::Connect(ConnectCompleter::Sync& completer) {
-  if (!host_ || !device_ || !disable_callbacks_.empty() ||
-      connected_ == ConnectedState::kDisconnecting) {
+  if (!host_ || !device_ || !disable_callbacks_.empty() || !disconnect_callbacks_.empty()) {
     completer.Reply(ZX_ERR_BAD_STATE);
     return;
   }
 
-  ConnectInternal(
+  cable_connected_ = true;
+  if (!dci_started_ && connect_callbacks_.empty()) {
+    completer.Reply(ZX_OK);
+    return;
+  }
+  if (connected_ == ConnectedState::kConnected) {
+    ZX_DEBUG_ASSERT(!link_reset_pending_);
+    completer.Reply(ZX_OK);
+    return;
+  }
+
+  connect_callbacks_.push_back(
       [completer = completer.ToAsync()](zx_status_t status) mutable { completer.Reply(status); });
+  if (connected_ == ConnectedState::kDisconnected) {
+    StartConnect();
+  }
 }
 
 void UsbVirtualBus::Disconnect(DisconnectCompleter::Sync& completer) {
-  if (!host_ || !device_ || !disable_callbacks_.empty() ||
-      connected_ == ConnectedState::kConnecting) {
+  if (!host_ || !device_ || !disable_callbacks_.empty() || !connect_callbacks_.empty()) {
     completer.Reply(ZX_ERR_BAD_STATE);
     return;
   }
 
-  DisconnectInternal(
+  cable_connected_ = false;
+  link_reset_pending_ = false;
+  if (connected_ == ConnectedState::kDisconnected) {
+    completer.Reply(ZX_OK);
+    return;
+  }
+
+  disconnect_callbacks_.push_back(
       [completer = completer.ToAsync()](zx_status_t status) mutable { completer.Reply(status); });
+  if (connected_ == ConnectedState::kConnected) {
+    StartDisconnect();
+  }
 }
 
 }  // namespace usb_virtual_bus

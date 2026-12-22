@@ -17,8 +17,6 @@ visibility([
     "//tools/fidl/...",
 ])
 
-# LINT.IfChange
-
 def _get_fidl_ir_json(fidl):
     """Returns the single FIDL IR JSON `File` of a `fidl_library()` target."""
     json_files = [f for f in fidl[DefaultInfo].files.to_list() if f.basename.endswith(".fidl.json")]
@@ -375,5 +373,3 @@ def gidl_driver_cpp_wire_benchmarks(*, name, fidl, **kwargs):
         build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
         **kwargs
     )
-
-# LINT.ThenChange(//tools/fidl/gidl/gidl.gni)

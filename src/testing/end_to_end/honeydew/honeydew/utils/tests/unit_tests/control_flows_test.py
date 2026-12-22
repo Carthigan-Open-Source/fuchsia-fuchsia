@@ -24,6 +24,15 @@ class _RetryAbortingErrorSubClass(RetryAbortingError):
 
 
 class RetryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # Register Mobly signals like mobly_controller does.
+        self.enterContext(
+            mock.patch.object(
+                errors, "_non_retriable_errors", (signals.TestSignal,)
+            )
+        )
+
     @mock.patch("honeydew.utils.control_flows.sleep_for_duration")
     async def test_retry_succeeds_on_first_try(
         self, mock_sleep: mock.Mock

@@ -219,7 +219,7 @@ std::unique_ptr<KeyFetcher> CobaltApp::ConfigureKeyRotation(
   auto key_fetcher = std::make_unique<KeyFetcher>(
       dispatcher, std::move(http_client), shuffler_maker_ptr, analyzer_maker_ptr, encryption_clock,
       backend_env, std::move(key_cache_dir), std::move(public_keys_url));
-  key_fetcher->SetStatusObserver(update_inspect);
+  key_fetcher->AddStatusObserver(update_inspect);
   key_fetcher->LoadKeysFromDiskCache();
   update_inspect(key_fetcher->last_fetch_status(), key_fetcher->consecutive_fetch_failures(),
                  key_fetcher->last_fetch_attempt_time_secs());

@@ -684,6 +684,40 @@ void Flatland::Present(fuchsia_ui_composition::wire::PresentArgs& args) {
       uber_struct->local_hit_regions_map[root_transform_] = {{flatland::HitRegion::Infinite()}};
     }
 
+    // For Flatland2 sessions, reconcile per-`Present()` damage tracking across every layer
+    // regardless of composition mode or topology reachability so flags never leak across
+    // `Present()` cycles. Skipped in O(1) when no layer image or damage hint changed this cycle.
+    if (config_.use_flatland2 && has_pending_layer_content_updates_) {
+      for (auto& [handle, layer_obj] : layer_objects_) {
+        if (layer_obj.image_unbound_this_present) {
+          // Committing an unbound state after a previously presented image advances
+          // `content_serial` once so a squashed unbound `Present()` followed by a later
+          // `SetLayerImage()` breaks `prev + 1` contiguity and forces full damage downstream.
+          FX_DCHECK(!layer_obj.image_set_this_present);
+          FX_DCHECK(layer_obj.image_mode.image_id == allocation::kInvalidImageId);
+          ++layer_obj.image_mode.content_serial;
+          layer_obj.image_unbound_this_present = false;
+        } else {
+          // A new image binding uses the layer's sticky `hint_damage_rects` (default `[]`).
+          // Any explicit non-sentinel damage hint (including full-layer damage `[]`) without
+          // rebinding signals an in-place content update to `DisplayCompositor`.
+          const bool content_updated =
+              layer_obj.image_set_this_present ||
+              (layer_obj.damage_set_this_present &&
+               layer_obj.image_mode.image_id != allocation::kInvalidImageId &&
+               !IsNoDamageSentinel(layer_obj.hint_damage_rects));
+          if (content_updated) {
+            ++layer_obj.image_mode.content_serial;
+            layer_obj.image_mode.hint_damage_rects.assign(layer_obj.hint_damage_rects.begin(),
+                                                          layer_obj.hint_damage_rects.end());
+          }
+        }
+        layer_obj.image_set_this_present = false;
+        layer_obj.damage_set_this_present = false;
+      }
+      has_pending_layer_content_updates_ = false;
+    }
+
     for (const auto& transform : uber_struct->local_topology) {
       if (auto it = layer_stacks_.find(transform.handle); it != layer_stacks_.end()) {
         std::pmr::vector<LayerHandle> handles(it->second.layers.begin(), it->second.layers.end(),
@@ -713,8 +747,18 @@ void Flatland::Present(fuchsia_ui_composition::wire::PresentArgs& args) {
               case LayerObject::Mode::kInvisible:
                 // The variant defaults to std::monostate, so nothing to do.
                 break;
-              case LayerObject::Mode::kImage:
-                us_layer.content = layer_obj.image_mode;
+              case LayerObject::Mode::kImage: {
+                if (!config_.use_flatland2) {
+                  // Flatland1 clients can mutate bound buffers in place across `Present()` calls
+                  // without re-calling `SetContent()`. Advance `content_serial` on every emitted
+                  // frame with empty `hint_damage_rects` (full damage).
+                  ++layer_obj.image_mode.content_serial;
+                }
+                // Use `CloneWithResource()` so `hint_damage_rects` allocates from
+                // `uber_struct->resource()`; copy-assigning `ImageModeProperties` would fall back
+                // to the global heap via `select_on_container_copy_construction()`.
+                us_layer.content.emplace<UberStructLayer::ImageModeProperties>(
+                    layer_obj.image_mode.CloneWithResource(uber_struct->resource()));
                 if (layer_obj.image_mode.image) {
                   present_images.push_back(layer_obj.image_mode.image.get());
                 }
@@ -722,6 +766,7 @@ void Flatland::Present(fuchsia_ui_composition::wire::PresentArgs& args) {
                   acquire_fences.push_back(layer_obj.pending_acquire_fence.TakeHandle());
                 }
                 break;
+              }
               case LayerObject::Mode::kSolidColor:
                 us_layer.content = layer_obj.solid_color_mode;
                 break;
@@ -3523,17 +3568,21 @@ void Flatland::SetLayerProperties(LayerId layer_id,
   }
 
   if (properties.has_hint_damage_rects()) {
-    std::vector<types::Rectangle> damage_rects;
-    damage_rects.reserve(properties.hint_damage_rects().size());
     for (const auto& rect : properties.hint_damage_rects()) {
       if (!types::Rectangle::IsValid(rect)) {
         error_reporter_->ERROR() << "SetLayerProperties: hint_damage_rects entry is invalid";
         CloseConnection(FlatlandError::kBadOperation);
         return;
       }
-      damage_rects.push_back(types::Rectangle::From(rect));
     }
-    layer_object.hint_damage_rects = std::move(damage_rects);
+    // Reuse existing vector capacity in place so steady-state frames avoid heap allocations.
+    layer_object.hint_damage_rects.clear();
+    layer_object.hint_damage_rects.reserve(properties.hint_damage_rects().size());
+    for (const auto& rect : properties.hint_damage_rects()) {
+      layer_object.hint_damage_rects.push_back(types::Rectangle::From(rect));
+    }
+    layer_object.damage_set_this_present = true;
+    has_pending_layer_content_updates_ = true;
   }
 
   if (properties.has_hint_visible_rects()) {
@@ -3590,12 +3639,22 @@ void Flatland::ResetLayer(LayerId layer_id) {
 
   UnbindLayerImage(layer_object);
   layer_object.common = UberStructLayer::CommonProperties{};
+  // Advance `content_serial` on any previously presented layer so per-layer monotonicity holds
+  // and a recycled layer breaks `prev + 1` contiguity across same-cycle or squashed recycles,
+  // forcing full damage downstream instead of applying post-reset damage hints against pre-reset
+  // pixels.
+  const uint64_t preserved_content_serial = layer_object.image_mode.content_serial;
   layer_object.image_mode = UberStructLayer::ImageModeProperties{};
+  layer_object.image_mode.content_serial =
+      preserved_content_serial > 0 ? preserved_content_serial + 1 : 0;
   layer_object.solid_color_mode = UberStructLayer::SolidColorModeProperties{};
   layer_object.mode = LayerObject::Mode::kInvisible;
   layer_object.sample_rect_is_full_image = true;
   layer_object.hint_damage_rects.clear();
   layer_object.hint_visible_rects.clear();
+  layer_object.image_set_this_present = false;
+  layer_object.damage_set_this_present = false;
+  layer_object.image_unbound_this_present = false;
 }
 
 void Flatland::ResetLayerImage(ResetLayerImageRequestView request,
@@ -3869,6 +3928,15 @@ void Flatland::UnbindLayerImage(LayerObject& layer) {
   if (image_mode.image_id == allocation::kInvalidImageId) {
     return;
   }
+  // Unbinding clears pending same-cycle image-binding tracking while leaving stored sticky
+  // `LayerProperties` and `damage_set_this_present` intact. If the layer already has a presented
+  // `content_serial`, mark it unbound for this `Present()` so committing unbound advances
+  // `content_serial` once.
+  layer.image_set_this_present = false;
+  if (config_.use_flatland2 && image_mode.content_serial > 0) {
+    layer.image_unbound_this_present = true;
+    has_pending_layer_content_updates_ = true;
+  }
   const allocation::GlobalImageId id = image_mode.image_id;
   image_mode.image_id = allocation::kInvalidImageId;
   image_mode.image_width = 0;
@@ -3877,6 +3945,7 @@ void Flatland::UnbindLayerImage(LayerObject& layer) {
     image_mode.sample_rect = types::RectangleF();
   }
   image_mode.image.reset();
+  image_mode.hint_damage_rects.clear();
   ReleaseImageObject(id);
 }
 
@@ -3900,6 +3969,11 @@ void Flatland::BindLayerImage(LayerObject& layer, allocation::GlobalImageId id) 
   image_mode.image_width = metadata.width;
   image_mode.image_height = metadata.height;
   image_mode.image = it->second.image;
+  layer.image_set_this_present = true;
+  layer.image_unbound_this_present = false;
+  if (config_.use_flatland2) {
+    has_pending_layer_content_updates_ = true;
+  }
 
   if (layer.sample_rect_is_full_image) {
     image_mode.sample_rect = types::RectangleF({

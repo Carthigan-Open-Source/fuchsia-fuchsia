@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -30,8 +31,10 @@
 #include <gtest/gtest.h>
 
 #include "src/developer/forensics/feedback/attachments/types.h"
+#include "src/developer/forensics/feedback/config.h"
 #include "src/developer/forensics/feedback/constants.h"
 #include "src/developer/forensics/feedback/previous_boot_logs/multi_previous_boot_logs.h"
+#include "src/developer/forensics/feedback/previous_boot_logs/single_previous_boot_logs.h"
 #include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/feedback_data/inspect_data_budget.h"
 #include "src/developer/forensics/testing/gmatchers.h"
@@ -52,8 +55,10 @@ namespace forensics::feedback {
 namespace {
 
 using ::testing::IsEmpty;
+using ::testing::IsSupersetOf;
 using ::testing::Pair;
 using ::testing::UnorderedElementsAre;
+using ::testing::UnorderedElementsAreArray;
 
 class CallbackAttachmentProvider : public AttachmentProvider {
  public:
@@ -92,20 +97,30 @@ class AttachmentProvidersTest : public UnitTestFixture {
 
  protected:
   AttachmentProviders MakeMultiBootProviders(const size_t max_previous_boots,
-                                             std::set<std::string> allowlist) {
+                                             const std::set<std::string>& allowlist) {
     auto previous_boot_logs = std::make_unique<MultiPreviousBootLogs>(
         dispatcher(), &clock_, /*persisted_logs_total_size=*/StorageSize::Kilobytes(512),
         max_previous_boots, /*max_previous_boot_age_uptime=*/zx::hour(24), temp_dir_.path());
-    return MakeProviders(std::move(previous_boot_logs), std::move(allowlist),
+    return MakeProviders(std::move(previous_boot_logs), allowlist,
+                         /*system_log_recorder_services=*/nullptr);
+  }
+
+  AttachmentProviders MakeSingleBootProviders(const std::set<std::string>& allowlist) {
+    auto previous_boot_logs = std::make_unique<SinglePreviousBootLogs>(
+        dispatcher(), &clock_, /*max_previous_boot_age_uptime=*/zx::hour(24),
+        files::JoinPath(temp_dir_.path(), "previous_boot_log.txt"),
+        /*utc_boot_difference=*/std::nullopt);
+    return MakeProviders(std::move(previous_boot_logs), allowlist,
                          /*system_log_recorder_services=*/nullptr);
   }
 
   AttachmentProviders MakeProviders(
-      std::unique_ptr<AttachmentProvider> previous_boot_logs, std::set<std::string> allowlist,
+      std::unique_ptr<AttachmentProvider> previous_boot_logs,
+      const std::set<std::string>& allowlist,
       std::shared_ptr<sys::ServiceDirectory> system_log_recorder_services) {
     return AttachmentProviders(dispatcher(), services(), std::move(system_log_recorder_services),
                                std::move(previous_boot_logs), &clock_, &redactor_,
-                               &inspect_data_budget_, std::move(allowlist), &cobalt_, zx::job());
+                               &inspect_data_budget_, allowlist, &cobalt_, zx::job());
   }
 
   Attachments Run(::fpromise::promise<Attachments> promise) {
@@ -127,6 +142,7 @@ class AttachmentProvidersTest : public UnitTestFixture {
   }
 
   timekeeper::TestClock& Clock() { return clock_; }
+  const std::string& TempDirPath() { return temp_dir_.path(); }
 
  private:
   async::Executor executor_;
@@ -138,31 +154,26 @@ class AttachmentProvidersTest : public UnitTestFixture {
   files::ScopedTempDir temp_dir_;
 };
 
-TEST_F(AttachmentProvidersTest, ExpandsAllowlistWhenPreviousBootLogsAllowlisted) {
+TEST_F(AttachmentProvidersTest, DoesNotExpandExactPreviousBootLogsKey) {
   AttachmentProviders providers = MakeMultiBootProviders(
       /*max_previous_boots=*/2, {feedback_data::kAttachmentLogSystemPrevious});
 
   EXPECT_THAT(providers.Allowlist(),
-              UnorderedElementsAre(feedback_data::kAttachmentLogSystemPrevious,
-                                   "log.system.previous_boot_2.txt",
-                                   feedback_data::kAttachmentAnnotationsPreviousBoot,
-                                   "annotations.previous_boot_2.json"));
+              UnorderedElementsAre(feedback_data::kAttachmentLogSystemPrevious));
 
-  EXPECT_THAT(
-      Collect(providers),
-      UnorderedElementsAre(
-          Pair(feedback_data::kAttachmentLogSystemPrevious,
-               AttachmentValueIs(Error::kMissingValue)),
-          Pair("log.system.previous_boot_2.txt", AttachmentValueIs(Error::kMissingValue)),
-          Pair(feedback_data::kAttachmentAnnotationsPreviousBoot,
-               AttachmentValueIs(Error::kMissingValue)),
-          Pair("annotations.previous_boot_2.json", AttachmentValueIs(Error::kMissingValue))));
+  EXPECT_THAT(Collect(providers),
+              UnorderedElementsAre(Pair(feedback_data::kAttachmentLogSystemPrevious,
+                                        AttachmentValueIs(Error::kMissingValue))));
 }
 
-TEST_F(AttachmentProvidersTest, PreservesOtherAllowlistedKeysWhenExpanding) {
+TEST_F(AttachmentProvidersTest, MatchesPreviousBootPatternsWithMultiBootLogs) {
   AttachmentProviders providers = MakeMultiBootProviders(
-      /*max_previous_boots=*/2,
-      {feedback_data::kAttachmentLogSystemPrevious, feedback_data::kAttachmentProcessTree});
+      /*max_previous_boots=*/2, {
+                                    feedback_data::kAttachmentLogSystemPrevious,
+                                    "log.system.previous_boot_*.txt",
+                                    "annotations.previous_boot*.json",
+                                    feedback_data::kAttachmentProcessTree,
+                                });
 
   EXPECT_THAT(providers.Allowlist(),
               UnorderedElementsAre(
@@ -182,12 +193,66 @@ TEST_F(AttachmentProvidersTest, PreservesOtherAllowlistedKeysWhenExpanding) {
           Pair(feedback_data::kAttachmentProcessTree, AttachmentValueIs(Error::kMissingValue))));
 }
 
-TEST_F(AttachmentProvidersTest, DoesNotExpandAllowlistWhenPreviousBootLogsNotAllowlisted) {
-  AttachmentProviders providers = MakeMultiBootProviders(
-      /*max_previous_boots=*/2, {feedback_data::kAttachmentKernelBootOptions});
+TEST_F(AttachmentProvidersTest, MatchesPreviousBootPatternsWithSingleBootLogs) {
+  ASSERT_TRUE(
+      files::WriteFile(files::JoinPath(TempDirPath(), "previous_boot_log.txt"), "previous log"));
+
+  AttachmentProviders providers = MakeSingleBootProviders({
+      feedback_data::kAttachmentLogSystemPrevious,
+      "log.system.previous_boot_*.txt",
+      "annotations.previous_boot*.json",
+  });
 
   EXPECT_THAT(providers.Allowlist(),
-              UnorderedElementsAre(feedback_data::kAttachmentKernelBootOptions));
+              UnorderedElementsAre(feedback_data::kAttachmentLogSystemPrevious));
+
+  EXPECT_THAT(Collect(providers),
+              UnorderedElementsAre(Pair(feedback_data::kAttachmentLogSystemPrevious,
+                                        AttachmentValueIs("previous log"))));
+}
+
+TEST_F(AttachmentProvidersTest, DefaultSnapshotConfigMatchesAllMultiPreviousBootLogsKeys) {
+  const std::optional<SnapshotConfig> config =
+      GetSnapshotConfig("/pkg/data/snapshot/configs/default.json");
+  ASSERT_TRUE(config.has_value());
+
+  auto previous_boot_logs = std::make_unique<MultiPreviousBootLogs>(
+      dispatcher(), &Clock(), /*persisted_logs_total_size=*/StorageSize::Kilobytes(512),
+      /*max_previous_boots=*/10, /*max_previous_boot_age_uptime=*/zx::hour(24), TempDirPath());
+  const AttachmentKeys previous_boot_keys = previous_boot_logs->GetKeys();
+  ASSERT_EQ(previous_boot_keys.size(), 20u);
+
+  AttachmentProviders providers =
+      MakeProviders(std::move(previous_boot_logs), config->attachment_allowlist,
+                    /*system_log_recorder_services=*/nullptr);
+
+  EXPECT_THAT(providers.Allowlist(), IsSupersetOf(previous_boot_keys));
+
+  AttachmentKeys expected_allowlist = {
+      feedback_data::kAttachmentKernelBootOptions,   feedback_data::kAttachmentInspect,
+      feedback_data::kAttachmentInspectPreviousBoot, feedback_data::kAttachmentLogKernelPrevious,
+      feedback_data::kAttachmentLogKernel,           feedback_data::kAttachmentLogSerialPrevious,
+      feedback_data::kAttachmentLogSystem,           feedback_data::kAttachmentProcessTree,
+  };
+  expected_allowlist.insert(previous_boot_keys.begin(), previous_boot_keys.end());
+  EXPECT_THAT(providers.Allowlist(), UnorderedElementsAreArray(expected_allowlist));
+}
+
+TEST_F(AttachmentProvidersTest, DefaultSnapshotConfigWithSinglePreviousBootLogs) {
+  const std::optional<SnapshotConfig> config =
+      GetSnapshotConfig("/pkg/data/snapshot/configs/default.json");
+  ASSERT_TRUE(config.has_value());
+
+  AttachmentProviders providers = MakeSingleBootProviders(config->attachment_allowlist);
+
+  EXPECT_THAT(
+      providers.Allowlist(),
+      UnorderedElementsAre(
+          feedback_data::kAttachmentKernelBootOptions, feedback_data::kAttachmentInspect,
+          feedback_data::kAttachmentInspectPreviousBoot,
+          feedback_data::kAttachmentLogKernelPrevious, feedback_data::kAttachmentLogKernel,
+          feedback_data::kAttachmentLogSerialPrevious, feedback_data::kAttachmentLogSystemPrevious,
+          feedback_data::kAttachmentLogSystem, feedback_data::kAttachmentProcessTree));
 }
 
 TEST_F(AttachmentProvidersTest, StartsAsyncProvidersBeforePreviousBootLogs) {

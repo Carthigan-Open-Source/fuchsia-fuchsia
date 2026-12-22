@@ -207,11 +207,7 @@ impl Display for Auditable<'_> {
                 write!(f, " path={}", hex_escape(&file.name.path_escaping_chroot()))
             }
             Auditable::FileSystem(fs) => {
-                let dev: &[u8] = if fs.options.source.is_empty() {
-                    fs.name()
-                } else {
-                    fs.options.source.as_ref()
-                };
+                let dev: &[u8] = if fs.source.is_empty() { fs.name() } else { fs.source.as_ref() };
                 write!(f, " dev={}", hex_escape(dev))
             }
             Auditable::FsNode(node) => {

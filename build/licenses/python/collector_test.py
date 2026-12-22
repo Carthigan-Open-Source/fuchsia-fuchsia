@@ -6,6 +6,7 @@
 
 
 import dataclasses
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -98,9 +99,18 @@ class CollectorTest(unittest.TestCase):
         self.assertSetEqual(set(actual), set(expected_error_kinds))
 
     def _add_license_metadata(
-        self, target: str, name: str, files: list[str]
+        self,
+        target: str,
+        name: str,
+        files: list[str],
+        bazel_licenses_collection_file: str | None = None,
     ) -> None:
         target_label = GnLabel.from_str(target)
+        collection_label = (
+            target_label.create_child_from_str(bazel_licenses_collection_file)
+            if bazel_licenses_collection_file is not None
+            else None
+        )
         self.metadata_db.add_license_metadata(
             GnLicenseMetadata(
                 target_label=target_label,
@@ -108,6 +118,7 @@ class CollectorTest(unittest.TestCase):
                 license_files=tuple(
                     [target_label.create_child_from_str(s) for s in files]
                 ),
+                bazel_licenses_collection_file=collection_label,
             )
         )
 
@@ -604,6 +615,85 @@ class CollectorTest(unittest.TestCase):
         )
 
         self._collect_and_assert_licenses({})
+
+    #################### Bazel licenses collection validation
+
+    def test_bazel_licenses_collection_clean(self) -> None:
+        collection_path = (
+            self.temp_dir_path / "out/obj/pkg/my_pkg/licenses_collection.json"
+        )
+        collection_path.parent.mkdir(parents=True, exist_ok=True)
+        collection_path.write_text(
+            json.dumps(
+                {
+                    "root_target": "@@//pkg:my_pkg",
+                    "licenses": [],
+                    "unlicensed_targets": [],
+                }
+            )
+        )
+        self._add_license_metadata(
+            target="//pkg:my_pkg.license",
+            name="my_pkg",
+            files=["//out/obj/pkg/my_pkg/licenses.spdx.json"],
+            bazel_licenses_collection_file="//out/obj/pkg/my_pkg/licenses_collection.json",
+        )
+        self._add_applicable_licenses_metadata(
+            target="//pkg:my_pkg",
+            licenses=["//pkg:my_pkg.license"],
+        )
+
+        self._collect_and_assert_licenses(
+            {"my_pkg": ["//out/obj/pkg/my_pkg/licenses.spdx.json"]}
+        )
+        self.assertIn(
+            str(collection_path), self.collector.file_access.visited_files
+        )
+
+    def test_bazel_licenses_collection_unlicensed_target_fails(self) -> None:
+        collection_path = (
+            self.temp_dir_path / "out/obj/pkg/my_pkg/licenses_collection.json"
+        )
+        collection_path.parent.mkdir(parents=True, exist_ok=True)
+        collection_path.write_text(
+            json.dumps(
+                {
+                    "root_target": "@@//pkg:my_pkg",
+                    "licenses": [],
+                    "unlicensed_targets": [
+                        {
+                            "label": "@@googletest+//:gtest_prod",
+                            "build_file_path": "BUILD.bazel",
+                            "rule_kind": "cc_library",
+                        }
+                    ],
+                }
+            )
+        )
+        self._add_license_metadata(
+            target="//pkg:my_pkg.license",
+            name="my_pkg",
+            files=["//out/obj/pkg/my_pkg/licenses.spdx.json"],
+            bazel_licenses_collection_file="//out/obj/pkg/my_pkg/licenses_collection.json",
+        )
+        self._add_applicable_licenses_metadata(
+            target="//pkg:my_pkg",
+            licenses=["//pkg:my_pkg.license"],
+        )
+        self._add_applicable_licenses_metadata(
+            target="//pkg:other_consumer",
+            licenses=["//pkg:my_pkg.license"],
+        )
+
+        self._collect_and_assert_errors(
+            [CollectorErrorKind.BAZEL_UNLICENSED_TARGET]
+        )
+        # Checked once per collection file even when referenced by multiple targets.
+        self.assertEqual(len(self.collector.errors), 1)
+        self.assertIn(
+            "@@googletest+//:gtest_prod", self.collector.errors[0].debug_hint
+        )
+        self.assertIn("@@//pkg:my_pkg", self.collector.errors[0].debug_hint)
 
 
 if __name__ == "__main__":

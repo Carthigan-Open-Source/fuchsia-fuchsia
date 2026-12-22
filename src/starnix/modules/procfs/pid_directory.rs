@@ -13,7 +13,7 @@ use starnix_core::task::{
     CurrentTask, Pid, Task, TaskContainer, TaskEntryScope, TaskExecReadScope, path_from_root,
     register_delayed_call,
 };
-use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
+use starnix_core::vfs::buffers::{InputBuffer, InputBufferExt, OutputBuffer};
 use starnix_core::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
 use starnix_core::vfs::pseudo::simple_file::{
     BytesFile, BytesFileOps, SimpleFileNode, parse_i32_file, parse_unsigned_file,
@@ -964,7 +964,7 @@ impl FileOps for AttrNode {
             return error!(EINVAL);
         }
 
-        let data = data.read_all()?;
+        let data = data.read_to_vec_limited(*PAGE_SIZE as usize)?;
         let data_len = data.len();
         security::set_procattr(current_task, self.attr, data.as_slice())?;
         Ok(data_len)
@@ -1670,6 +1670,9 @@ impl DynamicFileSource for MmRangeFile {
     }
 }
 
+// Maximum bytes copied on writes to `/proc/<pid>/comm`, matching Linux's `TASK_COMM_LEN - 1`.
+const MAX_COMM_WRITE_BYTES: usize = 15;
+
 /// `CommFile` implements `proc/<pid>/comm` file.
 #[derive(Clone)]
 pub struct CommFile {
@@ -1699,15 +1702,20 @@ impl DynamicFileSource for CommFile {
         _offset: usize,
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno> {
+        // Copy at most `MAX_COMM_WRITE_BYTES` bytes before looking up the target task so
+        // unreadable buffers return `EFAULT` rather than `ESRCH` or `EINVAL` and trailing guard
+        // pages are never touched, then drain the remainder only after validation succeeds and
+        // report the full `count` (matching Linux). On `count == 0`, `read_to_vec_limited` reads
+        // 0 bytes without touching user memory and clears the task command name.
+        let count = data.available();
+        let bytes = data.read_to_vec_limited(MAX_COMM_WRITE_BYTES)?;
         let task = self.target.get_task()?;
         if !Arc::ptr_eq(&task.thread_group(), &current_task.thread_group()) {
             return error!(EINVAL);
         }
-        // What happens if userspace writes to this file in multiple syscalls? We need more
-        // detailed tests to see when the data is actually committed back to the task.
-        let bytes = data.read_all()?;
+        data.drain();
         task.set_command_name(task.command_from_comm(&bytes));
-        Ok(bytes.len())
+        Ok(count)
     }
 }
 
@@ -2116,6 +2124,25 @@ impl DynamicFileSource for StatmFile {
     }
 }
 
+/// Writes `comm` to `sink`, escaping newlines as `\n` and backslashes as `\\` while leaving all
+/// other bytes verbatim (including tabs and non-UTF-8 bytes), matching Linux's `/proc/<pid>/status`
+/// `Name:` field output.
+fn write_escaped_comm(sink: &mut DynamicFileBuf, comm: &[u8]) {
+    if !comm.iter().any(|b| matches!(*b, b'\n' | b'\\')) {
+        sink.write(comm);
+        return;
+    }
+    sink.write_iter(
+        comm.iter()
+            .flat_map(|b| match *b {
+                b'\n' => &b"\\n"[..],
+                b'\\' => &b"\\\\"[..],
+                _ => std::slice::from_ref(b),
+            })
+            .copied(),
+    );
+}
+
 #[derive(Clone)]
 pub struct StatusFile {
     target: TaskContainer,
@@ -2136,7 +2163,7 @@ impl DynamicFileSource for StatusFile {
         sink.reserve(1024);
 
         sink.write(b"Name:\t");
-        sink.write(task.persistent_info.command_guard().comm_name());
+        write_escaped_comm(sink, task.persistent_info.command_guard().comm_name());
         sink.write(b"\n");
 
         if let Ok(fs) = task.fs() {
@@ -2313,97 +2340,170 @@ fn update_oom_score_adj(
     Ok(())
 }
 
+#[derive(Clone)]
 struct OomAdjFile {
     target: TaskContainer,
 }
+
 impl OomAdjFile {
     fn new_node(target: TaskContainer) -> impl FsNodeOps {
-        BytesFile::new_node(Self { target })
+        SimpleFileNode::new(move |_| Ok(Self { target: target.clone() }))
     }
 }
 
-impl BytesFileOps for OomAdjFile {
-    fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
-        let value = parse_i32_file(&data)?;
-        if !(OOM_ADJUST_MIN..=OOM_ADJUST_MAX).contains(&value) && value != OOM_DISABLE {
-            return error!(EINVAL);
-        }
-        let oom_score_adj = if value == OOM_ADJUST_MAX {
-            OOM_SCORE_ADJ_MAX as i16
-        } else {
-            ((value * OOM_SCORE_ADJ_MAX) / -OOM_DISABLE) as i16
-        };
-        update_oom_score_adj(current_task, &self.target, oom_score_adj, true)
+// Maximum bytes copied and reported written for `/proc/<pid>/oom_adj` and `oom_score_adj`.
+const MAX_OOM_ADJ_WRITE_BYTES: usize = 12;
+
+fn write_bounded_oom_adj(
+    data: &mut dyn InputBuffer,
+    apply: impl FnOnce(i32) -> Result<(), Errno>,
+) -> Result<usize, Errno> {
+    let bytes = data.read_to_vec_limited(MAX_OOM_ADJ_WRITE_BYTES)?;
+    let value = parse_i32_file(&bytes)?;
+    apply(value)?;
+    // Match Linux's clamped return value without draining unread bytes so `data.bytes_read()`
+    // matches the returned byte count.
+    Ok(bytes.len())
+}
+
+impl FileOps for OomAdjFile {
+    fileops_impl_seekable!();
+    fileops_impl_noop_sync!();
+
+    fn write(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        _offset: usize,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        write_bounded_oom_adj(data, |value| {
+            if !(OOM_ADJUST_MIN..=OOM_ADJUST_MAX).contains(&value) && value != OOM_DISABLE {
+                return error!(EINVAL);
+            }
+            let oom_score_adj = if value == OOM_ADJUST_MAX {
+                OOM_SCORE_ADJ_MAX as i16
+            } else {
+                ((value * OOM_SCORE_ADJ_MAX) / -OOM_DISABLE) as i16
+            };
+            update_oom_score_adj(current_task, &self.target, oom_score_adj, true)
+        })
     }
 
-    fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+    fn read(
+        &self,
+        _file: &FileObject,
+        _current_task: &CurrentTask,
+        offset: usize,
+        data: &mut dyn OutputBuffer,
+    ) -> Result<usize, Errno> {
         let task = self.target.get_task()?;
         let oom_score_adj = i32::from(task.thread_group().read().oom_score_adj);
         let oom_adj = ((oom_score_adj * -OOM_DISABLE) / OOM_SCORE_ADJ_MAX).min(OOM_ADJUST_MAX);
-        Ok(serialize_for_file(oom_adj).into())
+        data.write_tail(&serialize_for_file(oom_adj), offset)
     }
 }
 
+#[derive(Clone)]
 struct OomScoreAdjFile {
     target: TaskContainer,
 }
 
 impl OomScoreAdjFile {
     fn new_node(target: TaskContainer) -> impl FsNodeOps {
-        BytesFile::new_node(Self { target })
+        SimpleFileNode::new(move |_| Ok(Self { target: target.clone() }))
     }
 }
 
-impl BytesFileOps for OomScoreAdjFile {
-    fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
-        let value = parse_i32_file(&data)?;
-        if !(OOM_SCORE_ADJ_MIN..=OOM_SCORE_ADJ_MAX).contains(&value) {
-            return error!(EINVAL);
-        }
-        update_oom_score_adj(current_task, &self.target, value as i16, false)
+impl FileOps for OomScoreAdjFile {
+    fileops_impl_seekable!();
+    fileops_impl_noop_sync!();
+
+    fn write(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        _offset: usize,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        write_bounded_oom_adj(data, |value| {
+            if !(OOM_SCORE_ADJ_MIN..=OOM_SCORE_ADJ_MAX).contains(&value) {
+                return error!(EINVAL);
+            }
+            update_oom_score_adj(current_task, &self.target, value as i16, false)
+        })
     }
 
-    fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+    fn read(
+        &self,
+        _file: &FileObject,
+        _current_task: &CurrentTask,
+        offset: usize,
+        data: &mut dyn OutputBuffer,
+    ) -> Result<usize, Errno> {
         let task = self.target.get_task()?;
         let oom_score_adj = task.thread_group().read().oom_score_adj;
-        Ok(serialize_for_file(oom_score_adj).into())
+        data.write_tail(&serialize_for_file(oom_score_adj), offset)
     }
 }
 
+// Maximum bytes copied on writes to `/proc/<pid>/timerslack_ns`, matching Linux's numeric buffer.
+const MAX_TIMERSLACK_WRITE_BYTES: usize = 66;
+
+#[derive(Clone)]
 struct TimerslackNsFile {
     target: TaskContainer,
 }
 
 impl TimerslackNsFile {
     fn new_node(target: TaskContainer) -> impl FsNodeOps {
-        BytesFile::new_node(Self { target })
+        SimpleFileNode::new(move |_| Ok(Self { target: target.clone() }))
     }
 }
 
-impl BytesFileOps for TimerslackNsFile {
-    fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
+impl FileOps for TimerslackNsFile {
+    fileops_impl_seekable!();
+    fileops_impl_noop_sync!();
+
+    fn write(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        _offset: usize,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        let count = data.available();
+        let bytes = data.read_to_vec_limited(MAX_TIMERSLACK_WRITE_BYTES)?;
+        let value = parse_unsigned_file(&bytes)?;
+
         let target_task = self.target.get_task()?;
         let same_task = current_task.task.pid == target_task.pid;
         if !same_task {
             security::check_task_capable(current_task, CAP_SYS_NICE)?;
             security::check_task_setscheduler_access(current_task, &target_task)?;
-        };
+        }
 
-        let value = parse_unsigned_file(&data)?;
+        data.drain();
         target_task.write().set_timerslack_ns(value);
-        Ok(())
+        Ok(count)
     }
 
-    fn read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+    fn read(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        offset: usize,
+        data: &mut dyn OutputBuffer,
+    ) -> Result<usize, Errno> {
         let target_task = self.target.get_task()?;
         let same_task = current_task.task.pid == target_task.pid;
         if !same_task {
             security::check_task_capable(current_task, CAP_SYS_NICE)?;
             security::check_task_getscheduler_access(current_task, &target_task)?;
-        };
+        }
 
         let timerslack_ns = target_task.read().timerslack_ns;
-        Ok(serialize_for_file(timerslack_ns).into())
+        data.write_tail(&serialize_for_file(timerslack_ns), offset)
     }
 }
 
@@ -2471,6 +2571,7 @@ mod tests {
         spawn_kernel_with_features_and_run,
     };
     use starnix_core::vfs::aio::AioContext;
+    use starnix_core::vfs::buffers::UserBuffersInputBuffer;
     use starnix_core::vfs::{
         AccessCheck, FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, TimeUpdateType,
         VecInputBuffer, VecOutputBuffer, new_memfd,
@@ -2570,6 +2671,96 @@ mod tests {
                 // Like Linux, an exiting task keeps reporting its run state until it has exited.
                 target_task.write().set_exiting(ExitStatus::Exit(0));
                 assert!(has_line("State:\tR (running)"));
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_status_file_escapes_comm() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let target_task = create_task(current_task.kernel(), "status_escape_target");
+                let status_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatusFile {
+                        target: TaskContainer::from_task(&target_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+                let comm_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(CommFile {
+                        target: TaskContainer::from_task(&target_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+                let stat_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatFile {
+                        target: TaskContainer::from_task(&target_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+
+                let read_all = |file: &FileHandle| -> Vec<u8> {
+                    let mut buf = VecOutputBuffer::new(2048);
+                    let n = file.read_at(current_task, 0, &mut buf).expect("read proc file");
+                    buf.data()[..n].to_vec()
+                };
+
+                let fifteen_newlines = [b'\n'; 15];
+                let fifteen_newlines_escaped = b"\\n".repeat(15);
+                let fifteen_backslashes = [b'\\'; 15];
+                let fifteen_backslashes_escaped = b"\\\\".repeat(15);
+                let alternating_16 = b"\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\";
+                let mut alternating_15_escaped = b"\\n\\\\".repeat(7);
+                alternating_15_escaped.extend_from_slice(b"\\n");
+
+                let cases: &[(&[u8], &[u8], &[u8])] = &[
+                    (b"", b"", b""),
+                    (b"plain_comm", b"plain_comm", b"plain_comm"),
+                    (b"a\nGroups:\t1007", b"a\nGroups:\t1007", b"a\\nGroups:\t1007"),
+                    (b"a\\nb", b"a\\nb", b"a\\\\nb"),
+                    (b"a\tb", b"a\tb", b"a\tb"),
+                    (&fifteen_newlines, &fifteen_newlines, &fifteen_newlines_escaped),
+                    (&fifteen_backslashes, &fifteen_backslashes, &fifteen_backslashes_escaped),
+                    (alternating_16, &alternating_16[..15], &alternating_15_escaped),
+                    (b"x\xff\n\xfe\\y", b"x\xff\n\xfe\\y", b"x\xff\\n\xfe\\\\y"),
+                ];
+
+                for &(input, expected_raw, expected_escaped) in cases {
+                    target_task.set_command_name(TaskCommand::new(input));
+
+                    let status = read_all(&status_file);
+                    let mut lines = status.split(|&b| b == b'\n');
+                    let first_line = lines.next().expect("status has Name line");
+                    let mut expected_name_line = b"Name:\t".to_vec();
+                    expected_name_line.extend_from_slice(expected_escaped);
+                    assert_eq!(first_line, expected_name_line.as_slice());
+                    assert_eq!(
+                        status.split(|&b| b == b'\n').filter(|l| l.starts_with(b"Name:\t")).count(),
+                        1
+                    );
+                    assert_eq!(
+                        status
+                            .split(|&b| b == b'\n')
+                            .filter(|l| l.starts_with(b"Groups:\t"))
+                            .count(),
+                        1
+                    );
+
+                    // `/proc/<pid>/comm` and `/proc/<pid>/stat` must remain unescaped.
+                    let mut expected_comm = expected_raw.to_vec();
+                    expected_comm.push(b'\n');
+                    assert_eq!(read_all(&comm_file), expected_comm);
+
+                    let stat = read_all(&stat_file);
+                    let open = stat.iter().position(|&b| b == b'(').expect("stat '('");
+                    let close = stat.iter().rposition(|&b| b == b')').expect("stat ')'");
+                    assert_eq!(&stat[open + 1..close], expected_raw);
+                }
             },
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
         )
@@ -4148,8 +4339,7 @@ mod tests {
         .await;
 
         let path_ro = path.to_string();
-        let ro_options =
-            FileSystemOptions { flags: FileSystemFlags::RDONLY.into(), ..Default::default() };
+        let ro_options = FileSystemOptions { flags: FileSystemFlags::RDONLY, ..Default::default() };
         spawn_kernel_with_procfs_and_options(
             KernelFeatures::default(),
             ro_options,
@@ -5156,6 +5346,176 @@ mod tests {
                 assert!(weak_mm.upgrade().is_none());
                 assert!(weak_task.upgrade().is_none());
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_proc_pid_control_writes_respect_guard_page_bounds() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let base = map_memory_anywhere(&current_task, 2 * *PAGE_SIZE);
+            let guard = (base + page_size).expect("guard address");
+            current_task.mm().expect("task mm").unmap(guard, page_size).expect("unmap guard");
+
+            let open_self = |name: &str| {
+                current_task
+                    .open_file(format!("/proc/self/{name}").as_bytes().into(), OpenFlags::RDWR)
+                    .unwrap_or_else(|e| panic!("open /proc/self/{name}: {e}"))
+            };
+
+            // `comm`: 15 bytes immediately before the guard page (ending at the guard-page end)
+            // succeeds and returns `count`; `count == 0` at the guard page returns 0 without
+            // faulting and clears `comm`.
+            let comm_file = open_self("comm");
+            let comm_addr = (base + (page_size - MAX_COMM_WRITE_BYTES)).expect("comm addr");
+            let comm_len = page_size + MAX_COMM_WRITE_BYTES;
+            current_task.write_memory(comm_addr, b"0123456789abcde").expect("write comm");
+            let mut comm_input =
+                UserBuffersInputBuffer::unified_new_at(&current_task, comm_addr, comm_len)
+                    .expect("input");
+            assert_eq!(comm_file.write(&current_task, &mut comm_input), Ok(comm_len));
+            assert_eq!(comm_input.bytes_read(), comm_len);
+            assert_eq!(
+                current_task.persistent_info.command_guard().comm_name(),
+                b"0123456789abcde"
+            );
+
+            let mut empty_comm =
+                UserBuffersInputBuffer::unified_new_at(&current_task, guard, 0).expect("input");
+            assert_eq!(comm_file.write(&current_task, &mut empty_comm), Ok(0));
+            assert_eq!(current_task.persistent_info.command_guard().comm_name(), b"");
+
+            // `timerslack_ns`: 66 bytes immediately before the guard page succeeds and returns
+            // `count`; `count == 0` returns `EINVAL`.
+            let ts_file = open_self("timerslack_ns");
+            let ts_addr = (base + (page_size - MAX_TIMERSLACK_WRITE_BYTES)).expect("ts addr");
+            let ts_len = page_size + MAX_TIMERSLACK_WRITE_BYTES;
+            current_task.write_memory(ts_addr, &[0u8; MAX_TIMERSLACK_WRITE_BYTES]).expect("zero");
+            current_task.write_memory(ts_addr, b"77777\n").expect("write timerslack");
+            let mut ts_input =
+                UserBuffersInputBuffer::unified_new_at(&current_task, ts_addr, ts_len)
+                    .expect("input");
+            assert_eq!(ts_file.write(&current_task, &mut ts_input), Ok(ts_len));
+            assert_eq!(ts_input.bytes_read(), ts_len);
+            assert_eq!(current_task.read().timerslack_ns, 77777);
+
+            let mut empty_ts =
+                UserBuffersInputBuffer::unified_new_at(&current_task, guard, 0).expect("input");
+            assert_eq!(ts_file.write(&current_task, &mut empty_ts), Err(errno!(EINVAL)));
+
+            // Crossing the guard page within the 66-byte window returns `EFAULT`.
+            let ts_short_addr =
+                (base + (page_size - (MAX_TIMERSLACK_WRITE_BYTES - 1))).expect("ts short addr");
+            let ts_short_len = page_size + MAX_TIMERSLACK_WRITE_BYTES - 1;
+            let mut ts_fault =
+                UserBuffersInputBuffer::unified_new_at(&current_task, ts_short_addr, ts_short_len)
+                    .expect("input");
+            assert_eq!(ts_file.write(&current_task, &mut ts_fault), Err(errno!(EFAULT)));
+            assert_eq!(ts_fault.bytes_read(), 0);
+
+            // `oom_score_adj` and `oom_adj`: 12 bytes immediately before the guard page succeed
+            // returning 12; `count == 0` returns `EINVAL`.
+            let oom_addr = (base + (page_size - MAX_OOM_ADJ_WRITE_BYTES)).expect("oom addr");
+            let oom_len = page_size + MAX_OOM_ADJ_WRITE_BYTES;
+            for (name, payload, expected_score) in
+                [("oom_score_adj", b"100\n".as_slice(), 100i16), ("oom_adj", b"0\n".as_slice(), 0)]
+            {
+                let file = open_self(name);
+                current_task.write_memory(oom_addr, &[0u8; MAX_OOM_ADJ_WRITE_BYTES]).expect("zero");
+                current_task.write_memory(oom_addr, payload).expect("write oom");
+                let mut input =
+                    UserBuffersInputBuffer::unified_new_at(&current_task, oom_addr, oom_len)
+                        .expect("input");
+                assert_eq!(file.write(&current_task, &mut input), Ok(MAX_OOM_ADJ_WRITE_BYTES));
+                assert_eq!(input.bytes_read(), MAX_OOM_ADJ_WRITE_BYTES);
+                assert_eq!(current_task.thread_group().read().oom_score_adj, expected_score);
+
+                let mut empty =
+                    UserBuffersInputBuffer::unified_new_at(&current_task, guard, 0).expect("input");
+                assert_eq!(file.write(&current_task, &mut empty), Err(errno!(EINVAL)));
+
+                // Crossing the guard page within the 12-byte window returns `EFAULT`.
+                let oom_short_addr =
+                    (base + (page_size - (MAX_OOM_ADJ_WRITE_BYTES - 1))).expect("oom short addr");
+                let oom_short_len = page_size + MAX_OOM_ADJ_WRITE_BYTES - 1;
+                let mut oom_fault = UserBuffersInputBuffer::unified_new_at(
+                    &current_task,
+                    oom_short_addr,
+                    oom_short_len,
+                )
+                .expect("input");
+                assert_eq!(file.write(&current_task, &mut oom_fault), Err(errno!(EFAULT)));
+                assert_eq!(oom_fault.bytes_read(), 0);
+            }
+
+            // `attr/current`: clamps the read to `PAGE_SIZE` bytes (never `EFAULT` at `base`),
+            // while starting at `base + 1` crosses into the guard page and returns `EFAULT`.
+            let attr_file = open_self("attr/current");
+            let mut attr_input =
+                UserBuffersInputBuffer::unified_new_at(&current_task, base, page_size + 1)
+                    .expect("input");
+            assert_eq!(attr_file.write(&current_task, &mut attr_input), Err(errno!(EINVAL)));
+            assert_eq!(attr_input.bytes_read(), page_size);
+
+            let attr_offset = (base + 1usize).expect("offset addr");
+            let mut attr_fault =
+                UserBuffersInputBuffer::unified_new_at(&current_task, attr_offset, page_size)
+                    .expect("input");
+            assert_eq!(attr_file.write(&current_task, &mut attr_fault), Err(errno!(EFAULT)));
+            assert_eq!(attr_fault.bytes_read(), 0);
+
+            // Cross-task `timerslack_ns` and `comm`: unreadable buffers fail with `EFAULT` before
+            // task/permission checks, and rejected valid writes do not drain trailing bytes.
+            let unpriv = Credentials::with_ids(1000, 1000);
+            let other_task = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            other_task.set_creds(unpriv.clone());
+            current_task.set_creds(unpriv);
+            let other_pid = other_task.get_pid();
+
+            let other_ts = current_task
+                .open_file(
+                    format!("/proc/{other_pid}/timerslack_ns").as_bytes().into(),
+                    OpenFlags::WRONLY,
+                )
+                .expect("open other timerslack_ns");
+            let mut other_ts_fault =
+                UserBuffersInputBuffer::unified_new_at(&current_task, ts_short_addr, ts_short_len)
+                    .expect("input");
+            assert_eq!(other_ts.write(&current_task, &mut other_ts_fault), Err(errno!(EFAULT)));
+            assert_eq!(other_ts_fault.bytes_read(), 0);
+
+            let mut other_ts_denied =
+                UserBuffersInputBuffer::unified_new_at(&current_task, ts_addr, ts_len)
+                    .expect("input");
+            assert_eq!(other_ts.write(&current_task, &mut other_ts_denied), Err(errno!(EPERM)));
+            assert_eq!(other_ts_denied.bytes_read(), MAX_TIMERSLACK_WRITE_BYTES);
+            assert_eq!(other_ts_denied.available(), page_size);
+
+            let other_comm = current_task
+                .open_file(format!("/proc/{other_pid}/comm").as_bytes().into(), OpenFlags::WRONLY)
+                .expect("open other comm");
+            let comm_short_addr =
+                (base + (page_size - (MAX_COMM_WRITE_BYTES - 1))).expect("comm short addr");
+            let comm_short_len = page_size + MAX_COMM_WRITE_BYTES - 1;
+            let mut other_comm_fault = UserBuffersInputBuffer::unified_new_at(
+                &current_task,
+                comm_short_addr,
+                comm_short_len,
+            )
+            .expect("input");
+            assert_eq!(other_comm.write(&current_task, &mut other_comm_fault), Err(errno!(EFAULT)));
+            assert_eq!(other_comm_fault.bytes_read(), 0);
+
+            let mut other_comm_denied =
+                UserBuffersInputBuffer::unified_new_at(&current_task, comm_addr, comm_len)
+                    .expect("input");
+            assert_eq!(
+                other_comm.write(&current_task, &mut other_comm_denied),
+                Err(errno!(EINVAL))
+            );
+            assert_eq!(other_comm_denied.bytes_read(), MAX_COMM_WRITE_BYTES);
+            assert_eq!(other_comm_denied.available(), page_size);
         })
         .await;
     }

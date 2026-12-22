@@ -60,11 +60,11 @@ impl GetPeerAddr for BroadcastSourceAddressGetter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::task::Poll;
     use fidl::endpoints::create_proxy_and_stream;
     use fuchsia_async as fasync;
     use futures::pin_mut;
     use futures::stream::StreamExt;
-    use futures::task::Poll;
 
     #[fuchsia::test]
     async fn test_local_peer_addr_cache() {

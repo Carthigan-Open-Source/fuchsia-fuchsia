@@ -3,12 +3,12 @@
 // found in the LICENSE file.
 use crate::crypto;
 use crate::dir::InlineDentry;
-use crate::reader::{NEW_ADDR, NULL_ADDR, Reader};
-use crate::superblock::{BLOCK_SIZE, FEATURE_FLEXIBLE_INLINE_XATTR};
+use crate::reader::{BlockAddr, COMPRESS_ADDR, NEW_ADDR, NULL_ADDR, Reader};
+use crate::superblock::{BLOCK_SIZE, FEATURE_COMPRESSION, FEATURE_FLEXIBLE_INLINE_XATTR};
 use crate::xattr::{DEFAULT_INLINE_XATTR_SIZE, XattrEntry, XattrHeader, decode_xattr};
 use anyhow::{Error, anyhow, ensure};
 use bitflags::bitflags;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use storage_device::buffer::Buffer;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Ref, Unaligned};
@@ -39,6 +39,11 @@ bitflags! {
 }
 
 impl Mode {
+    pub fn is_regular_file(self) -> bool {
+        // The file type is a 4-bit field (S_IFMT), not independent flags.
+        self.bits() & 0o170000 == 0o100000
+    }
+
     pub fn is_symlink(self) -> bool {
         // The file type is a 4-bit field (S_IFMT), not independent flags.
         self.bits() & 0o170000 == 0o120000
@@ -63,6 +68,7 @@ bitflags! {
         const Data = 0b00000010;
         const Dentry = 0b00000100;
         const ExtraAttr = 0b00100000;
+        const CompressReleased = 0b10000000;
     }
 }
 
@@ -70,8 +76,30 @@ bitflags! {
 pub struct Flags(u32);
 bitflags! {
     impl Flags: u32 {
+        const Compression = 0x00000004;
+        const NoCompression = 0x00000400;
         const Casefold = 0x40000000;
     }
+}
+
+/// F2FS compression parameters parsed from an inode's flags and extra attributes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CompressionParams {
+    pub algorithm: u8,
+    pub log_cluster_size: u8,
+    pub flags: u16,
+    pub released: bool,
+}
+
+/// A contiguous run of data blocks belonging to a compressed F2FS file, distinguishing
+/// compressed cluster blocks (`compressed == true`, mapped in slots `1..=k` after `COMPRESS_ADDR`
+/// in slot `0`) from uncompressed blocks (`compressed == false`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CompressedDataExtent {
+    pub logical_block_num: u32,
+    pub physical_block_num: u32,
+    pub length: u32,
+    pub compressed: bool,
 }
 
 #[repr(C, packed)]
@@ -233,9 +261,22 @@ impl Debug for Inode {
     }
 }
 
+fn is_allocated_nid(nid: u32) -> bool {
+    nid != NULL_ADDR && nid != NEW_ADDR
+}
+
 impl Inode {
     /// Attempt to load (and validate) an inode at a given nid.
     pub(super) async fn try_load(f2fs: &impl Reader, ino: u32) -> Result<Box<Inode>, Error> {
+        ensure!(is_allocated_nid(ino), "Invalid inode number {ino}");
+        let max_node_blocks = f2fs.max_node_blocks();
+        let mut visited_nids = HashSet::new();
+        visited_nids.insert(ino);
+        ensure!(
+            visited_nids.len() <= max_node_blocks,
+            "Inode {ino} exceeds maximum valid node count ({max_node_blocks})"
+        );
+
         let mut block_addrs = vec![];
         let mut raw_xattr = vec![];
         let mut this = {
@@ -251,7 +292,12 @@ impl Inode {
             //   InodeFooter
             let (header, rest): (Ref<_, InodeHeader>, _) = Ref::from_prefix(&data[..]).unwrap();
             let (rest, footer): (_, Ref<_, InodeFooter>) = Ref::from_suffix(rest).unwrap();
-            ensure!(footer.ino == ino, "Footer ino doesn't match.");
+            let footer_ino = footer.ino;
+            let footer_nid = footer.nid;
+            ensure!(
+                footer_ino == ino && footer_nid == ino,
+                "Footer ino/nid doesn't match: expected {ino}, got ino={footer_ino}, nid={footer_nid}"
+            );
 
             // nids are additional nodes pointing to data blocks. index has a specific meaning:
             //  - 0..2 => nid of nodes that contain addresses to data blocks.
@@ -324,12 +370,20 @@ impl Inode {
             let mut i_addrs: Vec<u32> = Vec::new();
 
             if header.inline_flags.contains(InlineFlags::Data) {
+                ensure!(
+                    nids.iter().all(|&nid| nid == NULL_ADDR),
+                    "Inline data inode must not have external node pointers"
+                );
                 // Inline data skips the first address slot then repurposes the remainder as data.
                 ensure!(rest.len() >= 4, "Invalid inline data (insufficient remaining space)");
                 let data = &rest[4..];
                 ensure!(header.size <= data.len() as u64, "Invalid or corrupt inode.");
                 inline_data = Some(data[..header.size as usize].to_vec().into_boxed_slice());
             } else if header.inline_flags.contains(InlineFlags::Dentry) {
+                ensure!(
+                    nids.iter().all(|&nid| nid == NULL_ADDR),
+                    "Inline dentry inode must not have external node pointers"
+                );
                 // Repurposes i_addr to store a set of directory entry records.
                 inline_dentry = Some(InlineDentry::try_from_bytes(rest)?);
             } else {
@@ -357,124 +411,337 @@ impl Inode {
 
         // Note that this call is done outside the above block to reduce the size of the future
         // that '.await' produces by ensuring any unnecessary local variables are out of scope.
-        if this.header.xattr_nid != 0 {
-            let node_block = f2fs.read_node(this.header.xattr_nid).await?;
-            raw_xattr.extend_from_slice(&node_block.to_vec());
-            this.block_addrs.push(f2fs.get_nat_entry(this.header.xattr_nid).await?.block_addr);
+        let xattr_nid = this.header.xattr_nid;
+        if is_allocated_nid(xattr_nid) {
+            ensure!(
+                visited_nids.insert(xattr_nid),
+                "Duplicate or self-referential xattr_nid {xattr_nid} in inode {ino}"
+            );
+            ensure!(
+                visited_nids.len() <= max_node_blocks,
+                "Inode {ino} exceeds maximum valid node count ({max_node_blocks})"
+            );
+            {
+                let node_block = f2fs.read_node(xattr_nid).await?;
+                let node_bytes = node_block.to_vec();
+                let (xattr_payload, xattr_footer): (_, Ref<_, InodeFooter>) =
+                    Ref::from_suffix(&node_bytes[..])
+                        .map_err(|_| anyhow!("Xattr node block too small"))?;
+                let footer_ino = xattr_footer.ino;
+                let footer_nid = xattr_footer.nid;
+                ensure!(
+                    footer_ino == ino && footer_nid == xattr_nid,
+                    "Xattr node footer mismatch: expected ino={ino}, nid={xattr_nid}, \
+                     got ino={footer_ino}, nid={footer_nid}"
+                );
+                raw_xattr.extend_from_slice(xattr_payload);
+            }
+            this.block_addrs.push(f2fs.get_nat_entry(xattr_nid).await?.block_addr);
         }
         this.xattr = decode_xattr(&raw_xattr)?;
 
         this.context = crypto::try_read_context_from_xattr(&this.xattr)?;
 
         // The set of blocks making up the file begin with i_addrs. If more blocks are required
-        // nids[0..5] are used. Zero pages (nid == NULL_ADDR) can be omitted at any level.
-        for (i, nid) in this.nids.into_iter().enumerate() {
-            if nid == NULL_ADDR {
-                continue;
+        // nids[0..5] are used. Zero/unallocated pages (NULL_ADDR or NEW_ADDR) are omitted.
+        // Push in reverse so LIFO pop() traverses sequentially allocated nodes in forward order,
+        // preserving read_raw_block's forward readahead.
+        let mut worklist: Vec<(u32, u8)> = Vec::new();
+        for (i, nid) in this.nids.into_iter().enumerate().rev() {
+            if is_allocated_nid(nid) {
+                let depth = match i {
+                    0..2 => 0,
+                    2..4 => 1,
+                    4 => 2,
+                    _ => unreachable!(),
+                };
+                worklist.push((nid, depth));
             }
-            match i {
-                0..2 => {
-                    this.nid_pages.insert(nid, f2fs.read_node(nid).await?.try_into()?);
-                    this.block_addrs.push(f2fs.get_nat_entry(nid).await?.block_addr);
-                }
-                2..4 => {
-                    let indirect = Box::<RawAddrBlock>::try_from(f2fs.read_node(nid).await?)?;
-                    this.block_addrs.push(f2fs.get_nat_entry(nid).await?.block_addr);
-                    for nid in indirect.addrs {
-                        if nid != NULL_ADDR {
-                            this.nid_pages.insert(nid, f2fs.read_node(nid).await?.try_into()?);
-                            this.block_addrs.push(f2fs.get_nat_entry(nid).await?.block_addr);
-                        }
+        }
+        while let Some((nid, depth)) = worklist.pop() {
+            ensure!(visited_nids.insert(nid), "Duplicate or cyclic nid {nid} in inode {ino}");
+            ensure!(
+                visited_nids.len() <= max_node_blocks,
+                "Inode {ino} exceeds maximum valid node count ({max_node_blocks})"
+            );
+            let block = Box::<RawAddrBlock>::try_from(f2fs.read_node(nid).await?)?;
+            let footer_ino = block.footer.ino;
+            let footer_nid = block.footer.nid;
+            ensure!(
+                footer_ino == ino && footer_nid == nid,
+                "Node block footer mismatch: expected ino={ino}, nid={nid}, \
+                 got ino={footer_ino}, nid={footer_nid}"
+            );
+            this.block_addrs.push(f2fs.get_nat_entry(nid).await?.block_addr);
+            if depth > 0 {
+                let addrs = block.addrs;
+                for child_nid in addrs.into_iter().rev() {
+                    if is_allocated_nid(child_nid) {
+                        worklist.push((child_nid, depth - 1));
                     }
-                    this.nid_pages.insert(nid, indirect);
                 }
-                4 => {
-                    let double_indirect =
-                        Box::<RawAddrBlock>::try_from(f2fs.read_node(nid).await?)?;
-                    this.block_addrs.push(f2fs.get_nat_entry(nid).await?.block_addr);
-                    for nid in double_indirect.addrs {
-                        if nid != NULL_ADDR {
-                            let indirect =
-                                Box::<RawAddrBlock>::try_from(f2fs.read_node(nid).await?)?;
-                            this.block_addrs.push(f2fs.get_nat_entry(nid).await?.block_addr);
-                            for nid in indirect.addrs {
-                                if nid != NULL_ADDR {
-                                    this.nid_pages
-                                        .insert(nid, f2fs.read_node(nid).await?.try_into()?);
-                                    this.block_addrs
-                                        .push(f2fs.get_nat_entry(nid).await?.block_addr);
-                                }
-                            }
-                            this.nid_pages.insert(nid, indirect);
-                        }
-                    }
-                    this.nid_pages.insert(nid, double_indirect);
-                }
-                _ => unreachable!(),
             }
+            this.nid_pages.insert(nid, block);
+        }
+
+        if f2fs.superblock_features() & FEATURE_COMPRESSION != 0 {
+            this.compression_params()?;
+        } else {
+            let mode = this.header.mode;
+            let flags = this.header.flags;
+            ensure!(
+                !mode.is_regular_file() || !flags.contains(Flags::Compression),
+                "Compressed inode without FEATURE_COMPRESSION"
+            );
         }
 
         Ok(this)
     }
 
-    /// Walks through the data blocks of the file in order, handling sparse regions.
-    /// Emits extents of (logical_block_num, physical_block_num, length).
-    pub fn data_blocks(&self) -> DataBlocksIter<'_> {
-        DataBlocksIter {
-            iter: BlockIter { inode: self, stage: 0, offset: 0, a: 0, b: 0, c: 0 },
-            next_block: None,
+    /// Returns F2FS compression parameters if `Flags::Compression` is set on a regular file inode.
+    ///
+    /// Directories may carry `Flags::Compression` for child inheritance, but Linux F2FS never
+    /// compresses directory blocks or rounds down their `addrs_per_page` slot counts.
+    pub fn compression_params(&self) -> Result<Option<CompressionParams>, Error> {
+        let mode = self.header.mode;
+        let flags = self.header.flags;
+        if !mode.is_regular_file() || !flags.contains(Flags::Compression) {
+            return Ok(None);
+        }
+        ensure!(
+            !flags.contains(Flags::NoCompression),
+            "Inode cannot have both Compression and NoCompression flags set"
+        );
+        ensure!(
+            !self.header.inline_flags.intersects(InlineFlags::Data | InlineFlags::Dentry),
+            "Compressed file cannot have inline data or dentries"
+        );
+        let extra = self
+            .extra
+            .as_ref()
+            .ok_or_else(|| anyhow!("Compressed inode missing InodeExtraAttr"))?;
+        ensure!(
+            extra.extra_size as usize >= std::mem::size_of::<InodeExtraAttr>(),
+            "Compressed inode extra_size {} too small for compression fields",
+            { extra.extra_size }
+        );
+        ensure!(
+            (2..=8).contains(&extra.log_cluster_size),
+            "Compressed inode log_cluster_size {} out of range (2..=8)",
+            extra.log_cluster_size
+        );
+        Ok(Some(CompressionParams {
+            algorithm: extra.compression_algorithm,
+            log_cluster_size: extra.log_cluster_size,
+            flags: extra.compression_flags,
+            released: self.header.inline_flags.contains(InlineFlags::CompressReleased),
+        }))
+    }
+
+    /// Returns the number of logical data block slots stored directly in `i_addrs`, matching
+    /// Linux F2FS `addrs_per_page(inode, true)`: rounded down to a multiple of `cluster_blocks`
+    /// on compressed inodes so clusters never straddle dnode boundaries.
+    ///
+    /// Manually constructed inodes with invalid compression metadata fall back to the unaligned
+    /// count; `Inode::try_load` validates compression metadata at load time.
+    pub fn addrs_per_inode(&self) -> u32 {
+        let raw = self.i_addrs.len() as u32;
+        if let Some(cluster_blocks) = self.compressed_cluster_blocks() {
+            raw & !(cluster_blocks - 1)
+        } else {
+            raw
         }
     }
 
-    /// Get the address of a specific logical data block.
-    /// NULL_ADDR and NEW_ADDR should be considered sparse (unallocated) zero blocks.
-    pub fn data_block_addr(&self, mut block_num: u32) -> u32 {
-        let offset = block_num;
-
-        if block_num < self.i_addrs.len() as u32 {
-            return self.i_addrs[block_num as usize];
+    /// Returns the number of logical data block slots per direct node block, matching Linux F2FS
+    /// `addrs_per_page(inode, false)`: `ALIGN_DOWN(ADDR_BLOCK_NUM_ADDR, cluster_blocks)` on
+    /// compressed inodes (e.g. `1016` for 4-block clusters), otherwise `ADDR_BLOCK_NUM_ADDR`.
+    ///
+    /// Manually constructed inodes with invalid compression metadata fall back to the unaligned
+    /// count; `Inode::try_load` validates compression metadata at load time.
+    pub fn addrs_per_direct_block(&self) -> u32 {
+        if let Some(cluster_blocks) = self.compressed_cluster_blocks() {
+            ADDR_BLOCK_NUM_ADDR & !(cluster_blocks - 1)
+        } else {
+            ADDR_BLOCK_NUM_ADDR
         }
-        block_num -= self.i_addrs.len() as u32;
+    }
 
-        // After we adjust for i_addrs, all offsets are simple constants.
-        const NID0_END: u32 = ADDR_BLOCK_NUM_ADDR;
-        const NID1_END: u32 = NID0_END + ADDR_BLOCK_NUM_ADDR;
-        const NID2_END: u32 = NID1_END + ADDR_BLOCK_NUM_ADDR * ADDR_BLOCK_NUM_ADDR;
-        const NID3_END: u32 = NID2_END + ADDR_BLOCK_NUM_ADDR * ADDR_BLOCK_NUM_ADDR;
+    fn compressed_cluster_blocks(&self) -> Option<u32> {
+        let params = self.compression_params().ok().flatten()?;
+        Some(1u32 << params.log_cluster_size)
+    }
 
-        let mut iter = match block_num {
-            ..NID0_END => {
-                let a = block_num;
-                BlockIter { inode: self, stage: 1, offset, a, b: 0, c: 0 }
-            }
-            ..NID1_END => {
-                let a = block_num - NID0_END;
-                BlockIter { inode: self, stage: 2, offset, a, b: 0, c: 0 }
-            }
-            ..NID2_END => {
-                block_num -= NID1_END;
-                let a = block_num / ADDR_BLOCK_NUM_ADDR;
-                let b = block_num % ADDR_BLOCK_NUM_ADDR;
-                BlockIter { inode: self, stage: 3, offset, a, b, c: 0 }
-            }
-            ..NID3_END => {
-                block_num -= NID2_END;
-                let a = block_num / ADDR_BLOCK_NUM_ADDR;
-                let b = block_num % ADDR_BLOCK_NUM_ADDR;
-                BlockIter { inode: self, stage: 4, offset, a, b, c: 0 }
-            }
-            _ => {
-                block_num -= NID3_END;
-                let a = block_num / ADDR_BLOCK_NUM_ADDR / ADDR_BLOCK_NUM_ADDR;
-                let b = (block_num / ADDR_BLOCK_NUM_ADDR) % ADDR_BLOCK_NUM_ADDR;
-                let c = block_num % ADDR_BLOCK_NUM_ADDR;
-                BlockIter { inode: self, stage: 5, offset, a, b, c }
+    /// Walks data blocks of a compressed file, interpreting `COMPRESS_ADDR` in cluster slot 0 and
+    /// validating that compressed clusters occupy contiguous slots `1..=k` (`1 <= k <
+    /// cluster_blocks`). Never merges across EOF (`ceil(size / BLOCK_SIZE)`), matching
+    /// [`Self::data_blocks`].
+    pub fn compressed_data_extents(&self) -> Result<Vec<CompressedDataExtent>, Error> {
+        let params = self
+            .compression_params()?
+            .ok_or_else(|| anyhow!("compressed_data_extents called on uncompressed inode"))?;
+        let cluster_blocks = 1u32 << params.log_cluster_size;
+        let size = self.header.size;
+        let max_size = BLOCK_SIZE as u64 * u32::MAX as u64;
+        ensure!(size <= max_size, "Compressed inode size {size} exceeds F2FS block limit");
+        let file_end = size.div_ceil(BLOCK_SIZE as u64) as u32;
+        let mut iter = BlockIter::new(self).peekable();
+        let mut out: Vec<CompressedDataExtent> = Vec::new();
+        let mut push_extent = |log: u32, addr: u32, compressed: bool| {
+            if let Some(last) = out.last_mut()
+                && last.compressed == compressed
+                && Some(log) == last.logical_block_num.checked_add(last.length)
+                && Some(addr) == last.physical_block_num.checked_add(last.length)
+                && log != file_end
+            {
+                last.length += 1;
+            } else {
+                out.push(CompressedDataExtent {
+                    logical_block_num: log,
+                    physical_block_num: addr,
+                    length: 1,
+                    compressed,
+                });
             }
         };
-        if let Some((logical, physical)) = iter.next() {
-            if logical == offset { physical } else { NULL_ADDR }
+
+        while let Some(&(first_log, first_addr)) = iter.peek() {
+            let cluster_start = (first_log / cluster_blocks) * cluster_blocks;
+            let cluster_end = cluster_start.checked_add(cluster_blocks).ok_or_else(|| {
+                anyhow!("Compressed cluster offset overflow at block {cluster_start}")
+            })?;
+
+            if first_log == cluster_start && first_addr == COMPRESS_ADDR {
+                iter.next(); // consume COMPRESS_ADDR marker in slot 0
+                let mut expected_log = cluster_start + 1;
+                let mut count = 0u32;
+                while let Some(&(log, addr)) = iter.peek() {
+                    if log >= cluster_end {
+                        break;
+                    }
+                    ensure!(
+                        addr != COMPRESS_ADDR,
+                        "Unexpected COMPRESS_ADDR at non-zero cluster slot {log}"
+                    );
+                    ensure!(
+                        log == expected_log,
+                        "Non-contiguous compressed cluster slot {log} (expected {expected_log})"
+                    );
+                    iter.next();
+                    expected_log += 1;
+                    count += 1;
+                    push_extent(log, addr, true);
+                }
+                ensure!(count >= 1, "Empty compressed cluster at block {cluster_start}");
+            } else {
+                while let Some(&(log, addr)) = iter.peek() {
+                    if log >= cluster_end {
+                        break;
+                    }
+                    ensure!(
+                        addr != COMPRESS_ADDR,
+                        "Unexpected COMPRESS_ADDR at non-zero cluster slot {log}"
+                    );
+                    iter.next();
+                    push_extent(log, addr, false);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Walks through the data blocks of the file in order, handling sparse regions.
+    /// Emits extents of (logical_block_num, physical_block_num, length). On compressed inodes,
+    /// slot-0 `COMPRESS_ADDR` markers are emitted verbatim; use [`Self::compressed_data_extents`].
+    pub fn data_blocks(&self) -> DataBlocksIter<'_> {
+        DataBlocksIter { iter: BlockIter::new(self), next_block: None }
+    }
+
+    /// Get the address of a specific logical data block.
+    ///
+    /// Returns [`BlockAddr::Compressed`] for slot 0 of a compressed cluster (use
+    /// [`Self::compressed_data_extents`] to read compressed files).
+    pub fn data_block_addr(&self, mut block_num: u32) -> BlockAddr {
+        let offset = block_num;
+        let addrs_per_inode = self.addrs_per_inode();
+        let direct_blks = self.addrs_per_direct_block();
+
+        if block_num < addrs_per_inode {
+            return BlockAddr::from(self.i_addrs[block_num as usize]);
+        }
+        block_num -= addrs_per_inode;
+
+        // Indirect node pointer blocks always hold `ADDR_BLOCK_NUM_ADDR` (1018) NIDs; only
+        // leaf direct node blocks round down to `direct_blks` on compressed inodes (matching
+        // Linux F2FS `get_node_path`).
+        let indirect_blks = direct_blks * ADDR_BLOCK_NUM_ADDR;
+        let nid0_end = direct_blks;
+        let nid1_end = nid0_end + direct_blks;
+        let nid2_end = nid1_end + indirect_blks;
+        let nid3_end = nid2_end + indirect_blks;
+
+        let mut iter = if block_num < nid0_end {
+            BlockIter {
+                inode: self,
+                addrs_per_inode,
+                addrs_per_direct_block: direct_blks,
+                stage: 1,
+                offset,
+                a: block_num,
+                b: 0,
+                c: 0,
+            }
+        } else if block_num < nid1_end {
+            BlockIter {
+                inode: self,
+                addrs_per_inode,
+                addrs_per_direct_block: direct_blks,
+                stage: 2,
+                offset,
+                a: block_num - nid0_end,
+                b: 0,
+                c: 0,
+            }
+        } else if block_num < nid2_end {
+            block_num -= nid1_end;
+            BlockIter {
+                inode: self,
+                addrs_per_inode,
+                addrs_per_direct_block: direct_blks,
+                stage: 3,
+                offset,
+                a: block_num / direct_blks,
+                b: block_num % direct_blks,
+                c: 0,
+            }
+        } else if block_num < nid3_end {
+            block_num -= nid2_end;
+            BlockIter {
+                inode: self,
+                addrs_per_inode,
+                addrs_per_direct_block: direct_blks,
+                stage: 4,
+                offset,
+                a: block_num / direct_blks,
+                b: block_num % direct_blks,
+                c: 0,
+            }
         } else {
-            NULL_ADDR
+            block_num -= nid3_end;
+            BlockIter {
+                inode: self,
+                addrs_per_inode,
+                addrs_per_direct_block: direct_blks,
+                stage: 5,
+                offset,
+                a: block_num / indirect_blks,
+                b: (block_num % indirect_blks) / direct_blks,
+                c: block_num % direct_blks,
+            }
+        };
+        match iter.next() {
+            Some((logical, physical)) if logical == offset => BlockAddr::from(physical),
+            _ => BlockAddr::Unallocated,
         }
     }
 }
@@ -533,6 +800,8 @@ impl Iterator for DataBlocksIter<'_> {
 
 struct BlockIter<'a> {
     inode: &'a Inode,
+    addrs_per_inode: u32,
+    addrs_per_direct_block: u32,
     stage: u32, // 0 -> i_addr, 1-> nids[0], 2 -> nids[1] -> ...
     offset: u32,
     a: u32, // depends on stage
@@ -540,14 +809,32 @@ struct BlockIter<'a> {
     c: u32, // used for nids[4] for double-indirection.
 }
 
+impl<'a> BlockIter<'a> {
+    fn new(inode: &'a Inode) -> Self {
+        Self {
+            inode,
+            addrs_per_inode: inode.addrs_per_inode(),
+            addrs_per_direct_block: inode.addrs_per_direct_block(),
+            stage: 0,
+            offset: 0,
+            a: 0,
+            b: 0,
+            c: 0,
+        }
+    }
+}
+
 impl Iterator for BlockIter<'_> {
     type Item = (u32, u32);
     fn next(&mut self) -> Option<Self::Item> {
+        let direct_blks = self.addrs_per_direct_block;
+        let indirect_blks = ADDR_BLOCK_NUM_ADDR * direct_blks;
         loop {
             match self.stage {
                 0 => {
-                    // i_addrs
-                    while let Some(&addr) = self.inode.i_addrs.get(self.a as usize) {
+                    // i_addrs (capped to `addrs_per_inode` on compressed inodes)
+                    while self.a < self.addrs_per_inode {
+                        let addr = self.inode.i_addrs[self.a as usize];
                         self.a += 1;
                         self.offset += 1;
                         if addr != NULL_ADDR && addr != NEW_ADDR {
@@ -563,10 +850,11 @@ impl Iterator for BlockIter<'_> {
 
                     if nid == NULL_ADDR || nid == NEW_ADDR {
                         self.stage += 1;
-                        self.offset += ADDR_BLOCK_NUM_ADDR;
+                        self.offset += direct_blks;
                     } else {
                         let addrs = self.inode.nid_pages.get(&nid).unwrap().addrs;
-                        while let Some(&addr) = addrs.get(self.a as usize) {
+                        while self.a < direct_blks {
+                            let addr = addrs[self.a as usize];
                             self.a += 1;
                             self.offset += 1;
                             if addr != NULL_ADDR && addr != NEW_ADDR {
@@ -583,16 +871,17 @@ impl Iterator for BlockIter<'_> {
                     // "indirect"
                     if nid == NULL_ADDR || nid == NEW_ADDR {
                         self.stage += 1;
-                        self.offset += ADDR_BLOCK_NUM_ADDR * ADDR_BLOCK_NUM_ADDR;
+                        self.offset += indirect_blks;
                     } else {
                         let addrs = self.inode.nid_pages.get(&nid).unwrap().addrs;
                         while let Some(&nid) = addrs.get(self.a as usize) {
                             if nid == NULL_ADDR || nid == NEW_ADDR {
                                 self.a += 1;
-                                self.offset += ADDR_BLOCK_NUM_ADDR;
+                                self.offset += direct_blks;
                             } else {
                                 let addrs = self.inode.nid_pages.get(&nid).unwrap().addrs;
-                                while let Some(&addr) = addrs.get(self.b as usize) {
+                                while self.b < direct_blks {
+                                    let addr = addrs[self.b as usize];
                                     self.b += 1;
                                     self.offset += 1;
                                     if addr != NULL_ADDR && addr != NEW_ADDR {
@@ -616,16 +905,17 @@ impl Iterator for BlockIter<'_> {
                         while let Some(&nid) = addrs.get(self.a as usize) {
                             if nid == NULL_ADDR || nid == NEW_ADDR {
                                 self.a += 1;
-                                self.offset += ADDR_BLOCK_NUM_ADDR * ADDR_BLOCK_NUM_ADDR;
+                                self.offset += indirect_blks;
                             } else {
                                 let addrs = self.inode.nid_pages.get(&nid).unwrap().addrs;
                                 while let Some(&nid) = addrs.get(self.b as usize) {
                                     if nid == NULL_ADDR || nid == NEW_ADDR {
                                         self.b += 1;
-                                        self.offset += ADDR_BLOCK_NUM_ADDR;
+                                        self.offset += direct_blks;
                                     } else {
                                         let addrs = self.inode.nid_pages.get(&nid).unwrap().addrs;
-                                        while let Some(&addr) = addrs.get(self.c as usize) {
+                                        while self.c < direct_blks {
+                                            let addr = addrs[self.c as usize];
                                             self.c += 1;
                                             self.offset += 1;
                                             if addr != NULL_ADDR && addr != NEW_ADDR {
@@ -671,7 +961,23 @@ mod test {
         data: HashMap<u32, Box<[u8; 4096]>>,
         nids: HashMap<u32, Box<[u8; 4096]>>,
         features: u32,
+        max_node_blocks: usize,
         allocator: BufferAllocator,
+    }
+
+    impl FakeReader {
+        fn new(nids: HashMap<u32, Box<[u8; 4096]>>, features: u32) -> Self {
+            Self {
+                data: HashMap::new(),
+                nids,
+                features,
+                max_node_blocks: usize::MAX,
+                allocator: BufferAllocator::new(
+                    const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
+                    BufferSource::new(BLOCK_SIZE * 10),
+                ),
+            }
+        }
     }
 
     #[async_trait]
@@ -706,6 +1012,10 @@ mod test {
             self.features
         }
 
+        fn max_node_blocks(&self) -> usize {
+            self.max_node_blocks
+        }
+
         async fn get_nat_entry(&self, nid: u32) -> Result<RawNatEntry, Error> {
             Ok(RawNatEntry { ino: nid, block_addr: 0, ..Default::default() })
         }
@@ -723,6 +1033,7 @@ mod test {
         header.inline_flags.set(InlineFlags::ExtraAttr, true);
         header.inline_flags.set(InlineFlags::Xattr, true);
         footer.ino = ino;
+        footer.nid = ino;
 
         let mut out = [0u8; BLOCK_SIZE];
         out[..std::mem::size_of::<InodeHeader>()].copy_from_slice(&header.as_bytes());
@@ -733,6 +1044,23 @@ mod test {
         Box::new(out)
     }
 
+    fn build_addr_block(ino: u32, nid: u32, addrs: &[u32]) -> Box<[u8; BLOCK_SIZE]> {
+        let mut node = RawAddrBlock::new_zeroed();
+        for (i, &addr) in addrs.iter().enumerate() {
+            node.addrs[i] = addr;
+        }
+        node.footer.ino = ino;
+        node.footer.nid = nid;
+        let mut out = Box::new([0u8; BLOCK_SIZE]);
+        out.copy_from_slice(node.as_bytes());
+        out
+    }
+
+    fn set_inode_nids(block: &mut [u8; BLOCK_SIZE], nids: [u32; 5]) {
+        let nids_offset = std::mem::size_of::<InodeHeader>() + INODE_BLOCK_MAX_ADDR * 4;
+        block[nids_offset..nids_offset + 20].copy_from_slice(nids.as_bytes());
+    }
+
     fn update_inode_header(block: &mut [u8; BLOCK_SIZE], update: impl FnOnce(&mut InodeHeader)) {
         let (header, _) = Ref::<_, InodeHeader>::from_prefix(&mut block[..]).unwrap();
         update(Ref::into_mut(header));
@@ -740,15 +1068,10 @@ mod test {
 
     #[fuchsia::test]
     async fn test_xattr_bounds() {
-        let mut reader = FakeReader {
-            data: [].into(),
-            nids: [(1, build_inode(1)), (2, [0u8; 4096].into()), (3, [0u8; 4096].into())].into(),
-            features: 0,
-            allocator: BufferAllocator::new(
-                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
-                BufferSource::new(BLOCK_SIZE * 10),
-            ),
-        };
+        let mut reader = FakeReader::new(
+            [(1, build_inode(1)), (2, [0u8; 4096].into()), (3, [0u8; 4096].into())].into(),
+            0,
+        );
         assert!(Inode::try_load(&reader, 1).await.is_ok());
 
         let header_len = std::mem::size_of::<InodeHeader>();
@@ -819,20 +1142,15 @@ mod test {
         let nids_offset = header_len + INODE_BLOCK_MAX_ADDR * 4;
         inode_block[nids_offset..nids_offset + 4].copy_from_slice(&10u32.to_le_bytes());
 
-        let mut reader = FakeReader {
-            data: [].into(),
-            nids: [(1, inode_block.clone()), (10, direct_block.clone())].into(),
-            features: FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
-            allocator: BufferAllocator::new(
-                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
-                BufferSource::new(BLOCK_SIZE * 10),
-            ),
-        };
+        let mut reader = FakeReader::new(
+            [(1, inode_block.clone()), (10, direct_block.clone())].into(),
+            FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
+        );
 
         let inode = Inode::try_load(&reader, 1).await.expect("flexible inline xattr inode loads");
         assert_eq!(inode.i_addrs.len(), expected_addrs);
-        assert_eq!(inode.data_block_addr((expected_addrs - 1) as u32), 5000);
-        assert_eq!(inode.data_block_addr(expected_addrs as u32), 9001);
+        assert_eq!(inode.data_block_addr((expected_addrs - 1) as u32), BlockAddr::Block(5000));
+        assert_eq!(inode.data_block_addr(expected_addrs as u32), BlockAddr::Block(9001));
         assert_eq!(inode.xattr.len(), 1);
         assert_eq!(inode.xattr[0].index, XattrIndex::User);
         assert_eq!(&*inode.xattr[0].name, b"k");
@@ -844,17 +1162,23 @@ mod test {
         update_inode_header(&mut no_xattr_block, |header| {
             header.inline_flags.set(InlineFlags::Xattr, false);
         });
+        no_xattr_block[nids_offset..nids_offset + 4].copy_from_slice(&11u32.to_le_bytes());
+        reader.nids.insert(11, build_addr_block(2, 11, &[9001]));
         reader.nids.insert(2, no_xattr_block);
         let footer_offset = BLOCK_SIZE - std::mem::size_of::<InodeFooter>();
         let mut footer = InodeFooter::new_zeroed();
         footer.ino = 2;
+        footer.nid = 2;
         reader.nids.get_mut(&2).unwrap()[footer_offset..].copy_from_slice(footer.as_bytes());
 
         let inode_no_xattr =
             Inode::try_load(&reader, 2).await.expect("inode without InlineFlags::Xattr loads");
         assert_eq!(inode_no_xattr.i_addrs.len(), expected_addrs);
-        assert_eq!(inode_no_xattr.data_block_addr((expected_addrs - 1) as u32), 5000);
-        assert_eq!(inode_no_xattr.data_block_addr(expected_addrs as u32), 9001);
+        assert_eq!(
+            inode_no_xattr.data_block_addr((expected_addrs - 1) as u32),
+            BlockAddr::Block(5000)
+        );
+        assert_eq!(inode_no_xattr.data_block_addr(expected_addrs as u32), BlockAddr::Block(9001));
         assert!(inode_no_xattr.xattr.is_empty());
 
         // Reject InlineFlags::Xattr with inline_xattr_size too small for XattrHeader.
@@ -863,6 +1187,7 @@ mod test {
         bad_xattr_block[header_len..header_len + extra_len].copy_from_slice(extra.as_bytes());
         reader.nids.insert(3, bad_xattr_block);
         footer.ino = 3;
+        footer.nid = 3;
         reader.nids.get_mut(&3).unwrap()[footer_offset..].copy_from_slice(footer.as_bytes());
         assert!(Inode::try_load(&reader, 3).await.is_err());
     }
@@ -900,15 +1225,10 @@ mod test {
             header.inline_flags.set(InlineFlags::Dentry, true);
         });
 
-        let reader = FakeReader {
-            data: [].into(),
-            nids: [(1, xattr_block), (2, dentry_block)].into(),
-            features: FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
-            allocator: BufferAllocator::new(
-                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
-                BufferSource::new(BLOCK_SIZE * 10),
-            ),
-        };
+        let reader = FakeReader::new(
+            [(1, xattr_block), (2, dentry_block)].into(),
+            FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
+        );
 
         let xattr_inode = Inode::try_load(&reader, 1)
             .await
@@ -939,20 +1259,143 @@ mod test {
         inode_block[header_len + 2..header_len + 4].copy_from_slice(&0u16.to_le_bytes());
         inode_block[header_len + 4..header_len + 8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
 
-        let reader = FakeReader {
-            data: [].into(),
-            nids: [(1, inode_block)].into(),
-            features: FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
-            allocator: BufferAllocator::new(
-                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
-                BufferSource::new(BLOCK_SIZE * 10),
-            ),
-        };
+        let reader = FakeReader::new(
+            [(1, inode_block)].into(),
+            FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
+        );
         let inode = Inode::try_load(&reader, 1).await.expect("short extra_size inode loads");
         let extra = inode.extra.expect("extra attrs present");
         assert_eq!({ extra.extra_size }, 4);
         assert_eq!({ extra.project_id }, 0);
-        assert_eq!(inode.data_block_addr(0), 0x1234_5678);
+        assert_eq!(inode.data_block_addr(0), BlockAddr::Block(0x1234_5678));
+    }
+
+    #[fuchsia::test]
+    async fn test_try_load_compression() {
+        let header_len = std::mem::size_of::<InodeHeader>();
+        let extra_len = std::mem::size_of::<InodeExtraAttr>();
+
+        let make_compressed_block =
+            |ino: u32, update_hdr: fn(&mut InodeHeader), extra: Option<InodeExtraAttr>| {
+                let mut block = build_inode(ino);
+                update_inode_header(&mut block, |header| {
+                    header.inline_flags.set(InlineFlags::Xattr, false);
+                    header.flags = Flags::Compression;
+                    update_hdr(header);
+                });
+                if let Some(extra) = extra {
+                    block[header_len..header_len + extra_len].copy_from_slice(extra.as_bytes());
+                }
+                block
+            };
+
+        let mut valid_extra = InodeExtraAttr::new_zeroed();
+        valid_extra.extra_size = extra_len as u16;
+        valid_extra.compressed_blocks = 7;
+        valid_extra.compression_algorithm = 1; // LZ4
+        valid_extra.log_cluster_size = 2; // 4 blocks
+        valid_extra.compression_flags = 0x0001; // COMPRESS_CHKSUM
+
+        // 1: Valid compressed regular file (with CompressReleased).
+        let valid_file = make_compressed_block(
+            1,
+            |h| h.inline_flags.set(InlineFlags::CompressReleased, true),
+            Some(valid_extra),
+        );
+        // 2: Directory with Flags::Compression and InlineFlags::Dentry (child inheritance).
+        let comp_dir = make_compressed_block(
+            2,
+            |h| {
+                h.mode = Mode::Directory;
+                h.inline_flags.set(InlineFlags::Dentry, true);
+            },
+            Some(valid_extra),
+        );
+        // 3: Missing ExtraAttr flag.
+        let no_extra_file =
+            make_compressed_block(3, |h| h.inline_flags.set(InlineFlags::ExtraAttr, false), None);
+        // 4: Truncated extra_size (smaller than InodeExtraAttr).
+        let mut short_extra = valid_extra;
+        short_extra.extra_size = (extra_len - 4) as u16;
+        let short_extra_file = make_compressed_block(4, |_| {}, Some(short_extra));
+        // 5: Invalid log_cluster_size.
+        let mut bad_log_extra = valid_extra;
+        bad_log_extra.log_cluster_size = 1;
+        let bad_log_file = make_compressed_block(5, |_| {}, Some(bad_log_extra));
+        // 6: Mutually exclusive Compression | NoCompression.
+        let conflict_flags_file = make_compressed_block(
+            6,
+            |h| h.flags = Flags::Compression | Flags::NoCompression,
+            Some(valid_extra),
+        );
+        // 7: Corrupt combination of Flags::Compression and InlineFlags::Data.
+        let inline_comp_file = make_compressed_block(
+            7,
+            |h| {
+                h.inline_flags.set(InlineFlags::Data, true);
+                h.size = 5;
+            },
+            Some(valid_extra),
+        );
+        // 8: Corrupt combination of Flags::Compression and InlineFlags::Dentry.
+        let inline_dentry_comp_file = make_compressed_block(
+            8,
+            |h| h.inline_flags.set(InlineFlags::Dentry, true),
+            Some(valid_extra),
+        );
+
+        let mut reader = FakeReader::new(
+            [
+                (1, valid_file),
+                (2, comp_dir),
+                (3, no_extra_file),
+                (4, short_extra_file),
+                (5, bad_log_file),
+                (6, conflict_flags_file),
+                (7, inline_comp_file),
+                (8, inline_dentry_comp_file),
+            ]
+            .into(),
+            FEATURE_EXTRA_ATTR,
+        );
+
+        // Without FEATURE_COMPRESSION: compressed regular files fail; directories succeed.
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+        let dir = Inode::try_load(&reader, 2)
+            .await
+            .expect("directory with Flags::Compression loads without FEATURE_COMPRESSION");
+        assert!(dir.inline_dentry.is_some());
+        assert_eq!(dir.compression_params().unwrap(), None);
+
+        // With FEATURE_COMPRESSION: valid file loads with deserialized extra fields; invalid fail.
+        reader.features |= FEATURE_COMPRESSION;
+        let inode =
+            Inode::try_load(&reader, 1).await.expect("valid compressed inode loads from raw bytes");
+        let extra = inode.extra.expect("extra attrs present");
+        assert_eq!({ extra.compressed_blocks }, 7);
+        assert_eq!(extra.compression_algorithm, 1);
+        assert_eq!(extra.log_cluster_size, 2);
+        assert_eq!({ extra.compression_flags }, 0x0001);
+        assert_eq!(
+            inode.compression_params().unwrap(),
+            Some(CompressionParams {
+                algorithm: 1,
+                log_cluster_size: 2,
+                flags: 0x0001,
+                released: true,
+            })
+        );
+        let dir = Inode::try_load(&reader, 2)
+            .await
+            .expect("directory with Flags::Compression loads with FEATURE_COMPRESSION");
+        assert!(dir.inline_dentry.is_some());
+        assert_eq!(dir.compression_params().unwrap(), None);
+        for bad_ino in 3..=8 {
+            assert!(
+                Inode::try_load(&reader, bad_ino).await.is_err(),
+                "expected Inode::try_load to reject invalid compressed inode {bad_ino}"
+            );
+        }
     }
 
     #[fuchsia::test]
@@ -965,20 +1408,126 @@ mod test {
             header.inline_flags.set(InlineFlags::Dentry, true);
         });
 
-        let reader = FakeReader {
-            data: [].into(),
-            nids: [(1, inode_block)].into(),
-            features: 0,
-            allocator: BufferAllocator::new(
-                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
-                BufferSource::new(BLOCK_SIZE * 10),
-            ),
-        };
+        let reader = FakeReader::new([(1, inode_block)].into(), 0);
         let inode = Inode::try_load(&reader, 1).await.expect("legacy inline dentry loads");
         let dentry = inode.inline_dentry.expect("inline_dentry parsed");
         // (923 * 4 - 200 - 4) = 3488 bytes -> 8 * 3488 / (8 * 19 + 1) = 182 entries
         // (without the 200-byte reservation, this would be 192 entries).
         assert_eq!(dentry.dentry.len(), 182);
+    }
+
+    #[fuchsia::test]
+    async fn test_rejects_cyclic_and_duplicate_nids() {
+        // Self-referential double-indirect node (nid 2 -> [2; 1018]) must be rejected immediately.
+        let mut inode_block = build_inode(1);
+        set_inode_nids(&mut inode_block, [0, 0, 0, 0, 2]);
+        let self_ref = build_addr_block(1, 2, &[2; ADDR_BLOCK_NUM_ADDR as usize]);
+        let reader = FakeReader::new([(1, inode_block), (2, self_ref)].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        // Direct node pointing back to inode itself (`nids[0] == ino`).
+        let mut inode_block = build_inode(1);
+        set_inode_nids(&mut inode_block, [1, 0, 0, 0, 0]);
+        let reader = FakeReader::new([(1, inode_block)].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        // Duplicate direct node across `nids[0]` and `nids[1]`.
+        let mut inode_block = build_inode(1);
+        set_inode_nids(&mut inode_block, [10, 10, 0, 0, 0]);
+        let reader =
+            FakeReader::new([(1, inode_block), (10, build_addr_block(1, 10, &[500]))].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        // xattr_nid colliding with inode or direct node.
+        let mut inode_block = build_inode(1);
+        update_inode_header(&mut inode_block, |h| h.xattr_nid = 1);
+        let reader = FakeReader::new([(1, inode_block)].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        let mut inode_block = build_inode(1);
+        update_inode_header(&mut inode_block, |h| h.xattr_nid = 10);
+        set_inode_nids(&mut inode_block, [10, 0, 0, 0, 0]);
+        let reader =
+            FakeReader::new([(1, inode_block), (10, build_addr_block(1, 10, &[500]))].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_rejects_mismatched_node_footer() {
+        // Wrong footer.nid on the inode block itself (footer.ino == 1, footer.nid != 1).
+        let mut bad_inode_block = build_inode(1);
+        let footer_offset = BLOCK_SIZE - std::mem::size_of::<InodeFooter>();
+        let mut footer = InodeFooter::read_from_bytes(&bad_inode_block[footer_offset..]).unwrap();
+        footer.nid = 2;
+        bad_inode_block[footer_offset..].copy_from_slice(footer.as_bytes());
+        let reader = FakeReader::new([(1, bad_inode_block)].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        // Wrong footer.ino on direct node block.
+        let mut inode_block = build_inode(1);
+        set_inode_nids(&mut inode_block, [10, 0, 0, 0, 0]);
+        let reader = FakeReader::new(
+            [(1, inode_block.clone()), (10, build_addr_block(99, 10, &[500]))].into(),
+            0,
+        );
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        // Wrong footer.nid on direct node block.
+        let reader =
+            FakeReader::new([(1, inode_block), (10, build_addr_block(1, 11, &[500]))].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        // Wrong footer on xattr node block.
+        let mut inode_block = build_inode(1);
+        update_inode_header(&mut inode_block, |h| h.xattr_nid = 20);
+        let bad_xattr = build_addr_block(99, 20, &[]);
+        let reader = FakeReader::new([(1, inode_block), (20, bad_xattr)].into(), 0);
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_inline_inode_rejects_nids_and_new_addr_is_skipped() {
+        // Inline data and inline dentry inodes with non-null nids[0] must be rejected.
+        for flag in [InlineFlags::Data, InlineFlags::Dentry] {
+            let mut inline_block = build_inode(1);
+            update_inode_header(&mut inline_block, |h| {
+                h.inline_flags.set(flag, true);
+            });
+            set_inode_nids(&mut inline_block, [10, 0, 0, 0, 0]);
+            let reader = FakeReader::new(
+                [(1, inline_block), (10, build_addr_block(1, 10, &[500]))].into(),
+                0,
+            );
+            assert!(Inode::try_load(&reader, 1).await.is_err());
+        }
+
+        // NEW_ADDR entries in nids[0..5] and indirect blocks are treated as unallocated.
+        let mut regular_block = build_inode(1);
+        set_inode_nids(&mut regular_block, [NEW_ADDR, NEW_ADDR, 10, NEW_ADDR, NEW_ADDR]);
+        let indirect = build_addr_block(1, 10, &[NEW_ADDR, NULL_ADDR]);
+        let reader = FakeReader::new([(1, regular_block), (10, indirect)].into(), 0);
+        let inode = Inode::try_load(&reader, 1).await.expect("NEW_ADDR nids should be skipped");
+        assert_eq!(inode.data_blocks().count(), 0);
+    }
+
+    #[fuchsia::test]
+    async fn test_rejects_inode_exceeding_max_node_blocks() {
+        let mut inode_block = build_inode(1);
+        set_inode_nids(&mut inode_block, [10, 11, 0, 0, 0]);
+        let mut reader = FakeReader::new(
+            [
+                (1, inode_block),
+                (10, build_addr_block(1, 10, &[500])),
+                (11, build_addr_block(1, 11, &[501])),
+            ]
+            .into(),
+            0,
+        );
+        reader.max_node_blocks = 2; // Only room for inode + 1 direct node, not 2.
+        assert!(Inode::try_load(&reader, 1).await.is_err());
+
+        reader.max_node_blocks = 3;
+        assert!(Inode::try_load(&reader, 1).await.is_ok());
     }
 }
 
@@ -1050,7 +1599,7 @@ mod tests {
         });
 
         // Also test data_block_addr while we're walking.
-        assert_eq!(inode.data_block_addr(0), 100);
+        assert_eq!(inode.data_block_addr(0), BlockAddr::Block(100));
 
         let mut iter = inode.data_blocks();
         assert_eq!(
@@ -1067,7 +1616,7 @@ mod tests {
                 length: 1
             })
         ); // i_addrs
-        assert_eq!(inode.data_block_addr(block_num), 1000);
+        assert_eq!(inode.data_block_addr(block_num), BlockAddr::Block(1000));
         block_num += ADDR_BLOCK_NUM_ADDR;
         assert_eq!(
             iter.next(),
@@ -1077,7 +1626,7 @@ mod tests {
                 length: 1
             })
         ); // nids[0]
-        assert_eq!(inode.data_block_addr(block_num), 1001);
+        assert_eq!(inode.data_block_addr(block_num), BlockAddr::Block(1001));
         block_num += ADDR_BLOCK_NUM_ADDR;
         assert_eq!(
             iter.next(),
@@ -1087,7 +1636,7 @@ mod tests {
                 length: 1
             })
         ); // nids[1]
-        assert_eq!(inode.data_block_addr(block_num), 1002);
+        assert_eq!(inode.data_block_addr(block_num), BlockAddr::Block(1002));
         block_num += ADDR_BLOCK_NUM_ADDR * ADDR_BLOCK_NUM_ADDR;
         assert_eq!(
             iter.next(),
@@ -1097,7 +1646,7 @@ mod tests {
                 length: 1
             })
         ); // nids[2]
-        assert_eq!(inode.data_block_addr(block_num), 1003);
+        assert_eq!(inode.data_block_addr(block_num), BlockAddr::Block(1003));
         block_num += ADDR_BLOCK_NUM_ADDR * ADDR_BLOCK_NUM_ADDR;
         assert_eq!(
             iter.next(),
@@ -1107,7 +1656,7 @@ mod tests {
                 length: 1
             })
         ); // nids[3]
-        assert_eq!(inode.data_block_addr(block_num), 1004);
+        assert_eq!(inode.data_block_addr(block_num), BlockAddr::Block(1004));
         block_num += ADDR_BLOCK_NUM_ADDR * ADDR_BLOCK_NUM_ADDR * ADDR_BLOCK_NUM_ADDR;
         assert_eq!(
             iter.next(),
@@ -1117,9 +1666,291 @@ mod tests {
                 length: 1
             })
         ); // nids[4]
-        assert_eq!(inode.data_block_addr(block_num), 1005);
+        assert_eq!(inode.data_block_addr(block_num), BlockAddr::Block(1005));
         assert_eq!(iter.next(), None);
-        assert_eq!(inode.data_block_addr(block_num - 1), 0);
-        assert_eq!(inode.data_block_addr(block_num + 1), 0);
+        assert_eq!(inode.data_block_addr(block_num - 1), BlockAddr::Unallocated);
+        assert_eq!(inode.data_block_addr(block_num + 1), BlockAddr::Unallocated);
+    }
+
+    #[fuchsia::test]
+    fn test_compressed_params_and_extents() {
+        let mut header = InodeHeader::new_zeroed();
+        header.mode = Mode::RegularFile;
+        header.flags = Flags::Compression;
+        header.inline_flags = InlineFlags::ExtraAttr | InlineFlags::CompressReleased;
+        header.size = 12 * BLOCK_SIZE as u64;
+
+        let mut extra = InodeExtraAttr::new_zeroed();
+        extra.extra_size = std::mem::size_of::<InodeExtraAttr>() as u16;
+        extra.compression_algorithm = 1; // LZ4
+        extra.log_cluster_size = 2; // 4 blocks
+        extra.compression_flags = 0x0001; // COMPRESS_CHKSUM
+
+        // Cluster 0 (0..4): compressed into 2 fragmented blocks (phys 50, phys 90)
+        // Cluster 1 (4..8): uncompressed contiguous 4 blocks (phys 200..204)
+        // Cluster 2 (8..12): compressed into 2 contiguous blocks (phys 300..302)
+        let mut i_addrs = vec![0u32; 16];
+        i_addrs[0] = COMPRESS_ADDR;
+        i_addrs[1] = 50;
+        i_addrs[2] = 90;
+        i_addrs[3] = NEW_ADDR;
+        i_addrs[4] = 200;
+        i_addrs[5] = 201;
+        i_addrs[6] = 202;
+        i_addrs[7] = 203;
+        i_addrs[8] = COMPRESS_ADDR;
+        i_addrs[9] = 300;
+        i_addrs[10] = 301;
+
+        let inode = Inode {
+            header,
+            extra: Some(extra),
+            inline_data: None,
+            inline_dentry: None,
+            i_addrs,
+            nids: [0; 5],
+            footer: InodeFooter::new_zeroed(),
+            nid_pages: HashMap::new(),
+            xattr: vec![],
+            context: None,
+            block_addrs: vec![],
+        };
+
+        assert_eq!(
+            inode.compression_params().unwrap(),
+            Some(CompressionParams {
+                algorithm: 1,
+                log_cluster_size: 2,
+                flags: 0x0001,
+                released: true,
+            })
+        );
+        assert_eq!(inode.data_block_addr(0), BlockAddr::Compressed);
+        assert_eq!(inode.data_block_addr(3), BlockAddr::Unallocated);
+        assert_eq!(
+            inode.compressed_data_extents().unwrap(),
+            vec![
+                CompressedDataExtent {
+                    logical_block_num: 1,
+                    physical_block_num: 50,
+                    length: 1,
+                    compressed: true,
+                },
+                CompressedDataExtent {
+                    logical_block_num: 2,
+                    physical_block_num: 90,
+                    length: 1,
+                    compressed: true,
+                },
+                CompressedDataExtent {
+                    logical_block_num: 4,
+                    physical_block_num: 200,
+                    length: 4,
+                    compressed: false,
+                },
+                CompressedDataExtent {
+                    logical_block_num: 9,
+                    physical_block_num: 300,
+                    length: 2,
+                    compressed: true,
+                },
+            ]
+        );
+
+        // Misplaced `COMPRESS_ADDR` at non-zero cluster slot must fail.
+        let mut bad = inode;
+        bad.i_addrs[5] = COMPRESS_ADDR;
+        assert!(bad.compressed_data_extents().is_err());
+
+        // Bare `COMPRESS_ADDR` with zero payload blocks must fail.
+        bad.i_addrs[0..4].copy_from_slice(&[COMPRESS_ADDR, NULL_ADDR, NULL_ADDR, NULL_ADDR]);
+        bad.i_addrs[5] = 201;
+        assert!(bad.compressed_data_extents().is_err());
+
+        // Non-contiguous payload slots inside a compressed cluster must fail.
+        bad.i_addrs[0..4].copy_from_slice(&[COMPRESS_ADDR, NULL_ADDR, 50, NULL_ADDR]);
+        assert!(bad.compressed_data_extents().is_err());
+
+        // `COMPRESS_ADDR` at a non-zero slot inside a compressed cluster must fail.
+        bad.i_addrs[0..4].copy_from_slice(&[COMPRESS_ADDR, COMPRESS_ADDR, 50, NULL_ADDR]);
+        assert!(bad.compressed_data_extents().is_err());
+    }
+
+    #[fuchsia::test]
+    fn test_compressed_dnode_cluster_alignment() {
+        // Linux F2FS rounds both `i_addrs` (`CUR_ADDRS_PER_INODE - inline_xattr_addrs`) and
+        // `ADDR_BLOCK_NUM_ADDR` (1018) down to a multiple of `cluster_blocks` on compressed
+        // inodes so clusters never straddle dnodes. Verify zero offset drift across `i_addrs`,
+        // `nids[0]`, `nids[1]`, and `nids[2]` (indirect).
+        let mut header = InodeHeader::new_zeroed();
+        header.mode = Mode::RegularFile;
+        header.flags = Flags::Compression;
+        header.inline_flags = InlineFlags::ExtraAttr;
+        let addrs_per_inode = 868u32; // ALIGN_DOWN(869, 4)
+        let direct_blks = 1016u32; // ALIGN_DOWN(1018, 4)
+        let ind_cluster = addrs_per_inode + 2 * direct_blks + direct_blks; // nids[2] child[1]
+        header.size = (ind_cluster + 4) as u64 * BLOCK_SIZE as u64;
+
+        let mut extra = InodeExtraAttr::new_zeroed();
+        extra.extra_size = std::mem::size_of::<InodeExtraAttr>() as u16;
+        extra.compression_algorithm = 1; // LZ4
+        extra.log_cluster_size = 2; // 4 blocks
+
+        // Deliberately non-multiple of 4 length (869); slot 868 is unused padding in Linux F2FS.
+        let mut i_addrs = vec![0u32; 869];
+        i_addrs[864] = COMPRESS_ADDR;
+        i_addrs[865] = 100;
+        i_addrs[866] = 101;
+        i_addrs[868] = COMPRESS_ADDR; // Padding slot beyond `addrs_per_inode`; must be ignored!
+
+        // Direct node 0 (nid 10): cluster at logical block 868 (slot 0..4 of nid 10)
+        // plus unused padding slots 1016..1018 that must be ignored.
+        let mut d0 = Box::new(RawAddrBlock::new_zeroed());
+        d0.addrs[0] = COMPRESS_ADDR;
+        d0.addrs[1] = 200;
+        d0.addrs[1016] = COMPRESS_ADDR;
+
+        // Direct node 1 (nid 11): cluster at logical block 868 + 1016 = 1884
+        let mut d1 = Box::new(RawAddrBlock::new_zeroed());
+        d1.addrs[0] = COMPRESS_ADDR;
+        d1.addrs[1] = 300;
+        d1.addrs[2] = 301;
+
+        // Indirect node 2 (nid 12) -> child[1] = direct node nid 13 (skipping child[0] = 1016 blks)
+        let mut ind = Box::new(RawAddrBlock::new_zeroed());
+        ind.addrs[1] = 13;
+        let mut d2 = Box::new(RawAddrBlock::new_zeroed());
+        d2.addrs[0] = COMPRESS_ADDR;
+        d2.addrs[1] = 400;
+
+        let mut nid_pages = HashMap::new();
+        nid_pages.insert(10, d0);
+        nid_pages.insert(11, d1);
+        nid_pages.insert(12, ind);
+        nid_pages.insert(13, d2);
+
+        let inode = Inode {
+            header,
+            extra: Some(extra),
+            inline_data: None,
+            inline_dentry: None,
+            i_addrs,
+            nids: [10, 11, 12, 0, 0],
+            footer: InodeFooter::new_zeroed(),
+            nid_pages,
+            xattr: vec![],
+            context: None,
+            block_addrs: vec![],
+        };
+
+        assert_eq!(inode.addrs_per_inode(), addrs_per_inode);
+        assert_eq!(inode.addrs_per_direct_block(), direct_blks);
+        assert_eq!(inode.data_block_addr(865), BlockAddr::Block(100));
+        assert_eq!(inode.data_block_addr(addrs_per_inode), BlockAddr::Compressed);
+        assert_eq!(inode.data_block_addr(addrs_per_inode + 1), BlockAddr::Block(200));
+        assert_eq!(inode.data_block_addr(addrs_per_inode + direct_blks + 1), BlockAddr::Block(300));
+        assert_eq!(inode.data_block_addr(ind_cluster + 1), BlockAddr::Block(400));
+
+        let extents = inode.compressed_data_extents().unwrap();
+        assert_eq!(
+            extents,
+            vec![
+                CompressedDataExtent {
+                    logical_block_num: 865,
+                    physical_block_num: 100,
+                    length: 2,
+                    compressed: true,
+                },
+                CompressedDataExtent {
+                    logical_block_num: addrs_per_inode + 1,
+                    physical_block_num: 200,
+                    length: 1,
+                    compressed: true,
+                },
+                CompressedDataExtent {
+                    logical_block_num: addrs_per_inode + direct_blks + 1,
+                    physical_block_num: 300,
+                    length: 2,
+                    compressed: true,
+                },
+                CompressedDataExtent {
+                    logical_block_num: ind_cluster + 1,
+                    physical_block_num: 400,
+                    length: 1,
+                    compressed: true,
+                },
+            ]
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_compressed_params_validation_and_non_regular() {
+        let mut header = InodeHeader::new_zeroed();
+        header.mode = Mode::Directory;
+        header.flags = Flags::Compression;
+        header.inline_flags = InlineFlags::ExtraAttr;
+        let mut extra = InodeExtraAttr::new_zeroed();
+        extra.extra_size = std::mem::size_of::<InodeExtraAttr>() as u16;
+        extra.compression_algorithm = 1;
+        extra.log_cluster_size = 2;
+
+        let make_inode = |header, extra: Option<InodeExtraAttr>| Inode {
+            header,
+            extra,
+            inline_data: None,
+            inline_dentry: None,
+            i_addrs: vec![0u32; 869],
+            nids: [0; 5],
+            footer: InodeFooter::new_zeroed(),
+            nid_pages: HashMap::new(),
+            xattr: vec![],
+            context: None,
+            block_addrs: vec![],
+        };
+
+        // Directories inherit `Flags::Compression` on Linux, so they must not be treated as
+        // compressed files or have their dnode address counts rounded down.
+        let dir = make_inode(header, Some(extra));
+        assert_eq!(dir.compression_params().unwrap(), None);
+        assert_eq!(dir.addrs_per_inode(), 869);
+        assert_eq!(dir.addrs_per_direct_block(), ADDR_BLOCK_NUM_ADDR);
+
+        // Symlinks share the `0o100000` bit in `S_IFMT` (`0o120000`) and are never compressed.
+        let mut symlink_hdr = header;
+        symlink_hdr.mode = Mode::from_bits_retain(0o120000);
+        assert_eq!(make_inode(symlink_hdr, Some(extra)).compression_params().unwrap(), None);
+
+        header.mode = Mode::RegularFile;
+        // Missing or truncated `InodeExtraAttr` must fail.
+        assert!(make_inode(header, None).compression_params().is_err());
+        let mut short_extra = extra;
+        short_extra.extra_size = (std::mem::size_of::<InodeExtraAttr>() - 4) as u16;
+        assert!(make_inode(header, Some(short_extra)).compression_params().is_err());
+
+        for bad_log in [0u8, 1, 9, 32, 255] {
+            let mut bad_extra = extra;
+            bad_extra.log_cluster_size = bad_log;
+            assert!(
+                make_inode(header, Some(bad_extra)).compression_params().is_err(),
+                "expected error for log_cluster_size={bad_log}"
+            );
+        }
+
+        let mut inline_hdr = header;
+        inline_hdr.inline_flags |= InlineFlags::Data;
+        assert!(make_inode(inline_hdr, Some(extra)).compression_params().is_err());
+        assert!(make_inode(inline_hdr, Some(extra)).compressed_data_extents().is_err());
+
+        let mut huge_hdr = header;
+        huge_hdr.size = u64::MAX;
+        assert!(make_inode(huge_hdr, Some(extra)).compressed_data_extents().is_err());
+
+        // `Compression | NoCompression` is mutually exclusive in Linux F2FS.
+        let mut conflict_hdr = header;
+        conflict_hdr.flags = Flags::Compression | Flags::NoCompression;
+        assert!(make_inode(conflict_hdr, Some(extra)).compression_params().is_err());
+
+        // `compressed_data_extents` rejects uncompressed inodes.
+        assert!(dir.compressed_data_extents().is_err());
     }
 }

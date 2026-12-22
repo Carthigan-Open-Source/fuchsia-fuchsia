@@ -19,6 +19,7 @@
 #include "src/developer/forensics/feedback/attachments/previous_boot_inspect.h"
 #include "src/developer/forensics/feedback/attachments/process_tree.h"
 #include "src/developer/forensics/feedback/attachments/provider.h"
+#include "src/developer/forensics/feedback/attachments/types.h"
 #include "src/developer/forensics/feedback/attachments/zxdump.h"
 #include "src/developer/forensics/feedback_data/inspect_data_budget.h"
 #include "src/developer/forensics/utils/cobalt/logger.h"
@@ -37,13 +38,13 @@ class AttachmentProviders {
                       std::unique_ptr<AttachmentProvider> previous_boot_logs,
                       timekeeper::Clock* clock, RedactorBase* redactor,
                       feedback_data::InspectDataBudget* inspect_data_budget,
-                      std::set<std::string> allowlist, cobalt::Logger* cobalt, zx::job root_job);
+                      const std::set<std::string>& allowlist, cobalt::Logger* cobalt,
+                      zx::job root_job);
 
   AttachmentManager* GetAttachmentManager() { return &attachment_manager_; }
 
-  // Returns the effective attachment allowlist, expanded to include all attachment keys provided
-  // by |previous_boot_logs_| when |feedback_data::kAttachmentLogSystemPrevious| is allowlisted.
-  const std::set<std::string>& Allowlist() const { return allowlist_; }
+  // Returns the concrete attachment keys matched by the allowlist.
+  const AttachmentKeys& Allowlist() const { return attachment_manager_.Allowlist(); }
 
   static std::unique_ptr<backoff::Backoff> AttachmentProviderBackoff();
 
@@ -59,7 +60,6 @@ class AttachmentProviders {
   ProcessTree process_tree_;
   StarnixDump starnix_dump_;
 
-  std::set<std::string> allowlist_;
   AttachmentManager attachment_manager_;
 };
 

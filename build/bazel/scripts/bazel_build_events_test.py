@@ -127,6 +127,77 @@ class BazelBuildEventsTest(unittest.TestCase):
         )
         self.assertEqual(pairs, [("//fake/scope:query_target", expected_file)])
 
+    def test_get_target_output_group_files_require_success(self) -> None:
+        events = [
+            {
+                "id": {"namedSet": {"id": "set-ok"}},
+                "namedSetOfFiles": {
+                    "files": [
+                        {
+                            "name": "pkg/ok.json",
+                            "pathPrefix": ["fake-out", "bin"],
+                        }
+                    ]
+                },
+            },
+            {
+                "id": {"namedSet": {"id": "set-fail"}},
+                "namedSetOfFiles": {
+                    "files": [
+                        {
+                            "name": "pkg/fail.json",
+                            "pathPrefix": ["fake-out", "bin"],
+                        }
+                    ]
+                },
+            },
+            {
+                "id": {"namedSet": {"id": "set-aborted"}},
+                "namedSetOfFiles": {
+                    "files": [
+                        {
+                            "name": "pkg/aborted.json",
+                            "pathPrefix": ["fake-out", "bin"],
+                        }
+                    ]
+                },
+            },
+            {
+                "id": {"targetCompleted": {"label": "//pkg:ok"}},
+                "completed": {
+                    "success": True,
+                    "outputGroup": [
+                        {"name": "grp", "fileSets": [{"id": "set-ok"}]}
+                    ],
+                },
+            },
+            {
+                "id": {"targetCompleted": {"label": "//pkg:fail"}},
+                "completed": {
+                    "success": False,
+                    "outputGroup": [
+                        {"name": "grp", "fileSets": [{"id": "set-fail"}]}
+                    ],
+                },
+            },
+            {
+                "id": {"targetCompleted": {"label": "//pkg:aborted"}},
+                "aborted": {"reason": "SKIPPED"},
+                "completed": {
+                    "success": True,
+                    "outputGroup": [
+                        {"name": "grp", "fileSets": [{"id": "set-aborted"}]}
+                    ],
+                },
+            },
+        ]
+        stream = bazel_build_events.BuildEventStream.from_events(events)
+        ok_path = os.path.join("fake-out", "bin", "pkg/ok.json")
+        self.assertEqual(
+            stream.get_target_output_group_files("grp", require_success=True),
+            [("//pkg:ok", ok_path)],
+        )
+
     def test_resolve_nested_named_sets(self) -> None:
         events = [
             {

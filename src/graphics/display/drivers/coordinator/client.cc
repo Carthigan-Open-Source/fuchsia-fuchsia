@@ -1176,13 +1176,6 @@ void Client::SetVsyncEnabled(SetVsyncEnabledRequestView request,
   TRACE_DURATION("gfx", "Display::Client::SetVsyncEnabled", "display_id", request->display_id.value,
                  "enabled", request->enabled);
 
-  // Opt-in is unconditional and permanent, even if `display_id` is unknown, so
-  // the event contract does not depend on hot-plug races.
-  if (!uses_split_vsync_events_) {
-    uses_split_vsync_events_ = true;
-    uses_split_vsync_events_property_.Set(true);
-  }
-
   const display::DisplayId display_id(request->display_id);
   auto display_configs_it = display_configs_.find(display_id);
   if (!display_configs_it.IsValid()) {
@@ -1194,7 +1187,6 @@ void Client::SetVsyncEnabled(SetVsyncEnabledRequestView request,
 }
 
 bool Client::IsVsync2Enabled(display::DisplayId display_id) const {
-  ZX_DEBUG_ASSERT(uses_split_vsync_events_);
   auto display_configs_it = display_configs_.find(display_id);
   return display_configs_it.IsValid() && display_configs_it->vsync_enabled_;
 }
@@ -1457,22 +1449,6 @@ void Client::NotifyOwnershipChange(bool client_has_ownership) {
       coordinator_listener_->OnClientOwnershipChange(client_has_ownership);
   if (!fidl_transport_status.ok()) {
     fdf::error("FIDL error calling OnClientOwnershipChange: {}", fidl_transport_status.error());
-  }
-}
-
-void Client::NotifyVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
-                         display::ConfigStamp config_stamp,
-                         display::VsyncAckCookie vsync_ack_cookie) {
-  ZX_DEBUG_ASSERT(controller_.IsRunningOnDriverDispatcher());
-
-  if (!coordinator_listener_.is_valid()) {
-    return;
-  }
-
-  fidl::OneWayStatus fidl_transport_status = coordinator_listener_->OnVsync(
-      display_id.ToFidl(), timestamp, config_stamp.ToFidl(), vsync_ack_cookie.ToFidl());
-  if (!fidl_transport_status.ok()) {
-    fdf::error("FIDL error calling OnVsync: {}", fidl_transport_status.error());
   }
 }
 
@@ -1949,36 +1925,19 @@ display::ConfigStamp Client::MapLatchedDriverConfigStamp(
   return client_stamp;
 }
 
-void Client::OnDisplayVsync(display::DisplayId display_id, zx_instant_mono_t timestamp,
-                            display::DriverConfigStamp driver_config_stamp) {
-  ZX_DEBUG_ASSERT(controller_.IsRunningOnDriverDispatcher());
-  ZX_DEBUG_ASSERT(!uses_split_vsync_events_);
-
-  const display::ConfigStamp client_stamp =
-      MapLatchedDriverConfigStamp(display_id, driver_config_stamp);
-
-  vsync_queue_.Push(ClientVsyncQueue::Message{.display_id = display_id,
-                                              .timestamp = zx::time_monotonic(timestamp),
-                                              .config_stamp = client_stamp,
-                                              .is_vsync2 = false});
-  DrainVsyncQueue();
-}
-
 void Client::OnDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp) {
   ZX_DEBUG_ASSERT(controller_.IsRunningOnDriverDispatcher());
-  ZX_DEBUG_ASSERT(uses_split_vsync_events_);
 
-  vsync_queue_.Push(ClientVsyncQueue::Message{.display_id = display_id,
-                                              .timestamp = timestamp,
-                                              .config_stamp = display::kInvalidConfigStamp,
-                                              .is_vsync2 = true});
+  vsync_queue_.Push(ClientVsyncQueue::Message{
+      .display_id = display_id,
+      .timestamp = timestamp,
+  });
   DrainVsyncQueue();
 }
 
 void Client::OnDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
                                     display::DriverConfigStamp driver_config_stamp) {
   ZX_DEBUG_ASSERT(controller_.IsRunningOnDriverDispatcher());
-  ZX_DEBUG_ASSERT(uses_split_vsync_events_);
 
   if (!display_configs_.find(display_id).IsValid()) {
     return;
@@ -2001,11 +1960,7 @@ void Client::DrainVsyncQueue() {
   // message would leave the client throttled forever.
   vsync_queue_.DrainUntilThrottled(
       [&](const ClientVsyncQueue::Message& message, display::VsyncAckCookie ack_cookie) {
-        if (message.is_vsync2) {
-          NotifyVsync2(message.display_id, message.timestamp, ack_cookie);
-        } else {
-          NotifyVsync(message.display_id, message.timestamp, message.config_stamp, ack_cookie);
-        }
+        NotifyVsync2(message.display_id, message.timestamp, ack_cookie);
       });
 }
 
@@ -2035,8 +1990,6 @@ void Client::AttachInspectNode(inspect::Node client_node) {
   node_ = std::move(client_node);
   node_.RecordUint("priority", priority().ValueForLogging());
   is_owner_property_ = node_.CreateBool("is_owner", false);
-  uses_split_vsync_events_property_ =
-      node_.CreateBool("uses_split_vsync_events", uses_split_vsync_events_);
 }
 
 }  // namespace display_coordinator

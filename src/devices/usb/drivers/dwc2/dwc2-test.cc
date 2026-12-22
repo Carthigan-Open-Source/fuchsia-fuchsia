@@ -6,6 +6,7 @@
 
 #include <fidl/fuchsia.hardware.platform.device/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.dci/cpp/wire.h>
+#include <fidl/fuchsia.hardware.usb.policy/cpp/fidl.h>
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
 #include <lib/driver/testing/cpp/driver_test.h>
@@ -254,6 +255,38 @@ class Dwc2Test : public testing::Test {
 
   void HandleEp0TimeoutRecovery(Dwc2& driver) { driver.HandleEp0TimeoutRecovery(); }
 
+  void HandleReset(Dwc2& driver) { driver.HandleReset(); }
+
+  void HandleEnumDone(Dwc2& driver) { driver.HandleEnumDone(); }
+
+  void HandleSuspend(Dwc2& driver) { driver.HandleSuspend(); }
+
+  void SetAddress(Dwc2& driver, uint8_t address) { driver.SetAddress(address); }
+
+  zx_status_t HandleSetupRequest(Dwc2& driver, fdescriptor::wire::UsbSetup setup,
+                                 size_t* out_actual) {
+    driver.cur_setup_ = setup;
+    return driver.HandleSetupRequest(out_actual);
+  }
+
+  size_t PolicyWatcherCount(Dwc2& driver) {
+    std::lock_guard<std::mutex> guard(driver.policy_lock_);
+    return driver.policy_watchers_.size();
+  }
+
+  size_t PendingPolicyWatcherCount(Dwc2& driver) {
+    std::lock_guard<std::mutex> guard(driver.policy_lock_);
+    size_t count = 0;
+    for (const auto& watcher : driver.policy_watchers_) {
+      if (watcher->HasPendingLocked()) {
+        ++count;
+      }
+    }
+    return count;
+  }
+
+  static constexpr size_t kMaxPolicyWatchers = Dwc2::kMaxPolicyWatchers;
+
   fidl::SyncClient<fuchsia_hardware_usb_dci::UsbDci> ConnectDciClient() {
     zx::result dci_client_end = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
     EXPECT_TRUE(dci_client_end.is_ok());
@@ -486,6 +519,8 @@ class FakeUsbDciInterface : public fidl::WireServer<fuchsia_hardware_usb_dci::Us
 
   void set_connected_callback(SetConnectedCallback cb) { set_connected_cb_ = std::move(cb); }
 
+  void set_control_status(zx_status_t status) { control_status_.store(status); }
+
   void SetConnected(SetConnectedRequestView request,
                     SetConnectedCompleter::Sync& completer) override {
     if (set_connected_cb_) {
@@ -499,7 +534,12 @@ class FakeUsbDciInterface : public fidl::WireServer<fuchsia_hardware_usb_dci::Us
   }
 
   void Control(ControlRequestView request, ControlCompleter::Sync& completer) override {
-    completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
+    const zx_status_t status = control_status_.load();
+    if (status == ZX_OK) {
+      completer.ReplySuccess(fidl::VectorView<uint8_t>());
+      return;
+    }
+    completer.Reply(zx::error(status));
   }
 
   void handle_unknown_method(
@@ -508,6 +548,7 @@ class FakeUsbDciInterface : public fidl::WireServer<fuchsia_hardware_usb_dci::Us
 
  private:
   SetConnectedCallback set_connected_cb_;
+  std::atomic<zx_status_t> control_status_{ZX_ERR_NOT_SUPPORTED};
 };
 
 }  // namespace
@@ -1884,6 +1925,440 @@ TEST_F(Dwc2Test, PeerCloseWithActiveAndQueuedTransfersRebindsCleanly) {
   EXPECT_EQ(ep2_client.client_end().channel().wait_one(ZX_CHANNEL_READABLE,
                                                        zx::time::infinite_past(), &observed),
             ZX_ERR_TIMED_OUT);
+}
+
+TEST_F(Dwc2Test, PolicyWatchDeviceState_TransitionsThroughUsb2States) {
+  namespace fpolicy = fuchsia_hardware_usb_policy;
+
+  FakeUsbDciInterface fake_dci;
+  fake_dci.set_control_status(ZX_OK);
+  std::optional<fpolicy::DeviceStateUpdate> update1;
+  libsync::Completion done1;
+  std::optional<fpolicy::DeviceStateUpdate> update2;
+  libsync::Completion done2;
+  fdf::UnownedSynchronizedDispatcher dci_dispatcher = dut_.runtime().StartBackgroundDispatcher();
+  fdf::UnownedSynchronizedDispatcher client_dispatcher = dut_.runtime().StartBackgroundDispatcher();
+  auto cleanup_dispatchers = fit::defer([&] {
+    libsync::Completion dci_done;
+    dut_.runtime().ShutdownBackgroundDispatcher(dci_dispatcher->get(), [&] { dci_done.Signal(); });
+    dci_done.Wait();
+    libsync::Completion client_done;
+    dut_.runtime().ShutdownBackgroundDispatcher(client_dispatcher->get(),
+                                                [&] { client_done.Signal(); });
+    client_done.Wait();
+  });
+
+  auto dci_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_dci::UsbDciInterface>();
+  ASSERT_TRUE(dci_endpoints.is_ok());
+  auto dci_binding = fidl::BindServer(dci_dispatcher->async_dispatcher(),
+                                      std::move(dci_endpoints->server), &fake_dci);
+  auto dci_client = ConnectDciClient();
+  ASSERT_TRUE(dci_client.is_valid());
+  ASSERT_TRUE(dci_client->SetInterface({std::move(dci_endpoints->client)}).is_ok());
+
+  zx::result policy_end1 = dut_.Connect<fpolicy::Service::Controller>();
+  ASSERT_TRUE(policy_end1.is_ok()) << policy_end1.status_string();
+  fidl::SharedClient<fpolicy::Controller> watcher1(std::move(*policy_end1),
+                                                   client_dispatcher->async_dispatcher());
+
+  auto wait_pending = [&](size_t expected) {
+    dut_.runtime().RunUntil([&] {
+      return dut_.RunInDriverContext<bool>(
+          [&](Dwc2& driver) { return PendingPolicyWatcherCount(driver) == expected; });
+    });
+  };
+
+  auto watch_once = [&](fidl::SharedClient<fpolicy::Controller>& client,
+                        std::optional<fpolicy::DeviceStateUpdate>& out_update,
+                        libsync::Completion& done) {
+    out_update.reset();
+    done.Reset();
+    client->WatchDeviceState().Then([&](fidl::Result<fpolicy::Controller::WatchDeviceState>& res) {
+      auto signal = fit::defer([&] { done.Signal(); });
+      ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+      out_update = std::move(res.value());
+    });
+  };
+
+  // Initial state is NotAttached with address 0.
+  watch_once(watcher1, update1, done1);
+  done1.Wait();
+  ASSERT_TRUE(update1.has_value());
+  EXPECT_EQ(update1->state(), fpolicy::DeviceState::kNotAttached);
+  EXPECT_EQ(update1->address(), 0u);
+
+  // Bus reset transitions to Default(0).
+  watch_once(watcher1, update1, done1);
+  wait_pending(1);
+  dut_.RunInDriverContext([&](Dwc2& driver) { HandleReset(driver); });
+  done1.Wait();
+  ASSERT_TRUE(update1.has_value());
+  EXPECT_EQ(update1->state(), fpolicy::DeviceState::kDefault);
+  EXPECT_EQ(update1->address(), 0u);
+
+  // EnumDone stays Default(0) (coalesced), then SET_ADDRESS(29) transitions to Address(29).
+  watch_once(watcher1, update1, done1);
+  wait_pending(1);
+  dut_.RunInDriverContext([&](Dwc2& driver) {
+    HandleEnumDone(driver);
+    SetAddress(driver, 29);
+  });
+  done1.Wait();
+  ASSERT_TRUE(update1.has_value());
+  EXPECT_EQ(update1->state(), fpolicy::DeviceState::kAddress);
+  EXPECT_EQ(update1->address(), 29u);
+
+  // SET_CONFIGURATION(1) transitions to Configured(29).
+  watch_once(watcher1, update1, done1);
+  wait_pending(1);
+  dut_.RunInDriverContext([&](Dwc2& driver) {
+    size_t actual = 0;
+    fdescriptor::wire::UsbSetup setup{};
+    setup.bm_request_type = 0x00;
+    setup.b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration);
+    setup.w_value = 1;
+    EXPECT_EQ(HandleSetupRequest(driver, setup, &actual), ZX_OK);
+  });
+  done1.Wait();
+  ASSERT_TRUE(update1.has_value());
+  EXPECT_EQ(update1->state(), fpolicy::DeviceState::kConfigured);
+  EXPECT_EQ(update1->address(), 29u);
+
+  // A late-joining second watcher immediately observes Configured(29).
+  zx::result policy_end2 = dut_.Connect<fpolicy::Service::Controller>();
+  ASSERT_TRUE(policy_end2.is_ok()) << policy_end2.status_string();
+  fidl::SharedClient<fpolicy::Controller> watcher2(std::move(*policy_end2),
+                                                   client_dispatcher->async_dispatcher());
+  watch_once(watcher2, update2, done2);
+  done2.Wait();
+  ASSERT_TRUE(update2.has_value());
+  EXPECT_EQ(update2->state(), fpolicy::DeviceState::kConfigured);
+  EXPECT_EQ(update2->address(), 29u);
+
+  // SET_CONFIGURATION(0) deconfigures back to Address(29) for both watchers.
+  watch_once(watcher1, update1, done1);
+  watch_once(watcher2, update2, done2);
+  wait_pending(2);
+  dut_.RunInDriverContext([&](Dwc2& driver) {
+    size_t actual = 0;
+    fdescriptor::wire::UsbSetup setup{};
+    setup.bm_request_type = 0x00;
+    setup.b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration);
+    setup.w_value = 0;
+    EXPECT_EQ(HandleSetupRequest(driver, setup, &actual), ZX_OK);
+  });
+  done1.Wait();
+  done2.Wait();
+  ASSERT_TRUE(update1.has_value());
+  ASSERT_TRUE(update2.has_value());
+  EXPECT_EQ(update1->state(), fpolicy::DeviceState::kAddress);
+  EXPECT_EQ(update1->address(), 29u);
+  EXPECT_EQ(update2->state(), fpolicy::DeviceState::kAddress);
+  EXPECT_EQ(update2->address(), 29u);
+
+  // Reset returns to Default(0), Suspend transitions to NotAttached(0).
+  watch_once(watcher1, update1, done1);
+  wait_pending(1);
+  dut_.RunInDriverContext([&](Dwc2& driver) { HandleReset(driver); });
+  done1.Wait();
+  ASSERT_TRUE(update1.has_value());
+  EXPECT_EQ(update1->state(), fpolicy::DeviceState::kDefault);
+  EXPECT_EQ(update1->address(), 0u);
+
+  watch_once(watcher1, update1, done1);
+  wait_pending(1);
+  dut_.RunInDriverContext([&](Dwc2& driver) { HandleSuspend(driver); });
+  done1.Wait();
+  ASSERT_TRUE(update1.has_value());
+  EXPECT_EQ(update1->state(), fpolicy::DeviceState::kNotAttached);
+  EXPECT_EQ(update1->address(), 0u);
+
+  // StopController also transitions back to NotAttached(0).
+  watch_once(watcher1, update1, done1);
+  wait_pending(1);
+  dut_.RunInDriverContext([&](Dwc2& driver) { SetAddress(driver, 7); });
+  done1.Wait();
+  ASSERT_TRUE(update1.has_value());
+  EXPECT_EQ(update1->state(), fpolicy::DeviceState::kAddress);
+  EXPECT_EQ(update1->address(), 7u);
+
+  watch_once(watcher1, update1, done1);
+  wait_pending(1);
+  ASSERT_TRUE(dci_client->StopController().is_ok());
+  done1.Wait();
+  ASSERT_TRUE(update1.has_value());
+  EXPECT_EQ(update1->state(), fpolicy::DeviceState::kNotAttached);
+  EXPECT_EQ(update1->address(), 0u);
+}
+
+TEST_F(Dwc2Test, PolicyWatchDeviceState_IgnoresIrqUpdatesWhileStopped) {
+  namespace fpolicy = fuchsia_hardware_usb_policy;
+
+  auto dci_client = ConnectDciClient();
+  ASSERT_TRUE(dci_client.is_valid());
+
+  zx::result policy_end = dut_.Connect<fpolicy::Service::Controller>();
+  ASSERT_TRUE(policy_end.is_ok()) << policy_end.status_string();
+  fidl::SyncClient<fpolicy::Controller> watcher(std::move(*policy_end));
+
+  auto initial = watcher->WatchDeviceState();
+  ASSERT_TRUE(initial.is_ok()) << initial.error_value().FormatDescription();
+  EXPECT_EQ(initial->state(), fpolicy::DeviceState::kNotAttached);
+
+  dut_.RunInDriverContext([&](Dwc2& driver) { SetAddress(driver, 7); });
+  auto addr_res = watcher->WatchDeviceState();
+  ASSERT_TRUE(addr_res.is_ok()) << addr_res.error_value().FormatDescription();
+  EXPECT_EQ(addr_res->state(), fpolicy::DeviceState::kAddress);
+  EXPECT_EQ(addr_res->address(), 7u);
+
+  ASSERT_TRUE(dci_client->StopController().is_ok());
+  auto stopped_res = watcher->WatchDeviceState();
+  ASSERT_TRUE(stopped_res.is_ok()) << stopped_res.error_value().FormatDescription();
+  EXPECT_EQ(stopped_res->state(), fpolicy::DeviceState::kNotAttached);
+  EXPECT_EQ(stopped_res->address(), 0u);
+
+  // In-flight IRQ handlers racing after StopController must not resurrect active state.
+  dut_.RunInDriverContext([&](Dwc2& driver) {
+    HandleEnumDone(driver);
+    SetAddress(driver, 9);
+  });
+
+  zx::result check_end = dut_.Connect<fpolicy::Service::Controller>();
+  ASSERT_TRUE(check_end.is_ok()) << check_end.status_string();
+  fidl::SyncClient<fpolicy::Controller> check_watcher(std::move(*check_end));
+  auto still_stopped = check_watcher->WatchDeviceState();
+  ASSERT_TRUE(still_stopped.is_ok()) << still_stopped.error_value().FormatDescription();
+  EXPECT_EQ(still_stopped->state(), fpolicy::DeviceState::kNotAttached);
+  EXPECT_EQ(still_stopped->address(), 0u);
+
+  // Restarting the controller via StartController re-enables state updates.
+  ASSERT_TRUE(dci_client->StartController().is_ok());
+  dut_.RunInDriverContext([&](Dwc2& driver) { SetAddress(driver, 9); });
+  auto restarted_res = watcher->WatchDeviceState();
+  ASSERT_TRUE(restarted_res.is_ok()) << restarted_res.error_value().FormatDescription();
+  EXPECT_EQ(restarted_res->state(), fpolicy::DeviceState::kAddress);
+  EXPECT_EQ(restarted_res->address(), 9u);
+}
+
+TEST_F(Dwc2Test, PolicyWatchDeviceState_FailedSetConfigurationDeconfigures) {
+  namespace fpolicy = fuchsia_hardware_usb_policy;
+
+  FakeUsbDciInterface fake_dci;
+  fake_dci.set_control_status(ZX_OK);
+  fdf::UnownedSynchronizedDispatcher dci_dispatcher = dut_.runtime().StartBackgroundDispatcher();
+  auto cleanup_dispatcher = fit::defer([&] {
+    libsync::Completion done;
+    dut_.runtime().ShutdownBackgroundDispatcher(dci_dispatcher->get(), [&] { done.Signal(); });
+    done.Wait();
+  });
+
+  auto dci_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_dci::UsbDciInterface>();
+  ASSERT_TRUE(dci_endpoints.is_ok());
+  auto dci_binding = fidl::BindServer(dci_dispatcher->async_dispatcher(),
+                                      std::move(dci_endpoints->server), &fake_dci);
+  auto dci_client = ConnectDciClient();
+  ASSERT_TRUE(dci_client.is_valid());
+  ASSERT_TRUE(dci_client->SetInterface({std::move(dci_endpoints->client)}).is_ok());
+
+  dut_.RunInDriverContext([&](Dwc2& driver) {
+    SetAddress(driver, 12);
+    size_t actual = 0;
+    fdescriptor::wire::UsbSetup setup{};
+    setup.bm_request_type = 0x00;
+    setup.b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration);
+    setup.w_value = 1;
+    EXPECT_EQ(HandleSetupRequest(driver, setup, &actual), ZX_OK);
+  });
+
+  zx::result policy_end = dut_.Connect<fpolicy::Service::Controller>();
+  ASSERT_TRUE(policy_end.is_ok());
+  fidl::SyncClient<fpolicy::Controller> watcher(std::move(*policy_end));
+  auto initial = watcher->WatchDeviceState();
+  ASSERT_TRUE(initial.is_ok()) << initial.error_value().FormatDescription();
+  EXPECT_EQ(initial->state(), fpolicy::DeviceState::kConfigured);
+  EXPECT_EQ(initial->address(), 12u);
+
+  // Failing SET_CONFIGURATION clears configured_ and drops state back to Address(12).
+  fake_dci.set_control_status(ZX_ERR_INVALID_ARGS);
+  dut_.RunInDriverContext([&](Dwc2& driver) {
+    size_t actual = 0;
+    fdescriptor::wire::UsbSetup setup{};
+    setup.bm_request_type = 0x00;
+    setup.b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration);
+    setup.w_value = 2;
+    EXPECT_EQ(HandleSetupRequest(driver, setup, &actual), ZX_ERR_INVALID_ARGS);
+  });
+
+  auto after_fail = watcher->WatchDeviceState();
+  ASSERT_TRUE(after_fail.is_ok()) << after_fail.error_value().FormatDescription();
+  EXPECT_EQ(after_fail->state(), fpolicy::DeviceState::kAddress);
+  EXPECT_EQ(after_fail->address(), 12u);
+}
+
+TEST_F(Dwc2Test, PolicyWatchDeviceState_ConcurrentWatchReturnsBadState) {
+  namespace fpolicy = fuchsia_hardware_usb_policy;
+
+  libsync::Completion initial_done;
+  libsync::Completion first_done;
+  std::optional<fpolicy::DeviceState> first_state;
+  libsync::Completion second_done;
+  fdf::UnownedSynchronizedDispatcher client_dispatcher = dut_.runtime().StartBackgroundDispatcher();
+  auto cleanup_dispatcher = fit::defer([&] {
+    libsync::Completion done;
+    dut_.runtime().ShutdownBackgroundDispatcher(client_dispatcher->get(), [&] { done.Signal(); });
+    done.Wait();
+  });
+
+  zx::result policy_end = dut_.Connect<fpolicy::Service::Controller>();
+  ASSERT_TRUE(policy_end.is_ok());
+  fidl::SharedClient<fpolicy::Controller> watcher(std::move(*policy_end),
+                                                  client_dispatcher->async_dispatcher());
+
+  // Consume initial snapshot.
+  watcher->WatchDeviceState().Then([&](fidl::Result<fpolicy::Controller::WatchDeviceState>& res) {
+    auto signal = fit::defer([&] { initial_done.Signal(); });
+    ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+    EXPECT_EQ(res->state(), fpolicy::DeviceState::kNotAttached);
+  });
+  initial_done.Wait();
+
+  // Park first hanging get and wait until it is registered on the driver.
+  watcher->WatchDeviceState().Then([&](fidl::Result<fpolicy::Controller::WatchDeviceState>& res) {
+    auto signal = fit::defer([&] { first_done.Signal(); });
+    ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+    first_state = res->state();
+  });
+  dut_.runtime().RunUntil([&] {
+    return dut_.RunInDriverContext<bool>(
+        [&](Dwc2& driver) { return PendingPolicyWatcherCount(driver) == 1; });
+  });
+
+  // A concurrent WatchDeviceState on the same channel returns ZX_ERR_BAD_STATE.
+  watcher->WatchDeviceState().Then([&](fidl::Result<fpolicy::Controller::WatchDeviceState>& res) {
+    auto signal = fit::defer([&] { second_done.Signal(); });
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_BAD_STATE);
+  });
+  second_done.Wait();
+
+  // The parked hanging get still completes cleanly when state changes.
+  dut_.RunInDriverContext([&](Dwc2& driver) { HandleEnumDone(driver); });
+  first_done.Wait();
+  EXPECT_EQ(first_state, fpolicy::DeviceState::kDefault);
+}
+
+TEST_F(Dwc2Test, PolicyWatchDeviceState_RejectsExcessWatchersWithNoResources) {
+  namespace fpolicy = fuchsia_hardware_usb_policy;
+
+  class EpitaphHandler : public fidl::AsyncEventHandler<fpolicy::Controller> {
+   public:
+    void on_fidl_error(fidl::UnbindInfo error) override {
+      status = error.status();
+      done.Signal();
+    }
+    void handle_unknown_event(fidl::UnknownEventMetadata<fpolicy::Controller> metadata) override {}
+    zx_status_t status = ZX_OK;
+    libsync::Completion done;
+  };
+  EpitaphHandler epitaph_handler;
+  fdf::UnownedSynchronizedDispatcher client_dispatcher = dut_.runtime().StartBackgroundDispatcher();
+  auto cleanup_dispatcher = fit::defer([&] {
+    libsync::Completion done;
+    dut_.runtime().ShutdownBackgroundDispatcher(client_dispatcher->get(), [&] { done.Signal(); });
+    done.Wait();
+  });
+
+  std::vector<fidl::SyncClient<fpolicy::Controller>> watchers;
+  watchers.reserve(kMaxPolicyWatchers);
+  for (size_t i = 0; i < kMaxPolicyWatchers; ++i) {
+    zx::result end = dut_.Connect<fpolicy::Service::Controller>();
+    ASSERT_TRUE(end.is_ok()) << end.status_string();
+    fidl::SyncClient<fpolicy::Controller> client(std::move(*end));
+    auto res = client->WatchDeviceState();
+    ASSERT_TRUE(res.is_ok()) << "watcher " << i << ": " << res.error_value().FormatDescription();
+    EXPECT_EQ(res->state(), fpolicy::DeviceState::kNotAttached);
+    watchers.push_back(std::move(client));
+  }
+
+  // The 17th watcher is rejected with ZX_ERR_NO_RESOURCES epitaph.
+  zx::result excess_end = dut_.Connect<fpolicy::Service::Controller>();
+  ASSERT_TRUE(excess_end.is_ok());
+  fidl::SharedClient<fpolicy::Controller> excess_client(
+      std::move(*excess_end), client_dispatcher->async_dispatcher(), &epitaph_handler);
+  epitaph_handler.done.Wait();
+  EXPECT_EQ(epitaph_handler.status, ZX_ERR_NO_RESOURCES);
+
+  // Closing one watcher frees a slot for a subsequent connection.
+  watchers.pop_back();
+  dut_.runtime().RunUntil([&] {
+    return dut_.RunInDriverContext<bool>(
+        [&](Dwc2& driver) { return PolicyWatcherCount(driver) == kMaxPolicyWatchers - 1; });
+  });
+
+  zx::result replacement_end = dut_.Connect<fpolicy::Service::Controller>();
+  ASSERT_TRUE(replacement_end.is_ok());
+  fidl::SyncClient<fpolicy::Controller> replacement_client(std::move(*replacement_end));
+  auto replacement_res = replacement_client->WatchDeviceState();
+  ASSERT_TRUE(replacement_res.is_ok()) << replacement_res.error_value().FormatDescription();
+  EXPECT_EQ(replacement_res->state(), fpolicy::DeviceState::kNotAttached);
+}
+
+TEST(Dwc2PolicyLifecycleTest, StopCancelsParkedWatcher) {
+  namespace fpolicy = fuchsia_hardware_usb_policy;
+
+  fdf_testing::BackgroundDriverTest<Config> dut;
+  ASSERT_TRUE(dut.StartDriverWithCustomStartArgs([](fdf::DriverStartArgs& args) {
+                   dwc2_config::Config cfg;
+                   cfg.enable_suspend() = false;
+                   args.config(cfg.ToVmo());
+                 })
+                  .is_ok());
+
+  libsync::Completion initial_done;
+  libsync::Completion parked_done;
+  zx_status_t parked_status = ZX_OK;
+  libsync::Completion parked_confirmed;
+  fdf::UnownedSynchronizedDispatcher client_dispatcher = dut.runtime().StartBackgroundDispatcher();
+  auto cleanup_dispatcher = fit::defer([&] {
+    libsync::Completion done;
+    dut.runtime().ShutdownBackgroundDispatcher(client_dispatcher->get(), [&] { done.Signal(); });
+    done.Wait();
+  });
+
+  zx::result policy_end = dut.Connect<fpolicy::Service::Controller>();
+  ASSERT_TRUE(policy_end.is_ok());
+  fidl::SharedClient<fpolicy::Controller> watcher(std::move(*policy_end),
+                                                  client_dispatcher->async_dispatcher());
+
+  // Consume initial snapshot.
+  watcher->WatchDeviceState().Then([&](fidl::Result<fpolicy::Controller::WatchDeviceState>& res) {
+    auto signal = fit::defer([&] { initial_done.Signal(); });
+    ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+  });
+  initial_done.Wait();
+
+  // Park a hanging get and verify StopDriver() cancels it cleanly with ZX_ERR_CANCELED.
+  watcher->WatchDeviceState().Then([&](fidl::Result<fpolicy::Controller::WatchDeviceState>& res) {
+    auto signal = fit::defer([&] { parked_done.Signal(); });
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_framework_error());
+    parked_status = res.error_value().framework_error().status();
+  });
+
+  // Synchronize by ensuring the driver has processed the parked WatchDeviceState before Stop.
+  // A second concurrent WatchDeviceState returns ZX_ERR_BAD_STATE only after the first is parked.
+  watcher->WatchDeviceState().Then([&](fidl::Result<fpolicy::Controller::WatchDeviceState>& res) {
+    auto signal = fit::defer([&] { parked_confirmed.Signal(); });
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_BAD_STATE);
+  });
+  parked_confirmed.Wait();
+
+  ASSERT_TRUE(dut.StopDriver().is_ok());
+  parked_done.Wait();
+  EXPECT_EQ(parked_status, ZX_ERR_CANCELED);
 }
 
 }  // namespace dwc2

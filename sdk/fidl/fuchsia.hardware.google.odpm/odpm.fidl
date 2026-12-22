@@ -88,8 +88,8 @@ type EnergyReading = table {
     4: timestamp zx.Time;
 };
 
-/// Minimum allowed hardware polling interval (10 ms).
-const MIN_POLL_INTERVAL zx.Duration = 10000000;
+/// Minimum allowed hardware polling interval (50 ms).
+const MIN_POLL_INTERVAL zx.Duration = 50000000;
 
 /// Configuration options for the ODPM driver hardware polling loop.
 type PollingConfig = table {

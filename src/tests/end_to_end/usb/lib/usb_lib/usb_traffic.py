@@ -18,6 +18,7 @@ import logging
 import os
 import subprocess
 import tempfile
+import typing
 from typing import Any
 
 import fuchsia_async_extension
@@ -215,7 +216,9 @@ def check_adb_traffic(
     prefix = f"[{phase}] " if phase else ""
 
     def adb(*args: str) -> str:
-        return dut.adb.run(list(args), timeout=timeout_sec, attempts=1)
+        return typing.cast(
+            str, dut.adb.run(list(args), timeout=timeout_sec, attempts=1)
+        )
 
     output = adb("shell", "echo", _ADB_ECHO_TOKEN)
     asserts.assert_in(_ADB_ECHO_TOKEN, output, f"{prefix}adb shell echo")

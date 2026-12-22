@@ -6,6 +6,7 @@ use crate::errors::FifoError;
 use crate::header::{
     FIFO_STATE_CLOSED, ReservationBacked, SharedStateWord, TRANSACTION_METADATA_MAX_AMOUNT,
 };
+use crate::platform::{AtomicU64, Signals, Vmo, wait_signals};
 use crate::{
     FIFO_CLOSED_SIGNAL, FIFO_READABLE_SIGNAL, FIFO_WRITABLE_SIGNAL, MappedFifoVmo, bincode_options,
 };
@@ -15,7 +16,7 @@ use std::fmt;
 use std::marker::PhantomData;
 #[cfg(test)]
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 /// A batch of deserialized transactions drained from [`FifoReader`] whose shared-memory
 /// `read_ptr` update is deferred until [`FifoReader::commit_batch`] is called.
@@ -98,7 +99,7 @@ impl<T> FifoReader<T> {
     /// Creates a new reader interface over a zero-initialized `vmo` with the negotiated
     /// `capacity_slots`.
     /// The slot size in bytes is automatically derived from the VMO size and capacity.
-    pub fn new(vmo: zx::Vmo, capacity_slots: u32) -> Result<Self, FifoError> {
+    pub fn new(vmo: Vmo, capacity_slots: u32) -> Result<Self, FifoError> {
         let mapping = MappedFifoVmo::new(vmo, capacity_slots)?;
         if mapping.shared_state_atomic().load(Ordering::Acquire) != 0
             || mapping.available_metadata_space_atomic().load(Ordering::Relaxed) != 0
@@ -125,7 +126,7 @@ impl<T> FifoReader<T> {
     }
 
     /// Returns a reference to the underlying VMO.
-    pub fn vmo(&self) -> &zx::Vmo {
+    pub fn vmo(&self) -> &Vmo {
         self.mapping.vmo()
     }
 
@@ -145,7 +146,7 @@ impl<T> FifoReader<T> {
         // writer observes `FIFO_STATE_CLOSED`; pairs with the `Ordering::Acquire` load in
         // `FifoWriter::is_closed`.
         self.mapping.fifo_state_atomic().fetch_or(FIFO_STATE_CLOSED, Ordering::Release);
-        let _ = self.vmo().signal(zx::Signals::empty(), FIFO_CLOSED_SIGNAL);
+        let _ = self.vmo().signal(Signals::empty(), FIFO_CLOSED_SIGNAL);
     }
 
     /// Returns the maximum number of CAS attempts allowed before assuming an adversarial peer is
@@ -237,8 +238,8 @@ impl<T> FifoReader<T> {
         // consumed reservations already happened-before this call via `shared_state`.
         let (_, new_val) = self
             .try_update_atomic_bounded(atomic, Ordering::Relaxed, Ordering::Relaxed, |current| {
-                // Tampering check: The volume peer can ONLY decrease metadata space by reserving it.
-                // It can NEVER legally increase metadata space!
+                // Tampering check: the volume peer can ONLY decrease metadata space by reserving
+                // it. It can NEVER legally increase metadata space!
                 (current <= last_known).then(|| current.saturating_add(amount))
             })
             .inspect_err(|_| self.close())?;
@@ -288,18 +289,15 @@ impl<T> FifoReader<T> {
             if self.pending_transactions_count() > 0 {
                 return Ok(());
             }
-            self.vmo().signal(FIFO_READABLE_SIGNAL, zx::Signals::empty())?;
+            self.vmo().signal(FIFO_READABLE_SIGNAL, Signals::empty())?;
             if self.pending_transactions_count() > 0 {
                 // Re-assert `FIFO_READABLE_SIGNAL` in case another concurrent waiter cleared or
                 // is about to await `OnSignals` on `&self`.
-                self.vmo().signal(zx::Signals::empty(), FIFO_READABLE_SIGNAL)?;
+                self.vmo().signal(Signals::empty(), FIFO_READABLE_SIGNAL)?;
                 return Ok(());
             }
-            let signals = fuchsia_async::OnSignals::new(
-                self.vmo(),
-                FIFO_READABLE_SIGNAL | FIFO_CLOSED_SIGNAL,
-            )
-            .await?;
+            let signals =
+                wait_signals(self.vmo(), FIFO_READABLE_SIGNAL | FIFO_CLOSED_SIGNAL).await?;
             if signals.contains(FIFO_CLOSED_SIGNAL) && self.pending_transactions_count() == 0 {
                 return Ok(());
             }
@@ -309,16 +307,9 @@ impl<T> FifoReader<T> {
 
 impl<T: DeserializeOwned + ReservationBacked> FifoReader<T> {
     fn read_item_from_slot(&mut self, slot_idx: usize) -> Result<T, FifoError> {
-        let slot_slice = self.mapping.slot_slice(slot_idx);
-        let raw_len = slot_slice.read::<u32>().ok_or(FifoError::InvalidConfiguration)?;
-        let payload_len = u32::from_le(raw_len) as usize;
-        if payload_len.checked_add(4).is_none_or(|total| total > self.mapping.slot_size_bytes()) {
-            return Err(FifoError::InvalidConfiguration);
-        }
-        self.scratch_buf.clear();
-        slot_slice.subslice(4..4 + payload_len).append_to(&mut self.scratch_buf);
+        self.mapping.read_slot_into(slot_idx, &mut self.scratch_buf)?;
         bincode_options()
-            .with_limit(payload_len as u64)
+            .with_limit(self.scratch_buf.len() as u64)
             .deserialize(&self.scratch_buf)
             .map_err(|_| FifoError::InvalidConfiguration)
     }
@@ -380,7 +371,7 @@ impl<T: DeserializeOwned + ReservationBacked> FifoReader<T> {
         self.last_known_write_ptr = target_write_ptr;
         self.has_uncommitted_batch = true;
         Ok(ReadBatch {
-            reader_addr: self.mapping.mapped_addr,
+            reader_addr: self.mapping.reader_id(),
             old_read_ptr: start_ptr,
             new_read_ptr: target_write_ptr,
             items,
@@ -424,7 +415,7 @@ impl<T: DeserializeOwned + ReservationBacked> FifoReader<T> {
             },
         )?;
         let prev_state = SharedStateWord(prev_raw);
-        let mut signals = zx::Signals::empty();
+        let mut signals = Signals::empty();
         if consumed_pending > 0 && prev_state.is_full(capacity_slots) {
             signals |= FIFO_WRITABLE_SIGNAL;
         }
@@ -436,7 +427,7 @@ impl<T: DeserializeOwned + ReservationBacked> FifoReader<T> {
             signals |= FIFO_READABLE_SIGNAL;
         }
         if !signals.is_empty() {
-            self.vmo().signal(zx::Signals::empty(), signals)?;
+            self.vmo().signal(Signals::empty(), signals)?;
         }
         Ok(())
     }
@@ -563,12 +554,13 @@ impl<T: DeserializeOwned + ReservationBacked> FifoReader<T> {
             return Err(FifoError::InvalidBatchState);
         }
         // 1. Atomically increment `layer_seq` and capture `write_ptr` at the exact linearization
-        // point. `Ordering::AcqRel` on success pairs with the `Ordering::AcqRel` `write_ptr` RMW
-        // in `FifoWriter::write_transaction`: the `Acquire` half ensures the peer's slot payload
-        // writes and credit reservations up to `captured_write_ptr` happen-before our slot reads
-        // and tamper check, while the `Release` half publishes the incremented `layer_seq` to
-        // subsequent writer commits. `Ordering::Relaxed` suffices for `failure_order` since no slot
-        // memory is read if the CAS retries or fails.
+        // point. `Ordering::AcqRel` on success: the `Acquire` half pairs with the `Release` half
+        // of `FifoWriter::write_transaction`'s `write_ptr` RMW so the peer's slot payload writes
+        // and credit reservations up to `captured_write_ptr` happen-before our slot reads and
+        // tamper check. The `Release` half is a defensive barrier (RMW coherence on `shared_state`
+        // already guarantees subsequent writer RMWs observe the incremented `layer_seq`).
+        // `Ordering::Relaxed` suffices for `failure_order` since no slot memory is read if the CAS
+        // retries or fails.
         let old_read_ptr = self.last_known_write_ptr;
         let expected_layer_seq = self.last_known_layer_seq;
         let capacity_slots = self.capacity_slots();
@@ -617,7 +609,7 @@ impl<T: DeserializeOwned + ReservationBacked> FifoReader<T> {
             return Err(FifoError::BadState);
         }
         if !self.has_uncommitted_batch
-            || batch.reader_addr != self.mapping.mapped_addr
+            || batch.reader_addr != self.mapping.reader_id()
             || batch.new_read_ptr != self.last_known_write_ptr
         {
             self.close();
@@ -630,10 +622,10 @@ impl<T: DeserializeOwned + ReservationBacked> FifoReader<T> {
     /// Atomically increments `layer_seq` in the shared state word and returns the new `layer_seq`.
     #[cfg(test)]
     pub(crate) fn increment_layer_seq(&mut self) -> u32 {
-        // `Ordering::Release` publishes the incremented `layer_seq` to the `Ordering::AcqRel`
-        // `write_ptr` RMW in `FifoWriter::write_transaction` (and preserves active release
-        // sequences on `shared_state`). `Ordering::Relaxed` suffices for `fetch_order` since this
-        // method reads no slot memory.
+        // `Ordering::Release` is a defensive barrier here (RMW coherence on `shared_state` already
+        // makes the incremented `layer_seq` visible to subsequent writer RMWs, and any RMW
+        // continues active release sequences). `Ordering::Relaxed` suffices for `fetch_order`
+        // since this method reads no slot memory.
         let old_state = SharedStateWord(self.mapping.shared_state_atomic().update(
             Ordering::Release,
             Ordering::Relaxed,

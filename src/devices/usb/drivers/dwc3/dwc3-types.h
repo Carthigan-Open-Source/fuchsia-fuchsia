@@ -11,7 +11,12 @@ typedef struct {
   uint32_t ptr_high;
   uint32_t status;
   uint32_t control;
-} __PACKED dwc3_trb_t;
+} dwc3_trb_t;
+
+#ifdef __cplusplus
+static_assert(sizeof(dwc3_trb_t) == 16);
+static_assert(alignof(dwc3_trb_t) >= alignof(uint32_t));
+#endif
 
 // TRB status fields
 #define TRB_BUFSIZ_START 0  // Buffer Size

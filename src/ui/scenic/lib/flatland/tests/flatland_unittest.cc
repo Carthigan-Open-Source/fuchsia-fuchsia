@@ -9208,6 +9208,8 @@ TEST_F(Flatland2Test, ResetLayerForgetsEverything) {
     const auto& img = std::get<UberStructLayer::ImageModeProperties>(us_layer.content);
     EXPECT_EQ(img.sample_rect, types::RectangleF{});
     EXPECT_EQ(img.transform, types::RotateFlip::kIdentity());
+    EXPECT_TRUE(img.hint_damage_rects.empty());
+    EXPECT_EQ(img.content_serial, 0u);
   }
 }
 
@@ -9693,6 +9695,1289 @@ TEST_F(Flatland2Test, SetLayerPropertiesStoresHintRects) {
             std::vector<types::Rectangle>{types::Rectangle::From(kDamageRect)});
   EXPECT_EQ(obj->hint_visible_rects,
             std::vector<types::Rectangle>{types::Rectangle::From(kVisibleRect)});
+}
+
+TEST_F(Flatland2Test, DamageRectsAndContentSerialPropagateAndPersist) {
+  std::optional<std::string> error_log;
+  auto s = CreateSingleLayerTwoImageSession(FlatlandConfig{}, &error_log);
+  fidl::Arena arena;
+
+  const fuchsia_math::RectU kDamage1{10, 20, 30, 40};
+  const fuchsia_math::RectU kDamage2{5, 6, 7, 8};
+  const fuchsia_math::RectU kZeroRect{0, 0, 0, 0};
+
+  // Present 1: Initial `SetLayerImage()` without ever setting `hint_damage_rects` uses the
+  // default empty `[]` (full damage).
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(ExpectImageLayerInUberStruct(
+      s.flatland.get(), s.layer_handle, /*check_arena_resource=*/true, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 1u);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+
+  // Present 2: `SetLayerProperties(hint_damage_rects)` before `SetLayerImage()`
+  // (order-independent).
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kDamage1}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(s.kLayer, s.kImage2, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+
+  uint64_t serial2 = 0;
+  ASSERT_NO_FATAL_FAILURE(ExpectImageLayerInUberStruct(
+      s.flatland.get(), s.layer_handle, /*check_arena_resource=*/true, [&](const auto& img) {
+        serial2 = img.content_serial;
+        EXPECT_EQ(serial2, 2u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+      }));
+
+  // Present 3: Static layer (neither `SetLayerImage()` nor `SetLayerProperties()` called) preserves
+  // `content_serial` and `hint_damage_rects`.
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(ExpectImageLayerInUberStruct(
+      s.flatland.get(), s.layer_handle, /*check_arena_resource=*/true, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, serial2);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+      }));
+
+  // Present 4: New `SetLayerImage()` without `hint_damage_rects` reuses sticky `{kDamage1}` and
+  // advances `content_serial`.
+  s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(ExpectImageLayerInUberStruct(
+      s.flatland.get(), s.layer_handle, /*check_arena_resource=*/true, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, serial2 + 1);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+      }));
+
+  // Present 5: Explicitly setting `[]` resets sticky `hint_damage_rects` to full damage, and
+  // Present 6 (`SetLayerImage()` without `hint_damage_rects`) keeps sticky `[]`.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects(std::vector<fuchsia_math::RectU>{});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(s.kLayer, s.kImage2, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(ExpectImageLayerInUberStruct(
+      s.flatland.get(), s.layer_handle, /*check_arena_resource=*/true, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, serial2 + 2);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+  s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(ExpectImageLayerInUberStruct(
+      s.flatland.get(), s.layer_handle, /*check_arena_resource=*/true, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, serial2 + 3);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+
+  // Present 7: Reverse call order (`SetLayerImage()` before `SetLayerProperties(hint_damage_rects)`
+  // in the same `Present()` cycle) advances `content_serial` by 1 and publishes `{kDamage2}`.
+  {
+    s.flatland->SetLayerImage(s.kLayer, s.kImage2, std::nullopt, std::nullopt);
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kDamage2}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(ExpectImageLayerInUberStruct(
+      s.flatland.get(), s.layer_handle, /*check_arena_resource=*/true, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, serial2 + 4);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+      }));
+
+  // Present 8 & 9: Setting no-damage sentinel `[{0, 0, 0, 0}]` without `SetLayerImage()` leaves
+  // `content_serial` and committed damage unchanged, while storing the sticky sentinel so a
+  // subsequent `SetLayerImage()` without `hint_damage_rects` inherits `[{0, 0, 0, 0}]`.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kZeroRect}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(ExpectImageLayerInUberStruct(
+      s.flatland.get(), s.layer_handle, /*check_arena_resource=*/true, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, serial2 + 4);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+      }));
+  s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(ExpectImageLayerInUberStruct(
+      s.flatland.get(), s.layer_handle, /*check_arena_resource=*/true, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, serial2 + 5);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kZeroRect)));
+      }));
+}
+
+TEST_F(Flatland2Test, StaticSiblingLayerPreservesContentSerialAndDamageOnPropertyUpdate) {
+  std::optional<std::string> error_log;
+  auto flatland = CreateFlatland2(&error_log);
+  auto allocator = CreateAllocator();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillRepeatedly([](const auto&, auto) {
+    return fpromise::make_ok_promise();
+  });
+
+  const TransformId kRoot(1);
+  const LayerStackId kStack(1);
+  const LayerId kLayerA(1);
+  const LayerId kLayerB(2);
+  const ImageId kImage1(1);
+  const ImageId kImage2(2);
+
+  flatland->CreateTransform(kRoot);
+  flatland->SetRootTransform(kRoot);
+  flatland->CreateLayerStack(kStack);
+  flatland->CreateLayer(kLayerA);
+  flatland->CreateLayer(kLayerB);
+  flatland->SetStackLayers(kStack, {kLayerA, kLayerB});
+  flatland->SetTransformContent(kRoot, kStack);
+
+  fidl::Arena arena;
+  auto img_props = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                       .size(fuchsia_math::wire::SizeU{100, 100})
+                       .Build();
+  flatland->CreateImage2(kImage1, ToWire(ref_pair.DuplicateImportToken()), 0, img_props);
+  flatland->CreateImage2(kImage2, ToWire(ref_pair.DuplicateImportToken()), 1, img_props);
+  RunLoopUntilIdle();
+
+  const LayerHandle handle_a = flatland->GetLayerHandleForTest(kLayerA);
+  const LayerHandle handle_b = flatland->GetLayerHandleForTest(kLayerB);
+  const fuchsia_math::RectU kDamage1{10, 20, 30, 40};
+  const fuchsia_math::RectU kDamage2{5, 6, 7, 8};
+  const fuchsia_math::RectU kDamage3{1, 2, 3, 4};
+
+  // Present 1: Bind and present both layers (`kLayerA` with `{kDamage1}`, `kLayerB` with
+  // `{kDamage2}`).
+  {
+    fuchsia_ui_composition::LayerProperties props_a;
+    props_a.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props_a.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    props_a.hint_damage_rects({{kDamage1}});
+    flatland->SetLayerProperties(kLayerA, fidl::ToWire(arena, std::move(props_a)));
+    flatland->SetLayerImage(kLayerA, kImage1, std::nullopt, std::nullopt);
+
+    fuchsia_ui_composition::LayerProperties props_b;
+    props_b.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props_b.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    props_b.hint_damage_rects({{kDamage2}});
+    flatland->SetLayerProperties(kLayerB, fidl::ToWire(arena, std::move(props_b)));
+    flatland->SetLayerImage(kLayerB, kImage1, std::nullopt, std::nullopt);
+  }
+  Present(flatland, true);
+
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(flatland.get(), handle_a, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 1u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+      }));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(flatland.get(), handle_b, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 1u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+      }));
+
+  // Present 2: Update `kLayerB`'s image and damage while changing only `opacity` on `kLayerA`.
+  // `kLayerA` must keep `content_serial == 1` and `{kDamage1}` while `kLayerB` advances to 2.
+  {
+    fuchsia_ui_composition::LayerProperties opacity_only;
+    opacity_only.opacity(0.5f);
+    flatland->SetLayerProperties(kLayerA, fidl::ToWire(arena, std::move(opacity_only)));
+
+    fuchsia_ui_composition::LayerProperties props_b;
+    props_b.hint_damage_rects({{kDamage3}});
+    flatland->SetLayerProperties(kLayerB, fidl::ToWire(arena, std::move(props_b)));
+    flatland->SetLayerImage(kLayerB, kImage2, std::nullopt, std::nullopt);
+  }
+  Present(flatland, true);
+
+  {
+    auto uber = GetUberStruct(flatland.get());
+    ASSERT_NE(uber, nullptr);
+    EXPECT_FLOAT_EQ(uber->layers.at(handle_a).common.opacity, 0.5f);
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(flatland.get(), handle_a, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 1u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+      }));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(flatland.get(), handle_b, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 2u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage3)));
+      }));
+
+  // Present 3 & 4: Cover `kLayerA` with empty `[]`, then update `kLayerB` in-place and change only
+  // `opacity` on `kLayerA`. `kLayerA` must keep `content_serial == 2` and `[]` while `kLayerB`
+  // advances to 3.
+  {
+    fuchsia_ui_composition::LayerProperties empty_damage;
+    empty_damage.hint_damage_rects(std::vector<fuchsia_math::RectU>{});
+    flatland->SetLayerProperties(kLayerA, fidl::ToWire(arena, std::move(empty_damage)));
+  }
+  Present(flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(flatland.get(), handle_a, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 2u);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+
+  {
+    fuchsia_ui_composition::LayerProperties opacity_only;
+    opacity_only.opacity(0.75f);
+    flatland->SetLayerProperties(kLayerA, fidl::ToWire(arena, std::move(opacity_only)));
+
+    fuchsia_ui_composition::LayerProperties props_b;
+    props_b.hint_damage_rects({{kDamage1}});
+    flatland->SetLayerProperties(kLayerB, fidl::ToWire(arena, std::move(props_b)));
+  }
+  Present(flatland, true);
+
+  {
+    auto uber = GetUberStruct(flatland.get());
+    ASSERT_NE(uber, nullptr);
+    EXPECT_FLOAT_EQ(uber->layers.at(handle_a).common.opacity, 0.75f);
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(flatland.get(), handle_a, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 2u);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(flatland.get(), handle_b, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 3u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+      }));
+}
+
+TEST_F(Flatland2Test, UnbindPresentAdvancesContentSerialBeforeRebind) {
+  std::optional<std::string> error_log;
+  auto s = CreateSingleLayerTwoImageSession({.use_trusted_flatland_api = true}, &error_log);
+  fidl::Arena arena;
+
+  const fuchsia_math::RectU kDamage1{10, 20, 30, 40};
+  const fuchsia_math::RectU kZeroRect{0, 0, 0, 0};
+
+  // Present 1: Bind `kImage1` -> `prev = 1`.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    props.hint_damage_rects({{kDamage1}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  uint64_t prev_serial = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        prev_serial = img.content_serial;
+        EXPECT_EQ(prev_serial, 1u);
+      }));
+
+  // Present 2: `ResetLayerImage()` committed unbound advances `content_serial` to `prev + 1` and
+  // clears `image_unbound_this_present`.
+  s.flatland->ResetLayerImage(s.kLayer);
+  Present(s.flatland, true);
+  {
+    auto* obj = s.flatland->GetLayerObjectForTest(s.layer_handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_FALSE(obj->image_unbound_this_present);
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.image_id, allocation::kInvalidImageId);
+        EXPECT_EQ(img.content_serial, prev_serial + 1);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+
+  // Present 2b: A follow-up `Present()` while the layer stays unbound with
+  // `has_pending_layer_content_updates_` triggered must not advance `content_serial` again.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kDamage1}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(s.flatland, true);
+  {
+    auto* obj = s.flatland->GetLayerObjectForTest(s.layer_handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_FALSE(obj->image_unbound_this_present);
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.image_id, allocation::kInvalidImageId);
+        EXPECT_EQ(img.content_serial, prev_serial + 1);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+
+  // Present 3: Binding `kImage2` with `kZeroRect` produces `content_serial == prev + 2`, breaking
+  // `prev + 1` contiguity even if Present 2 was squashed.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kZeroRect}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(s.kLayer, s.kImage2, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, prev_serial + 2);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kZeroRect)));
+      }));
+
+  // Also verify `ReleaseImageImmediately2()` committed unbound advances `content_serial` once,
+  // clears `image_unbound_this_present`, does not re-advance on a second unbound `Present()` with
+  // pending content updates, and produces `+2` on subsequent rebind with `kZeroRect`.
+  const uint64_t before_release_serial = prev_serial + 2;
+  const auto global_id2 = s.flatland->GetGlobalImageIdForTest(s.kImage2);
+  ASSERT_NE(global_id2, allocation::kInvalidImageId);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id2)).Times(1);
+  s.flatland->ReleaseImageImmediately2(s.kImage2);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
+  Present(s.flatland, true);
+  {
+    auto* obj = s.flatland->GetLayerObjectForTest(s.layer_handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_FALSE(obj->image_unbound_this_present);
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.image_id, allocation::kInvalidImageId);
+        EXPECT_EQ(img.content_serial, before_release_serial + 1);
+      }));
+
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kZeroRect}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(s.flatland, true);
+  {
+    auto* obj = s.flatland->GetLayerObjectForTest(s.layer_handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_FALSE(obj->image_unbound_this_present);
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.image_id, allocation::kInvalidImageId);
+        EXPECT_EQ(img.content_serial, before_release_serial + 1);
+      }));
+
+  s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, before_release_serial + 2);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kZeroRect)));
+      }));
+
+  // Cover unbinding a previously presented layer while invisible, solid-color, or detached:
+  // `Flatland::Present()` must advance `content_serial` once, clear `image_unbound_this_present`,
+  // and not advance again on a subsequent unbound `Present()` with pending content updates.
+  const LayerId kInvisibleLayer(2);
+  const LayerId kSolidLayer(3);
+  const LayerId kDetachedLayer(4);
+  s.flatland->CreateLayer(kInvisibleLayer);
+  s.flatland->CreateLayer(kSolidLayer);
+  s.flatland->CreateLayer(kDetachedLayer);
+  s.flatland->SetStackLayers(s.kStack, {s.kLayer, kInvisibleLayer, kSolidLayer, kDetachedLayer});
+  for (const LayerId layer_id : {kInvisibleLayer, kSolidLayer, kDetachedLayer}) {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    props.hint_damage_rects({{kDamage1}});
+    s.flatland->SetLayerProperties(layer_id, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(layer_id, s.kImage1, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  for (const LayerId layer_id : {kInvisibleLayer, kSolidLayer, kDetachedLayer}) {
+    SCOPED_TRACE(layer_id);
+    const LayerHandle handle = s.flatland->GetLayerHandleForTest(layer_id);
+    ASSERT_NO_FATAL_FAILURE(ExpectImageLayerInUberStruct(
+        s.flatland.get(), handle, [](const auto& img) { EXPECT_EQ(img.content_serial, 1u); }));
+  }
+
+  // Transition each layer out of active attached `kImage` state and unbind its image.
+  {
+    fuchsia_ui_composition::LayerProperties to_invisible;
+    to_invisible.composition_mode(fuchsia_ui_composition::CompositionMode::kInvisible);
+    s.flatland->SetLayerProperties(kInvisibleLayer, fidl::ToWire(arena, std::move(to_invisible)));
+
+    fuchsia_ui_composition::LayerProperties to_solid;
+    to_solid.composition_mode(fuchsia_ui_composition::CompositionMode::kSolidColor);
+    s.flatland->SetLayerProperties(kSolidLayer, fidl::ToWire(arena, std::move(to_solid)));
+
+    s.flatland->SetStackLayers(s.kStack, {s.kLayer, kInvisibleLayer, kSolidLayer});
+    s.flatland->ResetLayerImage(kInvisibleLayer);
+    s.flatland->ResetLayerImage(kSolidLayer);
+    s.flatland->ResetLayerImage(kDetachedLayer);
+  }
+  Present(s.flatland, true);
+  for (const LayerId layer_id : {kInvisibleLayer, kSolidLayer, kDetachedLayer}) {
+    SCOPED_TRACE(layer_id);
+    const LayerHandle handle = s.flatland->GetLayerHandleForTest(layer_id);
+    auto* obj = s.flatland->GetLayerObjectForTest(handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_FALSE(obj->image_unbound_this_present);
+    EXPECT_EQ(obj->image_mode.image_id, allocation::kInvalidImageId);
+    EXPECT_EQ(obj->image_mode.content_serial, 2u);
+    EXPECT_TRUE(obj->image_mode.hint_damage_rects.empty());
+  }
+
+  // Second `Present()` while still unbound with `has_pending_layer_content_updates_` triggered
+  // via a sibling update (`s.kLayer`) must not advance `content_serial` on any of the three.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kDamage1}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(s.flatland, true);
+  for (const LayerId layer_id : {kInvisibleLayer, kSolidLayer, kDetachedLayer}) {
+    SCOPED_TRACE(layer_id);
+    const LayerHandle handle = s.flatland->GetLayerHandleForTest(layer_id);
+    auto* obj = s.flatland->GetLayerObjectForTest(handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_FALSE(obj->image_unbound_this_present);
+    EXPECT_EQ(obj->image_mode.content_serial, 2u);
+  }
+
+  // Re-activating and rebinding with `kZeroRect` produces `content_serial == 3u` (`prev + 2`).
+  {
+    fuchsia_ui_composition::LayerProperties to_image;
+    to_image.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    to_image.hint_damage_rects({{kZeroRect}});
+    s.flatland->SetLayerProperties(kInvisibleLayer, fidl::ToWire(arena, to_image));
+    s.flatland->SetLayerProperties(kSolidLayer, fidl::ToWire(arena, to_image));
+    s.flatland->SetLayerProperties(kDetachedLayer, fidl::ToWire(arena, std::move(to_image)));
+    s.flatland->SetStackLayers(s.kStack, {s.kLayer, kInvisibleLayer, kSolidLayer, kDetachedLayer});
+    s.flatland->SetLayerImage(kInvisibleLayer, s.kImage1, std::nullopt, std::nullopt);
+    s.flatland->SetLayerImage(kSolidLayer, s.kImage1, std::nullopt, std::nullopt);
+    s.flatland->SetLayerImage(kDetachedLayer, s.kImage1, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  for (const LayerId layer_id : {kInvisibleLayer, kSolidLayer, kDetachedLayer}) {
+    SCOPED_TRACE(layer_id);
+    const LayerHandle handle = s.flatland->GetLayerHandleForTest(layer_id);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectImageLayerInUberStruct(s.flatland.get(), handle, [&](const auto& img) {
+          EXPECT_EQ(img.content_serial, 3u);
+          EXPECT_THAT(img.hint_damage_rects,
+                      testing::ElementsAre(types::Rectangle::From(kZeroRect)));
+        }));
+  }
+}
+
+TEST_F(Flatland2Test, InPlaceDamageUpdatesAndNoDamageSentinel) {
+  std::optional<std::string> error_log;
+  auto s = CreateSingleLayerTwoImageSession(FlatlandConfig{}, &error_log);
+  fidl::Arena arena;
+
+  const fuchsia_math::RectU kDamage1{10, 20, 30, 40};
+  const fuchsia_math::RectU kDamage2{1, 2, 3, 4};
+  const fuchsia_math::RectU kZeroRect{0, 0, 0, 0};
+  const fuchsia_math::RectU kNonZeroOriginZeroArea{1, 0, 0, 0};
+
+  // Present 1: Initial bind with `[kDamage1]` starts `content_serial` at 1.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    props.hint_damage_rects({{kDamage1}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 1u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+      }));
+
+  // Present 2: In-place partial damage `[kDamage2]` without `SetLayerImage()` advances serial.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kDamage2}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 2u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+      }));
+
+  // Present 3: Explicit empty `[]` without `SetLayerImage()` signals full-layer in-place update.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects(std::vector<fuchsia_math::RectU>{});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 3u);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+
+  // Present 4: Submit `[kDamage2]` (serial 4), then Present 5 submits the no-damage sentinel
+  // `[{0, 0, 0, 0}]` without `SetLayerImage()`. Present 5 must keep `content_serial == 4` and
+  // preserve `{kDamage2}` so a squashed Present 4 update is never overwritten.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kDamage2}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(s.flatland, true);
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kZeroRect}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 4u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+      }));
+
+  // Present 6: Non-sentinel zero-area rect `[{1, 0, 0, 0}]` increments serial and publishes it.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kNonZeroOriginZeroArea}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 5u);
+        EXPECT_THAT(img.hint_damage_rects,
+                    testing::ElementsAre(types::Rectangle::From(kNonZeroOriginZeroArea)));
+      }));
+
+  // Present 7: Multi-rect zero-area input `[{0, 0, 0, 0}, {0, 0, 0, 0}]` is not the sentinel;
+  // it increments serial and publishes both rects.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kZeroRect, kZeroRect}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 6u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kZeroRect),
+                                                                types::Rectangle::From(kZeroRect)));
+      }));
+
+  // Present 8: Two `SetLayerImage()` calls in the same `Present()` cycle increment `content_serial`
+  // by exactly 1 and reuse the sticky `hint_damage_rects` from Present 7.
+  s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  s.flatland->SetLayerImage(s.kLayer, s.kImage2, std::nullopt, std::nullopt);
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 7u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kZeroRect),
+                                                                types::Rectangle::From(kZeroRect)));
+      }));
+
+  // Present 9: Combining `SetLayerImage()` with the no-damage sentinel `[{0, 0, 0, 0}]` advances
+  // `content_serial` by 1 while publishing the sentinel to hint that pixels are unchanged.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kZeroRect}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 8u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kZeroRect)));
+      }));
+
+  // Present 10: Rebinding the already-bound `kImage1` alone with `hint_damage_rects` counts as a
+  // new binding and advances `content_serial` by 1.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kDamage1}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 9u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+      }));
+
+  // Present 11: Rebinding the already-bound `kImage1` alone without `SetLayerProperties()` advances
+  // `content_serial` by 1 and reuses sticky `{kDamage1}`.
+  s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 10u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+      }));
+
+  // Present 12: Same-cycle `SetLayerProperties({kDamage1})` then `SetLayerProperties({kDamage2})`
+  // overwrites rather than appends, publishing only `{kDamage2}` with `content_serial + 1`.
+  {
+    fuchsia_ui_composition::LayerProperties first;
+    first.hint_damage_rects({{kDamage1}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(first)));
+
+    fuchsia_ui_composition::LayerProperties second;
+    second.hint_damage_rects({{kDamage2}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(second)));
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 11u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+      }));
+
+  // Present 13: Same-cycle `SetLayerProperties({kDamage1})` then `SetLayerProperties({kZeroRect})`
+  // without `SetLayerImage()` leaves `content_serial` and prior committed `hint_damage_rects`
+  // unchanged (no latched non-sentinel flag across same-cycle calls).
+  {
+    fuchsia_ui_composition::LayerProperties first;
+    first.hint_damage_rects({{kDamage1}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(first)));
+
+    fuchsia_ui_composition::LayerProperties second;
+    second.hint_damage_rects({{kZeroRect}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(second)));
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 11u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+      }));
+
+  // Present 14: Same-cycle `SetLayerProperties({kDamage2})` then `SetLayerProperties(opacity)`
+  // retains `{kDamage2}` with `content_serial` incremented by 1.
+  {
+    fuchsia_ui_composition::LayerProperties first;
+    first.hint_damage_rects({{kDamage2}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(first)));
+
+    fuchsia_ui_composition::LayerProperties second;
+    second.opacity(0.5f);
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(second)));
+  }
+  Present(s.flatland, true);
+  {
+    auto uber = GetUberStruct(s.flatland.get());
+    ASSERT_NE(uber, nullptr);
+    EXPECT_FLOAT_EQ(uber->layers.at(s.layer_handle).common.opacity, 0.5f);
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 12u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+      }));
+}
+
+TEST_F(Flatland2Test, ResetLayerPreservesContentSerialMonotonicity) {
+  std::optional<std::string> error_log;
+  auto s = CreateSingleLayerTwoImageSession(FlatlandConfig{}, &error_log);
+  fidl::Arena arena;
+
+  const fuchsia_math::RectU kDamage1{10, 20, 30, 40};
+  const fuchsia_math::RectU kZeroRect{0, 0, 0, 0};
+
+  // Present 1: Bind `kImage1` in `kImage` mode with `{kDamage1}` -> `content_serial == 1`.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    props.hint_damage_rects({{kDamage1}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 1u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+      }));
+
+  // Present 2: Same-cycle `SetLayerImage()` + `SetLayerProperties(hint_damage_rects)` followed by
+  // `ResetLayer()` clears both stored and committed damage hints plus per-`Present()` flags and
+  // bumps `content_serial` to 2 to break `prev + 1` contiguity across recycles.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kDamage1}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(s.kLayer, s.kImage2, std::nullopt, std::nullopt);
+    s.flatland->ResetLayer(s.kLayer);
+    auto* obj = s.flatland->GetLayerObjectForTest(s.layer_handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_TRUE(obj->hint_damage_rects.empty());
+    EXPECT_TRUE(obj->image_mode.hint_damage_rects.empty());
+    EXPECT_FALSE(obj->image_set_this_present);
+    EXPECT_FALSE(obj->damage_set_this_present);
+    EXPECT_FALSE(obj->image_unbound_this_present);
+    EXPECT_EQ(obj->image_mode.content_serial, 2u);
+    fuchsia_ui_composition::LayerProperties reenter;
+    reenter.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    reenter.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(reenter)));
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 2u);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+
+  // Present 3: Binding a new image after `ResetLayer()` advances `content_serial` to 3.
+  s.flatland->SetLayerImage(s.kLayer, s.kImage2, std::nullopt, std::nullopt);
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 3u);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+
+  // Present 4: Same-cycle `ResetLayer()` + rebind with no-damage sentinel produces `prev + 2` (5),
+  // breaking `prev + 1` contiguity so downstream consumers force full damage.
+  {
+    s.flatland->ResetLayer(s.kLayer);
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    props.hint_damage_rects({{kZeroRect}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle,
+                                   [&](const auto& img) { EXPECT_EQ(img.content_serial, 5u); }));
+}
+
+TEST_F(Flatland2Test, ResetLayerImageAndReleaseImageImmediatelyPreserveDamageHints) {
+  std::optional<std::string> error_log;
+  auto s = CreateSingleLayerTwoImageSession({.use_trusted_flatland_api = true}, &error_log);
+  fidl::Arena arena;
+
+  const fuchsia_math::RectU kDamage1{10, 20, 30, 40};
+  const fuchsia_math::RectU kDamage2{1, 2, 3, 4};
+
+  // Fresh layer (`content_serial == 0`) with non-empty `hint_damage_rects`: calling
+  // `SetLayerImage()` followed by `ResetLayerImage()` or `ReleaseImageImmediately2()` before the
+  // layer's first `Present()` must clear `image_set_this_present`, keep
+  // `image_unbound_this_present == false` (guarded by `content_serial > 0`), publish
+  // `content_serial == 0` with empty committed `hint_damage_rects`, and preserve sticky damage.
+  {
+    std::optional<std::string> fresh_error_log;
+    auto fresh =
+        CreateSingleLayerTwoImageSession({.use_trusted_flatland_api = true}, &fresh_error_log);
+    {
+      fuchsia_ui_composition::LayerProperties props;
+      props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+      props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+      props.hint_damage_rects({{kDamage1}});
+      fresh.flatland->SetLayerProperties(fresh.kLayer, fidl::ToWire(arena, std::move(props)));
+      fresh.flatland->SetLayerImage(fresh.kLayer, fresh.kImage1, std::nullopt, std::nullopt);
+      fresh.flatland->ResetLayerImage(fresh.kLayer);
+    }
+    {
+      auto* obj = fresh.flatland->GetLayerObjectForTest(fresh.layer_handle);
+      ASSERT_NE(obj, nullptr);
+      EXPECT_FALSE(obj->image_set_this_present);
+      EXPECT_FALSE(obj->image_unbound_this_present);
+    }
+    Present(fresh.flatland, true);
+    {
+      auto* obj = fresh.flatland->GetLayerObjectForTest(fresh.layer_handle);
+      ASSERT_NE(obj, nullptr);
+      EXPECT_THAT(obj->hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectImageLayerInUberStruct(fresh.flatland.get(), fresh.layer_handle, [](const auto& img) {
+          EXPECT_EQ(img.image_id, allocation::kInvalidImageId);
+          EXPECT_EQ(img.content_serial, 0u);
+          EXPECT_TRUE(img.hint_damage_rects.empty());
+        }));
+
+    // Still `content_serial == 0`: repeat with `ReleaseImageImmediately2()`.
+    {
+      fuchsia_ui_composition::LayerProperties props;
+      props.hint_damage_rects({{kDamage2}});
+      fresh.flatland->SetLayerProperties(fresh.kLayer, fidl::ToWire(arena, std::move(props)));
+      fresh.flatland->SetLayerImage(fresh.kLayer, fresh.kImage2, std::nullopt, std::nullopt);
+      const auto fresh_global_id2 = fresh.flatland->GetGlobalImageIdForTest(fresh.kImage2);
+      ASSERT_NE(fresh_global_id2, allocation::kInvalidImageId);
+      EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(fresh_global_id2)).Times(1);
+      fresh.flatland->ReleaseImageImmediately2(fresh.kImage2);
+      testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
+    }
+    {
+      auto* obj = fresh.flatland->GetLayerObjectForTest(fresh.layer_handle);
+      ASSERT_NE(obj, nullptr);
+      EXPECT_FALSE(obj->image_set_this_present);
+      EXPECT_FALSE(obj->image_unbound_this_present);
+    }
+    Present(fresh.flatland, true);
+    {
+      auto* obj = fresh.flatland->GetLayerObjectForTest(fresh.layer_handle);
+      ASSERT_NE(obj, nullptr);
+      EXPECT_THAT(obj->hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectImageLayerInUberStruct(fresh.flatland.get(), fresh.layer_handle, [](const auto& img) {
+          EXPECT_EQ(img.image_id, allocation::kInvalidImageId);
+          EXPECT_EQ(img.content_serial, 0u);
+          EXPECT_TRUE(img.hint_damage_rects.empty());
+        }));
+  }
+
+  // Same-cycle `SetLayerProperties(hint_damage_rects)` -> `ResetLayerImage()` (when no image is
+  // bound) -> `SetLayerImage()` -> `Present()` preserves `{kDamage1}` with `content_serial == 1`.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    props.hint_damage_rects({{kDamage1}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->ResetLayerImage(s.kLayer);
+    s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 1u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+      }));
+
+  // Same-cycle `SetLayerProperties(hint_damage_rects)` -> `ResetLayerImage()` (when an image is
+  // bound) -> `SetLayerImage()` -> `Present()` preserves `{kDamage2}` with `content_serial == 2`.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kDamage2}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->ResetLayerImage(s.kLayer);
+    s.flatland->SetLayerImage(s.kLayer, s.kImage2, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 2u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+      }));
+
+  // Unbind directly after presented non-empty `hint_damage_rects` (without a preceding
+  // `SetLayerImage()`): preserves stored sticky `LayerObject::hint_damage_rects`, clears committed
+  // `image_mode.hint_damage_rects`, and advances `content_serial` once on committing unbound.
+  s.flatland->ResetLayerImage(s.kLayer);
+  Present(s.flatland, true);
+  {
+    auto* obj = s.flatland->GetLayerObjectForTest(s.layer_handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_THAT(obj->hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [](const auto& img) {
+        EXPECT_EQ(img.content_serial, 3u);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+
+  // Same-cycle `SetLayerProperties(damage)` -> `SetLayerImage()` -> `ResetLayerImage()` ->
+  // `Present()` preserves stored sticky `{kDamage1}` while clearing committed
+  // `image_mode.hint_damage_rects` and advancing `content_serial` once on committing unbound.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kDamage1}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+    s.flatland->ResetLayerImage(s.kLayer);
+  }
+  Present(s.flatland, true);
+  {
+    auto* obj = s.flatland->GetLayerObjectForTest(s.layer_handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_THAT(obj->hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [](const auto& img) {
+        EXPECT_EQ(img.content_serial, 4u);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+
+  // Rebind `kImage1` with `{kDamage2}` and present (`content_serial == 5`), then unbind directly
+  // via `ReleaseImageImmediately2()` without a preceding `SetLayerImage()`.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.hint_damage_rects({{kDamage2}});
+    s.flatland->SetLayerProperties(s.kLayer, fidl::ToWire(arena, std::move(props)));
+    s.flatland->SetLayerImage(s.kLayer, s.kImage1, std::nullopt, std::nullopt);
+  }
+  Present(s.flatland, true);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [&](const auto& img) {
+        EXPECT_EQ(img.content_serial, 5u);
+        EXPECT_THAT(img.hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+      }));
+
+  const auto global_id1 = s.flatland->GetGlobalImageIdForTest(s.kImage1);
+  ASSERT_NE(global_id1, allocation::kInvalidImageId);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id1)).Times(1);
+  s.flatland->ReleaseImageImmediately2(s.kImage1);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
+  Present(s.flatland, true);
+  {
+    auto* obj = s.flatland->GetLayerObjectForTest(s.layer_handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_THAT(obj->hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [](const auto& img) {
+        EXPECT_EQ(img.content_serial, 6u);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+
+  // Same-cycle `SetLayerImage()` -> `ReleaseImageImmediately2()` -> `Present()` preserves stored
+  // sticky `LayerObject::hint_damage_rects`, clears committed `image_mode.hint_damage_rects`, and
+  // advances `content_serial` once on committing unbound.
+  const auto global_id2 = s.flatland->GetGlobalImageIdForTest(s.kImage2);
+  ASSERT_NE(global_id2, allocation::kInvalidImageId);
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(global_id2)).Times(1);
+  s.flatland->SetLayerImage(s.kLayer, s.kImage2, std::nullopt, std::nullopt);
+  s.flatland->ReleaseImageImmediately2(s.kImage2);
+  testing::Mock::VerifyAndClearExpectations(mock_image_importer_.get());
+  Present(s.flatland, true);
+  {
+    auto* obj = s.flatland->GetLayerObjectForTest(s.layer_handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_THAT(obj->hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage2)));
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectImageLayerInUberStruct(s.flatland.get(), s.layer_handle, [](const auto& img) {
+        EXPECT_EQ(img.content_serial, 7u);
+        EXPECT_TRUE(img.hint_damage_rects.empty());
+      }));
+}
+
+TEST_F(Flatland2Test, DamageFlagsDoNotLeakAcrossNonImageOrDetachedLayers) {
+  std::optional<std::string> error_log;
+  auto flatland = CreateFlatland2(&error_log);
+  auto allocator = CreateAllocator();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillRepeatedly([](const auto&, auto) {
+    return fpromise::make_ok_promise();
+  });
+
+  const TransformId kRoot(1);
+  const LayerStackId kStack(1);
+  const LayerId kInvisibleLayer(1);
+  const LayerId kSolidLayer(2);
+  const LayerId kDetachedLayer(3);
+  const LayerId kUnboundImageLayer(4);
+  const ImageId kImage1(1);
+
+  flatland->CreateTransform(kRoot);
+  flatland->SetRootTransform(kRoot);
+  flatland->CreateLayerStack(kStack);
+  flatland->CreateLayer(kInvisibleLayer);
+  flatland->CreateLayer(kSolidLayer);
+  flatland->CreateLayer(kDetachedLayer);
+  flatland->CreateLayer(kUnboundImageLayer);
+  flatland->SetStackLayers(kStack, {kInvisibleLayer, kSolidLayer, kUnboundImageLayer});
+  flatland->SetTransformContent(kRoot, kStack);
+
+  fidl::Arena arena;
+  auto img_props = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                       .size(fuchsia_math::wire::SizeU{100, 100})
+                       .Build();
+  flatland->CreateImage2(kImage1, ToWire(ref_pair.DuplicateImportToken()), 0, img_props);
+  RunLoopUntilIdle();
+
+  const fuchsia_math::RectU kZeroRect{0, 0, 0, 0};
+  const fuchsia_math::RectU kDamage1{10, 20, 30, 40};
+
+  // Present 1: Set no-damage sentinel on an invisible layer, a solid-color layer, and a detached
+  // image-mode layer, plus non-sentinel `{kDamage1}` on an attached unbound `kImage` layer.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kInvisible);
+    props.hint_damage_rects({{kZeroRect}});
+    flatland->SetLayerProperties(kInvisibleLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kSolidColor);
+    props.hint_damage_rects({{kZeroRect}});
+    flatland->SetLayerProperties(kSolidLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    props.hint_damage_rects({{kZeroRect}});
+    flatland->SetLayerProperties(kDetachedLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    props.hint_damage_rects({{kDamage1}});
+    flatland->SetLayerProperties(kUnboundImageLayer, fidl::ToWire(arena, std::move(props)));
+  }
+  Present(flatland, true);
+
+  // `Present()` must clear `damage_set_this_present` across all layers (including invisible,
+  // solid-color, and detached layers), while non-sentinel damage on an unbound `kImage` layer must
+  // not advance `content_serial` or commit `image_mode.hint_damage_rects` while storing sticky
+  // `{kDamage1}` on `LayerObject`.
+  for (const LayerId layer_id : {kInvisibleLayer, kSolidLayer, kDetachedLayer}) {
+    SCOPED_TRACE(layer_id);
+    const LayerHandle handle = flatland->GetLayerHandleForTest(layer_id);
+    auto* obj = flatland->GetLayerObjectForTest(handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_FALSE(obj->damage_set_this_present);
+  }
+  {
+    const LayerHandle unbound_handle = flatland->GetLayerHandleForTest(kUnboundImageLayer);
+    auto* obj = flatland->GetLayerObjectForTest(unbound_handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_THAT(obj->hint_damage_rects, testing::ElementsAre(types::Rectangle::From(kDamage1)));
+    EXPECT_FALSE(obj->damage_set_this_present);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectImageLayerInUberStruct(flatland.get(), unbound_handle, [](const auto& img) {
+          EXPECT_EQ(img.content_serial, 0u);
+          EXPECT_TRUE(img.hint_damage_rects.empty());
+        }));
+  }
+
+  // Present 2: Switch invisible and solid layers to `kImage`, attach the detached layer, and bind
+  // `kImage1` on all four layers without passing `hint_damage_rects`. Each layer advances
+  // `content_serial` to 1 and publishes its sticky stored `hint_damage_rects`.
+  {
+    fuchsia_ui_composition::LayerProperties to_image;
+    to_image.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    flatland->SetLayerProperties(kInvisibleLayer, fidl::ToWire(arena, to_image));
+    flatland->SetLayerProperties(kSolidLayer, fidl::ToWire(arena, std::move(to_image)));
+    flatland->SetStackLayers(kStack,
+                             {kInvisibleLayer, kSolidLayer, kDetachedLayer, kUnboundImageLayer});
+    flatland->SetLayerImage(kInvisibleLayer, kImage1, std::nullopt, std::nullopt);
+    flatland->SetLayerImage(kSolidLayer, kImage1, std::nullopt, std::nullopt);
+    flatland->SetLayerImage(kDetachedLayer, kImage1, std::nullopt, std::nullopt);
+    flatland->SetLayerImage(kUnboundImageLayer, kImage1, std::nullopt, std::nullopt);
+  }
+  Present(flatland, true);
+
+  for (const LayerId layer_id : {kInvisibleLayer, kSolidLayer, kDetachedLayer}) {
+    SCOPED_TRACE(layer_id);
+    const LayerHandle handle = flatland->GetLayerHandleForTest(layer_id);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectImageLayerInUberStruct(flatland.get(), handle, [&](const auto& img) {
+          EXPECT_EQ(img.content_serial, 1u);
+          EXPECT_THAT(img.hint_damage_rects,
+                      testing::ElementsAre(types::Rectangle::From(kZeroRect)));
+        }));
+  }
+  {
+    const LayerHandle unbound_handle = flatland->GetLayerHandleForTest(kUnboundImageLayer);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectImageLayerInUberStruct(flatland.get(), unbound_handle, [&](const auto& img) {
+          EXPECT_EQ(img.content_serial, 1u);
+          EXPECT_THAT(img.hint_damage_rects,
+                      testing::ElementsAre(types::Rectangle::From(kDamage1)));
+        }));
+  }
+
+  // Present 3: A subsequent static `Present()` must not re-trigger `damage_set_this_present` on
+  // any of the four layers.
+  Present(flatland, true);
+  for (const LayerId layer_id :
+       {kInvisibleLayer, kSolidLayer, kDetachedLayer, kUnboundImageLayer}) {
+    SCOPED_TRACE(layer_id);
+    const LayerHandle handle = flatland->GetLayerHandleForTest(layer_id);
+    ASSERT_NO_FATAL_FAILURE(ExpectImageLayerInUberStruct(
+        flatland.get(), handle, [](const auto& img) { EXPECT_EQ(img.content_serial, 1u); }));
+  }
+
+  // Bound non-image and detached layers: set non-sentinel `{kDamage1}` in Present 4 while
+  // invisible, solid-color, or detached (keeping `kImage1` bound from Present 2). `Present()` must
+  // reconcile them immediately (`content_serial` 1 -> 2 and `damage_set_this_present` cleared), so
+  // activating them in Present 5 without `SetLayerImage()` while a sibling (`kUnboundImageLayer`)
+  // triggers `has_pending_layer_content_updates_` must not advance their `content_serial` again.
+  {
+    fuchsia_ui_composition::LayerProperties invisible_props;
+    invisible_props.composition_mode(fuchsia_ui_composition::CompositionMode::kInvisible);
+    invisible_props.hint_damage_rects({{kDamage1}});
+    flatland->SetLayerProperties(kInvisibleLayer, fidl::ToWire(arena, std::move(invisible_props)));
+
+    fuchsia_ui_composition::LayerProperties solid_props;
+    solid_props.composition_mode(fuchsia_ui_composition::CompositionMode::kSolidColor);
+    solid_props.hint_damage_rects({{kDamage1}});
+    flatland->SetLayerProperties(kSolidLayer, fidl::ToWire(arena, std::move(solid_props)));
+
+    flatland->SetStackLayers(kStack, {kInvisibleLayer, kSolidLayer, kUnboundImageLayer});
+    fuchsia_ui_composition::LayerProperties detached_props;
+    detached_props.hint_damage_rects({{kDamage1}});
+    flatland->SetLayerProperties(kDetachedLayer, fidl::ToWire(arena, std::move(detached_props)));
+  }
+  Present(flatland, true);
+  for (const LayerId layer_id : {kInvisibleLayer, kSolidLayer, kDetachedLayer}) {
+    SCOPED_TRACE(layer_id);
+    const LayerHandle handle = flatland->GetLayerHandleForTest(layer_id);
+    auto* obj = flatland->GetLayerObjectForTest(handle);
+    ASSERT_NE(obj, nullptr);
+    EXPECT_FALSE(obj->damage_set_this_present);
+    EXPECT_EQ(obj->image_mode.content_serial, 2u);
+    EXPECT_THAT(obj->image_mode.hint_damage_rects,
+                testing::ElementsAre(types::Rectangle::From(kDamage1)));
+  }
+
+  // Present 5: Activate all three bound layers without `SetLayerImage()` while sibling
+  // `kUnboundImageLayer` triggers `has_pending_layer_content_updates_`.
+  {
+    fuchsia_ui_composition::LayerProperties to_image;
+    to_image.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    flatland->SetLayerProperties(kInvisibleLayer, fidl::ToWire(arena, to_image));
+    flatland->SetLayerProperties(kSolidLayer, fidl::ToWire(arena, std::move(to_image)));
+    flatland->SetStackLayers(kStack,
+                             {kInvisibleLayer, kSolidLayer, kDetachedLayer, kUnboundImageLayer});
+    flatland->SetLayerImage(kUnboundImageLayer, kImage1, std::nullopt, std::nullopt);
+  }
+  Present(flatland, true);
+  for (const LayerId layer_id : {kInvisibleLayer, kSolidLayer, kDetachedLayer}) {
+    SCOPED_TRACE(layer_id);
+    const LayerHandle handle = flatland->GetLayerHandleForTest(layer_id);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectImageLayerInUberStruct(flatland.get(), handle, [&](const auto& img) {
+          EXPECT_EQ(img.content_serial, 2u);
+          EXPECT_THAT(img.hint_damage_rects,
+                      testing::ElementsAre(types::Rectangle::From(kDamage1)));
+        }));
+  }
+  {
+    const LayerHandle sibling_handle = flatland->GetLayerHandleForTest(kUnboundImageLayer);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectImageLayerInUberStruct(flatland.get(), sibling_handle,
+                                     [](const auto& img) { EXPECT_EQ(img.content_serial, 2u); }));
+  }
+}
+
+TEST_F(Flatland2Test, ImageSetFlagDoesNotLeakAcrossNonImageOrDetachedLayers) {
+  std::optional<std::string> error_log;
+  auto flatland = CreateFlatland2(&error_log);
+  auto allocator = CreateAllocator();
+
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  RegisterBufferCollection(allocator, std::move(ref_pair.export_token), CreateToken(), true);
+
+  EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _)).WillRepeatedly([](const auto&, auto) {
+    return fpromise::make_ok_promise();
+  });
+
+  const TransformId kRoot(1);
+  const LayerStackId kStack(1);
+  const LayerId kInvisibleLayer(1);
+  const LayerId kSolidLayer(2);
+  const LayerId kDetachedLayer(3);
+  const ImageId kImage1(1);
+
+  flatland->CreateTransform(kRoot);
+  flatland->SetRootTransform(kRoot);
+  flatland->CreateLayerStack(kStack);
+  flatland->CreateLayer(kInvisibleLayer);
+  flatland->CreateLayer(kSolidLayer);
+  flatland->CreateLayer(kDetachedLayer);
+  flatland->SetStackLayers(kStack, {kInvisibleLayer, kSolidLayer});
+  flatland->SetTransformContent(kRoot, kStack);
+
+  fidl::Arena arena;
+  auto img_props = fuchsia_ui_composition::wire::ImageProperties::Builder(arena)
+                       .size(fuchsia_math::wire::SizeU{100, 100})
+                       .Build();
+  flatland->CreateImage2(kImage1, ToWire(ref_pair.DuplicateImportToken()), 0, img_props);
+  RunLoopUntilIdle();
+
+  const fuchsia_math::RectU kDamage1{10, 20, 30, 40};
+  const fuchsia_math::RectU kZeroRect{0, 0, 0, 0};
+
+  // Present 1: Bind `kImage1` with `{kDamage1}` on invisible, solid-color, and detached layers.
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kInvisible);
+    props.hint_damage_rects({{kDamage1}});
+    flatland->SetLayerProperties(kInvisibleLayer, fidl::ToWire(arena, std::move(props)));
+    flatland->SetLayerImage(kInvisibleLayer, kImage1, std::nullopt, std::nullopt);
+  }
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kSolidColor);
+    props.hint_damage_rects({{kDamage1}});
+    flatland->SetLayerProperties(kSolidLayer, fidl::ToWire(arena, std::move(props)));
+    flatland->SetLayerImage(kSolidLayer, kImage1, std::nullopt, std::nullopt);
+  }
+  {
+    fuchsia_ui_composition::LayerProperties props;
+    props.display_rect(fuchsia_math::RectU{0, 0, 100, 100});
+    props.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    props.hint_damage_rects({{kDamage1}});
+    flatland->SetLayerProperties(kDetachedLayer, fidl::ToWire(arena, std::move(props)));
+    flatland->SetLayerImage(kDetachedLayer, kImage1, std::nullopt, std::nullopt);
+  }
+  Present(flatland, true);
+
+  // Present 2: Make all three layers active `kImage` layers and submit the no-damage sentinel
+  // `[{0, 0, 0, 0}]` without calling `SetLayerImage()`. `image_set_this_present` must already have
+  // been reconciled and cleared in Present 1, so `content_serial` stays 1 and `{kDamage1}` is
+  // preserved.
+  {
+    fuchsia_ui_composition::LayerProperties to_image_with_sentinel;
+    to_image_with_sentinel.composition_mode(fuchsia_ui_composition::CompositionMode::kImage);
+    to_image_with_sentinel.hint_damage_rects({{kZeroRect}});
+    flatland->SetLayerProperties(kInvisibleLayer, fidl::ToWire(arena, to_image_with_sentinel));
+    flatland->SetLayerProperties(kSolidLayer, fidl::ToWire(arena, to_image_with_sentinel));
+    flatland->SetStackLayers(kStack, {kInvisibleLayer, kSolidLayer, kDetachedLayer});
+
+    fuchsia_ui_composition::LayerProperties sentinel_only;
+    sentinel_only.hint_damage_rects({{kZeroRect}});
+    flatland->SetLayerProperties(kDetachedLayer, fidl::ToWire(arena, std::move(sentinel_only)));
+  }
+  Present(flatland, true);
+
+  for (const LayerId layer_id : {kInvisibleLayer, kSolidLayer, kDetachedLayer}) {
+    SCOPED_TRACE(layer_id);
+    const LayerHandle handle = flatland->GetLayerHandleForTest(layer_id);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectImageLayerInUberStruct(flatland.get(), handle, [&](const auto& img) {
+          EXPECT_EQ(img.content_serial, 1u);
+          EXPECT_THAT(img.hint_damage_rects,
+                      testing::ElementsAre(types::Rectangle::From(kDamage1)));
+        }));
+  }
 }
 
 TEST_F(Flatland2Test, SetLayerPropertiesUnknownLayerFails) {
@@ -15491,7 +16776,131 @@ TEST_F(Flatland1FacadeTest, CreateImagePopulatesLayerStackSchema) {
                          .image_width = 100u,
                          .image_height = 200u,
                          .image = content.image,
+                         .content_serial = 1u,
                      }));
+}
+
+// Flatland1FacadeTest.RepeatedPresentAdvancesContentSerial
+TEST_F(Flatland1FacadeTest, RepeatedPresentAdvancesContentSerial) {
+  FlatlandConfig config;
+  auto flatland = CreateFlatland(config);
+  auto allocator = CreateAllocator();
+
+  const TransformId kRootId{1};
+  const ContentId kImageId{2};
+  flatland->CreateTransform(kRootId);
+  flatland->SetRootTransform(kRootId);
+
+  ImageProperties properties;
+  properties.size(SizeU{100, 200});
+  auto ref_pair = BufferCollectionImportExportTokens::New();
+  CreateImage(flatland.get(), allocator.get(), kImageId, std::move(ref_pair),
+              std::move(properties));
+  flatland->SetContent(kRootId, kImageId);
+
+  const auto maybe_handle = flatland->GetContentHandle(kImageId);
+  ASSERT_TRUE(maybe_handle.has_value());
+  const TransformHandle content_handle = maybe_handle.value();
+
+  // Single-buffered Flatland1 clients (e.g., Starnix `/dev/fb0`) mutate pixels in place and call
+  // `Present()` without `SetContent()` or acquire fences. Each `Present()` must advance
+  // `content_serial` with empty `hint_damage_rects` (full damage).
+  for (uint64_t expected_serial = 1u; expected_serial <= 3u; ++expected_serial) {
+    Present(flatland, true);
+    auto uber_struct = GetUberStruct(flatland.get());
+    ASSERT_NE(uber_struct, nullptr);
+    ASSERT_TRUE(uber_struct->layer_stacks.contains(content_handle));
+    const auto& stack = uber_struct->layer_stacks.at(content_handle);
+    ASSERT_EQ(stack.size(), 1u);
+    ASSERT_TRUE(uber_struct->layers.contains(stack[0]));
+    const auto& layer = uber_struct->layers.at(stack[0]);
+    ASSERT_TRUE(std::holds_alternative<UberStructLayer::ImageModeProperties>(layer.content));
+    const auto& img = std::get<UberStructLayer::ImageModeProperties>(layer.content);
+    EXPECT_EQ(img.content_serial, expected_serial);
+    EXPECT_TRUE(img.hint_damage_rects.empty());
+  }
+}
+
+// Flatland1FacadeTest.SetContentSwapBackAdvancesContentSerial
+TEST_F(Flatland1FacadeTest, SetContentSwapBackAdvancesContentSerial) {
+  FlatlandConfig config;
+  auto flatland = CreateFlatland(config);
+  auto allocator = CreateAllocator();
+
+  const TransformId kRootId{1};
+  const ContentId kImage1Id{2};
+  const ContentId kImage2Id{3};
+  flatland->CreateTransform(kRootId);
+  flatland->SetRootTransform(kRootId);
+
+  {
+    ImageProperties properties;
+    properties.size(SizeU{100, 200});
+    CreateImage(flatland.get(), allocator.get(), kImage1Id,
+                BufferCollectionImportExportTokens::New(), std::move(properties));
+  }
+  {
+    ImageProperties properties;
+    properties.size(SizeU{100, 200});
+    CreateImage(flatland.get(), allocator.get(), kImage2Id,
+                BufferCollectionImportExportTokens::New(), std::move(properties));
+  }
+
+  const auto get_serial = [&](ContentId image_id) -> std::optional<uint64_t> {
+    const auto content_handle = flatland->GetContentHandle(image_id);
+    if (!content_handle.has_value()) {
+      ADD_FAILURE() << "Missing content handle for image_id " << image_id;
+      return std::nullopt;
+    }
+    auto uber_struct = GetUberStruct(flatland.get());
+    if (uber_struct == nullptr) {
+      ADD_FAILURE() << "UberStruct is null";
+      return std::nullopt;
+    }
+    if (!uber_struct->layer_stacks.contains(content_handle.value())) {
+      ADD_FAILURE() << "Missing layer stack for content handle";
+      return std::nullopt;
+    }
+    const auto& stack = uber_struct->layer_stacks.at(content_handle.value());
+    if (stack.size() != 1u) {
+      ADD_FAILURE() << "Expected stack size 1, got " << stack.size();
+      return std::nullopt;
+    }
+    if (!uber_struct->layers.contains(stack[0])) {
+      ADD_FAILURE() << "Missing layer in UberStruct";
+      return std::nullopt;
+    }
+    const auto& layer = uber_struct->layers.at(stack[0]);
+    if (!std::holds_alternative<UberStructLayer::ImageModeProperties>(layer.content)) {
+      ADD_FAILURE() << "Expected ImageModeProperties content";
+      return std::nullopt;
+    }
+    return std::get<UberStructLayer::ImageModeProperties>(layer.content).content_serial;
+  };
+
+  flatland->SetContent(kRootId, kImage1Id);
+  Present(flatland, true);
+  {
+    const auto serial = get_serial(kImage1Id);
+    ASSERT_TRUE(serial.has_value());
+    EXPECT_EQ(*serial, 1u);
+  }
+
+  flatland->SetContent(kRootId, kImage2Id);
+  Present(flatland, true);
+  {
+    const auto serial = get_serial(kImage2Id);
+    ASSERT_TRUE(serial.has_value());
+    EXPECT_EQ(*serial, 1u);
+  }
+
+  flatland->SetContent(kRootId, kImage1Id);
+  Present(flatland, true);
+  {
+    const auto serial = get_serial(kImage1Id);
+    ASSERT_TRUE(serial.has_value());
+    EXPECT_EQ(*serial, 2u);
+  }
 }
 
 // Flatland1FacadeTest.SampleRegionResolvesIntoSnapshot
@@ -15766,6 +17175,28 @@ TEST_F(Flatland1FacadeTest, MultiAttachSameContentId) {
 
   // The layers map should contain exactly one layer
   ASSERT_EQ(uber_struct->layers.size(), 1u);
+  ASSERT_EQ(uber_struct->layer_stacks.at(content_handle).size(), 1u);
+  const LayerHandle layer_handle = uber_struct->layer_stacks.at(content_handle)[0];
+  {
+    const auto* img = std::get_if<UberStructLayer::ImageModeProperties>(
+        &uber_struct->layers.at(layer_handle).content);
+    ASSERT_NE(img, nullptr);
+    EXPECT_EQ(img->content_serial, 1u);
+  }
+
+  // A second `Present()` must increment `content_serial` once per layer entry, not per transform
+  // attachment.
+  Present(flatland, true);
+  snapshot = uber_struct_system_->Snapshot();
+  ASSERT_TRUE(snapshot.map.contains(flatland->GetSessionId()));
+  uber_struct = snapshot.map.find(flatland->GetSessionId())->second;
+  ASSERT_EQ(uber_struct->layers.size(), 1u);
+  {
+    const auto* img = std::get_if<UberStructLayer::ImageModeProperties>(
+        &uber_struct->layers.at(layer_handle).content);
+    ASSERT_NE(img, nullptr);
+    EXPECT_EQ(img->content_serial, 2u);
+  }
 }
 
 // Flatland1FacadeTest.FilledRectPopulatesSolidColorSnapshot
@@ -15933,6 +17364,9 @@ TEST_F(Flatland1FacadeTest, FilledRectInterleavesWithImagesInZOrder) {
                            .image_width = 100u,
                            .image_height = 200u,
                            .image = content.image,
+                           // Presented twice: once inside `CreateImage(kImage2Id)` while attached
+                           // to `kChild1Id`, and once at the final `Present()`.
+                           .content_serial = 2u,
                        }));
   }
 
@@ -15979,6 +17413,7 @@ TEST_F(Flatland1FacadeTest, FilledRectInterleavesWithImagesInZOrder) {
                            .image_width = 300u,
                            .image_height = 400u,
                            .image = content.image,
+                           .content_serial = 1u,
                        }));
   }
 

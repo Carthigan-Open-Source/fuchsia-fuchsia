@@ -12,7 +12,6 @@
 #include <lib/driver/devfs/cpp/connector.h>
 #include <lib/fit/function.h>
 
-#include <deque>
 #include <format>
 #include <memory>
 #include <string_view>
@@ -47,16 +46,16 @@ namespace usb_virtual_bus {
     FIDL protocol. This interface allows the test to orchestrate the test environment by
     enabling/disabling the bus and simulating device connection and disconnection events.
 
-    The connection state is managed by a simple state machine within the driver. It can be in one
-    of four states: kDisconnected, kConnecting, kConnected, or kDisconnecting. These states
-    represent the progress of FIDL Connect/Disconnect requests. The actual hardware state is
-    tracked by two boolean flags: dci_connected (Peripheral ready) and hci_connected (Host
-    enumeration active).
+    The link state is driven by two independent inputs matching real USB hardware:
+    cable_connected_ (set by FIDL Bus.Connect/Disconnect) and dci_started_ (set by the peripheral
+    controller via OnStartDci/OnStopDci). The virtual link is active when both cable_connected_ and
+    dci_started_ are true (and Disable is not in progress).
 
-    A Connect() call transitions the state to kConnecting and ensures both components are
-    activated. A Disconnect() call transitions to kDisconnecting and ensures both are
-    deactivated. The virtual bus reaches kConnected or kDisconnected only when both hardware
-    components have acknowledged the transition.
+    The active link transition state machine has four states: kDisconnected, kConnecting,
+    kConnected, and kDisconnecting, paired with dci_connected_ and hci_connected_ tracking the
+    underlying DCI/HCI handshakes. Bringing the link up connects DCI first and then HCI; tearing it
+    down disconnects HCI first and then DCI. If HCI AddDevice fails, DCI is rolled back via
+    SetConnected(false) before reporting the error.
 */
 
 class UsbVirtualDevice;
@@ -136,20 +135,18 @@ class UsbVirtualBus : public fdf::DriverBase2,
 
   friend class UsbVirtualEp;
 
-  enum class OpType : uint8_t {
-    kConnect = 0,
-    kDisconnect = 1,
-  };
-
-  struct PendingOp {
-    OpType type;
-    std::vector<fit::callback<void(zx_status_t)>> callbacks;
-  };
-
-  void ConnectInternal(fit::callback<void(zx_status_t)> callback);
-  void DisconnectInternal(fit::callback<void(zx_status_t)> callback);
-  void StartNextPendingOp();
-  void CompleteCurrentPendingOp(OpType expected_type, zx_status_t status);
+  bool ShouldBeConnected() const {
+    return cable_connected_ && dci_started_ && disable_callbacks_.empty();
+  }
+  void ReconcileLinkState();
+  void DisconnectEndpoints();
+  void StartConnect();
+  void StartDisconnect();
+  void RollbackDciOnConnectFailure(zx_status_t connect_error);
+  void FinishFailedConnect(zx_status_t status);
+  void FinishDisableDisconnect(zx_status_t status);
+  static void CompleteCallbacks(std::vector<fit::callback<void(zx_status_t)>>& callbacks,
+                                zx_status_t status);
 
   void HciSetConnected();
   void OnHciConnectCompleted(zx_status_t status);
@@ -161,7 +158,8 @@ class UsbVirtualBus : public fdf::DriverBase2,
   void DciSetDisconnected(zx_status_t status);
   void OnDciDisconnectCompleted(zx_status_t status);
 
-  std::deque<PendingOp> pending_ops_;
+  std::vector<fit::callback<void(zx_status_t)>> connect_callbacks_;
+  std::vector<fit::callback<void(zx_status_t)>> disconnect_callbacks_;
   std::vector<fit::callback<void(zx_status_t)>> disable_callbacks_;
 
   void Serve(fidl::ServerEnd<fuchsia_hardware_usb_virtual_bus::Bus> request);
@@ -200,6 +198,11 @@ class UsbVirtualBus : public fdf::DriverBase2,
 
   ConnectedState connected_ = ConnectedState::kDisconnected;
 
+  bool cable_connected_ = false;
+  bool dci_started_ = false;
+  // Set when DCI stops during an in-flight connect or rollback so the bus tears down or retries
+  // re-enumeration once the in-flight transition finishes.
+  bool link_reset_pending_ = false;
   bool dci_connected_ = false;
   bool hci_connected_ = false;
   bool removing_children_ = false;

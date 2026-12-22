@@ -39,7 +39,7 @@ rustc_library("fdf_resource") {
   visibility = [
     ":*",
     "//src/devices/spi/drivers/dw-spi:*",
-    "//vendor/google/*",
+    "//vendor/*",
   ]
   deps = [
     "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_rust_next",

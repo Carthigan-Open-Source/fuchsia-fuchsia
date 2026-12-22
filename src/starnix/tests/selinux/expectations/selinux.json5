@@ -12,8 +12,8 @@
         {
             type: "expect_failure",
             matchers: [
-                // TODO: https://fxbug.dev/398662840 - Support SELinux context= and rootcontext=
-                // mount options on cgroupfs v2.
+                // See https://fxbug.dev/398662840: Starnix cgroupfs does not implement
+                // `cgroup_seclabel` label inheritance. Must pass if/when implemented.
                 "cgroupfs_label/001",
                 "cgroupfs_label/002",
 
@@ -122,7 +122,9 @@
                 "fs_filesystem/081",
                 "fs_filesystem/082",
 
-                // TODO: https://fxbug.dev/398663317
+                // See https://fxbug.dev/364568958, https://fxbug.dev/398663317: Starnix does not
+                // support NetLabel (CIPSO/CALIPSO) packet labeling or INET peer context retrieval
+                // (`SO_PEERSEC`/`IP_PASSSEC`). Must pass if/when implemented.
                 "inet_socket/tcp/001",
                 "inet_socket/tcp/003",
                 "inet_socket/tcp/006",
@@ -130,13 +132,8 @@
                 "inet_socket/tcp/010",
                 "inet_socket/tcp/011",
                 "inet_socket/tcp/013",
-                "inet_socket/tcp/016",
-                "inet_socket/tcp/017",
-                "inet_socket/tcp/019",
                 "inet_socket/tcp/020",
                 "inet_socket/tcp/021",
-
-                // TODO: https://fxbug.dev/398663317
                 "inet_socket/udp/001",
                 "inet_socket/udp/002",
                 "inet_socket/udp/003",
@@ -145,15 +142,16 @@
                 "inet_socket/udp/006",
                 "inet_socket/udp/007",
                 "inet_socket/udp/008",
-                "inet_socket/udp/010",
-                "inet_socket/udp/011",
                 "inet_socket/udp/013",
 
-                // See https://fxbug.dev/582388854: `SIOCGIFNAME` with `ifr_ifindex == 0` fails with
-                // `EINVAL` instead of `ENODEV`.
-                "ioctl/008",
-                "ioctl/011",
-                "ioctl/018",
+                // See https://fxbug.dev/407966325, https://fxbug.dev/398663317: Starnix does not
+                // yet implement `portcon` (`name_bind`/`name_connect`) or `nodecon` (`node_bind`)
+                // checks. Must pass if/when implemented.
+                "inet_socket/tcp/016",
+                "inet_socket/tcp/017",
+                "inet_socket/tcp/019",
+                "inet_socket/udp/010",
+                "inet_socket/udp/011",
 
                 // See https://fxbug.dev/398696734: Starnix doesn't support AF_KEY socket
                 // operations. Must pass if/when implemented.

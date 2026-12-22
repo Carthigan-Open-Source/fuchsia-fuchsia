@@ -20,7 +20,7 @@ use fidl_fuchsia_hardware_inlineencryption::DeviceMarker as InlineEncryptionDevi
 use fidl_fuchsia_io as fio;
 use fs_args::MountParams;
 use starnix_crypt::CryptService;
-use starnix_logging::{Level, log, log_error, track_stub};
+use starnix_logging::{log_error, log_info, track_stub};
 use starnix_sync::{FuchsiaRemoteVolumeLock, LockDepMutex};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::mount_flags::FileSystemFlags;
@@ -52,11 +52,11 @@ struct MountedVolume {
     unmounted: AtomicBool,
     // `Drop::drop` runs `self.unmount()` before Rust drops fields, so the namespace mount lease
     // stays alive until unmount completes.
-    _ns_lease: Option<NsMountLease>,
+    _ns_lease: Option<Arc<NsMountLease>>,
 }
 
 impl MountedVolume {
-    fn new(backend: RemoteVolumeBackend, ns_lease: Option<NsMountLease>) -> Self {
+    fn new(backend: RemoteVolumeBackend, ns_lease: Option<Arc<NsMountLease>>) -> Self {
         Self { backend, unmounted: AtomicBool::new(false), _ns_lease: ns_lease }
     }
 
@@ -131,13 +131,13 @@ impl<I: SyncIo> RemoteVolume<I> {
         root_io: I,
         root_rights: fio::Flags,
         volume: MountedVolume,
-        mount: RemoteVolumeMount,
+        mut mount: RemoteVolumeMount,
     ) -> Result<FileSystemHandle, Errno> {
         let (remotefs, root_node, info, node_id) =
             RemoteFs::new_with_io(root_io, root_rights, &mount.options, "remotevol")?;
 
         if !root_rights.contains(fio::PERM_WRITABLE) {
-            mount.options.flags.fetch_or(FileSystemFlags::RDONLY, Ordering::Relaxed);
+            mount.options.flags |= FileSystemFlags::RDONLY;
         }
 
         let use_remote_ids = remotefs.use_remote_ids();
@@ -301,32 +301,58 @@ impl VolumeKeys {
 
     const LATEST_VERSION: u16 = 2;
 
-    /// Returns (keys, did_create).
+    /// Returns `(keys, did_create)`.
+    ///
+    /// Creates a new key file only when the file is missing (`KeyFileError::NotFound`). Fails
+    /// closed with `EIO` on corrupt or unsupported key files rather than recreating them and
+    /// wiping existing volume data.
     fn get_or_create(
         data: &fio::DirectorySynchronousProxy,
         key_path: &str,
     ) -> Result<(Self, bool), Errno> {
         match Self::get(data, key_path) {
             Ok(keys) => Ok((keys, false)),
+            Err(KeyFileError::NotFound) => {
+                log_info!("Creating key file at {key_path}");
+                Ok((Self::create(data, key_path)?, true))
+            }
             Err(KeyFileError::ReadError(status)) => {
-                // If there's a read error, we just return the error rather than try and create a
-                // key file.  Chances are that if we are unable to read the file, we'll be unable to
-                // create the file too.  A missing key file is handled differently.
+                // If there's a read error, return the error rather than trying to create a key
+                // file.
                 Err(from_status_like_fdio!(status))
             }
-            Err(e) => {
-                log!(
-                    if e == KeyFileError::NotFound { Level::Info } else { Level::Warn },
-                    "Creating key file at {key_path} (reason={e:?}) which will \
-                     cause existing data to be *wiped* if it exists."
+            Err(error @ (KeyFileError::UnsupportedVersion | KeyFileError::UnexpectedContent)) => {
+                log_error!(
+                    error:?;
+                    "Refusing to recreate corrupt or unsupported key file at {key_path}"
                 );
-                Ok((Self::create(data, key_path)?, true))
+                error!(EIO)
             }
         }
     }
 
-    /// Returns None rather than an error if the key file does not exist or is corrupt,
-    /// but returns all other errors (e.g. if the connection to `data` is closed).
+    /// Removes a newly created key file when mounting fails after creation, so a failed boot does
+    /// not leave an orphaned random key file behind.
+    fn remove(data: &fio::DirectorySynchronousProxy, key_path: &str) {
+        match data.unlink(key_path, &fio::UnlinkOptions::default(), zx::MonotonicInstant::INFINITE)
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(status)) => {
+                log_error!(
+                    status:? = zx::Status::err_from_raw(status);
+                    "Failed to remove newly created key file at {key_path}"
+                );
+            }
+            Err(error) => {
+                log_error!(
+                    error:?;
+                    "FIDL transport error removing newly created key file at {key_path}"
+                );
+            }
+        }
+    }
+
+    /// Reads and validates the key file at `key_path`.
     fn get(data: &fio::DirectorySynchronousProxy, key_path: &str) -> Result<Self, KeyFileError> {
         match syncio::directory_read_file(data, key_path, zx::MonotonicInstant::INFINITE) {
             Ok(bytes) => {
@@ -473,9 +499,8 @@ pub fn new_remote_vol(
     let key_location_proxy = syncio::directory_open_directory_async(&root, &subdir, open_rights)
         .map_err(|e| errno!(EIO, format!("Failed to open proxy for keylocation: {e}")))?;
 
-    let (keys, created_key_file) = VolumeKeys::get_or_create(&key_location_proxy, KEY_FILE_PATH)?;
-
-    // Attempt to connect to the inline encryption device if mount options specify inline crypt
+    // Attempt to connect to the inline encryption device before creating a key file so a failure
+    // here does not leave an orphaned key file behind.
     let inline_encryption_provider = if options.params.get(FsStr::new(b"inlinecrypt")).is_some() {
         match current_task
             .kernel()
@@ -491,6 +516,8 @@ pub fn new_remote_vol(
         None
     };
     let supports_hw_wrapped_keys = inline_encryption_provider.is_some();
+
+    let (keys, created_key_file) = VolumeKeys::get_or_create(&key_location_proxy, KEY_FILE_PATH)?;
     let crypt_service =
         Arc::new(CryptService::new(&keys.metadata, &keys.data, inline_encryption_provider));
 
@@ -544,11 +571,19 @@ pub fn new_remote_vol(
         cache_mode: CacheMode::Cached(kernel.fs_cache_config()),
     };
 
-    if kernel.features.remotevol_in_process {
+    // Keep a clone of `ns_lease` until after any newly created key file is removed on failure.
+    let ns_lease = ns_lease.map(Arc::new);
+    let ns_lease_keepalive = ns_lease.clone();
+    let result = if kernel.features.remotevol_in_process {
         mount_in_process(kernel, &volume_provider, crypt_client_end, mode, ns_lease, mount)
     } else {
         mount_fidl(kernel, &volume_provider, crypt_client_end, mode, ns_lease, mount)
+    };
+    if result.is_err() && created_key_file {
+        VolumeKeys::remove(&key_location_proxy, KEY_FILE_PATH);
     }
+    drop(ns_lease_keepalive);
+    result
 }
 
 /// Mounts the volume with `StarnixVolumeProvider.Mount`, so Fxfs serves it over fuchsia.io.
@@ -557,7 +592,7 @@ fn mount_fidl(
     volume_provider: &StarnixVolumeProviderSynchronousProxy,
     crypt: ClientEnd<CryptMarker>,
     mode: MountMode,
-    ns_lease: Option<NsMountLease>,
+    ns_lease: Option<Arc<NsMountLease>>,
     mount: RemoteVolumeMount,
 ) -> Result<FileSystemHandle, Errno> {
     let (exposed_dir_client_end, exposed_dir_server) =
@@ -599,7 +634,7 @@ fn mount_in_process(
     volume_provider: &StarnixVolumeProviderSynchronousProxy,
     crypt: ClientEnd<CryptMarker>,
     mode: MountMode,
-    ns_lease: Option<NsMountLease>,
+    ns_lease: Option<Arc<NsMountLease>>,
     mount: RemoteVolumeMount,
 ) -> Result<FileSystemHandle, Errno> {
     let (volume_client_end, volume_server) =
@@ -831,25 +866,22 @@ mod test {
         spawn_kernel_and_run(async move |current_task| {
             let ro_fs =
                 new_test_remote_volume_with_rights(&current_task, ro_client, fio::PERM_READABLE);
-            assert_eq!(ro_fs.options.flags.load(Ordering::Relaxed), FileSystemFlags::RDONLY);
+            assert_eq!(ro_fs.flags(), FileSystemFlags::RDONLY);
             ro_fs
                 .reconfigure(&current_task, FileSystemFlags::LAZYTIME, &MountParams::default())
                 .expect("reconfigure failed");
-            assert_eq!(
-                ro_fs.options.flags.load(Ordering::Relaxed),
-                FileSystemFlags::LAZYTIME | FileSystemFlags::RDONLY
-            );
+            assert_eq!(ro_fs.flags(), FileSystemFlags::LAZYTIME | FileSystemFlags::RDONLY);
 
             let rw_fs = new_test_remote_volume(&current_task, rw_client);
             rw_fs
                 .reconfigure(&current_task, FileSystemFlags::RDONLY, &MountParams::default())
                 .expect("reconfigure failed");
-            assert_eq!(rw_fs.options.flags.load(Ordering::Relaxed), FileSystemFlags::RDONLY);
+            assert_eq!(rw_fs.flags(), FileSystemFlags::RDONLY);
 
             rw_fs
                 .reconfigure(&current_task, FileSystemFlags::empty(), &MountParams::default())
                 .expect("reconfigure failed");
-            assert_eq!(rw_fs.options.flags.load(Ordering::Relaxed), FileSystemFlags::empty());
+            assert_eq!(rw_fs.flags(), FileSystemFlags::empty());
         })
         .await;
         fixture.close().await;
@@ -869,7 +901,7 @@ mod test {
                 b"fmode",
             ] {
                 let options = FileSystemOptions {
-                    flags: FileSystemFlags::RDONLY.into(),
+                    flags: FileSystemFlags::RDONLY,
                     params: MountParams::parse(raw.into()).expect("parse params"),
                     ..Default::default()
                 };
@@ -890,7 +922,7 @@ mod test {
                 (FileSystemFlags::empty(), b"uncached"),
             ] {
                 let options = FileSystemOptions {
-                    flags: flags.into(),
+                    flags,
                     params: MountParams::parse(bad_param.into()).expect("parse params"),
                     ..Default::default()
                 };
@@ -910,6 +942,7 @@ mod test {
         )
         .await
         .expect("create ns_data");
+        let ns_data_check = clone_sync_dir(&ns_data);
         let vol_root = fuchsia_fs::directory::open_directory(
             fixture.root(),
             "vol_root",
@@ -1039,6 +1072,11 @@ mod test {
                 "expected EIO from failing StarnixVolumeProvider.Mount"
             );
             assert_eq!(shutdown_count_for_test.load(Ordering::Acquire), 0);
+            assert_eq!(
+                VolumeKeys::get(&ns_data_check, "fbe_keys/key_file").err(),
+                Some(KeyFileError::NotFound),
+                "failed mount must remove newly created key_file"
+            );
 
             // Mounting succeeds once the provider succeeds, and holds the exclusive lease for the
             // lifetime of the returned `FileSystem`.
@@ -1047,6 +1085,8 @@ mod test {
                 new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys,casefold"))
                     .expect("mount should succeed after failed mount released lease");
             assert!(!fs.supports_hw_wrapped_keys());
+            let saved_keys = VolumeKeys::get(&ns_data_check, "fbe_keys/key_file")
+                .expect("key_file should exist after successful mount");
             assert_eq!(
                 new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys"))
                     .unwrap_err(),
@@ -1068,6 +1108,12 @@ mod test {
                 "expected EUCLEAN mounting casefolded volume root without casefold"
             );
             assert_eq!(shutdown_count_for_test.load(Ordering::Acquire), 2);
+            let preserved_keys = VolumeKeys::get(&ns_data_check, "fbe_keys/key_file")
+                .expect("failed remount must preserve existing key_file");
+            assert_eq!(
+                (preserved_keys.metadata, preserved_keys.data),
+                (saved_keys.metadata, saved_keys.data)
+            );
 
             let remounted =
                 new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys,casefold"))
@@ -2252,5 +2298,86 @@ mod test {
             assert_eq!(counters.take_opens(), 1, "re-unlocked directory caches negative again");
         })
         .await;
+    }
+
+    fn clone_sync_dir(dir: &fio::DirectoryProxy) -> fio::DirectorySynchronousProxy {
+        let (server, client) = zx::Channel::create();
+        dir.clone(server.into()).expect("clone failed");
+        fio::DirectorySynchronousProxy::new(client)
+    }
+
+    async fn write_key_file(dir: &fio::DirectoryProxy, bytes: &[u8]) {
+        let file = fuchsia_fs::directory::open_file(
+            dir,
+            KEY_FILE_PATH,
+            fio::Flags::FLAG_MAYBE_CREATE | fio::Flags::FILE_TRUNCATE | fio::PERM_WRITABLE,
+        )
+        .await
+        .expect("open key_file failed");
+        fuchsia_fs::file::write(&file, bytes).await.expect("write key_file failed");
+        fuchsia_fs::file::close(file).await.expect("close key_file failed");
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_volume_keys_create_remove_and_fail_closed() {
+        let fixture = TestFixture::new().await;
+
+        // 1. Missing key file is created cleanly, and a subsequent call reuses the same keys.
+        let dir = clone_sync_dir(fixture.root());
+        let (created_keys, did_create) =
+            fuchsia_async::unblock(move || VolumeKeys::get_or_create(&dir, KEY_FILE_PATH))
+                .await
+                .expect("get_or_create on missing key file failed");
+        assert!(did_create);
+
+        let dir = clone_sync_dir(fixture.root());
+        let (loaded_keys, did_create_again) =
+            fuchsia_async::unblock(move || VolumeKeys::get_or_create(&dir, KEY_FILE_PATH))
+                .await
+                .expect("get_or_create on existing key file failed");
+        assert!(!did_create_again);
+        assert_eq!(created_keys.metadata, loaded_keys.metadata);
+        assert_eq!(created_keys.data, loaded_keys.data);
+
+        // 2. Removing the newly created key file leaves it absent.
+        let dir = clone_sync_dir(fixture.root());
+        fuchsia_async::unblock(move || VolumeKeys::remove(&dir, KEY_FILE_PATH)).await;
+        let dir = clone_sync_dir(fixture.root());
+        let get_after_remove =
+            fuchsia_async::unblock(move || VolumeKeys::get(&dir, KEY_FILE_PATH)).await;
+        assert_eq!(get_after_remove.err(), Some(KeyFileError::NotFound));
+
+        // 3. Unsupported version fails closed with EIO and does not overwrite the file.
+        let mut unsupported_bytes = [0xAAu8; VolumeKeys::FILE_SIZE];
+        unsupported_bytes[..2].copy_from_slice(&99u16.to_le_bytes());
+        write_key_file(fixture.root(), &unsupported_bytes).await;
+        let dir = clone_sync_dir(fixture.root());
+        let err =
+            fuchsia_async::unblock(move || VolumeKeys::get_or_create(&dir, KEY_FILE_PATH).err())
+                .await;
+        assert_eq!(err, Some(errno!(EIO)));
+        assert_eq!(
+            fuchsia_fs::directory::read_file(fixture.root(), KEY_FILE_PATH)
+                .await
+                .expect("read_file failed"),
+            unsupported_bytes
+        );
+
+        // 4. Truncated / unexpected content fails closed with EIO and does not overwrite the file.
+        let corrupt_bytes = b"truncated";
+        write_key_file(fixture.root(), corrupt_bytes).await;
+        let dir = clone_sync_dir(fixture.root());
+        let err =
+            fuchsia_async::unblock(move || VolumeKeys::get_or_create(&dir, KEY_FILE_PATH).err())
+                .await;
+        assert_eq!(err, Some(errno!(EIO)));
+        assert_eq!(
+            fuchsia_fs::directory::read_file(fixture.root(), KEY_FILE_PATH)
+                .await
+                .expect("read_file failed"),
+            corrupt_bytes
+        );
+
+        fixture.close().await;
     }
 }

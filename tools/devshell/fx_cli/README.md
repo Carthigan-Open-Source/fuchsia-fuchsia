@@ -43,6 +43,9 @@ standalone reference-doc generator for `fx`.
     CLI (`list`, `add`, `remove`, `check`) for `fx_host_tools.json`.
 -   [`metrics.py`](metrics.py): Stdlib-JSON metrics config, sanitization, event
     builder, and detached background uploader.
+-   [`set_prewarm.py`](set_prewarm.py) (Layer 1) and [`set_rbe.py`](set_rbe.py)
+    (Layer 0): Helpers for `fx set` prewarm config/provider execution and
+    RBE/ccache/xattr probing (`user.ping`, `git remote -v` RBE access check).
 -   [`metadata.py`](metadata.py): Dependency-free readers and formatters for
     help text, `BUILTIN_DOCS`, legacy headers, optional features,
     `platform.sh`, and agent vars.

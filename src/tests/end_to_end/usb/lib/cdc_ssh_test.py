@@ -669,7 +669,7 @@ class CdcSshCommandTest(unittest.TestCase):
             )
 
             # Tier 2: FUCHSIA_SSH_KEY env var when in-memory config is empty.
-            dut.ffx.config.ssh_private_keys = []
+            dut.ffx.config.ssh_private_keys = list[str]()
             with mock.patch.dict(os.environ, {"FUCHSIA_SSH_KEY": str(key1)}):
                 self.assertSequenceEqual(
                     cdc_ssh.resolve_ssh_key_paths(dut), (str(key1),)
@@ -837,6 +837,43 @@ class CdcSshCommandTest(unittest.TestCase):
         )
         self.assertIn("IdentityAgent=/tmp/agent.sock", cmd_with_sock)
         self.assertNotIn("IdentityAgent=none", cmd_with_sock)
+
+    @mock.patch.object(cdc_ssh, "shutil", autospec=True)
+    def test_build_cdc_ssh_cmd_prepends_extra_options_before_builtins(
+        self, mock_shutil: mock.Mock
+    ) -> None:
+        mock_shutil.which.return_value = "/usr/bin/ssh"
+        endpoint = cdc_ssh.CdcEndpoint("fe80::1", "eth0", "enx1")
+
+        default_cmd = cdc_ssh.build_cdc_ssh_cmd(endpoint, "echo hi")
+        self.assertEqual(
+            cdc_ssh.build_cdc_ssh_cmd(endpoint, "echo hi", extra_options=()),
+            default_cmd,
+        )
+
+        custom_cmd = cdc_ssh.build_cdc_ssh_cmd(
+            endpoint,
+            "echo hi",
+            extra_options=(
+                "RequestTTY=no",
+                "",
+                "ServerAliveInterval=15",
+            ),
+        )
+        self.assertSequenceEqual(
+            custom_cmd[:9],
+            (
+                "/usr/bin/ssh",
+                "-F",
+                "none",
+                "-o",
+                "RequestTTY=no",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "StrictHostKeyChecking=no",
+            ),
+        )
 
     def test_format_ssh_error_formats_called_process_and_timeout_errors(
         self,

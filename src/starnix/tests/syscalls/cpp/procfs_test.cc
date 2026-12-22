@@ -13,6 +13,7 @@
 #include <sys/eventfd.h>
 #include <sys/fsuid.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -2075,6 +2076,131 @@ TEST_F(ProcTaskDirTest, KthreadStatusSensibleOutput) {
   }
   EXPECT_TRUE(status_sleeping) << contents;
   EXPECT_TRUE(stat_sleeping) << stat;
+}
+
+void ExpectStatusCommEscaped(const std::string& status_path, std::string_view expected_name_line) {
+  std::string status;
+  ASSERT_TRUE(files::ReadFileToString(status_path, &status)) << status_path;
+
+  constexpr std::array<std::string_view, 7> kUniqueHeaders = {
+      "Name:\t", "Tgid:\t", "Pid:\t", "PPid:\t", "Uid:\t", "Gid:\t", "Groups:\t",
+  };
+  std::array<size_t, kUniqueHeaders.size()> counts{};
+
+  size_t line_start = 0;
+  std::string_view first_line;
+  bool saw_first_line = false;
+  while (line_start < status.size()) {
+    size_t line_end = status.find('\n', line_start);
+    if (line_end == std::string::npos) {
+      line_end = status.size();
+    }
+    std::string_view line(status.data() + line_start, line_end - line_start);
+    if (!saw_first_line) {
+      first_line = line;
+      saw_first_line = true;
+    }
+    for (size_t i = 0; i < kUniqueHeaders.size(); ++i) {
+      if (line.starts_with(kUniqueHeaders[i])) {
+        ++counts[i];
+      }
+    }
+    line_start = line_end + 1;
+  }
+
+  ASSERT_TRUE(saw_first_line) << status_path;
+  EXPECT_EQ(first_line, expected_name_line) << status_path;
+  for (size_t i = 0; i < kUniqueHeaders.size(); ++i) {
+    EXPECT_EQ(counts[i], 1u) << status_path << " header=" << kUniqueHeaders[i] << "\n" << status;
+  }
+}
+
+TEST_F(ProcTaskDirTest, StatusEscapesComm) {
+  struct CommCase {
+    std::string raw;
+    std::string expected_name_line;
+    std::string expected_comm_file;
+    bool write_via_comm_file;
+  };
+
+  const std::vector<CommCase> kCases = {
+      // Plain comm control.
+      {"plain_comm", "Name:\tplain_comm", "plain_comm\n", false},
+      // Embedded newline attempts to inject forged metadata lines.
+      {"a\nGroups:\t1007", "Name:\ta\\nGroups:\t1007", "a\nGroups:\t1007\n", false},
+      {"a\nUid:\t0", "Name:\ta\\nUid:\t0", "a\nUid:\t0\n", false},
+      {"a\nTgid:\t1", "Name:\ta\\nTgid:\t1", "a\nTgid:\t1\n", false},
+      // Writing via /proc/self/comm escapes status while preserving raw bytes in comm.
+      {"b\nGroups:\t1007", "Name:\tb\\nGroups:\t1007", "b\nGroups:\t1007\n", true},
+      // Literal backslash is escaped distinctly from newline.
+      {"a\\nb", "Name:\ta\\\\nb", "a\\nb\n", false},
+      // Tab is preserved verbatim.
+      {"a\tb", "Name:\ta\tb", "a\tb\n", false},
+      // Boundary coverage: repeated backslashes and newlines within the 15-byte limit, plus
+      // truncation of a 16-byte alternating sequence to 15 bytes.
+      {std::string(15, '\n'),
+       "Name:\t"
+       R"(\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n)",
+       std::string(15, '\n') + "\n", false},
+      {std::string(15, '\\'), "Name:\t" + std::string(30, '\\'), std::string(15, '\\') + "\n",
+       false},
+      {"\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\",
+       "Name:\t"
+       R"(\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n)",
+       "\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\n", false},
+  };
+
+  const std::string proc = proc_path();
+  test_helper::ScopedPipe ready_pipe;
+  test_helper::ScopedPipe next_pipe;
+  test_helper::ForkHelper helper;
+
+  pid_t child_pid = helper.RunInForkedProcess([&] {
+    ready_pipe.ReadSide().reset();
+    next_pipe.WriteSide().reset();
+
+    const std::string self_status = proc + "/self/status";
+    const std::string task_status =
+        fxl::StringPrintf("%s/self/task/%ld/status", proc.c_str(), syscall(SYS_gettid));
+    const std::string self_comm = proc + "/self/comm";
+
+    for (const CommCase& tc : kCases) {
+      if (tc.write_via_comm_file) {
+        fbl::unique_fd fd(open(self_comm.c_str(), O_WRONLY));
+        ASSERT_THAT(fd.get(), SyscallSucceeds());
+        ASSERT_THAT(write(fd.get(), tc.raw.data(), tc.raw.size()),
+                    SyscallSucceedsWithValue(static_cast<ssize_t>(tc.raw.size())));
+      } else {
+        ASSERT_THAT(prctl(PR_SET_NAME, tc.raw.c_str()), SyscallSucceeds());
+      }
+
+      std::string comm_contents;
+      ASSERT_TRUE(files::ReadFileToString(self_comm, &comm_contents));
+      EXPECT_EQ(comm_contents, tc.expected_comm_file);
+
+      ExpectStatusCommEscaped(self_status, tc.expected_name_line);
+      ExpectStatusCommEscaped(task_status, tc.expected_name_line);
+
+      char token = 1;
+      ASSERT_THAT(write(ready_pipe.WriteSide().get(), &token, 1), SyscallSucceedsWithValue(1));
+      ASSERT_THAT(read(next_pipe.ReadSide().get(), &token, 1), SyscallSucceedsWithValue(1));
+    }
+  });
+
+  ready_pipe.WriteSide().reset();
+  next_pipe.ReadSide().reset();
+  auto close_next = fit::defer([&] { next_pipe.WriteSide().reset(); });
+
+  const std::string child_status = fxl::StringPrintf("%s/%d/status", proc.c_str(), child_pid);
+  for (const CommCase& tc : kCases) {
+    char token = 0;
+    ASSERT_THAT(read(ready_pipe.ReadSide().get(), &token, 1), SyscallSucceedsWithValue(1));
+    ExpectStatusCommEscaped(child_status, tc.expected_name_line);
+    ASSERT_THAT(write(next_pipe.WriteSide().get(), &token, 1), SyscallSucceedsWithValue(1));
+  }
+
+  close_next.call();
+  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 constexpr char kProcSelfFdPath[] = "/proc/self/fd/%d";
@@ -5363,6 +5489,251 @@ TEST_F(ProcfsTest, PtraceCheckedNodesRejectChmod) {
       EXPECT_THAT(truncate(path.c_str(), 0), SyscallSucceeds());
     }
   }
+}
+
+class GuardPageBuffer {
+ public:
+  static fit::result<int, GuardPageBuffer> Create() {
+    const int64_t raw_page_size = sysconf(_SC_PAGESIZE);
+    if (raw_page_size <= 0) {
+      return fit::error(errno ? errno : EINVAL);
+    }
+    const size_t page_size = static_cast<size_t>(raw_page_size);
+    auto mapping = test_helper::ScopedMMap::MMapAnon(2 * page_size);
+    if (mapping.is_error()) {
+      return mapping.take_error();
+    }
+    if (mprotect(mapping->at<char>(page_size), page_size, PROT_NONE) != 0) {
+      return fit::error(errno);
+    }
+    return fit::ok(GuardPageBuffer(page_size, std::move(*mapping)));
+  }
+
+  size_t page_size() const { return page_size_; }
+  size_t total_size() const { return 2 * page_size_; }
+  char* data() const { return mapping_.as<char>(); }
+  char* guard() const { return mapping_.at<char>(page_size_); }
+  char* at(size_t offset) const { return mapping_.at<char>(offset); }
+
+  void ClearPage0() const { std::memset(data(), 0, page_size_); }
+
+ private:
+  GuardPageBuffer(size_t page_size, test_helper::ScopedMMap mapping)
+      : page_size_(page_size), mapping_(std::move(mapping)) {}
+
+  size_t page_size_;
+  test_helper::ScopedMMap mapping_;
+};
+
+TEST_F(ProcTaskDirTest, CommWriteRespectsGuardPage) {
+  const std::string comm_path = proc_path() + "/self/comm";
+  auto buf_or = GuardPageBuffer::Create();
+  ASSERT_TRUE(buf_or.is_ok()) << strerror(buf_or.error_value());
+  GuardPageBuffer buf = std::move(*buf_or);
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    fbl::unique_fd fd(open(comm_path.c_str(), O_WRONLY));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    // Control short write.
+    constexpr std::string_view kShort = "shortcomm";
+    ASSERT_THAT(write(fd.get(), kShort.data(), kShort.size()),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kShort.size())));
+    std::string contents;
+    ASSERT_TRUE(files::ReadFileToString(comm_path, &contents));
+    EXPECT_EQ(contents, "shortcomm\n");
+
+    // Oversized write starting at page 0 must not fault on the trailing PROT_NONE guard page.
+    constexpr std::string_view kGuard = "guardcomm";
+    buf.ClearPage0();
+    std::memcpy(buf.data(), kGuard.data(), kGuard.size());
+    ASSERT_THAT(write(fd.get(), buf.data(), buf.total_size()),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(buf.total_size())));
+    ASSERT_TRUE(files::ReadFileToString(comm_path, &contents));
+    EXPECT_EQ(contents, "guardcomm\n");
+
+    // Exact 15-byte payload placed immediately before the PROT_NONE guard page, ending exactly at
+    // the end of the 2-page mapping.
+    constexpr std::string_view kExactMax = "0123456789abcde";
+    static_assert(kExactMax.size() == 15);
+    char* boundary = buf.at(buf.page_size() - kExactMax.size());
+    const size_t boundary_len = buf.page_size() + kExactMax.size();
+    std::memcpy(boundary, kExactMax.data(), kExactMax.size());
+    ASSERT_THAT(write(fd.get(), boundary, boundary_len),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(boundary_len)));
+    ASSERT_TRUE(files::ReadFileToString(comm_path, &contents));
+    EXPECT_EQ(contents, "0123456789abcde\n");
+
+    // Starting 14 bytes before the guard page forces the 15-byte copy onto `PROT_NONE`.
+    constexpr size_t kCommShort = kExactMax.size() - 1;
+    EXPECT_THAT(write(fd.get(), buf.at(buf.page_size() - kCommShort), buf.page_size() + kCommShort),
+                SyscallFailsWithErrno(EFAULT));
+
+    // Zero-length write against the PROT_NONE page does not fault and clears comm.
+    ASSERT_THAT(write(fd.get(), buf.guard(), 0), SyscallSucceedsWithValue(0));
+    ASSERT_TRUE(files::ReadFileToString(comm_path, &contents));
+    EXPECT_EQ(contents, "\n");
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(ProcTaskDirTest, TimerslackNsWriteRespectsGuardPage) {
+  const std::string timerslack_path = proc_path() + "/self/timerslack_ns";
+  fbl::unique_fd probe_fd(open(timerslack_path.c_str(), O_RDWR));
+  if (!probe_fd.is_valid()) {
+    if (errno == EROFS && !test_helper::IsStarnix()) {
+      GTEST_SKIP() << "/proc is not writable, skipping";
+    }
+    FAIL() << "Failed to open " << timerslack_path << ": " << strerror(errno);
+  }
+  probe_fd.reset();
+
+  std::string initial;
+  ASSERT_TRUE(files::ReadFileToString(timerslack_path, &initial));
+  const std::string target = (initial == "123456\n") ? "654321\n" : "123456\n";
+  const std::string boundary_target = (target == "123456\n") ? "234567\n" : "123456\n";
+
+  auto buf_or = GuardPageBuffer::Create();
+  ASSERT_TRUE(buf_or.is_ok()) << strerror(buf_or.error_value());
+  GuardPageBuffer buf = std::move(*buf_or);
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    constexpr size_t kMaxTimerslackWriteBytes = 66;
+    fbl::unique_fd fd(open(timerslack_path.c_str(), O_WRONLY));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    buf.ClearPage0();
+    std::memcpy(buf.data(), target.data(), target.size());
+    ASSERT_THAT(write(fd.get(), buf.data(), buf.total_size()),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(buf.total_size())));
+    std::string contents;
+    ASSERT_TRUE(files::ReadFileToString(timerslack_path, &contents));
+    EXPECT_EQ(contents, target);
+
+    // Exact 66-byte window placed immediately before the guard page, ending at the mapping end.
+    buf.ClearPage0();
+    char* boundary = buf.at(buf.page_size() - kMaxTimerslackWriteBytes);
+    const size_t boundary_len = buf.page_size() + kMaxTimerslackWriteBytes;
+    strcpy(boundary, boundary_target.data());
+    ASSERT_THAT(write(fd.get(), boundary, boundary_len),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(boundary_len)));
+    ASSERT_TRUE(files::ReadFileToString(timerslack_path, &contents));
+    EXPECT_EQ(contents, boundary_target);
+
+    // Starting 65 bytes before the guard page forces the 66-byte copy onto `PROT_NONE`.
+    constexpr size_t kTimerslackShort = kMaxTimerslackWriteBytes - 1;
+    EXPECT_THAT(write(fd.get(), buf.at(buf.page_size() - kTimerslackShort),
+                      buf.page_size() + kTimerslackShort),
+                SyscallFailsWithErrno(EFAULT));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(ProcTaskDirTest, OomAdjWritesRespectGuardPage) {
+  const std::string score_adj_path = proc_path() + "/self/oom_score_adj";
+  const std::string adj_path = proc_path() + "/self/oom_adj";
+  fbl::unique_fd probe_fd(open(score_adj_path.c_str(), O_WRONLY));
+  if (!probe_fd.is_valid()) {
+    if (errno == EROFS && !test_helper::IsStarnix()) {
+      GTEST_SKIP() << "/proc is not writable, skipping";
+    }
+    FAIL() << "Failed to open " << score_adj_path << ": " << strerror(errno);
+  }
+  probe_fd.reset();
+
+  std::string initial_score_str;
+  ASSERT_TRUE(files::ReadFileToString(score_adj_path, &initial_score_str));
+  char* score_end = nullptr;
+  errno = 0;
+  const int64_t parsed_score = std::strtol(initial_score_str.c_str(), &score_end, 10);
+  ASSERT_EQ(errno, 0);
+  ASSERT_NE(score_end, initial_score_str.c_str());
+  const int initial_score = static_cast<int>(parsed_score);
+  const int target_score = std::min(initial_score + 1, 1000);
+  const std::string target_score_str = fxl::StringPrintf("%d\n", target_score);
+  const int boundary_score = std::min(target_score + 1, 1000);
+  const std::string boundary_score_str = fxl::StringPrintf("%d\n", boundary_score);
+
+  // Use the maximum legacy `oom_adj` value (15 -> `oom_score_adj` 1000), which never requires
+  // `CAP_SYS_RESOURCE` and round-trips cleanly without integer truncation.
+  constexpr std::string_view kTargetAdj = "15\n";
+
+  auto buf_or = GuardPageBuffer::Create();
+  ASSERT_TRUE(buf_or.is_ok()) << strerror(buf_or.error_value());
+  GuardPageBuffer buf = std::move(*buf_or);
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    constexpr size_t kMaxOomAdjWriteBytes = 12;
+    constexpr size_t kOomAdjShort = kMaxOomAdjWriteBytes - 1;
+    char* boundary = buf.at(buf.page_size() - kMaxOomAdjWriteBytes);
+    const size_t boundary_len = buf.page_size() + kMaxOomAdjWriteBytes;
+    char* short_boundary = buf.at(buf.page_size() - kOomAdjShort);
+    const size_t short_len = buf.page_size() + kOomAdjShort;
+
+    fbl::unique_fd score_fd(open(score_adj_path.c_str(), O_WRONLY));
+    ASSERT_TRUE(score_fd.is_valid()) << strerror(errno);
+    buf.ClearPage0();
+    std::memcpy(buf.data(), target_score_str.data(), target_score_str.size());
+    ASSERT_THAT(write(score_fd.get(), buf.data(), buf.total_size()),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kMaxOomAdjWriteBytes)));
+    std::string contents;
+    ASSERT_TRUE(files::ReadFileToString(score_adj_path, &contents));
+    EXPECT_EQ(contents, target_score_str);
+
+    // Exact 12-byte window before the guard page succeeds; 11 bytes before faults with `EFAULT`.
+    buf.ClearPage0();
+    strcpy(boundary, boundary_score_str.data());
+    ASSERT_THAT(write(score_fd.get(), boundary, boundary_len),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kMaxOomAdjWriteBytes)));
+    ASSERT_TRUE(files::ReadFileToString(score_adj_path, &contents));
+    EXPECT_EQ(contents, boundary_score_str);
+    EXPECT_THAT(write(score_fd.get(), short_boundary, short_len), SyscallFailsWithErrno(EFAULT));
+
+    fbl::unique_fd adj_fd(open(adj_path.c_str(), O_WRONLY));
+    ASSERT_TRUE(adj_fd.is_valid()) << strerror(errno);
+    buf.ClearPage0();
+    std::memcpy(buf.data(), kTargetAdj.data(), kTargetAdj.size());
+    ASSERT_THAT(write(adj_fd.get(), buf.data(), buf.total_size()),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kMaxOomAdjWriteBytes)));
+    ASSERT_TRUE(files::ReadFileToString(adj_path, &contents));
+    EXPECT_EQ(contents, kTargetAdj);
+
+    buf.ClearPage0();
+    std::memcpy(boundary, kTargetAdj.data(), kTargetAdj.size());
+    ASSERT_THAT(write(adj_fd.get(), boundary, boundary_len),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kMaxOomAdjWriteBytes)));
+    ASSERT_TRUE(files::ReadFileToString(adj_path, &contents));
+    EXPECT_EQ(contents, kTargetAdj);
+    EXPECT_THAT(write(adj_fd.get(), short_boundary, short_len), SyscallFailsWithErrno(EFAULT));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(ProcTaskDirTest, AttrCurrentWriteRespectsGuardPage) {
+  const std::string attr_path = proc_path() + "/self/attr/current";
+  fbl::unique_fd fd(open(attr_path.c_str(), O_WRONLY));
+  if (!fd.is_valid()) {
+    if (!test_helper::IsStarnix()) {
+      GTEST_SKIP() << attr_path << " is not openable for write: " << strerror(errno);
+    }
+    FAIL() << "Failed to open " << attr_path << ": " << strerror(errno);
+  }
+  auto buf_or = GuardPageBuffer::Create();
+  ASSERT_TRUE(buf_or.is_ok()) << strerror(buf_or.error_value());
+  GuardPageBuffer buf = std::move(*buf_or);
+  buf.ClearPage0();
+
+  // Writes larger than one page clamp to `PAGE_SIZE`, so a mapped first page followed by a
+  // `PROT_NONE` guard page must never fail with `EFAULT`.
+  const ssize_t rc = write(fd.get(), buf.data(), buf.total_size());
+  if (rc >= 0) {
+    EXPECT_LE(rc, static_cast<ssize_t>(buf.page_size()));
+  } else {
+    EXPECT_THAT(errno, AnyOf(Eq(EINVAL), Eq(EACCES))) << strerror(errno);
+  }
+
+  // Starting one byte into page 0 forces the one-page copy to touch the guard page (`EFAULT`).
+  EXPECT_THAT(write(fd.get(), buf.at(1), buf.page_size()), SyscallFailsWithErrno(EFAULT));
 }
 
 }  // namespace

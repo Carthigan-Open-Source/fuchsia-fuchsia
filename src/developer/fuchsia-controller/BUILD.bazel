@@ -4,8 +4,15 @@
 
 load("@rules_python//python:py_library.bzl", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 load("//build/bazel/rules/rust:rustc_staticlib.bzl", "rustc_staticlib")
+load(
+    "//src/tests/fidl/conformance_suite:gidl_conformance_suite.bzl",
+    "CONFORMANCE_SUITE_FIDL_TARGET",
+    "CONFORMANCE_SUITE_GIDL_FILES",
+)
+load("//tools/fidl/gidl:gidl.bzl", "gidl")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -113,5 +120,27 @@ host_rustc_test(
         "//third_party/rust_crates/vendor:byteorder",
         "//third_party/rust_crates/vendor:futures-test",
         "//third_party/rust_crates/vendor:tempfile",
+    ],
+)
+
+# @bazel2gn:skip
+gidl(
+    name = "static_conformance_tests_py",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GIDL_FILES,
+    language = "python",
+    output = "static_conformance_test.py",
+    type = "conformance",
+)
+
+host_py_test(
+    name = "fuchsia_controller_static_conformance_tests",
+    testonly = True,
+    srcs = ["static_conformance_test.py"],
+    main = "static_conformance_test.py",
+    deps = [
+        ":fidl_bindings",
+        ":fuchsia_controller_py",
+        "//src/tests/fidl/conformance_suite:conformance_fidl_python",
     ],
 )

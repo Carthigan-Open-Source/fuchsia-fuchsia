@@ -13,6 +13,7 @@ load(
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
@@ -106,6 +107,17 @@ fuchsia_prebuilt_package(
         "meta/bt-transport-uart.cm",
     ],
     visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "uart",
+    components = [":bt-transport-uart"],
+    package_repository_name = "fuchsia.com",
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
 )
 
 fx_cc_test_binary(

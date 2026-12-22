@@ -13,7 +13,6 @@
 
 #include <fbl/ring_buffer.h>
 
-#include "src/graphics/display/lib/api-types/cpp/config-stamp.h"
 #include "src/graphics/display/lib/api-types/cpp/display-id.h"
 #include "src/graphics/display/lib/api-types/cpp/vsync-ack-cookie.h"
 
@@ -40,14 +39,6 @@ class ClientVsyncQueue {
   struct Message {
     display::DisplayId display_id;
     zx::time_monotonic timestamp;
-    // Only used when `is_vsync2` is false (legacy `OnVsync`).
-    // TODO(https://fxbug.dev/589034720): Remove `config_stamp` and
-    // `is_vsync2` once all clients migrate off legacy `OnVsync`.
-    display::ConfigStamp config_stamp;
-    // Stamped at enqueue time so legacy `OnVsync` messages buffered while
-    // throttled are not morphed into `OnVsync2` if the client opts into
-    // split events before draining the queue.
-    bool is_vsync2 = false;
 
     friend constexpr bool operator==(const Message&, const Message&) = default;
   };

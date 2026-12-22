@@ -16,7 +16,7 @@
 // Legacy loaders like QEMU provide no means of information about the
 // serial port, just the command line.  So parse it just for kernel.serial.
 void UartFromCmdLine(ktl::string_view cmdline, uart::all::Config<>& uart_config) {
-  BootOptions boot_opts;
+  BootOptions& boot_opts = BootOptions::GetMut();
   boot_opts.serial = uart_config;
 
   // `console=` command-line option will override settings provided by ACPI or ZBI items,

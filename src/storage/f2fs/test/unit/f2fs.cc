@@ -4,6 +4,8 @@
 
 #include "src/storage/f2fs/f2fs.h"
 
+#include <limits>
+
 #include <gtest/gtest.h>
 #include <safemath/checked_math.h>
 
@@ -223,6 +225,109 @@ TEST(SuperblockTest, ValidateRawSuper) {
   corrupted->section_count = corrupted->segment_count_main;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
+
+  // Main segments exceeding SIT capacity and device size (32-bit sit_area_bitmap_size_ wraparound).
+  std::memcpy(corrupted.get(), (*superblock).get(), sizeof(Superblock));
+  corrupted->segment_count_main = 0x04000001u;
+  corrupted->segs_per_sec = 0x04000001u;
+  corrupted->section_count = 1u;
+  corrupted->segment_count = 0x04000010u;
+  WriteSuperblock(*corrupted, *bc);
+  ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
+
+  // Main segments fitting within SIT capacity but exceeding device block count.
+  std::memcpy(corrupted.get(), (*superblock).get(), sizeof(Superblock));
+  corrupted->segment_count_main = corrupted->segment_count_main + 1;
+  corrupted->section_count = corrupted->segment_count_main / corrupted->segs_per_sec;
+  corrupted->segment_count = corrupted->segment_count + 1;
+  WriteSuperblock(*corrupted, *bc);
+  ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
+
+  // Checkpoint block address wrapping 32-bit block_t.
+  std::memcpy(corrupted.get(), (*superblock).get(), sizeof(Superblock));
+  corrupted->cp_blkaddr = std::numeric_limits<block_t>::max() - 10;
+  WriteSuperblock(*corrupted, *bc);
+  ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
+
+  // SIT block address wrapping 32-bit block_t and exceeding device bounds.
+  std::memcpy(corrupted.get(), (*superblock).get(), sizeof(Superblock));
+  corrupted->sit_blkaddr = std::numeric_limits<block_t>::max() - 10;
+  WriteSuperblock(*corrupted, *bc);
+  ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
+
+  std::memcpy(corrupted.get(), (*superblock).get(), sizeof(Superblock));
+  corrupted->sit_blkaddr = static_cast<block_t>(bc->Maxblk());
+  WriteSuperblock(*corrupted, *bc);
+  ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
+}
+
+TEST(SuperblockTest, ValidateRawSuperFvmCeilingAndSitCapacity) {
+  // FakeBlockDevice whose VolumeGetInfo simulates an FVM volume with a large non-shrinking slice
+  // ceiling (30,000 segments) while current free+partition slices are only 30 segments.
+  class CeilingFvmBlockDevice : public block_client::FakeBlockDevice {
+   public:
+    CeilingFvmBlockDevice(uint64_t block_count, uint32_t block_size)
+        : FakeBlockDevice(block_count, block_size) {}
+    zx_status_t VolumeGetInfo(
+        fuchsia_storage_block::wire::VolumeManagerInfo *out_manager_info,
+        fuchsia_storage_block::wire::VolumeInfo *out_volume_info) const final {
+      *out_manager_info = {
+          .slice_size = kDefaultSegmentSize,
+          .slice_count = 40,
+          .assigned_slice_count = 32,
+          .maximum_slice_count = 40000,
+      };
+      *out_volume_info = {
+          .partition_slice_count = 22,
+          .slice_limit = 30000,
+      };
+      return ZX_OK;
+    }
+    zx_status_t VolumeExtend(uint64_t offset, uint64_t length) final { return ZX_OK; }
+  };
+
+  F2fsTestEnv env({.mount = false, .fsck_on_exit = false});
+  zx::result base_sb = LoadSuperblock(env.device());
+  ASSERT_TRUE(base_sb.is_ok());
+
+  auto fvm_dev = std::make_unique<CeilingFvmBlockDevice>(kDefaultSectorCount, kDefaultSectorSize);
+  zx::result bc_or = CreateBcacheMapper(std::move(fvm_dev), false);
+  ASSERT_TRUE(bc_or.is_ok());
+  BcacheMapper &bc = **bc_or;
+  ASSERT_EQ(bc.Maxblk(), 30u * kDefaultBlocksPerSegment);
+  ASSERT_EQ(bc.MaxVolumeBlocks(), 30000u * kDefaultBlocksPerSegment);
+
+  // Main area exceeding current Maxblk() (30 segs) due to sibling FVM usage, but within the
+  // non-shrinking volume ceiling (30,000 segs) and SIT capacity (28,160 segs), must succeed.
+  BlockBuffer<Superblock> sb;
+  std::memcpy(sb.get(), (*base_sb).get(), sizeof(Superblock));
+  sb->segment_count_main = 35u;
+  sb->segs_per_sec = 1u;
+  sb->section_count = 35u;
+  sb->segment_count = sb->segment_count_ckpt + sb->segment_count_sit + sb->segment_count_nat +
+                      sb->segment_count_ssa + sb->segment_count_main;
+  WriteSuperblock(*sb, bc);
+  EXPECT_EQ(LoadSuperblock(bc).status_value(), ZX_OK);
+
+  // Main area within MaxVolumeBlocks() (30,000 segs) but exceeding SIT entry capacity
+  // ((segment_count_sit / 2) * blocks_per_seg * kSitEntryPerBlock = 28,160 segs) must fail.
+  const uint32_t max_sit_segs =
+      (sb->segment_count_sit / 2) * kDefaultBlocksPerSegment * kSitEntryPerBlock;
+  sb->segment_count_main = max_sit_segs + 1;
+  sb->section_count = sb->segment_count_main;
+  sb->segment_count = sb->segment_count_ckpt + sb->segment_count_sit + sb->segment_count_nat +
+                      sb->segment_count_ssa + sb->segment_count_main;
+  WriteSuperblock(*sb, bc);
+  EXPECT_EQ(LoadSuperblock(bc).status_value(), ZX_ERR_INVALID_ARGS);
+
+  // Main area exceeding MaxVolumeBlocks() (30,000 segs) must fail even when SIT capacity is huge.
+  sb->segment_count_sit = 4u;
+  sb->segment_count_main = 30001u;
+  sb->section_count = sb->segment_count_main;
+  sb->segment_count = sb->segment_count_ckpt + sb->segment_count_sit + sb->segment_count_nat +
+                      sb->segment_count_ssa + sb->segment_count_main;
+  WriteSuperblock(*sb, bc);
+  EXPECT_EQ(LoadSuperblock(bc).status_value(), ZX_ERR_INVALID_ARGS);
 }
 
 TEST(SuperblockTest, GetValidCheckpoint) {

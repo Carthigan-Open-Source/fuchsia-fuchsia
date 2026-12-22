@@ -7,9 +7,9 @@ use packet_encoding::Encodable;
 use std::collections::VecDeque;
 
 use crate::error::Error;
-use crate::header::{Header, HeaderSet, SingleResponseMode};
+use crate::header::{Header, HeaderIdentifier, HeaderSet, SingleResponseMode};
 use crate::operation::{OpCode, RequestPacket, ResponseCode, ResponsePacket};
-use crate::server::handler::ObexOperationError;
+use crate::server::handler::{GetResponse, ObexOperationError};
 use crate::server::{ApplicationResponse, OperationRequest, ServerOperation};
 
 /// A collection that maintains the staged data during a GET operation.
@@ -31,28 +31,29 @@ impl StagedData {
         Self { first: Some(first), rest }
     }
 
-    fn empty() -> Self {
-        Self { first: None, rest: VecDeque::new() }
-    }
-
-    /// Builds and stages the `data` into chunks of Headers (Body/EndOfBody) that conform to the
-    /// provided `max_headers_size`.
-    /// `header_size` is the size (in bytes) of the informational headers describing the `data`.
+    /// Builds and stages the optional `data` into chunks of Headers (Body/EndOfBody) that conform
+    /// to the provided `max_headers_size`.
+    /// `headers_size` is the size (in bytes) of the informational headers describing the `data`.
     /// Returns Ok if the data was successfully divided, Error if the data could not be chunked or
     /// if the provided `max_headers_size` or `headers_size` is invalid.
     fn from_data(
-        mut data: Vec<u8>,
+        data: Option<Vec<u8>>,
         max_headers_size: u16,
         headers_size: usize,
     ) -> Result<Self, Error> {
         let max_headers_size = max_headers_size as usize;
-        // To many headers provided.
+        // Too many headers provided.
         if headers_size > max_headers_size {
             warn!("Too many headers in GET");
             // TODO(https://fxbug.dev/42082648): It's probably reasonable to support this case by splitting
             // the headers across multiple responses.
             return Err(Error::operation(OpCode::Get, "too many headers"));
         }
+
+        let Some(mut data) = data else {
+            // Stage a single headers-only OK response when no payload is provided.
+            return Ok(Self::new(None, VecDeque::new()));
+        };
 
         // The maximum header size must be able to fit at least a Body/EndOfBody Header with one
         // byte of data. In practice, this max is in the range of [255, u16::MAX], but this
@@ -71,11 +72,17 @@ impl StagedData {
             return Ok(Self::new(Some(data), VecDeque::new()));
         }
 
-        // Otherwise, we'll need more than one packet. Chunk the special first packet.
-        let first_chunk_size =
-            max_first_data_packet_size.checked_sub(Header::BODY_PREFIX_LENGTH_BYTES);
-        let (first, remaining) = if let Some(max) = first_chunk_size {
-            let remaining = data.split_off(max);
+        // If `data` is empty, packet 1 didn't have enough space for a 3-byte EndOfBody header; send
+        // the informational headers first and a zero-length EndOfBody in packet 2.
+        if data.is_empty() {
+            return Ok(Self::new(None, VecDeque::from([Vec::new()])));
+        }
+
+        // Otherwise, we'll need more than one packet. Omit Body from the first packet unless at
+        // least one payload byte fits alongside the 3-byte Body header prefix.
+        let (first, remaining) = if max_first_data_packet_size > Header::BODY_PREFIX_LENGTH_BYTES {
+            let first_chunk_size = max_first_data_packet_size - Header::BODY_PREFIX_LENGTH_BYTES;
+            let remaining = data.split_off(first_chunk_size);
             (Some(data), remaining)
         } else {
             // No space in first packet for any user data.
@@ -178,8 +185,8 @@ enum SrmState {
     /// SRM has not been negotiated yet.
     /// `srm_supported` is true if SRM is supported locally.
     NotNegotiated { srm_supported: bool },
-    /// SRM is currently negotiating and therefore we need to send a SRM response to the peer.
-    /// `negotiated_srm` is the negotiated SRM value that will be sent to the peer.
+    /// SRM is currently negotiating and will be finalized in the next response packet
+    /// (sending `SRM=Enable` if accepted, or omitting the SRM header when declining).
     Negotiating { negotiated_srm: SingleResponseMode },
     /// SRM has been negotiated. If `srm` is `SingleResponseMode::Enable`, then SRM is considered
     /// active for the duration of this GET operation.
@@ -229,17 +236,17 @@ impl GetOperation {
         }
     }
 
-    /// Attempts to add the SRM response to the provided `headers`.
-    /// Returns Ok(true) if SRM is negotiating and the header was added.
-    /// Returns Ok(false) if SRM is not negotiating and the header wasn't added.
-    /// Returns Error if the SRM response couldn't be added to `headers`.
-    fn maybe_add_srm_header(&mut self, headers: &mut HeaderSet) -> Result<bool, Error> {
+    /// Finalizes any in-progress SRM negotiation and updates `headers` if needed.
+    fn maybe_add_srm_header(&mut self, headers: &mut HeaderSet) -> Result<(), Error> {
         if let SrmState::Negotiating { negotiated_srm } = self.srm_state {
-            headers.add(negotiated_srm.into())?;
+            // Per GOEP v2.1.1 Section 4.6 and OBEX v1.5 Section 2.2.23, omit the SRM header when
+            // declining SRM.
+            if negotiated_srm == SingleResponseMode::Enable {
+                headers.add(negotiated_srm.into())?;
+            }
             self.srm_state = SrmState::Negotiated { srm: negotiated_srm };
-            return Ok(true);
         }
-        Ok(false)
+        Ok(())
     }
 }
 
@@ -272,7 +279,8 @@ impl ServerOperation for GetOperation {
                 // If SRM is disabled or is being negotiated, then we expect to reply with the
                 // application's response headers.
                 // If SRM hasn't been negotiated yet, we check to see if the peer requests it
-                // and include the negotiated SRM header in the next response.
+                // and finalize negotiation in the next response (including `SRM=Enable` when
+                // accepted, or omitting the SRM header when declining).
                 match self.srm_state {
                     SrmState::Negotiated { srm: SingleResponseMode::Enable } => {
                         // Stage the request headers to be given to the application.
@@ -288,8 +296,9 @@ impl ServerOperation for GetOperation {
                         if let Some(negotiated_srm) =
                             Self::check_headers_for_srm(srm_supported, &request_headers)
                         {
-                            // The peer is requesting to update the SRM status. We need to
-                            // include it in the next response packet.
+                            // The peer is requesting to update the SRM status. Finalize negotiation
+                            // in the next response packet (include `SRM=Enable` if accepted, or
+                            // omit the SRM header if declined).
                             self.srm_state = SrmState::Negotiating { negotiated_srm };
                         }
                     }
@@ -303,8 +312,9 @@ impl ServerOperation for GetOperation {
                     if let Some(negotiated_srm) =
                         Self::check_headers_for_srm(srm_supported, &headers)
                     {
-                        // The peer is requesting to update the SRM status. We need to
-                        // include it in the next response packet.
+                        // The peer is requesting to update the SRM status. Finalize negotiation in
+                        // the next response packet (include `SRM=Enable` if accepted, or omit the
+                        // SRM header if declined).
                         self.srm_state = SrmState::Negotiating { negotiated_srm };
                     }
                 }
@@ -336,8 +346,7 @@ impl ServerOperation for GetOperation {
             Ok(response) => response,
             Err((code, response_headers)) => {
                 trace!("Application rejected GET request: {code:?}");
-                self.state = State::Response { staged_data: StagedData::empty() };
-                self.check_complete_and_update_state();
+                self.state = State::Complete;
                 return Ok(vec![ResponsePacket::new_get(code, response_headers)]);
             }
         };
@@ -347,23 +356,29 @@ impl ServerOperation for GetOperation {
                 if !matches!(self.state, State::Request { .. }) {
                     return Err(Error::operation(OpCode::Get, "GetInfo response in invalid state"));
                 }
-                let _ = self.maybe_add_srm_header(&mut response_headers)?;
+                self.maybe_add_srm_header(&mut response_headers)?;
                 Ok(vec![ResponsePacket::new_get(ResponseCode::Continue, response_headers)])
             }
-            ApplicationResponse::GetData((data, response_headers)) => {
+            ApplicationResponse::GetData(GetResponse { headers: mut response_headers, data }) => {
                 if !matches!(self.state, State::RequestPhaseComplete) {
                     return Err(Error::operation(
                         OpCode::Get,
                         "Get response before request phase complete",
                     ));
                 }
+                if response_headers.contains_header(&HeaderIdentifier::Body)
+                    || response_headers.contains_header(&HeaderIdentifier::EndOfBody)
+                {
+                    return Err(Error::operation(
+                        OpCode::Get,
+                        "GET response headers cannot contain Body or EndOfBody",
+                    ));
+                }
 
-                let mut srm_headers = HeaderSet::new();
-                let srm_packet = if self.maybe_add_srm_header(&mut srm_headers)? {
-                    Some(ResponsePacket::new_get(ResponseCode::Continue, srm_headers))
-                } else {
-                    None
-                };
+                // Merge any negotiated SRM=Enable header into packet 1 before sizing
+                // `StagedData` so its encoded length is accounted for and non-body headers stay in
+                // the initial response per OBEX 1.5 Section 3.4.4 / MAP v1.4.2 Section 6.3.2.
+                self.maybe_add_srm_header(&mut response_headers)?;
 
                 // Potentially split the user data payload into chunks to be sent over multiple
                 // response packets.
@@ -373,31 +388,10 @@ impl ServerOperation for GetOperation {
                     response_headers.encoded_len(),
                 )?;
 
-                let responses = match (self.srm_status(), srm_packet) {
-                    (SingleResponseMode::Enable, Some(packet)) => {
-                        // If SRM was just enabled, then the first packet will only be the SRM
-                        // response. The remaining packets will contain the data & informational
-                        // headers.
-                        let mut packets = vec![packet];
-                        packets.append(&mut staged_data.all_responses(response_headers)?);
-                        packets
-                    }
-                    (
-                        SingleResponseMode::Disable | SingleResponseMode::Unsupported(_),
-                        Some(packet),
-                    ) => {
-                        // If SRM was just disabled, then the first packet will only be the SRM
-                        // response. The peer will make subsequent requests to get the data.
-                        vec![packet]
-                    }
-                    (SingleResponseMode::Enable, None) => {
-                        // SRM is enabled so all packets will be returned.
-                        staged_data.all_responses(response_headers)?
-                    }
-                    (SingleResponseMode::Disable | SingleResponseMode::Unsupported(_), None) => {
-                        // SRM is disabled, so only the next packet will be returned.
-                        vec![staged_data.next_response(response_headers)?]
-                    }
+                let responses = if self.srm_status() == SingleResponseMode::Enable {
+                    staged_data.all_responses(response_headers)?
+                } else {
+                    vec![staged_data.next_response(response_headers)?]
                 };
                 self.state = State::Response { staged_data };
                 self.check_complete_and_update_state();
@@ -416,7 +410,6 @@ mod tests {
 
     use assert_matches::assert_matches;
 
-    use crate::header::HeaderIdentifier;
     use crate::header::header_set::{expect_body, expect_end_of_body};
     use crate::server::test_utils::expect_single_packet;
 
@@ -468,6 +461,30 @@ mod tests {
         let response2 = responses2.pop().expect("one response");
         assert_eq!(*response2.code(), ResponseCode::Ok);
         expect_end_of_body(response2.headers(), bytes(0, 25));
+        assert!(operation.is_complete());
+    }
+
+    #[fuchsia::test]
+    fn single_packet_bodyless_get_operation() {
+        let max_packet_size = 50;
+        let mut operation = GetOperation::new(max_packet_size, false);
+
+        let request = RequestPacket::new_get_final(HeaderSet::from_header(Header::name("default")));
+        let response1 = operation.handle_peer_request(request).expect("valid request");
+        assert_matches!(response1, OperationRequest::GetApplicationData(_));
+
+        let response_headers = HeaderSet::from_header(Header::Count(7));
+        let mut responses2 = operation
+            .handle_application_response(ApplicationResponse::accept_get_headers_only(
+                response_headers,
+            ))
+            .expect("valid response");
+        assert_eq!(responses2.len(), 1);
+        let response2 = responses2.pop().expect("one response");
+        assert_eq!(*response2.code(), ResponseCode::Ok);
+        assert_eq!(response2.headers().get(&HeaderIdentifier::Count), Some(&Header::Count(7)));
+        assert!(!response2.headers().contains_header(&HeaderIdentifier::Body));
+        assert!(!response2.headers().contains_header(&HeaderIdentifier::EndOfBody));
         assert!(operation.is_complete());
     }
 
@@ -632,31 +649,77 @@ mod tests {
         assert_matches!(response1, OperationRequest::GetApplicationData(_));
         assert!(!operation.is_complete());
 
-        // Because SRM was just requested, the first response packet should contain the SRM accept
-        // response. Subsequent packets will contain the data.
+        // SRM=Enable and informational headers are merged directly into the first packet.
         let payload = bytes(0, 90);
         let response_headers = HeaderSet::from_header(Header::Description("random payload".into()));
         let response_packets = operation
             .handle_application_response(ApplicationResponse::accept_get(payload, response_headers))
             .expect("valid response");
-        assert_eq!(response_packets.len(), 4);
+        assert_eq!(response_packets.len(), 3);
         assert_eq!(*response_packets[0].code(), ResponseCode::Continue);
-        assert!(
-            response_packets[0].headers().contains_header(&HeaderIdentifier::SingleResponseMode)
+        assert_eq!(
+            response_packets[0].headers().get(&HeaderIdentifier::SingleResponseMode),
+            Some(&Header::SingleResponseMode(SingleResponseMode::Enable))
         );
-        // Shouldn't contain the Body or Description, yet.
-        assert!(!response_packets[0].headers().contains_header(&HeaderIdentifier::Description));
-        assert!(!response_packets[0].headers().contains_header(&HeaderIdentifier::Body));
+        assert!(response_packets[0].headers().contains_header(&HeaderIdentifier::Description));
         assert_eq!(operation.srm_status(), SingleResponseMode::Enable);
 
-        // Each chunk can hold max (50) - 6 bytes (prefix) = 44 bytes of user data.
-        // The first chunk of data also contains the Description header (39 bytes), so there is only
-        // 12 bytes of data.
-        assert!(response_packets[1].headers().contains_header(&HeaderIdentifier::Description));
-        expect_body(response_packets[1].headers(), bytes(0, 11));
-        expect_body(response_packets[2].headers(), bytes(11, 55));
-        expect_end_of_body(response_packets[3].headers(), bytes(55, 90));
+        // Packet 0 carries Description (33 bytes), SRM=Enable (2 bytes), and 3-byte Body prefix,
+        // leaving 47 - 38 = 9 bytes in packet 0, 44 bytes in packet 1, and 37 bytes in packet 2.
+        expect_body(response_packets[0].headers(), bytes(0, 9));
+        assert_eq!(*response_packets[1].code(), ResponseCode::Continue);
+        expect_body(response_packets[1].headers(), bytes(9, 53));
+        assert_eq!(*response_packets[2].code(), ResponseCode::Ok);
+        expect_end_of_body(response_packets[2].headers(), bytes(53, 90));
         assert!(operation.is_complete());
+    }
+
+    #[fuchsia::test]
+    fn srm_enable_request_during_single_packet_and_bodyless_get_final_success() {
+        // Single-packet response completes in one Ok packet with SRM=Enable, headers, and EndOfBody.
+        let mut op = GetOperation::new(100, true);
+        let req =
+            RequestPacket::new_get_final(HeaderSet::from_header(SingleResponseMode::Enable.into()));
+        assert_matches!(op.handle_peer_request(req), Ok(OperationRequest::GetApplicationData(_)));
+        let packets = op
+            .handle_application_response(ApplicationResponse::accept_get(
+                vec![1, 2, 3],
+                HeaderSet::from_header(Header::Description("info".into())),
+            ))
+            .expect("valid response");
+        assert_eq!(packets.len(), 1);
+        assert_eq!(*packets[0].code(), ResponseCode::Ok);
+        assert_eq!(
+            packets[0].headers().get(&HeaderIdentifier::SingleResponseMode),
+            Some(&Header::SingleResponseMode(SingleResponseMode::Enable))
+        );
+        assert!(packets[0].headers().contains_header(&HeaderIdentifier::Description));
+        expect_end_of_body(packets[0].headers(), vec![1, 2, 3]);
+        assert!(op.is_complete());
+
+        // Bodyless response completes in one Ok packet with SRM=Enable + headers and no EndOfBody.
+        let mut op_empty = GetOperation::new(100, true);
+        let req_empty =
+            RequestPacket::new_get_final(HeaderSet::from_header(SingleResponseMode::Enable.into()));
+        assert_matches!(
+            op_empty.handle_peer_request(req_empty),
+            Ok(OperationRequest::GetApplicationData(_))
+        );
+        let packets_empty = op_empty
+            .handle_application_response(ApplicationResponse::accept_get_headers_only(
+                HeaderSet::from_header(Header::Description("info".into())),
+            ))
+            .expect("valid response");
+        assert_eq!(packets_empty.len(), 1);
+        assert_eq!(*packets_empty[0].code(), ResponseCode::Ok);
+        assert_eq!(
+            packets_empty[0].headers().get(&HeaderIdentifier::SingleResponseMode),
+            Some(&Header::SingleResponseMode(SingleResponseMode::Enable))
+        );
+        assert!(packets_empty[0].headers().contains_header(&HeaderIdentifier::Description));
+        assert!(!packets_empty[0].headers().contains_header(&HeaderIdentifier::Body));
+        assert!(!packets_empty[0].headers().contains_header(&HeaderIdentifier::EndOfBody));
+        assert!(op_empty.is_complete());
     }
 
     #[fuchsia::test]
@@ -672,32 +735,125 @@ mod tests {
         assert_matches!(response1, OperationRequest::GetApplicationData(_));
         assert!(!operation.is_complete());
 
-        // Because SRM was just requested and we don't support it, the first packet should only
-        // contain the negative response - SRM should be disabled for this operation.
+        // When SRM is declined, omit the SRM header and immediately send the first data packet.
         let payload = bytes(0, 90);
         let response_packets = operation
             .handle_application_response(ApplicationResponse::accept_get(payload, HeaderSet::new()))
             .expect("valid response");
         assert_eq!(response_packets.len(), 1);
         assert_eq!(*response_packets[0].code(), ResponseCode::Continue);
-        let received_srm = response_packets[0]
-            .headers()
-            .get(&HeaderIdentifier::SingleResponseMode)
-            .expect("contains SRM");
-        assert_eq!(*received_srm, Header::SingleResponseMode(SingleResponseMode::Disable));
-        // Shouldn't contain the Body in the first packet.
-        assert!(!response_packets[0].headers().contains_header(&HeaderIdentifier::Body));
+        assert!(
+            !response_packets[0].headers().contains_header(&HeaderIdentifier::SingleResponseMode)
+        );
+        expect_body(response_packets[0].headers(), bytes(0, 44));
         assert_eq!(operation.srm_status(), SingleResponseMode::Disable);
 
-        // Because SRM is disabled, the peeer should issue GETFINAL requests for each data chunk.
-        let expected_bytes = vec![bytes(0, 44), bytes(44, 88), bytes(88, 90)];
+        // Because SRM is disabled, the peer issues GETFINAL requests for the remaining chunks.
+        let expected_bytes = vec![bytes(44, 88), bytes(88, 90)];
         for (i, expected) in expected_bytes.into_iter().enumerate() {
-            let expected_code = if i == 2 { ResponseCode::Ok } else { ResponseCode::Continue };
+            let expected_code = if i == 1 { ResponseCode::Ok } else { ResponseCode::Continue };
             let request2 = RequestPacket::new_get_final(HeaderSet::new());
             let response2 = operation.handle_peer_request(request2).expect("valid request");
             expect_packet_with_body(response2, expected_code, expected);
         }
         assert!(operation.is_complete());
+    }
+
+    #[fuchsia::test]
+    fn srm_disable_request_during_get_final_preserves_response_headers() {
+        let max_packet_size = 50;
+        let mut operation = GetOperation::new(max_packet_size, false);
+
+        let headers1 = HeaderSet::from_header(SingleResponseMode::Enable.into());
+        let request1 = RequestPacket::new_get_final(headers1);
+        let _ = operation.handle_peer_request(request1).expect("valid request");
+
+        // Declining SRM omits the SRM header and places informational headers + first body chunk
+        // in packet 0 (47 - 29 - 3 = 15 bytes).
+        let payload = bytes(0, 30);
+        let response_headers = HeaderSet::from_header(Header::Description("payload info".into()));
+        let response_packets = operation
+            .handle_application_response(ApplicationResponse::accept_get(payload, response_headers))
+            .expect("valid response");
+        assert_eq!(response_packets.len(), 1);
+        assert_eq!(*response_packets[0].code(), ResponseCode::Continue);
+        assert!(
+            !response_packets[0].headers().contains_header(&HeaderIdentifier::SingleResponseMode)
+        );
+        assert_eq!(
+            response_packets[0].headers().get(&HeaderIdentifier::Description),
+            Some(&Header::Description("payload info".into()))
+        );
+        expect_body(response_packets[0].headers(), bytes(0, 15));
+        assert!(!operation.is_complete());
+
+        let request2 = RequestPacket::new_get_final(HeaderSet::new());
+        let packet2 = expect_single_packet(operation.handle_peer_request(request2).expect("valid"));
+        assert_eq!(*packet2.code(), ResponseCode::Ok);
+        assert!(!packet2.headers().contains_header(&HeaderIdentifier::SingleResponseMode));
+        assert!(!packet2.headers().contains_header(&HeaderIdentifier::Description));
+        expect_end_of_body(packet2.headers(), bytes(15, 30));
+        assert!(operation.is_complete());
+    }
+
+    #[fuchsia::test]
+    fn srm_declined_during_bodyless_and_multi_packet_get_omits_srm_header() {
+        // 1. Single-packet bodyless GET_FINAL where SRM is declined locally or disabled by peer.
+        for (srm_supported, peer_srm) in
+            [(false, SingleResponseMode::Enable), (true, SingleResponseMode::Disable)]
+        {
+            let mut op = GetOperation::new(50, srm_supported);
+            let req = RequestPacket::new_get_final(HeaderSet::from_header(peer_srm.into()));
+            assert_matches!(
+                op.handle_peer_request(req),
+                Ok(OperationRequest::GetApplicationData(_))
+            );
+            let packets = op
+                .handle_application_response(ApplicationResponse::accept_get_headers_only(
+                    HeaderSet::from_header(Header::Count(7)),
+                ))
+                .expect("valid response");
+            assert_eq!(packets.len(), 1);
+            assert_eq!(*packets[0].code(), ResponseCode::Ok);
+            assert_eq!(packets[0].headers().get(&HeaderIdentifier::Count), Some(&Header::Count(7)));
+            assert!(!packets[0].headers().contains_header(&HeaderIdentifier::SingleResponseMode));
+            assert!(!packets[0].headers().contains_header(&HeaderIdentifier::Body));
+            assert!(!packets[0].headers().contains_header(&HeaderIdentifier::EndOfBody));
+            assert_eq!(op.srm_status(), SingleResponseMode::Disable);
+            assert!(op.is_complete());
+        }
+
+        // 2. Multi-packet GET [SRM=Enable] -> GET_FINAL with bodyless response when SRM unsupported.
+        let mut op_multi = GetOperation::new(50, false);
+        assert_matches!(
+            op_multi.handle_peer_request(RequestPacket::new_get(HeaderSet::from_header(
+                SingleResponseMode::Enable.into()
+            ))),
+            Ok(OperationRequest::GetApplicationInfo(_))
+        );
+        let info_packets = op_multi
+            .handle_application_response(ApplicationResponse::accept_get_info(HeaderSet::new()))
+            .expect("valid info");
+        assert_eq!(*info_packets[0].code(), ResponseCode::Continue);
+        assert!(!info_packets[0].headers().contains_header(&HeaderIdentifier::SingleResponseMode));
+        assert_matches!(
+            op_multi.handle_peer_request(RequestPacket::new_get_final(HeaderSet::new())),
+            Ok(OperationRequest::GetApplicationData(_))
+        );
+        let final_packets = op_multi
+            .handle_application_response(ApplicationResponse::accept_get_headers_only(
+                HeaderSet::from_header(Header::Count(3)),
+            ))
+            .expect("valid final");
+        assert_eq!(final_packets.len(), 1);
+        assert_eq!(*final_packets[0].code(), ResponseCode::Ok);
+        assert_eq!(
+            final_packets[0].headers().get(&HeaderIdentifier::Count),
+            Some(&Header::Count(3))
+        );
+        assert!(!final_packets[0].headers().contains_header(&HeaderIdentifier::Body));
+        assert!(!final_packets[0].headers().contains_header(&HeaderIdentifier::EndOfBody));
+        assert!(op_multi.is_complete());
     }
 
     #[fuchsia::test]
@@ -734,6 +890,23 @@ mod tests {
             )),
             Err(Error::OperationError { .. })
         );
+    }
+
+    #[fuchsia::test]
+    fn application_response_with_body_or_end_of_body_headers_is_error() {
+        for body_header in [Header::Body(vec![1]), Header::EndOfBody(vec![1])] {
+            let headers = HeaderSet::from_header(body_header);
+            for response in [
+                ApplicationResponse::accept_get(vec![2], headers.clone()),
+                ApplicationResponse::accept_get_headers_only(headers),
+            ] {
+                let mut operation = GetOperation::new_at_state(50, State::RequestPhaseComplete);
+                assert_matches!(
+                    operation.handle_application_response(response),
+                    Err(Error::OperationError { .. })
+                );
+            }
+        }
     }
 
     #[fuchsia::test]
@@ -779,20 +952,40 @@ mod tests {
 
     #[fuchsia::test]
     fn build_staged_data_success() {
+        // A bodyless response (`None`) stages no Body/EndOfBody header.
+        let headers = HeaderSet::from_header(Header::Count(4));
+        let result =
+            StagedData::from_data(None, 50, headers.encoded_len()).expect("can divide data");
+        let expected = StagedData { first: Some(None), rest: VecDeque::new() };
+        assert_eq!(result, expected);
+
         // An empty data payload is fine. Should be chunked as a single packet.
         let empty_data = Vec::new();
         let empty_headers = HeaderSet::new();
-        let result = StagedData::from_data(empty_data, 50, empty_headers.encoded_len())
+        let result = StagedData::from_data(Some(empty_data), 50, empty_headers.encoded_len())
             .expect("can divide data");
         let expected = StagedData { first: Some(Some(vec![])), rest: VecDeque::new() };
+        assert_eq!(result, expected);
+
+        // When headers leave fewer than 3 bytes in packet 1, an explicit empty payload (`Some([])`)
+        // still stages a trailing zero-length EndOfBody chunk.
+        let result = StagedData::from_data(Some(Vec::new()), 10, 8).expect("can divide data");
+        let expected = StagedData { first: Some(None), rest: VecDeque::from(vec![vec![]]) };
         assert_eq!(result, expected);
 
         // A data payload that can fit in a single packet.
         let headers = HeaderSet::from_header(Header::name("foo".into()));
         let data = vec![1, 2, 3];
         let result =
-            StagedData::from_data(data, 50, headers.encoded_len()).expect("can divide data");
+            StagedData::from_data(Some(data), 50, headers.encoded_len()).expect("can divide data");
         let expected = StagedData { first: Some(Some(vec![1, 2, 3])), rest: VecDeque::new() };
+        assert_eq!(result, expected);
+
+        // When only 3 bytes remain in the first packet (exact size of Body header prefix with 0
+        // payload bytes), omit Body from the first packet rather than emitting an empty Body.
+        let result = StagedData::from_data(Some(bytes(0, 10)), 10, 7).expect("can divide data");
+        let expected =
+            StagedData { first: Some(None), rest: VecDeque::from(vec![bytes(0, 7), bytes(7, 10)]) };
         assert_eq!(result, expected);
 
         // A data payload with headers that is split into multiple packets. The first chunk is
@@ -800,8 +993,8 @@ mod tests {
         let headers = HeaderSet::from_header(Header::Http(vec![5, 5, 5]));
         let max = 10;
         let large_data = (0..50).collect::<Vec<u8>>();
-        let result =
-            StagedData::from_data(large_data, max, headers.encoded_len()).expect("can divide data");
+        let result = StagedData::from_data(Some(large_data), max, headers.encoded_len())
+            .expect("can divide data");
         let first = Some(vec![0]);
         let rest = VecDeque::from(vec![
             bytes(1, 8),
@@ -823,11 +1016,11 @@ mod tests {
         // Cannot build and stage data if the overall max packet size is too small.
         let too_small_max = 2;
         assert_matches!(
-            StagedData::from_data(random_data.clone(), too_small_max, 0),
+            StagedData::from_data(Some(random_data.clone()), too_small_max, 0),
             Err(Error::OperationError { .. })
         );
         assert_matches!(
-            StagedData::from_data(random_data.clone(), 0, 0),
+            StagedData::from_data(Some(random_data.clone()), 0, 0),
             Err(Error::OperationError { .. })
         );
 
@@ -836,7 +1029,11 @@ mod tests {
         let small_max = 10;
         let large_header_size = 20;
         assert_matches!(
-            StagedData::from_data(random_data, small_max, large_header_size),
+            StagedData::from_data(Some(random_data), small_max, large_header_size),
+            Err(Error::OperationError { .. })
+        );
+        assert_matches!(
+            StagedData::from_data(None, small_max, large_header_size),
             Err(Error::OperationError { .. })
         );
     }
@@ -845,8 +1042,9 @@ mod tests {
     fn empty_staged_data_success() {
         let empty = Vec::new();
         let empty_headers = HeaderSet::new();
-        let mut staged = StagedData::from_data(empty.clone(), 50, empty_headers.encoded_len())
-            .expect("can construct");
+        let mut staged =
+            StagedData::from_data(Some(empty.clone()), 50, empty_headers.encoded_len())
+                .expect("can construct");
         assert!(staged.is_first_response());
         assert!(!staged.is_complete());
         let response = staged.next_response(empty_headers).expect("has first response");
@@ -857,11 +1055,44 @@ mod tests {
     }
 
     #[fuchsia::test]
+    fn empty_payload_with_tight_headers_preserves_end_of_body() {
+        let headers = HeaderSet::from_header(Header::Who(vec![1, 2, 3, 4, 5]));
+        let mut staged = StagedData::from_data(Some(Vec::new()), 10, headers.encoded_len())
+            .expect("can construct");
+        let response1 = staged.next_response(headers).expect("has first response");
+        assert_eq!(*response1.code(), ResponseCode::Continue);
+        assert!(response1.headers().contains_header(&HeaderIdentifier::Who));
+        assert!(!response1.headers().contains_header(&HeaderIdentifier::Body));
+        assert!(!response1.headers().contains_header(&HeaderIdentifier::EndOfBody));
+        assert!(!staged.is_complete());
+
+        let response2 = staged.next_response(HeaderSet::new()).expect("has final response");
+        assert_eq!(*response2.code(), ResponseCode::Ok);
+        expect_end_of_body(response2.headers(), vec![]);
+        assert!(staged.is_complete());
+    }
+
+    #[fuchsia::test]
+    fn bodyless_staged_data_all_responses_success() {
+        let headers = HeaderSet::from_header(Header::Count(9));
+        let mut staged =
+            StagedData::from_data(None, 50, headers.encoded_len()).expect("can construct");
+        let responses = staged.all_responses(headers).expect("can build responses");
+        assert_eq!(responses.len(), 1);
+        assert_eq!(*responses[0].code(), ResponseCode::Ok);
+        assert_eq!(responses[0].headers().get(&HeaderIdentifier::Count), Some(&Header::Count(9)));
+        assert!(!responses[0].headers().contains_header(&HeaderIdentifier::Body));
+        assert!(!responses[0].headers().contains_header(&HeaderIdentifier::EndOfBody));
+        assert!(staged.is_complete());
+    }
+
+    #[fuchsia::test]
     fn single_packet_staged_data_success() {
         let single = vec![1, 2, 3];
         let empty_headers = HeaderSet::new();
-        let mut staged = StagedData::from_data(single.clone(), 50, empty_headers.encoded_len())
-            .expect("can construct");
+        let mut staged =
+            StagedData::from_data(Some(single.clone()), 50, empty_headers.encoded_len())
+                .expect("can construct");
         let response = staged.next_response(empty_headers).expect("has first response");
         assert_eq!(*response.code(), ResponseCode::Ok);
         expect_end_of_body(response.headers(), single);
@@ -873,8 +1104,9 @@ mod tests {
         let max_packet_size = 10;
         let large_data = (0..30).collect::<Vec<u8>>();
         let headers = HeaderSet::from_header(Header::Who(vec![1, 2, 3, 4, 5]));
-        let mut staged = StagedData::from_data(large_data, max_packet_size, headers.encoded_len())
-            .expect("can construct");
+        let mut staged =
+            StagedData::from_data(Some(large_data), max_packet_size, headers.encoded_len())
+                .expect("can construct");
         let response1 = staged.next_response(headers).expect("has first response");
         assert_eq!(*response1.code(), ResponseCode::Continue);
         // First buffer has no user data since it can't fit with headers.

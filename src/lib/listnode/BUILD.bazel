@@ -33,7 +33,6 @@ fx_cc_binary(
         "listnode-test.c",
         "listnode-test.cc",
     ],
-    copts = ["-Wno-vla-cxx-extension"],
     tags = ["manual"],
     deps = [
         ":listnode",

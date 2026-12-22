@@ -4,7 +4,11 @@
 
 #include "src/ui/scenic/lib/flatland/buffers/buffer_collection.h"
 
+#include <lib/async/cpp/executor.h>
 #include <lib/fdio/directory.h>
+#include <lib/fpromise/promise.h>
+
+#include <optional>
 
 #include <gtest/gtest.h>
 
@@ -241,6 +245,48 @@ TEST_F(BufferCollectionTest, IncompatibleConstraintsTest) {
 
   // This should fail as sysmem won't be able to allocate anything.
   EXPECT_FALSE(collection.BuffersAreAllocated());
+}
+
+// `SetClientConstraintsAndWaitForAllocatedAsync()` must stay pending while another participant
+// still holds a token, and complete once that participant releases it, with the loop running the
+// whole time.
+TEST_F(BufferCollectionTest, AsyncWaitCompletesOnceOtherParticipantReleasesToken) {
+  auto [local_token, dup_token] = SysmemTokens::Create(sysmem_allocator_);
+  const auto [usage, memory_constraints] = GetUsageAndMemoryConstraintsForCpuWriteOften();
+
+  std::optional<bool> allocated;
+  async::Executor executor(dispatcher());
+  executor.schedule_task(
+      SetClientConstraintsAndWaitForAllocatedAsync(
+          sysmem_allocator_, std::move(local_token), dispatcher(), /* image_count */ 1,
+          /* width */ 64, /* height */ 32, usage, {}, memory_constraints)
+          .then([&allocated](fpromise::result<>& result) { allocated = result.is_ok(); }));
+  RunLoopUntilIdle();
+  EXPECT_FALSE(allocated.has_value());
+
+  // Sysmem removes a released token from the collection only once its channel closes.
+  EXPECT_TRUE(fidl::WireCall(dup_token)->Release().ok());
+  dup_token.reset();
+  RunLoopUntil([&allocated] { return allocated.has_value(); });
+  EXPECT_TRUE(*allocated);
+}
+
+// `SetClientConstraintsAndWaitForAllocatedAsync()` must complete with an error when the sysmem
+// collection fails.
+TEST_F(BufferCollectionTest, AsyncWaitFailsWhenCollectionFails) {
+  auto [local_token, dup_token] = SysmemTokens::Create(sysmem_allocator_);
+
+  std::optional<bool> allocated;
+  async::Executor executor(dispatcher());
+  executor.schedule_task(
+      SetClientConstraintsAndWaitForAllocatedAsync(sysmem_allocator_, std::move(local_token),
+                                                   dispatcher())
+          .then([&allocated](fpromise::result<>& result) { allocated = result.is_ok(); }));
+
+  // Closing a token channel without `Release()` fails the whole collection.
+  dup_token.reset();
+  RunLoopUntil([&allocated] { return allocated.has_value(); });
+  EXPECT_FALSE(*allocated);
 }
 
 }  // namespace test

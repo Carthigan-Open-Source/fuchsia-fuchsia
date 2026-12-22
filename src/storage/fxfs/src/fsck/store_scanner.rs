@@ -14,8 +14,9 @@ use crate::object_store::object_record::EncryptedCasefoldChild;
 use crate::object_store::{
     AttributeId, AttributeKey, BytesAndNodes, ChildValue, DirType, ExtendedAttributeValue, Extent,
     ExtentMode, ExtentValue, FSCRYPT_KEY_ID, FsverityMetadata, MAX_INLINE_SYMLINK_SIZE,
-    ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStore, ObjectValue,
-    PosixAttributes, PosixOwner, ProjectId, ProjectProperty, RootDigest, VOLUME_DATA_KEY_ID,
+    OBJECT_ID_HI_MASK, ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStore,
+    ObjectValue, PosixAttributes, PosixOwner, ProjectId, ProjectProperty, RootDigest,
+    VOLUME_DATA_KEY_ID,
 };
 use crate::range::RangeExt;
 use anyhow::{Error, bail};
@@ -1812,12 +1813,18 @@ pub(super) async fn scan_store(
                 }
             }
             if item.key.object_id != last_object_id {
-                if item.key.object_id == next_object_id {
-                    fsck.error(FsckError::NextObjectIdInUse(store_id, next_object_id))?;
+                if next_object_id.is_some_and(|id| id.get() == item.key.object_id) {
+                    fsck.error(FsckError::NextObjectIdInUse(store_id, item.key.object_id))?;
                 }
-                if let Some(id) = store.to_unencrypted_object_id(item.key.object_id)
-                    && id > highest_object_id
-                {
+                // For encrypted stores, `to_unencrypted_object_id` returns `None` when the upper
+                // 32 bits differ from the current cipher epoch. Falling back to the upper 32 bits
+                // gives a lower bound on the unencrypted ID: older epochs stay strictly below
+                // `last_object_id`, while any epoch higher than `last_object_id` is still strictly
+                // greater and will trigger `BadLastObjectId`.
+                let id = store
+                    .to_unencrypted_object_id(item.key.object_id)
+                    .unwrap_or(item.key.object_id & OBJECT_ID_HI_MASK);
+                if id > highest_object_id {
                     highest_object_id = id;
                 }
                 last_object_id = item.key.object_id;
@@ -2089,8 +2096,9 @@ pub(super) async fn scan_store(
     if num_objects != store.object_count() {
         fsck.error(FsckError::ObjectCountMismatch(store_id, num_objects, store.object_count()))?;
     }
-    let last_object_id = store.last_object_id();
-    if last_object_id != INVALID_OBJECT_ID && last_object_id < highest_object_id {
+    if let Some(last_object_id) = store.last_object_id()
+        && last_object_id < highest_object_id
+    {
         fsck.error(FsckError::BadLastObjectId(highest_object_id, last_object_id))?;
     }
     fsck.verbose(format!(

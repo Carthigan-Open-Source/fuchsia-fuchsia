@@ -23,6 +23,26 @@ FIDL_ERRORS: tuple[type[Exception], type[Exception]] = (
     fcp.ZxStatus,
 )
 
+# Exception types that the retry helpers in `honeydew.utils.common` and
+# `honeydew.utils.control_flows` re-raise instead of retrying. Test frameworks
+# register their control-flow signals here (e.g. `mobly_controller` registers
+# `mobly.signals.TestSignal`) so that a test abort or timeout stops a retry
+# loop, without Honeydew depending on the framework.
+_non_retriable_errors: tuple[type[BaseException], ...] = ()
+
+
+def register_non_retriable_errors(*error_types: type[BaseException]) -> None:
+    """Makes Honeydew's retry helpers re-raise error_types without retrying."""
+    global _non_retriable_errors
+    _non_retriable_errors = tuple(
+        dict.fromkeys(_non_retriable_errors + error_types)
+    )
+
+
+def non_retriable_errors() -> tuple[type[BaseException], ...]:
+    """Returns the registered error types that must not be retried."""
+    return _non_retriable_errors
+
 
 class HoneydewError(Exception):
     """Base exception for Honeydew module.

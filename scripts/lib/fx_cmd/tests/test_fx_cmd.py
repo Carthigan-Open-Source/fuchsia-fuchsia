@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import asyncio
+import functools
 import pathlib
 import tempfile
 import typing
@@ -18,6 +19,22 @@ from async_utils.command import (
 )
 
 real_subprocess_exec = asyncio.create_subprocess_exec
+
+
+async def _ls_build_dir(
+    *args: str,
+    **kwargs: typing.Any,
+) -> asyncio.subprocess.Process:
+    return await real_subprocess_exec("ls", args[2], **kwargs)
+
+
+async def _run_replacement_cmd(
+    program: str,
+    arg: str,
+    *_args: object,
+    **kwargs: typing.Any,
+) -> asyncio.subprocess.Process:
+    return await real_subprocess_exec(program, arg, **kwargs)
 
 
 class TestFxCmd(unittest.IsolatedAsyncioTestCase):
@@ -41,11 +58,7 @@ class TestFxCmd(unittest.IsolatedAsyncioTestCase):
     # that directory rather than running the original command.
     @mock.patch(
         "asyncio.subprocess.create_subprocess_exec",
-        mock.Mock(
-            side_effect=lambda *args, **kwargs: real_subprocess_exec(
-                "ls", args[2], **kwargs
-            ),
-        ),
+        mock.Mock(side_effect=_ls_build_dir),
     )
     async def test_sync_stdout(self) -> None:
         """sync execution returns stdout"""
@@ -78,8 +91,8 @@ class TestFxCmd(unittest.IsolatedAsyncioTestCase):
     @mock.patch(
         "asyncio.subprocess.create_subprocess_exec",
         mock.Mock(
-            side_effect=lambda *args, **kwargs: real_subprocess_exec(
-                "ls", "/tmp/does-not-exist12345", **kwargs
+            side_effect=functools.partial(
+                _run_replacement_cmd, "ls", "/tmp/does-not-exist12345"
             ),
         ),
     )
@@ -113,11 +126,7 @@ class TestCommandTransformers(unittest.IsolatedAsyncioTestCase):
 
     @mock.patch(
         "asyncio.subprocess.create_subprocess_exec",
-        mock.Mock(
-            side_effect=lambda *args, **kwargs: real_subprocess_exec(
-                "ls", args[2], **kwargs
-            ),
-        ),
+        mock.Mock(side_effect=_ls_build_dir),
     )
     async def test_counting_transformer(self) -> None:
         """A basic transformer works correctly"""
@@ -162,8 +171,8 @@ class TestCommandTransformers(unittest.IsolatedAsyncioTestCase):
     @mock.patch(
         "asyncio.subprocess.create_subprocess_exec",
         mock.Mock(
-            side_effect=lambda *_args, **kwargs: real_subprocess_exec(
-                "echo", "hello world\n", **kwargs
+            side_effect=functools.partial(
+                _run_replacement_cmd, "echo", "hello world\n"
             ),
         ),
     )
@@ -182,9 +191,7 @@ class TestCommandTransformers(unittest.IsolatedAsyncioTestCase):
     @mock.patch(
         "asyncio.subprocess.create_subprocess_exec",
         mock.Mock(
-            side_effect=lambda *_args, **kwargs: real_subprocess_exec(
-                "sleep", "10", **kwargs
-            ),
+            side_effect=functools.partial(_run_replacement_cmd, "sleep", "10"),
         ),
     )
     async def test_transformer_timeout(self) -> None:
@@ -209,8 +216,8 @@ class TestCommandTransformers(unittest.IsolatedAsyncioTestCase):
     @mock.patch(
         "asyncio.subprocess.create_subprocess_exec",
         mock.Mock(
-            side_effect=lambda *_args, **kwargs: real_subprocess_exec(
-                "echo", "hello", **kwargs
+            side_effect=functools.partial(
+                _run_replacement_cmd, "echo", "hello"
             ),
         ),
     )

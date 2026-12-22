@@ -155,46 +155,33 @@ impl WhichHeader {
     }
 }
 
-async fn load_metadata(
-    client: &RemoteBlockClient,
-    which: WhichHeader,
-) -> Result<(format::Header, BTreeMap<u32, PartitionInfo>), Error> {
-    let bs = client.block_size() as usize;
-    let mut header_block = vec![0u8; client.block_size() as usize];
-    client
-        .read_at(
-            MutableBufferSlice::Memory(&mut header_block[..]),
-            which.offset(bs as u64, client.block_count() as u64),
-        )
-        .await
-        .context("Read header")?;
-    let (header, _) = format::Header::ref_from_prefix(&header_block[..])
+/// Parses and validates a GPT header block against the block device dimensions.
+pub fn parse_header(
+    header_block: &[u8],
+    block_count: u64,
+    block_size: u64,
+) -> Result<format::Header, Error> {
+    let (header, _) = format::Header::read_from_prefix(header_block)
         .map_err(|_| anyhow!("Header has invalid size"))?;
-    header.ensure_integrity(client.block_count(), client.block_size() as u64)?;
-    let partition_table_offset = header.part_start * bs as u64;
-    let partition_table_size = (header.num_parts * header.part_size) as usize;
-    let partition_table_size_rounded =
-        partition_table_size.checked_next_multiple_of(bs).ok_or_else(|| {
-            anyhow!(
-                "Overflow when rounding up partition table size \
-                 (partition_table_size: {partition_table_size}, block_size: {bs})"
-            )
-        })?;
+    header.ensure_integrity(block_count, block_size)?;
+    Ok(header)
+}
+
+/// Validates and parses the raw GPT partition table bytes described by a validated `header`.
+pub fn parse_partition_table(
+    header: &format::Header,
+    partition_table_blocks: &[u8],
+) -> Result<BTreeMap<u32, PartitionInfo>, Error> {
+    let partition_table_size = (header.num_parts as usize)
+        .checked_mul(header.part_size as usize)
+        .ok_or_else(|| anyhow!("Partition table size overflow"))?;
+    let partition_table_len = partition_table_blocks.len();
+    ensure!(
+        partition_table_len >= partition_table_size,
+        "Partition table buffer too small ({partition_table_len} < {partition_table_size})"
+    );
     let mut partition_table = BTreeMap::new();
     if header.num_parts > 0 {
-        let mut partition_table_blocks = vec![0u8; partition_table_size_rounded];
-        client
-            .read_at(
-                MutableBufferSlice::Memory(&mut partition_table_blocks[..]),
-                partition_table_offset,
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to read partition table (sz {}) from offset {}",
-                    partition_table_size, partition_table_offset
-                )
-            })?;
         let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC)
             .checksum(&partition_table_blocks[..partition_table_size]);
         ensure!(header.crc32_parts == crc, "Invalid partition table checksum");
@@ -203,7 +190,7 @@ async fn load_metadata(
         for i in 0..header.num_parts as usize {
             let entry_raw = &partition_table_blocks
                 [i * header.part_size as usize..(i + 1) * header.part_size as usize];
-            let (entry, _) = format::PartitionTableEntry::ref_from_prefix(entry_raw)
+            let (entry, _) = format::PartitionTableEntry::read_from_prefix(entry_raw)
                 .map_err(|_| anyhow!("Failed to parse partition {i}"))?;
             if entry.is_empty() {
                 continue;
@@ -220,14 +207,58 @@ async fn load_metadata(
             })?;
             used_ranges.push(entry.first_lba..end);
 
-            partition_table.insert(i as u32, PartitionInfo::from_entry(entry)?);
+            partition_table.insert(i as u32, PartitionInfo::from_entry(&entry)?);
         }
         used_ranges.sort_by_key(|r| r.start);
         for pairs in used_ranges.windows(2) {
             ensure!(pairs[0].end <= pairs[1].start, "Overlapping partitions");
         }
     }
-    Ok((header.clone(), partition_table))
+    Ok(partition_table)
+}
+
+async fn load_metadata(
+    client: &RemoteBlockClient,
+    which: WhichHeader,
+) -> Result<(format::Header, BTreeMap<u32, PartitionInfo>), Error> {
+    let bs = client.block_size() as usize;
+    let mut header_block = vec![0u8; client.block_size() as usize];
+    client
+        .read_at(
+            MutableBufferSlice::Memory(&mut header_block[..]),
+            which.offset(bs as u64, client.block_count() as u64),
+        )
+        .await
+        .context("Read header")?;
+    let header = parse_header(&header_block[..], client.block_count(), bs as u64)?;
+    let partition_table_offset = header.part_start * bs as u64;
+    let partition_table_size = (header.num_parts * header.part_size) as usize;
+    let partition_table_size_rounded =
+        partition_table_size.checked_next_multiple_of(bs).ok_or_else(|| {
+            anyhow!(
+                "Overflow when rounding up partition table size \
+                 (partition_table_size: {partition_table_size}, block_size: {bs})"
+            )
+        })?;
+    let partition_table = if header.num_parts > 0 {
+        let mut partition_table_blocks = vec![0u8; partition_table_size_rounded];
+        client
+            .read_at(
+                MutableBufferSlice::Memory(&mut partition_table_blocks[..]),
+                partition_table_offset,
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to read partition table (sz {}) from offset {}",
+                    partition_table_size, partition_table_offset
+                )
+            })?;
+        parse_partition_table(&header, &partition_table_blocks)?
+    } else {
+        BTreeMap::new()
+    };
+    Ok((header, partition_table))
 }
 
 struct TransactionState {
@@ -1892,5 +1923,41 @@ mod tests {
         let entries = vec![format::PartitionTableEntry::empty(); 128];
         let res = try_load_invalid_gpt(block_count, block_size, header, entries).await;
         assert!(res.is_err());
+    }
+
+    #[fuchsia::test]
+    fn test_parse_unaligned_slices() {
+        let block_count = 64u64;
+        let block_size = 512u32;
+        let mut header = format::Header::new(block_count, block_size, 1).unwrap();
+        let entry = PartitionInfo {
+            label: "part1".to_string(),
+            type_guid: Guid::from_bytes([1; 16]),
+            instance_guid: Guid::from_bytes([2; 16]),
+            start_block: header.first_usable,
+            num_blocks: 1,
+            flags: 0,
+        }
+        .as_entry();
+        let raw_table = format::serialize_partition_table(
+            &mut header,
+            block_size as usize,
+            block_count,
+            &[entry],
+        )
+        .expect("serialize_partition_table failed");
+
+        let mut unaligned_header = vec![0u8; 1 + block_size as usize];
+        unaligned_header[1..1 + header.as_bytes().len()].copy_from_slice(header.as_bytes());
+        let parsed_header =
+            crate::parse_header(&unaligned_header[1..], block_count, block_size as u64)
+                .expect("parse_header should accept unaligned slice");
+
+        let mut unaligned_table = vec![0u8; 1 + raw_table.len()];
+        unaligned_table[1..].copy_from_slice(&raw_table);
+        let parsed_parts = crate::parse_partition_table(&parsed_header, &unaligned_table[1..])
+            .expect("parse_partition_table should accept unaligned slice");
+        assert_eq!(parsed_parts.len(), 1);
+        assert_eq!(parsed_parts[&0].label, "part1");
     }
 }

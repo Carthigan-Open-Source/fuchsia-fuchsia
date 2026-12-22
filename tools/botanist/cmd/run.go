@@ -743,8 +743,11 @@ func (r *RunCommand) bootTargets(ctx context.Context, s *runSession) error {
 
 func (r *RunCommand) connectTargets(ctx context.Context, s *runSession) error {
 	for _, t := range s.fuchsiaTargets {
-		client, err := r.connectToSSH(ctx, t)
+		client, ranUSBDiag, err := r.connectToSSHWithDiag(ctx, t)
 		if err != nil {
+			if !ranUSBDiag {
+				targets.RunDMCUsbDiag(ctx, t.Nodename())
+			}
 			if socketPath := t.SerialSocketPath(); socketPath != "" {
 				// Skip serial hang diagnostics on direct or post-reboot SSH
 				// authentication errors: sshd-host is listening on port 22,
@@ -1128,29 +1131,35 @@ func (r *RunCommand) createTestbedConfig(baseTargets []targets.Base) ([]any, str
 // initial connection times out while the parent context is valid, the function
 // reboots the target and retries the connection once.
 func (r *RunCommand) connectToSSH(ctx context.Context, t targets.FuchsiaTarget) (*sshutil.Client, error) {
+	client, _, err := r.connectToSSHWithDiag(ctx, t)
+	return client, err
+}
+
+func (r *RunCommand) connectToSSHWithDiag(ctx context.Context, t targets.FuchsiaTarget) (*sshutil.Client, bool, error) {
 	client, err := t.SSHClient()
 	if err == nil {
-		return client, nil
+		return client, false, nil
 	}
 	if !r.netboot && isSSHConnectTimeout(err) && ctx.Err() == nil {
 		logger.Warningf(ctx, "SSH connection to %s timed out (%s); attempting target recovery and retry", t.Nodename(), err)
-		if rebootErr := r.rebootTarget(ctx, t); rebootErr != nil {
+		ranUSBDiag, rebootErr := r.rebootTarget(ctx, t)
+		if rebootErr != nil {
 			logger.Warningf(ctx, "failed to recover target %s: %s", t.Nodename(), rebootErr)
-			return nil, err
+			return nil, ranUSBDiag, err
 		}
 		if ctx.Err() != nil {
-			return nil, err
+			return nil, ranUSBDiag, err
 		}
 		retryClient, retryErr := t.SSHClient()
 		if retryErr == nil {
-			return retryClient, nil
+			return retryClient, ranUSBDiag, nil
 		}
 		// Keep the initial boot timeout as the primary error. If the first
 		// boot fails before the target writes staged authorized_keys to /data,
 		// the recovery reboot clears the keys and causes an authentication error.
-		return nil, fmt.Errorf("%w (post-reboot retry failed: %v)", err, retryErr)
+		return nil, ranUSBDiag, fmt.Errorf("%w (post-reboot retry failed: %v)", err, retryErr)
 	}
-	return nil, err
+	return nil, false, err
 }
 
 func isSSHConnectTimeout(err error) bool {
@@ -1162,16 +1171,19 @@ func isSSHConnectTimeout(err error) bool {
 		(errors.As(err, &netErr) && netErr.Timeout())
 }
 
-func (r *RunCommand) rebootTarget(ctx context.Context, t targets.FuchsiaTarget) error {
+func (r *RunCommand) rebootTarget(ctx context.Context, t targets.FuchsiaTarget) (bool, error) {
 	var recoveryErrs []error
 	if socketPath := t.SerialSocketPath(); socketPath != "" {
 		err := r.rebootOverSerial(ctx, socketPath)
 		if err == nil {
-			return nil
+			return false, nil
 		}
 		recoveryErrs = append(recoveryErrs, err)
 	}
+	ranUSBDiag := false
 	if dmcPath := os.Getenv(testrunnerconstants.DMCPathEnvKey); dmcPath != "" && t.Nodename() != "" && t.Nodename() != targets.DefaultEmulatorNodename {
+		targets.RunDMCUsbDiag(ctx, t.Nodename())
+		ranUSBDiag = true
 		runner := subprocess.Runner{Env: os.Environ()}
 		cmd := []string{
 			dmcPath,
@@ -1183,14 +1195,14 @@ func (r *RunCommand) rebootTarget(ctx context.Context, t targets.FuchsiaTarget) 
 		}
 		err := runner.Run(ctx, cmd, subprocess.RunOptions{Setpgid: true})
 		if err == nil {
-			return nil
+			return ranUSBDiag, nil
 		}
 		recoveryErrs = append(recoveryErrs, err)
 	}
 	if len(recoveryErrs) > 0 {
-		return errors.Join(recoveryErrs...)
+		return ranUSBDiag, errors.Join(recoveryErrs...)
 	}
-	return fmt.Errorf("no recovery mechanism available for %s", t.Nodename())
+	return ranUSBDiag, fmt.Errorf("no recovery mechanism available for %s", t.Nodename())
 }
 
 func (r *RunCommand) rebootOverSerial(ctx context.Context, socketPath string) error {

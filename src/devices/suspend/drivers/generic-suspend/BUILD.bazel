@@ -11,6 +11,7 @@ load(
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -89,6 +90,17 @@ driver_component(
     deps = [
         ":generic-suspend-bind",
         ":generic-suspend-driver",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "generic-suspend",
+    components = [":generic-suspend-component"],
+    package_repository_name = "fuchsia.com",
+    visibility = [
+        "//boards/vim3:__pkg__",
+        "//vendor/google:__subpackages__",
     ],
 )
 

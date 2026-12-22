@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use errors::FfxError;
+use ffx_agent::AgentLockError;
 use std::net::SocketAddr;
 use target_errors::FfxTargetError;
 
@@ -83,6 +84,9 @@ pub enum FfxTargetCrateError {
     #[error("Target resolution error: {0}")]
     Resolution(#[from] TargetResolutionError),
 
+    #[error("{0}")]
+    AgentLock(#[from] AgentLockError),
+
     #[error("Identify host failed with error: {0:?}")]
     IdentifyHost(fdomain_fuchsia_developer_remotecontrol::IdentifyHostError),
 
@@ -122,6 +126,7 @@ impl FfxTargetCrateError {
     pub fn into_command_error(self) -> ffx_command_error::Error {
         match self {
             Self::Target(err) => ffx_command_error::Error::User(anyhow::Error::new(err)),
+            Self::AgentLock(err) => err.into_command_error(),
             Self::Resolution(
                 err @ (TargetResolutionError::IdentityMismatch { .. }
                 | TargetResolutionError::NetworkDisabled
@@ -272,5 +277,13 @@ mod tests {
             assert!(matches!(cmd_err, ffx_command_error::Error::User(_)), "{cmd_err:?}");
             assert!(cmd_err.to_string().contains("connectivity.enable_"), "{cmd_err}");
         }
+    }
+
+    #[fuchsia::test]
+    fn test_agent_lock_into_command_error() {
+        let lock_err = FfxTargetCrateError::AgentLock(AgentLockError::NotClaimed("SER1".into()))
+            .into_command_error();
+        assert!(matches!(lock_err, ffx_command_error::Error::User(_)), "{lock_err:?}");
+        assert!(lock_err.to_string().contains("ffx agent claim id:SER1"), "{lock_err}");
     }
 }

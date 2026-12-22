@@ -9,8 +9,11 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
+#include <cstring>
 #include <string>
+#include <string_view>
 
 #include <gtest/gtest.h>
 #include <linux/capability.h>    /* Definition of _LINUX_CAPABILITY_VERSION_3 */
@@ -39,19 +42,26 @@ class PerfEventTest : public ::testing::Test {};
 
 uint64_t GetValidTracepointId() {
   static const uint64_t kValidTracepointId = []() -> uint64_t {
-    if (test_helper::IsStarnix()) {
-      // Starnix does not expose `/events/sched/sched_switch/id` in tracefs, and accepts tracepoint
-      // ID 1 directly.
-      return 1;
-    }
     auto mount =
         test_helper::ScopedMount::Mount("tracefs", "/sys/kernel/tracing", "tracefs", 0, "");
     EXPECT_THAT(mount, SyscallResultIsOk());
+    if (mount.is_error()) {
+      return 0;
+    }
     std::string content;
-    EXPECT_TRUE(
-        files::ReadFileToString("/sys/kernel/tracing/events/sched/sched_switch/id", &content));
-    uint64_t id = 1;
-    EXPECT_EQ(sscanf(content.c_str(), "%lu", &id), 1);
+    if (!files::ReadFileToString("/sys/kernel/tracing/events/sched/sched_switch/id", &content)) {
+      ADD_FAILURE() << "Failed to read events/sched/sched_switch/id: " << strerror(errno);
+      return 0;
+    }
+    uint64_t id = 0;
+    const char* begin = content.data();
+    const char* end = begin + content.size();
+    auto [ptr, ec] = std::from_chars(begin, end, id);
+    if (ec != std::errc{} || ptr == begin || id == 0 ||
+        (ptr != end && std::string_view(ptr, end - ptr) != "\n")) {
+      ADD_FAILURE() << "Invalid tracepoint ID: " << content;
+      return 0;
+    }
     return id;
   }();
   return kValidTracepointId;
@@ -282,7 +292,6 @@ TEST(PerfEventTest, OpenEventsNoTracepoint) {
 }
 
 TEST(PerfEventTest, OpenEventsNoTracepointNoPerfmon) {
-  // perf_event_open fails for PERF_TYPE_TRACEPOINT without the tracepoint permission.
   const uint64_t tracepoint_id = GetValidTracepointId();
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_tracepoint_no_perfmon_t:s0", [&] {
@@ -520,13 +529,42 @@ TEST(PerfEventTest, MmapInvalidArgumentsCheckOrder) {
 }
 
 TEST(PerfEventTest, InvalidTracepointIdAndNoPermission) {
-  // This test checks that perf_event_open fails with EINVAL for non existent tracepoint IDs
-  // while lacking the `tracepoint` permission.
+  // This test checks that perf_event_open fails with EINVAL for non-existent tracepoint IDs
+  // before checking the `tracepoint` permission, even when `PERF_SAMPLE_RAW` is requested.
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_tracepoint_t:s0", [&] {
-    // Use a bogus tracepoint ID.
-    auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, 0x7FFFFFFF, /*exclude_kernel=*/false);
+    for (uint64_t bogus_id : {uint64_t{0}, uint64_t{0x7FFFFFFF}, UINT64_MAX}) {
+      for (uint64_t sample_type : {uint64_t{0}, uint64_t{PERF_SAMPLE_RAW}}) {
+        auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, bogus_id, /*exclude_kernel=*/false);
+        pe.sample_type = sample_type;
+        fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
+        EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL))
+            << "bogus_id=" << bogus_id << " sample_type=" << sample_type;
+      }
+    }
+  }));
+}
+
+TEST(PerfEventTest, InvalidTracepointIdCheckOrder) {
+  // `open` and `kernel` are checked before validating the tracepoint ID, while `cpu` is checked
+  // after.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_open_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, UINT64_MAX, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, UINT64_MAX, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_cpu_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, UINT64_MAX, /*exclude_kernel=*/false);
     fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
   }));

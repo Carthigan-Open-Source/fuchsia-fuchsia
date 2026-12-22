@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/lib/subprocess"
 	"go.fuchsia.dev/fuchsia/tools/net/netboot"
 	"go.fuchsia.dev/fuchsia/tools/net/sshutil"
+	testrunnerconstants "go.fuchsia.dev/fuchsia/tools/testing/testrunner/constants"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -138,13 +140,14 @@ func LoadDeviceConfigs(path string) ([]DeviceConfig, error) {
 // Device represents a physical Fuchsia device.
 type Device struct {
 	*genericFuchsiaTarget
-	config        DeviceConfig
-	opts          Options
-	signers       []ssh.Signer
-	serial        io.ReadWriteCloser
-	stopping      uint32
-	usbAddr       string
-	usbSocketPath string
+	config            DeviceConfig
+	opts              Options
+	signers           []ssh.Signer
+	serial            io.ReadWriteCloser
+	stopping          uint32
+	usbAddr           string
+	usbSocketPath     string
+	usbDiagInFastboot atomic.Bool
 }
 
 var _ FuchsiaTarget = (*Device)(nil)
@@ -268,6 +271,7 @@ func (t *Device) SSHClient() (*sshutil.Client, error) {
 
 // Start starts the device target.
 func (t *Device) Start(ctx context.Context, args []string, pbPath string, isBootTest bool) error {
+	t.usbDiagInFastboot.Store(false)
 	serialSocketPath := t.SerialSocketPath()
 
 	// Set up log listener and dump kernel output to stdout.
@@ -362,11 +366,13 @@ func (t *Device) Start(ctx context.Context, args []string, pbPath string, isBoot
 			if t.opts.Netboot && devType != "Sorrel" && devType != "Iris" {
 				if err = t.ffx.BootloaderBoot(bootCtx, target, pbPath, tcpFlash); err == nil {
 					// If successful, early exit.
+					t.usbDiagInFastboot.Store(false)
 					break
 				}
 			} else {
 				if err = t.flash(bootCtx, pbPath, target, tcpFlash); err == nil {
 					// If successful, early exit.
+					t.usbDiagInFastboot.Store(false)
 					break
 				}
 			}
@@ -469,16 +475,71 @@ func checkDMCHealthCheckOutput(out []byte) error {
 // fastbootRetryBackoff is the backoff duration between dmc recovery attempts.
 var fastbootRetryBackoff = time.Second
 
+// dmcUsbDiagTimeout bounds `dmc usb-diag` subprocess execution. It must exceed
+// dmc's 19s RPC deadline (`-timeout 5` + 14s host probe budget) while leaving
+// headroom inside Swarming's <30s cleanup grace period.
+var dmcUsbDiagTimeout = 20 * time.Second
+
+// RunDMCUsbDiag runs `dmc usb-diag -nodename <nodename> -timeout 5` for
+// non-emulator targets when DMC_PATH is set, logging output and ignoring
+// errors.
+func RunDMCUsbDiag(ctx context.Context, nodename string) {
+	dmcPath := os.Getenv(testrunnerconstants.DMCPathEnvKey)
+	if dmcPath == "" || nodename == "" || nodename == DefaultEmulatorNodename {
+		return
+	}
+	diagCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dmcUsbDiagTimeout)
+	defer cancel()
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	runner := subprocess.Runner{}
+	cmd := []string{
+		dmcPath,
+		"usb-diag",
+		"-nodename",
+		nodename,
+		"-timeout",
+		"5",
+	}
+	err := runner.Run(diagCtx, cmd, subprocess.RunOptions{
+		Stdout:  &stdoutBuf,
+		Stderr:  &stderrBuf,
+		Setpgid: true,
+	})
+	if stdout := strings.TrimSpace(stdoutBuf.String()); stdout != "" {
+		logger.Infof(diagCtx, "dmc usb-diag stdout:\n%s", stdout)
+	}
+	if stderr := strings.TrimSpace(stderrBuf.String()); stderr != "" {
+		logger.Warningf(diagCtx, "dmc usb-diag stderr:\n%s", stderr)
+	}
+	if err != nil {
+		logger.Warningf(diagCtx, "dmc usb-diag failed: %s", err)
+	}
+}
+
+// ConsumeFastbootUSBDiag reports whether placeInFastboot already ran
+// `dmc usb-diag` during this start attempt, and resets the flag.
+func (t *Device) ConsumeFastbootUSBDiag() bool {
+	return t.usbDiagInFastboot.Swap(false)
+}
+
 // placeInFastboot runs the dmc health-check command which attempts to recover
 // the device by placing it in fastboot.
 func (t *Device) placeInFastboot(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if os.Getenv(testrunnerconstants.DMCPathEnvKey) != "" && t.Nodename() != "" && t.Nodename() != DefaultEmulatorNodename {
+		RunDMCUsbDiag(ctx, t.Nodename())
+		t.usbDiagInFastboot.Store(true)
+	}
 	return PlaceInFastboot(ctx, t.Nodename())
 }
 
 // PlaceInFastboot resets DMS cached state and runs `dmc health-check` to
 // recover the target device into fastboot mode.
 func PlaceInFastboot(ctx context.Context, nodename string) error {
-	dmcPath := os.Getenv("DMC_PATH")
+	dmcPath := os.Getenv(testrunnerconstants.DMCPathEnvKey)
 	if dmcPath == "" {
 		return fmt.Errorf("DMC_PATH environment variable is not set")
 	}

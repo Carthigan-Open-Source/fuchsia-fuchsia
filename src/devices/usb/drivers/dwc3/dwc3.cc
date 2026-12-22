@@ -644,13 +644,14 @@ zx::result<> Dwc3::LoadMetadata(fdf::PDev& pdev) {
   }
 
   fladj_refclk_lpm_sel_ = config->gfladj_refclk_lpm_sel_quirk.value_or(false);
+  io_coherent_dma_ = config->io_coherent_dma.value_or(false);
 
   fdf::info(
       "Loaded dwc3 config: interrupt_moderation={} (250ns units), fladj={}, "
-      "gfladj_refclk_lpm_sel={}",
+      "gfladj_refclk_lpm_sel={}, io_coherent_dma={}",
       interrupt_moderation_,
       fladj_.has_value() ? std::format("{:#x}", *fladj_) : std::string("none"),
-      fladj_refclk_lpm_sel_);
+      fladj_refclk_lpm_sel_, io_coherent_dma_);
 
   return zx::ok();
 }
@@ -770,7 +771,7 @@ zx_status_t Dwc3::Init() {
   // allocated dma buffers.
   auto cleanup = fit::defer([this]() { ReleaseResources(); });
 
-  zx::result result = event_fifo_.Init(bti_, /*cached=*/true);
+  zx::result result = event_fifo_.Init(bti_, CachedFifoMode());
   if (result.is_error()) {
     fdf::error("Event FIFO init failed: {}", result);
     return result.error_value();
@@ -781,8 +782,10 @@ zx_status_t Dwc3::Init() {
   // unpinning the memory during shutdown.
   has_pinned_memory_ = true;
 
+  const dma_buffer::CacheOptions ep0_cache_options =
+      io_coherent_dma_ ? dma_buffer::CacheOptions::kEnabled : dma_buffer::CacheOptions::kDisabled;
   zx_status_t status = dma_buffer::CreateBufferFactory()->CreateContiguous(
-      bti_, kEp0BufferSize, kAlignmentLog2, dma_buffer::CacheOptions::kDisabled, &ep0_.buffer);
+      bti_, kEp0BufferSize, kAlignmentLog2, ep0_cache_options, &ep0_.buffer);
   if (status != ZX_OK) {
     fdf::error("ep0_buffer init failed: {}", zx_status_get_string(status));
     return status;
@@ -1832,11 +1835,15 @@ void Dwc3::ConfigureEndpoint(ConfigureEndpointRequest& request,
       return;
     }
 
-    // TODO(https://fxbug.dev/527137302): When queuing many TRBs we need to use uncached memory
-    // because we don't currently have a way to align TRB dumps to cache line
-    // sizes.
-    const bool cached = !AllowEnqueueManyTRBs(ep_type);
-    if (zx::result result = uep->fifo.Init(bti_, cached); result.is_error()) {
+    // TODO(https://fxbug.dev/527137302): On non-coherent platforms, when queuing many TRBs we need
+    // to use uncached memory because we don't currently have a way to align TRB flushes to cache
+    // line sizes. On hardware IO-coherent platforms, all TRB rings must be mapped cached so CPU
+    // and controller DMA share matching cacheable memory attributes.
+    const DmaCacheMode cache_mode =
+        io_coherent_dma_ ? DmaCacheMode::kCachedCoherent
+                         : (AllowEnqueueManyTRBs(ep_type) ? DmaCacheMode::kUncached
+                                                          : DmaCacheMode::kCachedNonCoherent);
+    if (zx::result result = uep->fifo.Init(bti_, cache_mode); result.is_error()) {
       fdf::error("fifo init failed {}", result);
       async_completer.Reply(result.take_error());
       return;

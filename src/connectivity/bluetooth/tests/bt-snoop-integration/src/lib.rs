@@ -25,7 +25,7 @@ use fidl_fuchsia_hardware_bluetooth::{
     VendorRequest, VendorRequestStream, VirtualControllerCreateLoopbackDeviceRequest,
     VirtualControllerServiceMarker,
 };
-use fuchsia_async::{self as fasync, DurationExt as _, TimeoutExt as _};
+use fuchsia_async::{self as fasync, DurationExt as _};
 use fuchsia_component::client::Service;
 use fuchsia_component::server::ServiceFs;
 use fuchsia_component_test::{
@@ -46,8 +46,6 @@ const LOG_SINK_PROTOCOL: &str = "fuchsia.logger.LogSink";
 const TRACING_REGISTRY_PROTOCOL: &str = "fuchsia.tracing.provider.Registry";
 const DIAGNOSTICS_DICTIONARY: &str = "diagnostics";
 
-/// Timeout for asynchronous realm/IPC steps to keep tests bounded under slow scheduling.
-const TEST_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(30);
 /// Polling interval while waiting for `bt-snoop` discovery or Archivist Inspect publication.
 const POLL_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(20);
 
@@ -222,9 +220,6 @@ impl LoopbackRealm {
             Service::open_from_dir(exposed_dir, VirtualControllerServiceMarker)
                 .expect("open VirtualControllerService")
                 .watch_for_any()
-                .on_timeout(TEST_TIMEOUT, || {
-                    panic!("timed out waiting for VirtualControllerService instance")
-                })
                 .await
                 .expect("find VirtualControllerService instance")
                 .connect_to_device()
@@ -246,7 +241,6 @@ impl LoopbackRealm {
 
         let hci_transport_client = vendor
             .open_hci_transport()
-            .on_timeout(TEST_TIMEOUT, || panic!("timed out calling OpenHciTransport"))
             .await
             .expect("OpenHciTransport FIDL call")
             .expect("OpenHciTransport status");
@@ -273,11 +267,7 @@ impl LoopbackRealm {
 
     async fn read_uart_packet(&self) -> Vec<u8> {
         let mut message = zx::MessageBuf::new();
-        self.uart_channel
-            .recv_msg(&mut message)
-            .on_timeout(TEST_TIMEOUT, || panic!("timed out reading UART loopback channel"))
-            .await
-            .expect("read UART loopback message");
+        self.uart_channel.recv_msg(&mut message).await.expect("read UART loopback message");
         message.bytes().to_vec()
     }
 
@@ -295,11 +285,7 @@ impl LoopbackRealm {
             SentPacket::Iso(bytes) => (H4_ISO_DATA, bytes.as_slice()),
             other => panic!("unexpected SentPacket variant: {other:?}"),
         };
-        self.hci_transport
-            .send_(packet)
-            .on_timeout(TEST_TIMEOUT, || panic!("timed out sending HciTransport packet"))
-            .await
-            .expect("HciTransport::Send");
+        self.hci_transport.send_(packet).await.expect("HciTransport::Send");
         let uart_frame = self.read_uart_packet().await;
         let Some((&indicator, body)) = uart_frame.split_first() else {
             panic!(
@@ -315,7 +301,6 @@ impl LoopbackRealm {
         let event = self
             .hci_events
             .next()
-            .on_timeout(TEST_TIMEOUT, || panic!("timed out waiting for HciTransport::OnReceive"))
             .await
             .expect("HciTransport event stream remained open")
             .expect("HciTransport event ok");
@@ -452,11 +437,8 @@ impl MockSnoopRealm {
         let mut dev_a_stream = None;
         let mut dev_b_stream = None;
         for _ in 0..2 {
-            let (name, stream) = snoop_streams_rx
-                .next()
-                .on_timeout(TEST_TIMEOUT, || panic!("timed out waiting for mock OpenSnoop"))
-                .await
-                .expect("mock snoop stream forwarded");
+            let (name, stream) =
+                snoop_streams_rx.next().await.expect("mock snoop stream forwarded");
             match name {
                 DEVICE_A_NAME => assert!(dev_a_stream.replace(stream).is_none()),
                 DEVICE_B_NAME => assert!(dev_b_stream.replace(stream).is_none()),
@@ -640,14 +622,8 @@ fn send_snoop_packet(
 }
 
 async fn expect_snoop_ack(stream: &mut HardwareSnoopRequestStream, expected_sequence: u64) {
-    let ack = stream
-        .next()
-        .on_timeout(TEST_TIMEOUT, || {
-            panic!("timed out waiting for AcknowledgePackets({expected_sequence})")
-        })
-        .await
-        .expect("snoop channel remained open")
-        .expect("valid SnoopRequest");
+    let ack =
+        stream.next().await.expect("snoop channel remained open").expect("valid SnoopRequest");
     assert_matches!(
         ack,
         HardwareSnoopRequest::AcknowledgePackets { sequence, .. }
@@ -690,60 +666,45 @@ fn start_observer(
 }
 
 async fn wait_for_service_instance(realm: &RealmInstance, instance_name: &str) -> VendorProxy {
-    async {
-        let mut watcher =
-            Service::open_from_dir(realm.root.get_exposed_dir(), BluetoothServiceMarker)
-                .expect("open fuchsia.hardware.bluetooth.Service")
-                .watch()
-                .await
-                .expect("watch fuchsia.hardware.bluetooth.Service");
+    let mut watcher = Service::open_from_dir(realm.root.get_exposed_dir(), BluetoothServiceMarker)
+        .expect("open fuchsia.hardware.bluetooth.Service")
+        .watch()
+        .await
+        .expect("watch fuchsia.hardware.bluetooth.Service");
 
-        while let Some(instance) =
-            watcher.try_next().await.expect("watch bluetooth service instance")
-        {
-            if instance.instance_name() == instance_name {
-                return instance.connect_to_vendor().expect("connect to Vendor protocol");
-            }
+    while let Some(instance) = watcher.try_next().await.expect("watch bluetooth service instance") {
+        if instance.instance_name() == instance_name {
+            return instance.connect_to_vendor().expect("connect to Vendor protocol");
         }
-        panic!("bluetooth service watcher closed before `{instance_name}` appeared");
     }
-    .on_timeout(TEST_TIMEOUT, || {
-        panic!("timed out waiting for bluetooth service instance `{instance_name}`")
-    })
-    .await
+    panic!("bluetooth service watcher closed before `{instance_name}` appeared");
 }
 
 /// Probes `bt-snoop` with non-following `Start` requests until `device_name` is recognized,
 /// confirming `bt-snoop` finished `Vendor::OpenSnoop()` and inserted the device into `PacketLogs`.
 async fn wait_for_device_registered(realm: &RealmInstance, device_name: &str) {
     let probe = connect_snoop(realm);
-    async {
-        loop {
-            let mut stream = start_observer(&probe, false, Some(device_name));
-            match stream.next().await {
-                None => return,
-                Some(Ok(PacketObserverRequest::Observe { responder, .. })) => {
-                    responder.send().expect("ack probe observe");
-                    return;
-                }
-                Some(Ok(PacketObserverRequest::Error {
-                    payload: CaptureError::UnrecognizedDeviceName(_),
-                    ..
-                })) => {
-                    assert!(
-                        stream.next().await.is_none(),
-                        "PacketObserver must close after UnrecognizedDeviceName error"
-                    );
-                    fasync::Timer::new(POLL_INTERVAL.after_now()).await;
-                }
-                Some(other) => panic!("unexpected probe PacketObserver event: {other:?}"),
+    loop {
+        let mut stream = start_observer(&probe, false, Some(device_name));
+        match stream.next().await {
+            None => return,
+            Some(Ok(PacketObserverRequest::Observe { responder, .. })) => {
+                responder.send().expect("ack probe observe");
+                return;
             }
+            Some(Ok(PacketObserverRequest::Error {
+                payload: CaptureError::UnrecognizedDeviceName(_),
+                ..
+            })) => {
+                assert!(
+                    stream.next().await.is_none(),
+                    "PacketObserver must close after UnrecognizedDeviceName error"
+                );
+                fasync::Timer::new(POLL_INTERVAL.after_now()).await;
+            }
+            Some(other) => panic!("unexpected probe PacketObserver event: {other:?}"),
         }
     }
-    .on_timeout(TEST_TIMEOUT, || {
-        panic!("timed out waiting for bt-snoop to register device `{device_name}`")
-    })
-    .await;
 }
 
 fn collect_observe_request(request: PacketObserverRequest, collected: &mut Vec<ObservedPacket>) {
@@ -767,36 +728,32 @@ fn collect_observe_request(request: PacketObserverRequest, collected: &mut Vec<O
 
 /// Collects exactly `expected_count` packets from a `PacketObserver` stream, acknowledging each
 /// `Observe` request. Panics if the stream closes early, yields more than `expected_count`
-/// packets in a batch, returns an error, or exceeds `TEST_TIMEOUT`.
+/// packets in a batch, or returns an error.
 async fn read_observed_packets(
     stream: &mut PacketObserverRequestStream,
     expected_count: usize,
 ) -> Vec<ObservedPacket> {
     let mut collected = Vec::with_capacity(expected_count);
-    async {
-        while collected.len() < expected_count {
-            let request = stream
-                .next()
-                .await
-                .unwrap_or_else(|| {
-                    panic!(
-                        "PacketObserver closed after {} of {expected_count} packets",
-                        collected.len()
-                    )
-                })
-                .expect("valid PacketObserver request");
-            collect_observe_request(request, &mut collected);
-        }
-        assert_eq!(
-            collected.len(),
-            expected_count,
-            "observed more packets ({}) than expected ({expected_count})",
-            collected.len()
-        );
-        collected
+    while collected.len() < expected_count {
+        let request = stream
+            .next()
+            .await
+            .unwrap_or_else(|| {
+                panic!(
+                    "PacketObserver closed after {} of {expected_count} packets",
+                    collected.len()
+                )
+            })
+            .expect("valid PacketObserver request");
+        collect_observe_request(request, &mut collected);
     }
-    .on_timeout(TEST_TIMEOUT, || panic!("timed out waiting for {expected_count} snoop packets"))
-    .await
+    assert_eq!(
+        collected.len(),
+        expected_count,
+        "observed more packets ({}) than expected ({expected_count})",
+        collected.len()
+    );
+    collected
 }
 
 /// Performs a single `follow: false` dump and reads packets until `bt-snoop` closes the channel.
@@ -804,42 +761,32 @@ async fn dump_packets(realm: &RealmInstance, host_device: Option<&str>) -> Vec<O
     let snoop = connect_snoop(realm);
     let mut stream = start_observer(&snoop, false, host_device);
     let mut collected = Vec::new();
-    async {
-        while let Some(request) = stream.next().await {
-            collect_observe_request(request.expect("valid PacketObserver request"), &mut collected);
-        }
-        collected
+    while let Some(request) = stream.next().await {
+        collect_observe_request(request.expect("valid PacketObserver request"), &mut collected);
     }
-    .on_timeout(TEST_TIMEOUT, || panic!("timed out dumping buffered snoop packets"))
-    .await
+    collected
 }
 
 /// Polls non-following dumps until exactly `expected_count` packets are buffered in `bt-snoop`.
 ///
-/// Panics if more than `expected_count` packets are observed or if `TEST_TIMEOUT` elapses.
+/// Panics if more than `expected_count` packets are observed.
 async fn wait_for_buffered_packet_count(
     realm: &RealmInstance,
     host_device: &str,
     expected_count: usize,
 ) {
-    async {
-        loop {
-            let dumped = dump_packets(realm, Some(host_device)).await;
-            assert!(
-                dumped.len() <= expected_count,
-                "observed more packets ({}) than expected ({expected_count})",
-                dumped.len()
-            );
-            if dumped.len() == expected_count {
-                return;
-            }
-            fasync::Timer::new(POLL_INTERVAL.after_now()).await;
+    loop {
+        let dumped = dump_packets(realm, Some(host_device)).await;
+        assert!(
+            dumped.len() <= expected_count,
+            "observed more packets ({}) than expected ({expected_count})",
+            dumped.len()
+        );
+        if dumped.len() == expected_count {
+            return;
         }
+        fasync::Timer::new(POLL_INTERVAL.after_now()).await;
     }
-    .on_timeout(TEST_TIMEOUT, || {
-        panic!("timed out waiting for {expected_count} packets buffered for `{host_device}`")
-    })
-    .await;
 }
 
 fn read_chunk<const N: usize>(cursor: &mut &[u8], field: &str) -> [u8; N] {
@@ -1067,7 +1014,6 @@ async fn idle_autostart_dump_and_unrecognized_device_error() {
     let mut err_stream = start_observer(&err_snoop, false, Some("nonexistent"));
     let first = err_stream
         .next()
-        .on_timeout(TEST_TIMEOUT, || panic!("timed out waiting for CaptureError"))
         .await
         .expect("error event before channel close")
         .expect("valid error request");
@@ -1076,13 +1022,7 @@ async fn idle_autostart_dump_and_unrecognized_device_error() {
         PacketObserverRequest::Error { payload: CaptureError::UnrecognizedDeviceName(_), .. }
     );
     assert!(
-        err_stream
-            .next()
-            .on_timeout(TEST_TIMEOUT, || {
-                panic!("timed out waiting for PacketObserver close after CaptureError")
-            })
-            .await
-            .is_none(),
+        err_stream.next().await.is_none(),
         "PacketObserver stream should close immediately after CaptureError"
     );
 
@@ -1168,24 +1108,20 @@ async fn inspect_tree_exposes_valid_pcap_log() {
     wait_for_buffered_packet_count(&env.realm, LOOPBACK_DEVICE_NAME, 6).await;
 
     let moniker = env.snoop_component_moniker();
-    let root = async {
-        loop {
-            let results = ArchiveReader::inspect()
-                .select_all_for_component(moniker.clone())
-                .snapshot()
-                .await
-                .expect("snapshot bt-snoop inspect");
-            if let Some(payload) = results.into_iter().find_map(|entry| entry.payload)
-                && let Some(device_node) = find_device_inspect_node(&payload, LOOPBACK_DEVICE_NAME)
-                && device_node.get_property("number_of_items").and_then(Property::uint) == Some(6)
-            {
-                return payload;
-            }
-            fasync::Timer::new(POLL_INTERVAL.after_now()).await;
+    let root = loop {
+        let results = ArchiveReader::inspect()
+            .select_all_for_component(moniker.clone())
+            .snapshot()
+            .await
+            .expect("snapshot bt-snoop inspect");
+        if let Some(payload) = results.into_iter().find_map(|entry| entry.payload)
+            && let Some(device_node) = find_device_inspect_node(&payload, LOOPBACK_DEVICE_NAME)
+            && device_node.get_property("number_of_items").and_then(Property::uint) == Some(6)
+        {
+            break payload;
         }
-    }
-    .on_timeout(TEST_TIMEOUT, || panic!("timed out reading bt-snoop inspect tree"))
-    .await;
+        fasync::Timer::new(POLL_INTERVAL.after_now()).await;
+    };
 
     let device_node =
         find_device_inspect_node(&root, LOOPBACK_DEVICE_NAME).expect("loopback inspect node");
@@ -1454,15 +1390,8 @@ async fn crash_dump_reporting_and_redaction() {
     );
     env.close_dev_a();
 
-    let (firmware_crash, feedback_report) = futures::future::join(
-        env.firmware_rx.next().on_timeout(TEST_TIMEOUT, || {
-            panic!("timed out waiting for fuchsia.firmware.crash.Reporter::Report")
-        }),
-        env.feedback_rx.next().on_timeout(TEST_TIMEOUT, || {
-            panic!("timed out waiting for fuchsia.feedback.CrashReporter::FileReport")
-        }),
-    )
-    .await;
+    let (firmware_crash, feedback_report) =
+        futures::future::join(env.firmware_rx.next(), env.feedback_rx.next()).await;
 
     let feedback_report = feedback_report.expect("feedback crash report delivered");
     assert_eq!(feedback_report.program_name.as_deref(), Some(CRASH_PROGRAM_NAME));

@@ -369,21 +369,25 @@ zx::result<> FramebufferDisplay::SetMinimumRgb(uint8_t minimum_rgb) {
 // implement driver object:
 
 zx::result<> FramebufferDisplay::Initialize() {
-  ZX_DEBUG_ASSERT(!initialized_);
+  ZX_DEBUG_ASSERT(!initialized_.load(std::memory_order_acquire));
 
   // Start vsync loop.
-  vsync_task_.Post(&dispatcher_);
+  zx_status_t status = vsync_task_.Post(&dispatcher_);
+  if (status != ZX_OK) {
+    fdf::error("Failed to post initial Vsync task: {}", zx::make_result(status));
+    return zx::error(status);
+  }
 
   fdf::info("Initialized display, {} x {} (stride={} format={})", properties_.width_px,
             properties_.height_px, properties_.row_stride_px,
             properties_.pixel_format.ValueForLogging());
 
-  initialized_.store(true, std::memory_order_relaxed);
+  initialized_.store(true, std::memory_order_release);
   return zx::ok();
 }
 
 void FramebufferDisplay::Deinitialize() {
-  if (!initialized_.exchange(false)) {
+  if (!initialized_.exchange(false, std::memory_order_acq_rel)) {
     return;
   }
 
@@ -449,7 +453,11 @@ void FramebufferDisplay::OnPeriodicVSync(async_dispatcher_t* dispatcher, async::
   next_vsync_time_ += kVSyncInterval;
   zx_status_t post_status = vsync_task_.PostForTime(&dispatcher_, next_vsync_time_);
   if (post_status != ZX_OK) {
-    fdf::error("Failed to post Vsync task for the next Vsync: {}", zx::make_result(status));
+    if (post_status == ZX_ERR_BAD_STATE) {
+      fdf::info("Vsync dispatcher is shutting down; stopping Vsync task.");
+    } else {
+      fdf::error("Failed to post Vsync task for the next Vsync: {}", zx::make_result(post_status));
+    }
   }
 }
 

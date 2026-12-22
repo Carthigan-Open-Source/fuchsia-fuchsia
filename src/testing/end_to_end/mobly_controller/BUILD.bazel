@@ -41,5 +41,6 @@ py_library(
     deps = [
         "//src/testing/end_to_end/honeydew:honeydew_no_testonly",
         "//src/testing/end_to_end/libs",
+        "//third_party/mobly:mobly_no_testonly",
     ],
 )

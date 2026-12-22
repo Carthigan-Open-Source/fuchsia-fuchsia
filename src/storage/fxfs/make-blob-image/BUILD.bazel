@@ -7,7 +7,10 @@ load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-_SRCS = ["src/lib.rs"]
+_SRCS = [
+    "src/lib.rs",
+    "src/sparse_device.rs",
+]
 
 # @bazel2gn:transformer=deps
 _DEPS = [
@@ -23,7 +26,6 @@ _DEPS = [
     "//third_party/rust_crates/vendor:rayon",
     "//third_party/rust_crates/vendor:serde",
     "//third_party/rust_crates/vendor:serde_json",
-    "//third_party/rust_crates/vendor:tempfile",
 ]
 
 rustc_library(
@@ -31,6 +33,7 @@ rustc_library(
     srcs = _SRCS,
     crate_name = "fxfs_make_blob_image",
     edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
     visibility = [
         "//src/lib/assembly/fxfs:__pkg__",
         "//src/storage/fshost/integration:__pkg__",
@@ -44,9 +47,11 @@ rustc_test(
     srcs = _SRCS,
     crate_name = "fxfs_make_blob_image_lib_test",
     edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
     visibility = ["//src/storage/fxfs:__subpackages__"],
     deps = _DEPS + [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:tempfile",
     ],
 )

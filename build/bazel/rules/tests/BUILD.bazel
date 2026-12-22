@@ -9,7 +9,7 @@ This file will always contain tests for rules and macros.
 During the migration, it also contains migrated targets that are not yet
 otherwise part of the build.
 
-There are four top-level targets:
+Top-level targets:
 * "host_tests": A `test_suite()` that includes all Bazel tests within the
   `rules/` directory to be run in the host configuration. Run with `bazel test`
   using the host configuration.
@@ -23,8 +23,16 @@ There are four top-level targets:
 * "tests": A build-only target that includes "quick_tests", additional
   build-only tests of the rules and macros that take longer to run, and specific
   production targets relevant to the rules and macros (or, during the migration,
-  that are not yet otherwise part of the build). Run with `bazel build` using
-  the `fuchsia_platform` configuration.
+  that are not yet otherwise part of the build). Does not include the huge IDK
+  targets in "huge_idk_build_only_tests". Run with `bazel build` using the
+  `fuchsia_platform` configuration.
+* "huge_idk_build_only_tests": A manual build-only target that builds the root
+  IDK molecules and all underlying IDK C++ source libraries (and noop atom
+  targets) across all IDK buildable API levels and CPU architectures. Excluded
+  from "tests" (and therefore GN `//build/bazel/rules/tests:all`) and tagged
+  `"manual"` so Bazel wildcards (`:all`, `...`) do not build it by default due
+  to build cost (https://fxbug.dev/598641276). Run explicitly with `bazel build`
+  using the `fuchsia_platform` configuration.
 
 Add a new target by adding it as a dependency to the appropriate target(s) as follows:
 * A Bazel test to be run in the host configuration: Add to "host_tests".
@@ -278,12 +286,26 @@ build_for_host(
     deps = [":long_targets_to_build_in_host_configuration"],
 )
 
-# Builds targets for which building successfully is the test.
+# Huge IDK build-only tests that build the root IDK molecules and all
+# underlying IDK C++ source libraries (and noop atom targets) across all IDK
+# buildable API levels and CPU architectures.
+#
+# Kept separate from `:tests` and tagged `"manual"` so that neither GN
+# `//build/bazel/rules/tests:all` (which builds `:tests`) nor Bazel target
+# wildcards (`:all`, `...`) include these expensive targets by default
+# (https://fxbug.dev/598641276).
+#
+# TODO(https://fxbug.dev/598641276): Restore building this target on a dedicated
+# CQ/CI builder. In the meantime, `:quick_build_only_tests` includes targets
+# that cover many of the IDK rule and API-level cases:
+# `//build/bazel/bazel_idk/tests:api_level_and_cpu_combinations_build_only_tests`,
+# `//build/bazel/bazel_idk/tests:build_only_tests`,
+# `//build/bazel/bazel_idk/tests:analysis_tests`, and
+# `//build/bazel/rules/fidl/tests:api_level_and_cpu_combinations_build_only_tests`.
 filegroup(
-    name = "long_build_only_tests",
+    name = "huge_idk_build_only_tests",
     testonly = True,
     srcs = [
-        ":long_build_only_tests_in_host_configuration",
         # Build the IDKs to exercise all the atoms migrated so far.
         "//sdk:fuchsia_idk_molecule_idk",
         "//sdk:in_tree_idk_molecule_idk",
@@ -294,6 +316,20 @@ filegroup(
         # Note: The GN build does not explicitly build these targets like this.
         # Note: Header-only libraries are not compiled.
         "//sdk:all_underlying_libraries_not_built_with_atoms_in_all_api_level_and_cpu_combinations",
+    ],
+    tags = ["manual"],
+    # This target is only intended to be built in Fuchsia configurations.
+    # Individual test groups can use a transition to build targets in host
+    # configurations if needed.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# Builds targets for which building successfully is the test.
+filegroup(
+    name = "long_build_only_tests",
+    testonly = True,
+    srcs = [
+        ":long_build_only_tests_in_host_configuration",
 
         # External FIDL Fuchsia build-only tests.
         ":external_fidl_long_build_only_tests",

@@ -5,13 +5,14 @@
 #include "src/devices/usb/drivers/dwc3/dwc3-fifo.h"
 
 #include <lib/driver/fake-bti/cpp/fake-bti.h>
+#include <lib/driver/testing/cpp/scoped_global_logger.h>
 
 #include <gtest/gtest.h>
 
 namespace dwc3 {
 
 template <typename T>
-class FifoTest : public testing::TestWithParam<bool> {
+class FifoTest : public testing::TestWithParam<DmaCacheMode> {
  public:
   void SetUp() override {
     zx::result bti = fake_bti::CreateFakeBti();
@@ -40,14 +41,33 @@ class FifoTest : public testing::TestWithParam<bool> {
 };
 
 using FifoTestU32 = FifoTest<uint32_t>;
-INSTANTIATE_TEST_SUITE_P(FifoTestU32Cases, FifoTestU32, testing::Bool());
+INSTANTIATE_TEST_SUITE_P(FifoTestU32Cases, FifoTestU32,
+                         testing::Values(DmaCacheMode::kUncached, DmaCacheMode::kCachedNonCoherent,
+                                         DmaCacheMode::kCachedCoherent));
+
+TEST_P(FifoTestU32, ReadZeroCount) {
+  std::vector<uint32_t> values = fifo_.Read(fifo_.read_, 0);
+  EXPECT_TRUE(values.empty());
+}
+
+TEST_P(FifoTestU32, ReadExceedingTotalSlotsReturnsEmpty) {
+  fdf_testing::ScopedGlobalLogger logger{FUCHSIA_LOG_FATAL};
+  std::vector<uint32_t> values = fifo_.Read(fifo_.read_, fifo_.TotalSlots() + 1);
+  EXPECT_TRUE(values.empty());
+
+  fifo_.Release();
+  std::vector<uint32_t> released_values = fifo_.Read(fifo_.read_, 1);
+  EXPECT_TRUE(released_values.empty());
+}
 
 TEST_P(FifoTestU32, WriteAndRead) {
+  *fifo_.write_ = 0xdeadbeef;
   fifo_.Write(fifo_.write_);
   fifo_.Advance(fifo_.write_);
 
   std::vector<uint32_t> values = fifo_.Read(fifo_.read_, 1);
   ASSERT_EQ(values.size(), 1u);
+  EXPECT_EQ(values[0], 0xdeadbeefu);
   fifo_.Advance(fifo_.read_);
 
   ASSERT_EQ(fifo_.write_, fifo_.read_);
@@ -80,11 +100,17 @@ TEST_P(FifoTestU32, WrappingWriteAndRead) {
   fifo_.read_ = fifo_.write_;
 
   constexpr size_t kCount = 4;
-  fifo_.Write(fifo_.write_, kCount);
-  fifo_.Advance(fifo_.write_, kCount);
+  for (size_t i = 0; i < kCount; ++i) {
+    uint32_t* slot = fifo_.Advance(fifo_.write_);
+    *slot = static_cast<uint32_t>(0x100 + i);
+  }
+  fifo_.Write(fifo_.read_, kCount);
 
   std::vector<uint32_t> values = fifo_.Read(fifo_.read_, kCount);
   ASSERT_EQ(values.size(), kCount);
+  for (size_t i = 0; i < kCount; ++i) {
+    EXPECT_EQ(values[i], static_cast<uint32_t>(0x100 + i));
+  }
   fifo_.Advance(fifo_.read_, kCount);
 
   ASSERT_EQ(fifo_.write_, fifo_.read_);
@@ -122,19 +148,44 @@ TEST_P(FifoTestU32, ReInitDifferentCacheOption) {
   fifo_.Advance(fifo_.write_);
   ASSERT_NE(fifo_.write_, fifo_.first_);
 
-  const bool new_cached = !GetParam();
-  ASSERT_TRUE(fifo_.Init(bti_, new_cached).is_ok());
+  const DmaCacheMode new_mode = (GetParam() == DmaCacheMode::kUncached)
+                                    ? DmaCacheMode::kCachedCoherent
+                                    : DmaCacheMode::kUncached;
+  ASSERT_TRUE(fifo_.Init(bti_, new_mode).is_ok());
 
-  const dma_buffer::CacheOptions expected_cache_options =
-      new_cached ? dma_buffer::CacheOptions::kEnabled : dma_buffer::CacheOptions::kDisabled;
+  const dma_buffer::CacheOptions expected_cache_options = (new_mode == DmaCacheMode::kUncached)
+                                                              ? dma_buffer::CacheOptions::kDisabled
+                                                              : dma_buffer::CacheOptions::kEnabled;
   ASSERT_NE(fifo_.buffer_, nullptr);
   ASSERT_EQ(fifo_.buffer_->cache_options(), expected_cache_options);
+  EXPECT_EQ(fifo_.cache_mode(), new_mode);
   ASSERT_EQ(fifo_.write_, fifo_.first_);
   ASSERT_EQ(fifo_.read_, fifo_.first_);
 }
 
+TEST_P(FifoTestU32, ReInitCachedModeToggleReusesBuffer) {
+  if (GetParam() == DmaCacheMode::kUncached) {
+    GTEST_SKIP() << "Cached mode toggle only applies to cached FIFO modes.";
+  }
+  const dma_buffer::ContiguousBuffer* prev_buffer = fifo_.buffer_.get();
+  ASSERT_NE(prev_buffer, nullptr);
+
+  const DmaCacheMode toggled_mode = (GetParam() == DmaCacheMode::kCachedNonCoherent)
+                                        ? DmaCacheMode::kCachedCoherent
+                                        : DmaCacheMode::kCachedNonCoherent;
+  ASSERT_TRUE(fifo_.Init(bti_, toggled_mode).is_ok());
+
+  EXPECT_EQ(fifo_.buffer_.get(), prev_buffer);
+  EXPECT_EQ(fifo_.buffer_->cache_options(), dma_buffer::CacheOptions::kEnabled);
+  EXPECT_EQ(fifo_.cache_mode(), toggled_mode);
+  EXPECT_EQ(fifo_.write_, fifo_.first_);
+  EXPECT_EQ(fifo_.read_, fifo_.first_);
+}
+
 using FifoTestU8 = FifoTest<uint8_t>;
-INSTANTIATE_TEST_SUITE_P(FifoTestU8Cases, FifoTestU8, testing::Bool());
+INSTANTIATE_TEST_SUITE_P(FifoTestU8Cases, FifoTestU8,
+                         testing::Values(DmaCacheMode::kUncached, DmaCacheMode::kCachedNonCoherent,
+                                         DmaCacheMode::kCachedCoherent));
 
 TEST_P(FifoTestU8, WriteAndRead) {
   fifo_.Write(fifo_.write_);

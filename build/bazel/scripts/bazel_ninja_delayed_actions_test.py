@@ -1772,6 +1772,61 @@ class ExtractCompletedTargetsTest(unittest.TestCase):
         self.assertIn("//pkg:flaky_failed", failed)
         self.assertNotIn("//pkg:flaky_failed", successful)
 
+    def test_extract_completed_targets_records_failed_aspect_completions(
+        self,
+    ) -> None:
+        events = [
+            # Main target succeeded, but a non-aborted aspect failed -> must be
+            # recorded in failed_targets and dropped from successful_targets.
+            {
+                "id": {"targetCompleted": {"label": "//pkg:aspect_failed"}},
+                "completed": {"success": True},
+            },
+            {
+                "id": {
+                    "targetCompleted": {
+                        "label": "//pkg:aspect_failed",
+                        "aspect": "//aspect:package_licenses_spdx.bzl%generate_package_licenses_spdx",
+                    }
+                },
+                "completed": {"success": False},
+            },
+            # Main target succeeded and aspect was aborted -> must stay
+            # successful and not be recorded as failed.
+            {
+                "id": {"targetCompleted": {"label": "//pkg:aspect_aborted"}},
+                "completed": {"success": True},
+            },
+            {
+                "id": {
+                    "targetCompleted": {
+                        "label": "//pkg:aspect_aborted",
+                        "aspect": "//aspect:package_licenses_spdx.bzl%generate_package_licenses_spdx",
+                    }
+                },
+                "aborted": {"reason": "SKIPPED"},
+            },
+            # Failed aspect on internal buildfiles_genquery -> must be ignored.
+            {
+                "id": {
+                    "targetCompleted": {
+                        "label": "@@//buildfiles_genquery:foo.buildfiles",
+                        "aspect": "//aspect:package_licenses_spdx.bzl%generate_package_licenses_spdx",
+                    }
+                },
+                "completed": {"success": False},
+            },
+        ]
+        stream = bazel_build_events.BuildEventStream.from_events(events)
+        successful, failed = bazel_action_impl.extract_completed_targets(stream)
+
+        self.assertIn("//pkg:aspect_failed", failed)
+        self.assertNotIn("//pkg:aspect_failed", successful)
+        self.assertIn("//pkg:aspect_aborted", successful)
+        self.assertNotIn("//pkg:aspect_aborted", failed)
+        self.assertNotIn("@@//buildfiles_genquery:foo.buildfiles", failed)
+        self.assertNotIn("@@//buildfiles_genquery:foo.buildfiles", successful)
+
 
 class CreateBuildfilesGenqueriesTest(unittest.TestCase):
     def test_one_genquery_per_action(self) -> None:

@@ -332,6 +332,7 @@ mod ebpf_test {
     const RO_ARRAY_MAP_NAME: &str = "ro_array_map";
     const RO_HASH_MAP_NAME: &str = "ro_hash_map";
     const RO_MMAP_MAP_NAME: &str = "ro_mmap_map";
+    const SK_STORAGE_MAP_NAME: &str = "sk_storage_map";
     const SPIN_LOCK_MAP_NAME: &str = "spin_lock_map";
 
     // LINT.IfChange
@@ -1772,12 +1773,57 @@ mod ebpf_test {
         send_socket.send(&[1, 2, 3]).expect("Failed to send UDP packet");
     }
 
+    fn load_sk_storage_int_btf() -> OwnedFd {
+        const TYPE_LEN: u32 = (4 * std::mem::size_of::<u32>()) as u32;
+        const STRINGS: &[u8] = b"\0int\0";
+        let header = linux_uapi::btf_header {
+            magic: linux_uapi::BTF_MAGIC as u16,
+            version: linux_uapi::BTF_VERSION as u8,
+            flags: 0,
+            hdr_len: std::mem::size_of::<linux_uapi::btf_header>() as u32,
+            type_off: 0,
+            type_len: TYPE_LEN,
+            str_off: TYPE_LEN,
+            str_len: STRINGS.len() as u32,
+        };
+        let int_type: [u32; 4] = [
+            1,
+            linux_uapi::BTF_KIND_INT << 24,
+            std::mem::size_of::<i32>() as u32,
+            (linux_uapi::BTF_INT_SIGNED << 24) | 32,
+        ];
+        let mut payload =
+            Vec::with_capacity(std::mem::size_of_val(&header) + TYPE_LEN as usize + STRINGS.len());
+        payload.extend_from_slice(header.as_bytes());
+        payload.extend_from_slice(int_type.as_bytes());
+        payload.extend_from_slice(STRINGS);
+        bpf_btf_load(&payload).expect("Failed to load int BTF")
+    }
+
+    fn sk_storage_map_def(name: &str, flags: ebpf::MapFlags) -> MapDefinition {
+        MapDefinition {
+            name: Some(name.into()),
+            schema: ebpf::MapSchema {
+                map_type: bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
+                key_size: std::mem::size_of::<i32>() as u32,
+                value_size: std::mem::size_of::<u32>() as u32,
+                max_entries: 0,
+                flags,
+            },
+        }
+    }
+
     #[test]
     #[serial]
     fn ebpf_sk_storage() {
         root_required!();
 
         let mut maps = MapSet::new();
+        let btf_fd = load_sk_storage_int_btf();
+        let sk_map_def = sk_storage_map_def(SK_STORAGE_MAP_NAME, ebpf::MapFlags::NoPrealloc);
+        let sk_map_fd = bpf_map_create_with_btf(&sk_map_def, Some((btf_fd.as_fd(), 1, 1)))
+            .expect("Failed to create sk_storage map");
+        maps.insert(sk_map_def, sk_map_fd);
         let sock_create_program = LoadedProgram::new(
             "sock_create_sk_storage_prog",
             linux_uapi::bpf_prog_type_BPF_PROG_TYPE_CGROUP_SOCK,
@@ -1810,7 +1856,8 @@ mod ebpf_test {
         // Trigger connect.
         socket.connect("127.0.0.1:12345").expect("udp connect failed");
 
-        let sk_storage_map_fd = maps.find("sk_storage_map", bpf_map_type_BPF_MAP_TYPE_SK_STORAGE);
+        let sk_storage_map_fd =
+            maps.find(SK_STORAGE_MAP_NAME, bpf_map_type_BPF_MAP_TYPE_SK_STORAGE);
         let value: i32 = bpf_map_lookup_elem(sk_storage_map_fd, socket.as_raw_fd())
             .expect("Failed to test_result");
 
@@ -1848,28 +1895,20 @@ mod ebpf_test {
     fn ebpf_sk_storage_clone() {
         root_required!();
 
-        let clone_map_fd = bpf_map_create(&MapDefinition {
-            name: Some("sk_storage_clone_map".into()),
-            schema: ebpf::MapSchema {
-                map_type: bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
-                key_size: 4,
-                value_size: 4,
-                max_entries: 0,
-                flags: ebpf::MapFlags::Clone,
-            },
-        })
+        let btf_fd = load_sk_storage_int_btf();
+        let clone_map_fd = bpf_map_create_with_btf(
+            &sk_storage_map_def(
+                "sk_storage_clone_map",
+                ebpf::MapFlags::Clone | ebpf::MapFlags::NoPrealloc,
+            ),
+            Some((btf_fd.as_fd(), 1, 1)),
+        )
         .expect("Failed to create clone map");
 
-        let no_clone_map_fd = bpf_map_create(&MapDefinition {
-            name: Some("sk_storage_no_clone_map".into()),
-            schema: ebpf::MapSchema {
-                map_type: bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
-                key_size: 4,
-                value_size: 4,
-                max_entries: 0,
-                flags: ebpf::MapFlags::empty(),
-            },
-        })
+        let no_clone_map_fd = bpf_map_create_with_btf(
+            &sk_storage_map_def("sk_storage_no_clone_map", ebpf::MapFlags::NoPrealloc),
+            Some((btf_fd.as_fd(), 1, 1)),
+        )
         .expect("Failed to create no-clone map");
 
         let listener =
@@ -2048,17 +2087,16 @@ mod ebpf_test {
     fn ebpf_read_only_prog_map_invalid_types() {
         root_required!();
 
-        // SK_STORAGE with BPF_F_RDONLY_PROG should fail with EINVAL.
-        let invalid_sk_result = bpf_map_create(&MapDefinition {
-            name: Some("invalid_ro_sk".into()),
-            schema: ebpf::MapSchema {
-                map_type: linux_uapi::bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
-                key_size: 4,
-                value_size: 4,
-                max_entries: 0,
-                flags: ebpf::MapFlags::ProgReadOnly | ebpf::MapFlags::NoPrealloc,
-            },
-        });
+        // SK_STORAGE with BPF_F_RDONLY_PROG should fail with EINVAL. Pass integer BTF metadata so
+        // the call exercises BPF_F_RDONLY_PROG rejection rather than missing-BTF EINVAL.
+        let btf_fd = load_sk_storage_int_btf();
+        let invalid_sk_result = bpf_map_create_with_btf(
+            &sk_storage_map_def(
+                "invalid_ro_sk",
+                ebpf::MapFlags::ProgReadOnly | ebpf::MapFlags::NoPrealloc,
+            ),
+            Some((btf_fd.as_fd(), 1, 1)),
+        );
         assert_eq!(invalid_sk_result.unwrap_err().raw_os_error(), Some(libc::EINVAL));
 
         // RINGBUF with BPF_F_RDONLY_PROG should fail with EINVAL.

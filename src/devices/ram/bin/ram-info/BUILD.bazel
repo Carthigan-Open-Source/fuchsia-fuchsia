@@ -5,6 +5,7 @@
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load(
     "//build/bazel/rules/testing:fx_unittest_package.bzl",
     "fx_unittest_package",
@@ -35,6 +36,13 @@ fx_cc_binary(
         ":lib",
         "//sdk/lib/component/incoming/cpp",
     ],
+)
+
+fx_packaged_binary(
+    name = "ram-info_packaged",
+    binary = ":ram-info",
+    binary_name = "ram-info",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fx_cc_test_binary(

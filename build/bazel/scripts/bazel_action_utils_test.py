@@ -221,6 +221,11 @@ class BazelTargetInfosMapTest(unittest.TestCase):
                 entry(
                     "foo",
                     ninja_package_out_dir="obj/src/foo",
+                    copy_licenses=True,
+                ),
+                entry(
+                    "baz",
+                    ninja_package_out_dir="obj/src/baz",
                 ),
             ]
         )
@@ -237,6 +242,7 @@ class BazelTargetInfosMapTest(unittest.TestCase):
                     archive_path="obj/src/foo.far",
                     copy_debug_symbols=True,
                     package_out_dir="obj/src/foo",
+                    copy_licenses=True,
                 )
             ],
         )
@@ -244,14 +250,39 @@ class BazelTargetInfosMapTest(unittest.TestCase):
             foo_info.package_outputs[0].extracted_ninja_paths(),
             ["obj/src/foo/package_manifest.json", "obj/src/foo/blobs.json"],
         )
-        # The extracted files must map back to the Bazel target so that
-        # Ninja delayed actions requesting them can be resolved.
+        # The extracted files and license outputs must map back to the Bazel
+        # target so that Ninja delayed actions requesting them can be resolved.
         for path in [
             "obj/src/foo.far",
             "obj/src/foo/package_manifest.json",
             "obj/src/foo/blobs.json",
+            "obj/src/foo/licenses.spdx.json",
+            "obj/src/foo/licenses_collection.json",
         ]:
             self.assertEqual(target_map.get_target(path), foo_info, path)
+
+        baz_info = target_map.get_info(
+            "//src:baz", "//build/bazel/platforms:fuchsia"
+        )
+        assert baz_info is not None
+        self.assertEqual(
+            baz_info.package_outputs,
+            [
+                PackageOutput(
+                    package_label="//src:baz",
+                    archive_path="obj/src/baz.far",
+                    copy_debug_symbols=True,
+                    package_out_dir="obj/src/baz",
+                    copy_licenses=False,
+                )
+            ],
+        )
+        self.assertIsNone(
+            target_map.get_target("obj/src/baz/licenses.spdx.json")
+        )
+        self.assertIsNone(
+            target_map.get_target("obj/src/baz/licenses_collection.json")
+        )
 
         # The extraction fields are required.
         with self.assertRaises(KeyError):
@@ -488,6 +519,132 @@ class AspectManifestOutputsTest(unittest.TestCase):
         self.assertEqual(
             outputs.debug_symbol_manifest_paths, [f"@@//fake:target,{expected}"]
         )
+
+    def test_package_licenses_bep_extraction(self) -> None:
+        events = [
+            {
+                "id": {"namedSet": {"id": "set-spdx"}},
+                "namedSetOfFiles": {
+                    "files": [
+                        {
+                            "name": "pkg/my_pkg.package_licenses.spdx.json",
+                            "pathPrefix": ["fake-out", "bin"],
+                        },
+                        {
+                            "name": "buildfiles_genquery/query.package_licenses.spdx.json",
+                            "pathPrefix": ["fake-out", "bin"],
+                        },
+                    ]
+                },
+            },
+            {
+                "id": {"namedSet": {"id": "set-collection"}},
+                "namedSetOfFiles": {
+                    "files": [
+                        {
+                            "name": "pkg/my_pkg.package_licenses_collection.json",
+                            "pathPrefix": ["fake-out", "bin"],
+                        },
+                    ]
+                },
+            },
+            {
+                "id": {"namedSet": {"id": "set-failed-spdx"}},
+                "namedSetOfFiles": {
+                    "files": [
+                        {
+                            "name": "pkg/failed_pkg.package_licenses.spdx.json",
+                            "pathPrefix": ["fake-out", "bin"],
+                        },
+                    ]
+                },
+            },
+            {
+                "id": {"namedSet": {"id": "set-failed-collection"}},
+                "namedSetOfFiles": {
+                    "files": [
+                        {
+                            "name": "pkg/failed_pkg.package_licenses_collection.json",
+                            "pathPrefix": ["fake-out", "bin"],
+                        },
+                    ]
+                },
+            },
+            {
+                "id": {"namedSet": {"id": "set-aborted-spdx"}},
+                "namedSetOfFiles": {
+                    "files": [
+                        {
+                            "name": "pkg/aborted_pkg.package_licenses.spdx.json",
+                            "pathPrefix": ["fake-out", "bin"],
+                        },
+                    ]
+                },
+            },
+            {
+                "id": {"targetCompleted": {"label": "//pkg:my_pkg"}},
+                "completed": {
+                    "success": True,
+                    "outputGroup": [
+                        {
+                            "name": "fuchsia_package_licenses_spdx",
+                            "fileSets": [{"id": "set-spdx"}],
+                        },
+                        {
+                            "name": "fuchsia_package_licenses_collection",
+                            "fileSets": [{"id": "set-collection"}],
+                        },
+                    ],
+                },
+            },
+            {
+                "id": {"targetCompleted": {"label": "//pkg:failed_pkg"}},
+                "completed": {
+                    "success": False,
+                    "outputGroup": [
+                        {
+                            "name": "fuchsia_package_licenses_spdx",
+                            "fileSets": [{"id": "set-failed-spdx"}],
+                        },
+                        {
+                            "name": "fuchsia_package_licenses_collection",
+                            "fileSets": [{"id": "set-failed-collection"}],
+                        },
+                    ],
+                },
+            },
+            {
+                "id": {"targetCompleted": {"label": "//pkg:aborted_pkg"}},
+                "aborted": {"reason": "SKIPPED"},
+                "completed": {
+                    "success": True,
+                    "outputGroup": [
+                        {
+                            "name": "fuchsia_package_licenses_spdx",
+                            "fileSets": [{"id": "set-aborted-spdx"}],
+                        },
+                    ],
+                },
+            },
+        ]
+        stream = bazel_build_events.BuildEventStream.from_events(events)
+        outputs = AspectManifestOutputs.from_build_event_stream(stream)
+        expected_spdx = os.path.join(
+            "fake-out", "bin", "pkg/my_pkg.package_licenses.spdx.json"
+        )
+        expected_coll = os.path.join(
+            "fake-out", "bin", "pkg/my_pkg.package_licenses_collection.json"
+        )
+        self.assertEqual(
+            outputs.package_licenses_spdx_paths,
+            [f"@@//pkg:my_pkg,{expected_spdx}"],
+        )
+        self.assertEqual(
+            outputs.package_licenses_collection_paths,
+            [f"@@//pkg:my_pkg,{expected_coll}"],
+        )
+        round_tripped = AspectManifestOutputs.from_dict(outputs.to_dict())
+        self.assertEqual(round_tripped, outputs)
 
 
 class BazelRbeSettingsTest(unittest.TestCase):

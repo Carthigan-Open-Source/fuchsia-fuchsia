@@ -83,7 +83,6 @@ hlcpp_bindings_libraries_visibility = [
   "//src/sys/test_manager/fidl/fuchsia.test.debug:*",
   "//src/testing/fidl:*",
   "//src/tests/benchmarks/fidl/benchmark_suite:*",
-  "//src/tests/fidl/conformance_suite:*",
   "//src/tests/fidl/dangerous_identifiers:*",
   "//src/tests/fidl/dynsuite/client_suite/fidl:*",
   "//src/tests/fidl/dynsuite/server_suite/fidl:*",

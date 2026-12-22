@@ -25,6 +25,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import typing
 from collections.abc import Collection, Sequence
 from typing import IO, Any
 
@@ -271,9 +272,12 @@ async def _list_netstack_interfaces(
     if list_timeout is None or list_timeout <= 0:
         raise TimeoutError("Timed out before netstack.list_interfaces()")
     try:
-        return await asyncio.wait_for(
-            dut.netstack.list_interfaces(),
-            timeout=list_timeout,
+        return typing.cast(
+            Sequence[Any],
+            await asyncio.wait_for(
+                dut.netstack.list_interfaces(),
+                timeout=list_timeout,
+            ),
         )
     except honeydew_errors.HoneydewError as err:
         connect_proxy = getattr(dut.netstack, "_connect_proxy", None)
@@ -291,9 +295,12 @@ async def _list_netstack_interfaces(
             raise TimeoutError(
                 "Timed out retrying netstack.list_interfaces() after reconnect"
             ) from err
-        return await asyncio.wait_for(
-            dut.netstack.list_interfaces(),
-            timeout=retry_timeout,
+        return typing.cast(
+            Sequence[Any],
+            await asyncio.wait_for(
+                dut.netstack.list_interfaces(),
+                timeout=retry_timeout,
+            ),
         )
 
 
@@ -996,6 +1003,7 @@ def build_cdc_ssh_cmd(
     ssh_key_paths: Sequence[str] | None = None,
     ssh_auth_sock: str | None = None,
     connect_timeout_sec: int = 10,
+    extra_options: Sequence[str] = (),
 ) -> Sequence[str]:
     """Build an OpenSSH argv targeting `endpoint` directly over CDC IPv6.
 
@@ -1005,6 +1013,8 @@ def build_cdc_ssh_cmd(
         ssh_key_paths: Optional sequence of SSH private key paths.
         ssh_auth_sock: Optional SSH agent socket path from FFX config.
         connect_timeout_sec: OpenSSH `ConnectTimeout` in seconds.
+        extra_options: Optional `-o` option strings prepended before built-in
+            OpenSSH options (first-wins). Empty strings are ignored.
 
     Returns:
         Immutable argument tuple suitable for `subprocess.run`.
@@ -1015,25 +1025,32 @@ def build_cdc_ssh_cmd(
         binary,
         "-F",
         "none",
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "GlobalKnownHostsFile=/dev/null",
-        "-o",
-        "CheckHostIP=no",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "LogLevel=ERROR",
-        "-o",
-        f"ConnectTimeout={connect_timeout_sec}",
-        "-o",
-        "ServerAliveInterval=5",
-        "-o",
-        "ServerAliveCountMax=3",
     ]
+    for opt in extra_options:
+        if opt:
+            cmd.extend(["-o", opt])
+    cmd.extend(
+        [
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "GlobalKnownHostsFile=/dev/null",
+            "-o",
+            "CheckHostIP=no",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "LogLevel=ERROR",
+            "-o",
+            f"ConnectTimeout={connect_timeout_sec}",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=3",
+        ]
+    )
     keys = tuple(dict.fromkeys(key for key in (ssh_key_paths or ()) if key))
     if keys:
         for key in keys:

@@ -406,8 +406,6 @@ fx_cc_library(
         "//src/devices/usb/drivers/xhci:__pkg__",
         "//src/devices/usb/lib/usb-endpoint:__pkg__",
         "//src/devices/usb/testing/usb-virtual-bus-launcher:__pkg__",
-        "//src/media/audio/drivers/usb-audio:__pkg__",
-        "//src/media/audio/drivers/usb-audio/tests:__pkg__",
     ],
     deps = [
         ":descriptors",

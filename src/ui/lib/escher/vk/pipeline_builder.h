@@ -49,6 +49,12 @@ class PipelineBuilder {
   // this fairly often.
   void MaybeStorePipelineCacheData();
 
+  // Returns true if `MaybeStorePipelineCacheData()` has unpersisted pipeline cache changes and a
+  // callback registered to store them.
+  bool has_pending_pipeline_cache_data() const {
+    return created_pipeline_since_last_store_ && store_data_callback_;
+  }
+
   fxl::WeakPtr<PipelineBuilder> GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
 
   // Set a callback that is invoked whenever a pipeline is built lazily.  This is used by clients

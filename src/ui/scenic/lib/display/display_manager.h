@@ -86,6 +86,9 @@ class DisplayManager {
     default_display_ = std::move(display);
     if (default_display_) {
       displays_[default_display_->display_id()] = default_display_;
+      if (coordinator_proxy_) {
+        ConnectVsyncEnabledRequester(*default_display_);
+      }
     }
     UpdateDisplayOwnershipEvent();
   }
@@ -96,7 +99,10 @@ class DisplayManager {
     if (!default_display_) {
       default_display_ = display;
     }
-    displays_[id] = std::move(display);
+    displays_[id] = display;
+    if (coordinator_proxy_) {
+      ConnectVsyncEnabledRequester(*display);
+    }
     UpdateDisplayOwnershipEvent();
   }
 
@@ -113,8 +119,15 @@ class DisplayManager {
   void OnDisplaysChanged(fidl::VectorView<WireDisplayInfo> added,
                          fidl::VectorView<WireDisplayId> removed);
   void OnClientOwnershipChange(bool has_ownership);
-  void OnVsync(WireDisplayId display_id, zx::time_monotonic timestamp,
-               WireConfigStamp displayed_config_stamp, WireVsyncAckCookie cookie);
+  void OnLegacyVsync(WireDisplayId display_id, zx::time_monotonic timestamp,
+                     WireConfigStamp displayed_config_stamp, WireVsyncAckCookie cookie);
+  void OnVsync2(WireDisplayId display_id, zx::time_monotonic timestamp, WireVsyncAckCookie cookie);
+  void OnConfigLatched(WireDisplayId display_id, zx::time_monotonic timestamp,
+                       WireConfigStamp latched_config_stamp);
+  void AcknowledgeVsyncIfNeeded(WireDisplayId display_id, WireVsyncAckCookie cookie);
+  // Hooks `display`'s demand-driven `SetVsyncEnabled` requests to `coordinator_proxy_`. Sends
+  // exactly one `SetVsyncEnabled(display_id, <current demand>)` immediately (split-mode opt-in).
+  void ConnectVsyncEnabledRequester(Display& display);
 
   std::shared_ptr<CoordinatorProxy> coordinator_proxy_;
 
@@ -146,6 +159,7 @@ class DisplayManager {
   fit::function<void(DisplayId)> display_removed_cb_;
 
   zx::time_monotonic last_vsync_timestamp_;
+  zx::time_monotonic last_config_latched_timestamp_;
 
   inspect::Node inspect_node_;
   inspect::LazyNode inspect_lazy_metrics_;

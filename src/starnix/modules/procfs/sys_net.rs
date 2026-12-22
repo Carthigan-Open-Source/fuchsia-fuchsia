@@ -4,6 +4,7 @@
 
 use std::sync::atomic::Ordering;
 
+use crate::sysctl::parse_sysctl_int;
 use crate::sysctl_directory::SysctlDirectory;
 use fidl::endpoints::DiscoverableProtocolMarker as _;
 use fidl_fuchsia_net_interfaces_admin as fnet_interfaces_admin;
@@ -616,11 +617,7 @@ impl BytesFileOps for PingGroupRangeFile {
             .map_err(|_| errno!(EINVAL))?
             .trim_ascii()
             .split_ascii_whitespace();
-        let min = params
-            .next()
-            .ok_or_else(|| errno!(EINVAL))?
-            .parse::<u32>()
-            .map_err(|_| errno!(EINVAL))?;
+        let min: u32 = parse_sysctl_int(params.next().ok_or_else(|| errno!(EINVAL))?.as_bytes())?;
         if min > Self::MAX_GID {
             return error!(EINVAL);
         }
@@ -628,7 +625,7 @@ impl BytesFileOps for PingGroupRangeFile {
         // Max value is optional.
         let max = match params.next() {
             Some(v) => {
-                let v = v.parse::<u32>().map_err(|_| errno!(EINVAL))?;
+                let v: u32 = parse_sysctl_int(v.as_bytes())?;
                 if v > Self::MAX_GID {
                     return error!(EINVAL);
                 }
@@ -1243,6 +1240,24 @@ impl InterfaceConfig for AcceptRaDefrtr {
     }
 }
 
+fn parse_tcp_mem_range(data: &[u8]) -> Result<(u32, u32, u32), Errno> {
+    let mut params =
+        std::str::from_utf8(data).map_err(|_| errno!(EINVAL))?.split_ascii_whitespace();
+
+    let mut next_u32 =
+        || parse_sysctl_int::<u32>(params.next().ok_or_else(|| errno!(EINVAL))?.as_bytes());
+
+    let min = next_u32()?;
+    let default = next_u32()?;
+    let max = next_u32()?;
+
+    if params.next().is_some() {
+        return error!(EINVAL);
+    }
+
+    Ok((min, default, max))
+}
+
 pub struct TcpRmemFile;
 
 impl TcpRmemFile {
@@ -1253,22 +1268,7 @@ impl TcpRmemFile {
 
 impl BytesFileOps for TcpRmemFile {
     fn write(&self, _current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
-        let mut params = std::str::from_utf8(&data)
-            .map_err(|_| errno!(EINVAL))?
-            .trim_ascii()
-            .split_ascii_whitespace();
-
-        let mut next_u32 = || {
-            params.next().ok_or_else(|| errno!(EINVAL))?.parse::<u32>().map_err(|_| errno!(EINVAL))
-        };
-
-        let min = next_u32()?;
-        let default = next_u32()?;
-        let max = next_u32()?;
-
-        if params.next().is_some() {
-            return error!(EINVAL);
-        }
+        let (min, default, max) = parse_tcp_mem_range(&data)?;
 
         let control =
             connect_to_protocol_sync::<fnet_settings::ControlMarker>().map_err(|err| {
@@ -1343,22 +1343,7 @@ impl TcpWmemFile {
 
 impl BytesFileOps for TcpWmemFile {
     fn write(&self, _current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
-        let mut params = std::str::from_utf8(&data)
-            .map_err(|_| errno!(EINVAL))?
-            .trim_ascii()
-            .split_ascii_whitespace();
-
-        let mut next_u32 = || {
-            params.next().ok_or_else(|| errno!(EINVAL))?.parse::<u32>().map_err(|_| errno!(EINVAL))
-        };
-
-        let min = next_u32()?;
-        let default = next_u32()?;
-        let max = next_u32()?;
-
-        if params.next().is_some() {
-            return error!(EINVAL);
-        }
+        let (min, default, max) = parse_tcp_mem_range(&data)?;
 
         let control =
             connect_to_protocol_sync::<fnet_settings::ControlMarker>().map_err(|err| {
@@ -1500,11 +1485,7 @@ fn connect_to_protocol<P: fidl::endpoints::DiscoverableProtocolMarker>()
 }
 
 fn parse_max_buffer_size(data: &[u8]) -> Result<NonZeroU32, Errno> {
-    std::str::from_utf8(data)
-        .map_err(|_| errno!(EINVAL))?
-        .trim_ascii()
-        .parse::<NonZeroU32>()
-        .map_err(|_| errno!(EINVAL))
+    parse_sysctl_int(data)
 }
 
 fn max_buffer_size_range(
@@ -1621,8 +1602,8 @@ impl BytesFileOps for WmemMaxFile {
 mod tests {
     use super::*;
     use crate::testing::{
-        cached_entry_survives, lookup_no_follow, spawn_kernel_with_cached_procfs,
-        spawn_kernel_with_procfs,
+        cached_entry_survives, lookup_no_follow, read_sysctl, spawn_kernel_with_cached_procfs,
+        spawn_kernel_with_procfs, write_sysctl,
     };
     use assert_matches::assert_matches;
     use futures::StreamExt as _;
@@ -1643,7 +1624,14 @@ mod tests {
     #[::fuchsia::test]
     fn test_max_buffer_size_range() {
         assert_eq!(parse_max_buffer_size(b"262144\n"), Ok(NonZeroU32::new(262_144).unwrap()));
+        assert_eq!(parse_max_buffer_size(b" 4096 \n"), Ok(NonZeroU32::new(4096).unwrap()));
         assert_eq!(parse_max_buffer_size(b"0\n"), error!(EINVAL));
+        assert_eq!(parse_max_buffer_size(b"+1"), error!(EINVAL));
+        assert_eq!(parse_max_buffer_size(b"+4096"), error!(EINVAL));
+        assert_eq!(parse_max_buffer_size(b" +256\n"), error!(EINVAL));
+        assert_eq!(parse_max_buffer_size(b"-1"), error!(EINVAL));
+        assert_eq!(parse_max_buffer_size(b""), error!(EINVAL));
+        assert_eq!(parse_max_buffer_size(b" \n"), error!(EINVAL));
         assert_eq!(parse_max_buffer_size(b"invalid"), error!(EINVAL));
         assert_eq!(parse_max_buffer_size(b"\xff"), error!(EINVAL));
         assert_eq!(BufferDirection::Receive.name(), "receive");
@@ -2083,6 +2071,77 @@ mod tests {
             add_test_device(current_task, "eth0", 1);
             let remove = || remove_test_device(current_task, "eth0");
             assert!(!cached_entry_survives(current_task, ETH0_CONF_PATH, remove));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_parse_tcp_mem_range() {
+        assert_eq!(parse_tcp_mem_range(b"4096 87380 6291456\n"), Ok((4096, 87_380, 6_291_456)));
+        assert_eq!(parse_tcp_mem_range(b" 256\t264096\t4194304 \n"), Ok((256, 264_096, 4_194_304)));
+
+        for invalid in [
+            &b""[..],
+            &b" \n"[..],
+            &b"4096 87380"[..],
+            &b"4096 87380 6291456 1"[..],
+            &b"+4096 87380 6291456"[..],
+            &b"4096 +87380 6291456"[..],
+            &b"4096 87380 +6291456"[..],
+            &b" +256 264096 4194304\n"[..],
+            &b"-1 87380 6291456"[..],
+            &b"\xff"[..],
+        ] {
+            assert_eq!(parse_tcp_mem_range(invalid), error!(EINVAL), "{invalid:?}");
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_sys_net_integer_files_reject_leading_plus() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let ping_path = "/proc/sys/net/ipv4/ping_group_range";
+            assert_eq!(write_sysctl(current_task, ping_path, b"0 1000\n"), Ok(7));
+            assert_eq!(read_sysctl(current_task, ping_path), "0\t1000\n");
+            assert_eq!(write_sysctl(current_task, ping_path, b" 10\n"), Ok(4));
+            assert_eq!(read_sysctl(current_task, ping_path), "10\t1000\n");
+
+            for invalid in [&b"+0"[..], &b"+0 1000"[..], &b"0 +1000"[..], &b" +0 1000\n"[..]] {
+                assert_eq!(
+                    write_sysctl(current_task, ping_path, invalid),
+                    error!(EINVAL),
+                    "{ping_path} should reject {invalid:?}"
+                );
+                assert_eq!(
+                    read_sysctl(current_task, ping_path),
+                    "10\t1000\n",
+                    "{ping_path} should remain unchanged after rejected {invalid:?}"
+                );
+            }
+
+            for path in ["/proc/sys/net/core/rmem_max", "/proc/sys/net/core/wmem_max"] {
+                for invalid in [&b"+1"[..], &b"+4096"[..], &b" +256\n"[..]] {
+                    assert_eq!(
+                        write_sysctl(current_task, path, invalid),
+                        error!(EINVAL),
+                        "{path} should reject {invalid:?}"
+                    );
+                }
+            }
+
+            for path in ["/proc/sys/net/ipv4/tcp_rmem", "/proc/sys/net/ipv4/tcp_wmem"] {
+                for invalid in [
+                    &b"+256 264096 4194304"[..],
+                    &b"256 +264096 4194304"[..],
+                    &b"256 264096 +4194304"[..],
+                    &b" +256 264096 4194304\n"[..],
+                ] {
+                    assert_eq!(
+                        write_sysctl(current_task, path, invalid),
+                        error!(EINVAL),
+                        "{path} should reject {invalid:?}"
+                    );
+                }
+            }
         })
         .await;
     }

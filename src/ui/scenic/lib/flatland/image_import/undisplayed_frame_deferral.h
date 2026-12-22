@@ -20,11 +20,12 @@
 namespace flatland::internal {
 
 // Defers idle-window display `ImportImage()` calls from when a frame's display
-// config is committed until `OnVsync()` reports it displayed. The display
-// coordinator runs engine imports, render-fence waits, and vsync delivery on one
-// dispatcher, so an import in that window can delay a GPU-composited frame's
-// `SubmitConfig()` or the `OnVsync()` that signals clients' release fences
-// (DESIGN.md#dispatcher). Main thread only.
+// config is committed until `OnDisplayConfigLatched()` reports it displayed.
+// The display coordinator runs engine imports, render-fence waits, and config
+// latch delivery on one dispatcher, so an import in that window can delay a
+// GPU-composited frame's `SubmitConfig()` or the `OnDisplayConfigLatched()`
+// that signals clients' release fences (DESIGN.md#dispatcher). Main thread
+// only.
 class UndisplayedFrameDeferral {
  public:
   // `main_dispatcher` must be non-null.

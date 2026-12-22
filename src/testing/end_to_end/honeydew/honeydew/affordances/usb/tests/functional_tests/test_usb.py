@@ -89,9 +89,11 @@ class UsbAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
             output: str = self.dut.usb.get_diagnostic_info()
         except errors.NotSupportedError as err:
             asserts.skip(str(err))
-        asserts.assert_true(
-            bool(output), "Expected non-empty USB diagnostic info over serial."
-        )
+        else:
+            asserts.assert_true(
+                bool(output),
+                "Expected non-empty USB diagnostic info over serial.",
+            )
 
     def test_set_role(self) -> None:
         """Test case for USB.set_role()."""

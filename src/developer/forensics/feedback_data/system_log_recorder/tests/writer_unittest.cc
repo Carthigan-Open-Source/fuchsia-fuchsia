@@ -7,7 +7,9 @@
 #include <fidl/fuchsia.logger/cpp/fidl.h>
 #include <lib/syslog/cpp/log_level.h>
 
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -65,14 +67,15 @@ constexpr const char* kReadDirectory = "/read";
 
 class EncoderStub : public Encoder {
  public:
-  EncoderStub() {}
-  virtual ~EncoderStub() {}
-  virtual EncodingVersion GetEncodingVersion() const { return EncodingVersion::kForTesting; }
-  virtual std::string Encode(const std::string& msg) {
+  EncoderStub() = default;
+  ~EncoderStub() override = default;
+  EncodingVersion GetEncodingVersion() const override { return EncodingVersion::kForTesting; }
+  std::optional<size_t> MaxEncodeSize() const override { return std::nullopt; }
+  std::string Encode(const std::string& msg) override {
     input_.back() += msg;
     return msg;
   }
-  virtual void Reset() { input_.push_back(""); }
+  void Reset() override { input_.push_back(""); }
   std::vector<std::string> GetInput() { return input_; }
 
  private:

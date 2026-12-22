@@ -67,6 +67,7 @@ test_suite(
         "//fuchsia/licenses/review:review_test",
         "//fuchsia/licenses/spdx:deprecated_golden_test",
         "//fuchsia/licenses/spdx:golden_test",
+        "//fuchsia/licenses/spdx:to_package_str_test",
         "//fuchsia/licenses/spdx_dedup:golden_test",
         "//tools/licenses:classification_types_test",
         "//tools/licenses:spdx_types_test",

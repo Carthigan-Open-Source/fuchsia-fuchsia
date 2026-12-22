@@ -100,7 +100,7 @@ pub use transaction::Mutation;
 
 // For encrypted stores, the lower 32 bits of the object ID are encrypted to make side-channel
 // attacks more difficult. This mask can be used to extract the hi part of the object ID.
-const OBJECT_ID_HI_MASK: u64 = 0xffffffff00000000;
+pub(crate) const OBJECT_ID_HI_MASK: u64 = 0xffffffff00000000;
 
 // Number of fast `Layer::key_exists` probes before falling back to exact layer seeks when
 // allocating a low-32-bit object ID.
@@ -511,13 +511,12 @@ impl LastObjectId {
         matches!(self, LastObjectId::Low32Bit { .. })
     }
 
-    /// Tries to get the next object ID.  Returns None if a new cipher is required because all
-    /// object IDs that can be generated with the current cipher have been exhausted, or if only
-    /// using the lower 32 bits which requires an async algorithm.
-    fn try_get_next(&mut self) -> Option<NonZero<u64>> {
+    /// Computes the next `(unencrypted_id, object_id)` pair without updating state, or `None` if
+    /// the current cipher/range is exhausted or this strategy does not allocate sequentially.
+    fn next_id(&self) -> Option<(u64, NonZero<u64>)> {
         match self {
             LastObjectId::Unencrypted { id } => {
-                NonZero::new(id.wrapping_add(1)).inspect(|next| *id = next.get())
+                id.checked_add(1).and_then(NonZero::new).map(|next| (next.get(), next))
             }
             LastObjectId::Encrypted { id, cipher } => {
                 let mut next = *id;
@@ -529,42 +528,36 @@ impl LastObjectId {
                     next += 1;
                     let candidate = hi | cipher.encrypt(next as u32) as u64;
                     if let Some(candidate) = NonZero::new(candidate) {
-                        *id = next;
-                        return Some(candidate);
+                        return Some((next, candidate));
                     }
                 }
             }
-            _ => None,
+            LastObjectId::Pending | LastObjectId::Low32Bit { .. } => None,
         }
     }
 
-    /// Returns INVALID_OBJECT_ID if it's not possible to peek at the next object ID.
-    fn peek_next(&self) -> u64 {
+    /// Tries to get the next object ID.  Returns None if a new cipher is required because all
+    /// object IDs that can be generated with the current cipher have been exhausted, or if only
+    /// using the lower 32 bits which requires an async algorithm.
+    fn try_get_next(&mut self) -> Option<NonZero<u64>> {
+        let (next, object_id) = self.next_id()?;
         match self {
-            LastObjectId::Unencrypted { id } => id.wrapping_add(1),
-            LastObjectId::Encrypted { id, cipher } => {
-                let mut next = *id;
-                let hi = next & OBJECT_ID_HI_MASK;
-                loop {
-                    if next as u32 == u32::MAX {
-                        return INVALID_OBJECT_ID;
-                    }
-                    next += 1;
-                    let candidate = hi | cipher.encrypt(next as u32) as u64;
-                    if candidate != INVALID_OBJECT_ID {
-                        return candidate;
-                    }
-                }
-            }
-            _ => INVALID_OBJECT_ID,
+            LastObjectId::Unencrypted { id } | LastObjectId::Encrypted { id, .. } => *id = next,
+            LastObjectId::Pending | LastObjectId::Low32Bit { .. } => unreachable!(),
         }
+        Some(object_id)
     }
 
-    /// Returns INVALID_OBJECT_ID for algorithms that don't use the last ID.
-    fn id(&self) -> u64 {
+    /// Returns `None` if it's not possible to peek at the next object ID.
+    fn peek_next(&self) -> Option<NonZero<u64>> {
+        self.next_id().map(|(_, object_id)| object_id)
+    }
+
+    /// Returns the last allocated object ID, or `None` for algorithms that don't use one.
+    fn id(&self) -> Option<u64> {
         match self {
-            LastObjectId::Unencrypted { id } | LastObjectId::Encrypted { id, .. } => *id,
-            _ => INVALID_OBJECT_ID,
+            LastObjectId::Unencrypted { id } | LastObjectId::Encrypted { id, .. } => Some(*id),
+            LastObjectId::Pending | LastObjectId::Low32Bit { .. } => None,
         }
     }
 
@@ -809,6 +802,12 @@ pub trait ObjectStoreTrait: Send + Sync + 'static {
             }
         }
     }
+}
+
+enum GraveyardCountDelta {
+    None,
+    Increment,
+    Decrement(ObjectKeyData),
 }
 
 /// An object store supports a file like interface for objects.  Objects are keyed by a 64 bit
@@ -1267,7 +1266,7 @@ impl ObjectStore {
         root.record_uint("graveyard_entries", self.graveyard_entries.load(Ordering::Relaxed));
         {
             let last_object_id = self.last_object_id.lock();
-            root.record_uint("object_id_hi", last_object_id.id() >> 32);
+            root.record_uint("object_id_hi", last_object_id.id().unwrap_or(0) >> 32);
             root.record_bool(
                 "low_32_bit_object_ids",
                 matches!(&*last_object_id, LastObjectId::Low32Bit { .. }),
@@ -1439,10 +1438,10 @@ impl ObjectStore {
             .ok_or(FxfsError::NotFound)?
     }
 
-    /// Returns the last allocated object ID for sequential object ID strategies, or
-    /// `INVALID_OBJECT_ID` for strategies (such as encrypted 64-bit IDs) that do not track a
-    /// sequential last ID.
-    pub fn last_object_id(&self) -> u64 {
+    /// Returns the last allocated object ID for sequential object ID strategies (including
+    /// encrypted 64-bit stores, where this is the unencrypted value), or `None` when no
+    /// sequential last ID is available (such as low 32-bit IDs or locked stores).
+    pub fn last_object_id(&self) -> Option<u64> {
         self.last_object_id.lock().id()
     }
 
@@ -1920,23 +1919,6 @@ impl ObjectStore {
         attribute_id: AttributeId,
         txn_options: Options<'_>,
     ) -> Result<(), Error> {
-        // Ensure that we don't double-delete things, it should still exist and be in the graveyard.
-        debug_assert!(
-            self.tree
-                .exists(&ObjectKey::attribute(object_id, attribute_id, AttributeKey::Attribute))
-                .await?,
-            "Tombstoning missing attribute"
-        );
-        debug_assert!(
-            self.tree
-                .exists(&ObjectKey::graveyard_attribute_entry(
-                    self.graveyard_directory_object_id(),
-                    object_id,
-                    attribute_id
-                ))
-                .await?,
-            "Tombstoning attribute not in graveyard"
-        );
         let mut trim_result = TrimResult::Incomplete;
         while matches!(trim_result, TrimResult::Incomplete) {
             let mut transaction = self
@@ -1948,6 +1930,19 @@ impl ObjectStore {
                     txn_options,
                 )
                 .await?;
+            // A concurrent object tombstone may have already cleaned up this attribute and
+            // removed its graveyard entry before this queued task acquired the lock.
+            if !self
+                .tree
+                .exists(&ObjectKey::graveyard_attribute_entry(
+                    self.graveyard_directory_object_id(),
+                    object_id,
+                    attribute_id,
+                ))
+                .await?
+            {
+                return Ok(());
+            }
             trim_result = self
                 .trim_some(
                     &mut transaction,
@@ -2363,6 +2358,53 @@ impl ObjectStore {
 
     pub fn graveyard_count(&self) -> u64 {
         self.graveyard_entries.load(Ordering::Relaxed)
+    }
+
+    fn is_graveyard_key(key: &ObjectKeyData) -> bool {
+        matches!(
+            key,
+            ObjectKeyData::GraveyardEntry { .. }
+                | ObjectKeyData::GraveyardAttributeEntry { .. }
+                | ObjectKeyData::GraveyardTrimEntry { .. }
+        )
+    }
+
+    pub(crate) fn is_live_graveyard_entry(key: &ObjectKeyData, value: &ObjectValue) -> bool {
+        Self::is_graveyard_key(key) && matches!(value, ObjectValue::Some | ObjectValue::Trim)
+    }
+
+    fn graveyard_count_delta(item: &Item<ObjectKey, ObjectValue>) -> GraveyardCountDelta {
+        if Self::is_live_graveyard_entry(&item.key.data, &item.value) {
+            GraveyardCountDelta::Increment
+        } else if Self::is_graveyard_key(&item.key.data) && matches!(item.value, ObjectValue::None)
+        {
+            GraveyardCountDelta::Decrement(item.key.data.clone())
+        } else {
+            GraveyardCountDelta::None
+        }
+    }
+
+    fn apply_graveyard_count_delta(&self, delta: GraveyardCountDelta, op: &Operation) {
+        match delta {
+            GraveyardCountDelta::None => {}
+            GraveyardCountDelta::Increment => {
+                self.graveyard_entries.fetch_add(1, Ordering::Relaxed);
+            }
+            GraveyardCountDelta::Decrement(key) => {
+                if self
+                    .graveyard_entries
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1))
+                    .is_err()
+                {
+                    warn!(
+                        store_id = self.store_object_id,
+                        key:?,
+                        op:?;
+                        "graveyard_entries saturated at 0"
+                    );
+                }
+            }
+        }
     }
 
     /// Called to open a store, before replay of this store's mutations.
@@ -2816,6 +2858,7 @@ impl ObjectStore {
             *self.last_object_id.lock() = LastObjectId::Pending;
             // Make sure we don't leave unencrypted data lying around in memory.
             self.tree.reset();
+            self.graveyard_entries.store(0, Ordering::Relaxed);
         });
 
         // Apply layers.
@@ -2971,6 +3014,8 @@ impl ObjectStore {
     // Locks a store.
     // This operation will take a flush lock on the store, in case any flushes are ongoing.  Any
     // ongoing store accesses might be interrupted by this.  See `Self::crypt`.
+    // Callers must flush the graveyard before locking if any graveyard operations may have been
+    // queued for this store (e.g. from `unlock` or tombstoning).
     // Whilst this can return an error, the store will be placed into an unusable but safe state
     // (i.e. no lingering unencrypted data) if an error is encountered.
     pub async fn lock(&self) -> Result<(), Error> {
@@ -3006,6 +3051,7 @@ impl ObjectStore {
         *self.store_info.lock() = None;
         *self.last_object_id.lock() = LastObjectId::Pending;
         self.tree.reset();
+        self.graveyard_entries.store(0, Ordering::Relaxed);
 
         sync_result
     }
@@ -3018,6 +3064,7 @@ impl ObjectStore {
         *self.store_info.lock() = None;
         *self.last_object_id.lock() = LastObjectId::Pending;
         self.tree.reset();
+        self.graveyard_entries.store(0, Ordering::Relaxed);
     }
 
     // Returns None if the object ID cipher needs to be created or rolled, or a more expensive
@@ -3310,7 +3357,7 @@ impl ObjectStore {
 
     /// Query the next object ID that will be used. Intended for use when checking filesystem
     /// consistency. Prefer [`Self::get_next_object_id()`] for general use.
-    pub(crate) fn query_next_object_id(&self) -> u64 {
+    pub(crate) fn query_next_object_id(&self) -> Option<NonZero<u64>> {
         self.last_object_id.lock().peek_next()
     }
 
@@ -3953,7 +4000,9 @@ impl ObjectStore {
     #[cfg(test)]
     pub(crate) fn test_set_last_object_id(&self, object_id: u64) {
         match &mut *self.last_object_id.lock() {
-            LastObjectId::Encrypted { id, .. } => *id = object_id,
+            LastObjectId::Unencrypted { id } | LastObjectId::Encrypted { id, .. } => {
+                *id = object_id
+            }
             _ => unreachable!(),
         }
     }
@@ -4065,7 +4114,12 @@ impl JournalingObject for ObjectStore {
         }
         match mutation {
             Mutation::ObjectStore(ObjectStoreMutation { item, op }) => {
-                match op {
+                let graveyard_delta = if !context.mode.is_replay() {
+                    Self::graveyard_count_delta(&item)
+                } else {
+                    GraveyardCountDelta::None
+                };
+                match &op {
                     Operation::Insert => {
                         let mut unreserve_id = INVALID_OBJECT_ID;
                         // If we are inserting an object record for the first time, it signifies the
@@ -4081,19 +4135,6 @@ impl JournalingObject for ObjectStore {
                             } else {
                                 unreserve_id = item.key.object_id;
                             }
-                        } else if !context.mode.is_replay()
-                            && matches!(
-                                item.key.data,
-                                ObjectKeyData::GraveyardEntry { .. }
-                                    | ObjectKeyData::GraveyardAttributeEntry { .. }
-                                    | ObjectKeyData::GraveyardTrimEntry { .. }
-                            )
-                        {
-                            if matches!(item.value, ObjectValue::Some | ObjectValue::Trim) {
-                                self.graveyard_entries.fetch_add(1, Ordering::Relaxed);
-                            } else if matches!(item.value, ObjectValue::None) {
-                                self.graveyard_entries.fetch_sub(1, Ordering::Relaxed);
-                            }
                         }
                         self.tree.insert(item)?;
                         if unreserve_id != INVALID_OBJECT_ID {
@@ -4102,20 +4143,6 @@ impl JournalingObject for ObjectStore {
                         }
                     }
                     Operation::ReplaceOrInsert => {
-                        if !context.mode.is_replay()
-                            && matches!(
-                                item.key.data,
-                                ObjectKeyData::GraveyardEntry { .. }
-                                    | ObjectKeyData::GraveyardAttributeEntry { .. }
-                                    | ObjectKeyData::GraveyardTrimEntry { .. }
-                            )
-                        {
-                            if matches!(item.value, ObjectValue::Some | ObjectValue::Trim) {
-                                self.graveyard_entries.fetch_add(1, Ordering::Relaxed);
-                            } else if matches!(item.value, ObjectValue::None) {
-                                self.graveyard_entries.fetch_sub(1, Ordering::Relaxed);
-                            }
-                        }
                         self.tree.replace_or_insert(item);
                     }
                     Operation::Merge => {
@@ -4133,24 +4160,11 @@ impl JournalingObject for ObjectStore {
                                 let _ = self.key_manager.remove(item.key.object_id);
                             }
                         }
-                        if !context.mode.is_replay()
-                            && matches!(
-                                item.key.data,
-                                ObjectKeyData::GraveyardEntry { .. }
-                                    | ObjectKeyData::GraveyardAttributeEntry { .. }
-                                    | ObjectKeyData::GraveyardTrimEntry { .. }
-                            )
-                        {
-                            if matches!(item.value, ObjectValue::Some | ObjectValue::Trim) {
-                                self.graveyard_entries.fetch_add(1, Ordering::Relaxed);
-                            } else if matches!(item.value, ObjectValue::None) {
-                                self.graveyard_entries.fetch_sub(1, Ordering::Relaxed);
-                            }
-                        }
                         let lower_bound = item.key.key_for_merge_into();
                         self.tree.merge_into(item, &lower_bound);
                     }
                 }
+                self.apply_graveyard_count_delta(graveyard_delta, &op);
             }
             Mutation::BeginFlush => {
                 ensure!(self.parent_store.is_some(), FxfsError::Inconsistent);
@@ -5485,7 +5499,7 @@ mod tests {
             }
 
             let last_object_id = store.last_object_id.lock();
-            assert_eq!(last_object_id.id(), 1u64 << 32);
+            assert_eq!(last_object_id.id(), Some(1u64 << 32));
             key
         };
 
@@ -5500,7 +5514,7 @@ mod tests {
             .expect("volume failed");
 
         assert_matches!(store.store_info().unwrap().last_object_id, LastObjectIdInfo::Encrypted { key, .. } if key == expected_key);
-        assert_eq!(store.last_object_id.lock().id(), 1u64 << 32);
+        assert_eq!(store.last_object_id.lock().id(), Some(1u64 << 32));
 
         fsck(fs.clone()).await.expect("fsck failed");
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck_volume failed");
@@ -5877,7 +5891,7 @@ mod tests {
                 LastObjectIdInfo::Unencrypted { .. }
             );
 
-            assert_eq!(store.last_object_id.lock().id(), 0x1_0000_0000);
+            assert_eq!(store.last_object_id.lock().id(), Some(0x1_0000_0000));
         };
 
         fs.close().await.expect("Close failed");
@@ -5888,7 +5902,7 @@ mod tests {
         let store =
             root_volume.volume("test", StoreOptions::default()).await.expect("volume failed");
 
-        assert_eq!(store.last_object_id.lock().id(), 0x1_0000_0000);
+        assert_eq!(store.last_object_id.lock().id(), Some(0x1_0000_0000));
     }
 
     #[fuchsia::test]
@@ -6024,7 +6038,7 @@ mod tests {
 
         scope.on_no_tasks().await;
 
-        assert_eq!(store.last_object_id.lock().id(), 0x1_0000_0000 + NUM_THREADS as u64 - 1);
+        assert_eq!(store.last_object_id.lock().id(), Some(0x1_0000_0000 + NUM_THREADS as u64 - 1));
     }
 
     #[fuchsia::test(threads = 10)]
@@ -9534,11 +9548,11 @@ mod tests {
         let unenc_store =
             root_vol.new_volume("unenc", NewChildStoreOptions::default()).await.unwrap();
         assert!(unenc_store.allocate_object_ids(0).await.unwrap().is_empty());
-        let base_id = unenc_store.last_object_id();
+        let base_id = unenc_store.last_object_id().unwrap();
         let batch = unenc_store.allocate_object_ids(3).await.unwrap();
         let raw = batch.release();
         assert_eq!(raw, vec![base_id + 1, base_id + 2, base_id + 3]);
-        assert_eq!(unenc_store.last_object_id(), base_id + 3);
+        assert_eq!(unenc_store.last_object_id(), Some(base_id + 3));
         for &oid in raw.iter().rev() {
             commit_file(&unenc_store, oid).await;
         }
@@ -9597,7 +9611,7 @@ mod tests {
             assert_eq!(oid & OBJECT_ID_HI_MASK, 1u64 << 32);
             enc_ids.push(oid);
         }
-        assert_eq!(enc_store.last_object_id(), (1u64 << 32) | 3);
+        assert_eq!(enc_store.last_object_id(), Some((1u64 << 32) | 3));
 
         // Second encrypted store: a single `allocate_object_ids(5)` call spans epoch 0 -> epoch 1,
         // and we commit epoch-1 IDs before the epoch-0 ID so replay exercises out-of-order epochs.
@@ -9730,7 +9744,7 @@ mod tests {
                 .volume(name, StoreOptions { crypt: Some(crypt.clone()), ..Default::default() })
                 .await
                 .unwrap();
-            assert_eq!(reopened.last_object_id(), (1u64 << 32) | 3);
+            assert_eq!(reopened.last_object_id(), Some((1u64 << 32) | 3));
             for oid in expected_ids {
                 assert!(reopened.tree().find(&ObjectKey::object(oid)).await.unwrap().is_some());
             }

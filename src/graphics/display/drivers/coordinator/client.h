@@ -70,11 +70,6 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
   // Must be called exactly once.
   void AttachInspectNode(inspect::Node client_node);
 
-  // `uses_split_vsync_events()` must be false.
-  void OnDisplayVsync(display::DisplayId display_id, zx_instant_mono_t timestamp,
-                      display::DriverConfigStamp driver_config_stamp);
-
-  // `uses_split_vsync_events()` must be true.
   void OnDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp);
   void OnDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
                               display::DriverConfigStamp driver_config_stamp);
@@ -104,8 +99,6 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
       std::span<const fuchsia_hardware_display::wire::Info> added_display_infos,
       std::span<const fuchsia_hardware_display_types::wire::DisplayId> removed_display_ids);
   void NotifyOwnershipChange(bool client_has_ownership);
-  void NotifyVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
-                   display::ConfigStamp config_stamp, display::VsyncAckCookie vsync_ack_cookie);
   void NotifyVsync2(display::DisplayId display_id, zx::time_monotonic timestamp,
                     display::VsyncAckCookie vsync_ack_cookie);
   void NotifyConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
@@ -146,10 +139,6 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
 
   uint8_t GetMinimumRgb() const { return client_minimum_rgb_; }
 
-  bool uses_split_vsync_events() const { return uses_split_vsync_events_; }
-
-  // `uses_split_vsync_events()` must be true.
-  //
   // TODO(https://fxbug.dev/589034720): Rename to `IsVsyncEnabled` once the
   // `OnVsync2` migration is complete.
   bool IsVsync2Enabled(display::DisplayId display_id) const;
@@ -303,7 +292,6 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
   std::list<ConfigStampPair> pending_displayed_config_stamps_;
   inspect::Node node_;
   inspect::BoolProperty is_owner_property_;
-  inspect::BoolProperty uses_split_vsync_events_property_;
 
   Controller& controller_;
   const display::ClientPriority priority_;
@@ -338,7 +326,6 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
   bool draft_display_config_was_validated_ = false;
 
   bool is_owner_ = false;
-  bool uses_split_vsync_events_ = false;
 
   // A counter for the number of times the client has successfully applied
   // a configuration. This does not account for changes due to waiting images.

@@ -70,6 +70,11 @@ class ImportedCollection final {
   // `pad_*` padding), bounding the device memory a GPU image may bind.
   uint64_t per_buffer_bytes() const;
 
+  // Safe to call in any state. Returns true once allocated (`kDisplayCapable` or `kGpuOnly`) with
+  // a chroma-subsampled YUV pixel format (`I420`, `M420`, `NV12`, `YUY2`, `YV12`, or `P010`),
+  // failing closed (`true`) on unrecognized pixel formats.
+  bool is_subsampled_yuv() const;
+
   // Returns the renderer's per-collection slot. Valid from main-thread
   // registration (`kRegistered`, `kDisplayCapable`, `kGpuOnly`, or `kFailed`
   // when `CreateGpuCollection()` succeeded) until main-thread teardown resets it

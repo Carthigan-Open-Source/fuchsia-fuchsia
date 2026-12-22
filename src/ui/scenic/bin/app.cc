@@ -968,13 +968,20 @@ void App::InitializeHeartbeat(const std::shared_ptr<display::Display>& display) 
         // (src/ui/scenic/lib/flatland/image_import/DESIGN.md#dispatcher).
         image_importer_->OnCpuWorkDone();
 
-        async::PostTask(async_get_default_dispatcher(), [this] {
-          flatland_manager_->SendHintsToStartRendering();
-          screen_capture2_manager_->RenderPendingScreenCaptures();
-          if (escher_) {
-            escher_->Cleanup();
-          }
-        });
+        if (flatland_manager_->HasPendingHintsToStartRendering() ||
+            screen_capture2_manager_->client_count() > 0 || (escher_ && escher_->NeedsCleanup())) {
+          async::PostTask(async_get_default_dispatcher(), [this] {
+            if (flatland_manager_->HasPendingHintsToStartRendering()) {
+              flatland_manager_->SendHintsToStartRendering();
+            }
+            if (screen_capture2_manager_->client_count() > 0) {
+              screen_capture2_manager_->RenderPendingScreenCaptures();
+            }
+            if (escher_ && escher_->NeedsCleanup()) {
+              escher_->Cleanup();
+            }
+          });
+        }
       },
       /*on_frame_presented*/
       [this](auto latched_times, auto present_times) {

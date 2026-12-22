@@ -155,6 +155,13 @@ fuchsia_cc_driver("msd_arm_test-driver") {
 fuchsia_driver_component("msd_arm_test") {
   testonly = true
   dml_label = ":msd-arm-mali-test-dml"
+  visibility = [
+    ":*",
+    "//src/graphics/bundles:*",
+    "//src/graphics/drivers/msd-arm-mali/tests/integration:*",
+    "//src/graphics/magma/tests:*",
+    "//src/power/testing/system-integration/msd-arm-mali:*",
+  ]
   deps = [
     ":msd_arm_bind",
     ":msd_arm_test-driver",

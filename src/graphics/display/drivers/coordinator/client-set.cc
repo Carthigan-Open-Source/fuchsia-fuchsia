@@ -38,42 +38,34 @@ void ClientSet::DispatchOnDisplaysChanged(std::span<const display::DisplayId> ad
   }
 }
 
-void ClientSet::DispatchLegacyEngineVsync(display::DisplayId display_id,
-                                          zx::time_monotonic timestamp,
-                                          display::DriverConfigStamp driver_config_stamp,
-                                          bool newly_latched) {
+void ClientSet::DispatchOnDisplayConfigLatched(display::DisplayId display_id,
+                                               zx::time_monotonic timestamp,
+                                               display::DriverConfigStamp latched_config_stamp) {
   ZX_DEBUG_ASSERT(display_id != display::kInvalidDisplayId);
+  ZX_DEBUG_ASSERT(latched_config_stamp != display::kInvalidDriverConfigStamp);
 
-  Client* stamp_client = nullptr;
   for (const std::unique_ptr<Client>& client : clients_) {
-    if (!newly_latched && client->uses_split_vsync_events()) {
-      continue;
-    }
     const std::list<Client::ConfigStampPair>& pending_stamps =
         client->pending_displayed_config_stamps();
     auto pending_stamps_it =
         std::ranges::find_if(pending_stamps, [&](const Client::ConfigStampPair& pending_stamp) {
           return pending_stamp.display_id == display_id &&
-                 pending_stamp.driver_stamp >= driver_config_stamp;
+                 pending_stamp.driver_stamp >= latched_config_stamp;
         });
     if (pending_stamps_it != pending_stamps.end() &&
-        pending_stamps_it->driver_stamp == driver_config_stamp) {
-      stamp_client = client.get();
+        pending_stamps_it->driver_stamp == latched_config_stamp) {
+      client->OnDisplayConfigLatched(display_id, timestamp, latched_config_stamp);
       break;
     }
   }
+}
 
-  if (stamp_client != nullptr && stamp_client->uses_split_vsync_events() && newly_latched) {
-    stamp_client->OnDisplayConfigLatched(display_id, timestamp, driver_config_stamp);
-  }
+void ClientSet::DispatchOnDisplayVsync2(display::DisplayId display_id,
+                                        zx::time_monotonic timestamp) {
+  ZX_DEBUG_ASSERT(display_id != display::kInvalidDisplayId);
 
-  if (client_owning_displays_ != nullptr && client_owning_displays_->uses_split_vsync_events() &&
-      client_owning_displays_->IsVsync2Enabled(display_id)) {
+  if (client_owning_displays_ != nullptr && client_owning_displays_->IsVsync2Enabled(display_id)) {
     client_owning_displays_->OnDisplayVsync2(display_id, timestamp);
-  }
-
-  if (stamp_client != nullptr && !stamp_client->uses_split_vsync_events()) {
-    stamp_client->OnDisplayVsync(display_id, timestamp.get(), driver_config_stamp);
   }
 }
 

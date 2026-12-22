@@ -338,6 +338,17 @@ class Dwc3TestHelper {
   }
 
   static size_t EventFifoTotalSlots(const Dwc3& drv) { return drv.event_fifo_.TotalSlots(); }
+  static DmaCacheMode GetEventFifoCacheMode(const Dwc3& drv) {
+    return drv.event_fifo_.cache_mode();
+  }
+  static DmaCacheMode GetEp0FifoCacheMode(const Dwc3& drv) {
+    return drv.ep0_.shared_fifo.cache_mode();
+  }
+  static DmaCacheMode GetUserEpFifoCacheMode(Dwc3& drv, uint8_t ep_num) {
+    auto* uep = drv.get_user_endpoint(ep_num);
+    ZX_ASSERT(uep != nullptr);
+    return uep->fifo.cache_mode();
+  }
 
   static void AdvanceEventFifo(Dwc3& drv, size_t count) {
     for (size_t i = 0; i < count; ++i) {
@@ -713,8 +724,8 @@ class Environment : public fdf_testing::Environment {
   }
 
   void SetDriverMetadata(std::optional<uint32_t> interrupt_moderation_us,
-                         std::optional<uint32_t> fladj = std::nullopt,
-                         bool refclk_lpm_sel = false) {
+                         std::optional<uint32_t> fladj = std::nullopt, bool refclk_lpm_sel = false,
+                         std::optional<bool> io_coherent_dma = std::nullopt) {
     fuchsia_driver_metadata::Dictionary dictionary;
     std::vector<fuchsia_driver_metadata::DictionaryEntry> entries;
     if (interrupt_moderation_us.has_value()) {
@@ -735,8 +746,18 @@ class Environment : public fdf_testing::Environment {
           .value = fuchsia_driver_metadata::DictionaryValue::WithBoolean(true),
       }});
     }
+    if (io_coherent_dma.has_value()) {
+      entries.push_back(fuchsia_driver_metadata::DictionaryEntry{{
+          .key = "io_coherent_dma",
+          .value = fuchsia_driver_metadata::DictionaryValue::WithBoolean(*io_coherent_dma),
+      }});
+    }
     dictionary.entries() = std::move(entries);
     AddDictionaryMetadata("fuchsia.hardware.usb.dwc3.Config", std::move(dictionary));
+  }
+
+  void SetIoCoherentDma(bool enabled) {
+    SetDriverMetadata(std::nullopt, std::nullopt, /*refclk_lpm_sel=*/false, enabled);
   }
 
   void AddDictionaryMetadata(std::string id, fuchsia_driver_metadata::Dictionary dictionary) {

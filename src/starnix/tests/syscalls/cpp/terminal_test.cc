@@ -5,16 +5,33 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/fsuid.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <termios.h>
+#include <unistd.h>
 
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
+#include <linux/capability.h>
 
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
@@ -684,6 +701,218 @@ TEST_F(Pty, NewInstance) {
 
     ASSERT_EQ(0, stat(pts2_0_path.c_str(), &stat_buf));
   });
+}
+
+class DevPtsCredsTest : public testing::Test {
+ protected:
+  struct MountedDevPts {
+    // Declared so destruction closes dir_fd before unmounting, and unmounts
+    // before removing mount_point.
+    test_helper::ScopedTempDir mount_point;
+    test_helper::ScopedMount mount;
+    fbl::unique_fd dir_fd;
+
+    const std::string& path() const { return mount_point.path(); }
+    int fd() const { return dir_fd.get(); }
+  };
+
+  void SetUp() override {
+    SKIP_UNLESS_PRIVILEGED(test_helper::HasSysAdmin());
+    SKIP_UNLESS_PRIVILEGED(test_helper::CanSwitchUids());
+  }
+
+  static void MountDevPts(MountedDevPts* out, const char* options = "newinstance,ptmxmode=0666") {
+    ASSERT_NE(out, nullptr);
+    out->mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMount::Mount("devpts", out->mount_point.path(), "devpts", 0, options));
+    out->dir_fd.reset(open(out->mount_point.path().c_str(), O_RDONLY | O_DIRECTORY));
+    ASSERT_THAT(out->dir_fd.get(), SyscallSucceeds());
+  }
+
+  static void OpenMainAndStatReplica(int dir_fd, fbl::unique_fd* main_fd_out,
+                                     std::string* replica_name_out, struct stat* stat_out) {
+    fbl::unique_fd main_fd(openat(dir_fd, "ptmx", O_RDWR | O_NOCTTY));
+    ASSERT_THAT(main_fd.get(), SyscallSucceeds());
+
+    int pty_id = -1;
+    ASSERT_THAT(ioctl(main_fd.get(), TIOCGPTN, &pty_id), SyscallSucceeds());
+    std::string replica_name = std::to_string(pty_id);
+    ASSERT_THAT(fstatat(dir_fd, replica_name.c_str(), stat_out, 0), SyscallSucceeds());
+
+    *main_fd_out = std::move(main_fd);
+    *replica_name_out = std::move(replica_name);
+  }
+
+  static void StatNewReplica(int dir_fd, struct stat* stat_out) {
+    fbl::unique_fd main_fd;
+    std::string replica_name;
+    OpenMainAndStatReplica(dir_fd, &main_fd, &replica_name, stat_out);
+  }
+};
+
+// Verifies that a root caller creates a 0:0, mode 0600 replica.
+TEST_F(DevPtsCredsTest, RootCreatesRootOwnedReplica) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresgid(0, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(0, 0, 0), SyscallSucceeds());
+
+    struct stat st = {};
+    ASSERT_NO_FATAL_FAILURE(StatNewReplica(pts.fd(), &st));
+    EXPECT_TRUE(S_ISCHR(st.st_mode));
+    EXPECT_EQ(st.st_uid, 0u);
+    EXPECT_EQ(st.st_gid, 0u);
+    EXPECT_EQ(st.st_mode & 07777u, 0600u);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that explicit uid= and gid= mount options override task fsuid and
+// fsgid, while unset options fall back to fsuid or fsgid.
+TEST_F(DevPtsCredsTest, ExplicitUidGidMountOptionsOverrideCreds) {
+  constexpr uid_t kFsUid = 2000;
+  constexpr gid_t kFsGid = 2001;
+  constexpr uid_t kMountUid = 1234;
+  constexpr gid_t kMountGid = 5678;
+  struct MountCase {
+    const char* options;
+    uid_t expected_uid;
+    gid_t expected_gid;
+  };
+  constexpr MountCase kCases[] = {
+      {
+          .options = "newinstance,ptmxmode=0666,uid=1234,gid=5678",
+          .expected_uid = kMountUid,
+          .expected_gid = kMountGid,
+      },
+      {
+          .options = "newinstance,ptmxmode=0666,uid=1234",
+          .expected_uid = kMountUid,
+          .expected_gid = kFsGid,
+      },
+      {
+          .options = "newinstance,ptmxmode=0666,gid=5678",
+          .expected_uid = kFsUid,
+          .expected_gid = kMountGid,
+      },
+  };
+
+  for (const auto& tc : kCases) {
+    SCOPED_TRACE(tc.options);
+    MountedDevPts pts;
+    ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts, tc.options));
+
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_THAT(setresgid(0, 0, 0), SyscallSucceeds());
+      ASSERT_THAT(setresuid(0, 0, 0), SyscallSucceeds());
+      ASSERT_EQ(setfsgid(kFsGid), 0);
+      ASSERT_EQ(setfsgid(-1), static_cast<int>(kFsGid));
+      ASSERT_EQ(setfsuid(kFsUid), 0);
+      ASSERT_EQ(setfsuid(-1), static_cast<int>(kFsUid));
+
+      struct stat st = {};
+      ASSERT_NO_FATAL_FAILURE(StatNewReplica(pts.fd(), &st));
+      EXPECT_EQ(st.st_uid, tc.expected_uid);
+      EXPECT_EQ(st.st_gid, tc.expected_gid);
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+}
+
+// Verifies that a privileged caller with non-root real IDs and root filesystem
+// IDs creates a replica owned by fsuid:fsgid (0:0), not ruid:rgid (1000:1001).
+TEST_F(DevPtsCredsTest, ReplicaOwnerUsesFsuidNotRuidWhenPrivileged) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresgid(1001, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(1000, 0, 0), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::CheckResGid(1001, 0, 0));
+    ASSERT_TRUE(test_helper::CheckResUid(1000, 0, 0));
+    ASSERT_EQ(setfsgid(-1), 0);
+    ASSERT_EQ(setfsuid(-1), 0);
+
+    struct stat st = {};
+    ASSERT_NO_FATAL_FAILURE(StatNewReplica(pts.fd(), &st));
+    EXPECT_EQ(st.st_uid, 0u);
+    EXPECT_EQ(st.st_gid, 0u);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that a root caller with non-root fsuid/fsgid creates a replica owned
+// by fsuid:fsgid (2000:2001), not 0:0.
+TEST_F(DevPtsCredsTest, ReplicaOwnerUsesSetfsuidWhenRoot) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresgid(0, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(0, 0, 0), SyscallSucceeds());
+    ASSERT_EQ(setfsgid(2001), 0);
+    ASSERT_EQ(setfsgid(-1), 2001);
+    ASSERT_EQ(setfsuid(2000), 0);
+    ASSERT_EQ(setfsuid(-1), 2000);
+
+    struct stat st = {};
+    ASSERT_NO_FATAL_FAILURE(StatNewReplica(pts.fd(), &st));
+    EXPECT_EQ(st.st_uid, 2000u);
+    EXPECT_EQ(st.st_gid, 2001u);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that mounting a second devpts instance without `newinstance` stays
+// isolated: it allocates PTY index 0 independently with default metadata, does
+// not expose an existing replica with reset metadata, and closing its PTY
+// leaves the primary mount's replica intact.
+TEST_F(DevPtsCredsTest, SecondaryMountDoesNotResetReplicaPermissions) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_CHOWN}));
+  MountedDevPts pts1;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts1, "ptmxmode=0666"));
+  MountedDevPts pts2;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts2, "ptmxmode=0666"));
+
+  fbl::unique_fd main_fd;
+  std::string replica_name;
+  struct stat st = {};
+  ASSERT_NO_FATAL_FAILURE(OpenMainAndStatReplica(pts1.fd(), &main_fd, &replica_name, &st));
+  ASSERT_EQ(replica_name, "0");
+
+  ASSERT_THAT(fchmodat(pts1.fd(), replica_name.c_str(), 0640, 0), SyscallSucceeds());
+  ASSERT_THAT(fchownat(pts1.fd(), replica_name.c_str(), 1000, 2001, 0), SyscallSucceeds());
+
+  struct stat secondary_st = {};
+  EXPECT_THAT(fstatat(pts2.fd(), replica_name.c_str(), &secondary_st, 0),
+              SyscallFailsWithErrno(ENOENT));
+
+  {
+    fbl::unique_fd secondary_main_fd;
+    std::string secondary_name;
+    struct stat secondary_new_st = {};
+    ASSERT_NO_FATAL_FAILURE(
+        OpenMainAndStatReplica(pts2.fd(), &secondary_main_fd, &secondary_name, &secondary_new_st));
+    EXPECT_EQ(secondary_name, "0");
+    EXPECT_TRUE(S_ISCHR(secondary_new_st.st_mode));
+    EXPECT_EQ(secondary_new_st.st_mode & 07777u, st.st_mode & 07777u);
+    EXPECT_EQ(secondary_new_st.st_uid, st.st_uid);
+    EXPECT_EQ(secondary_new_st.st_gid, st.st_gid);
+  }
+  EXPECT_THAT(fstatat(pts2.fd(), replica_name.c_str(), &secondary_st, 0),
+              SyscallFailsWithErrno(ENOENT));
+
+  struct stat primary_st = {};
+  ASSERT_THAT(fstatat(pts1.fd(), replica_name.c_str(), &primary_st, 0), SyscallSucceeds());
+  EXPECT_EQ(primary_st.st_mode & 07777u, 0640u);
+  EXPECT_EQ(primary_st.st_uid, 1000u);
+  EXPECT_EQ(primary_st.st_gid, 2001u);
 }
 
 TEST_F(Pty, SessionLeaderExitSendsSighup) {
@@ -1383,6 +1612,184 @@ TEST(JobControl, OrphanedMultiProcessGroupSignalsBothStoppedAndRunning) {
 
     ASSERT_TRUE(helper.WaitForChildren());
   });
+}
+
+// Verifies that concurrently opening `/dev/pts` while opening and closing `/dev/ptmx` batches
+// across threads does not deadlock devpts terminal tracking.
+TEST_F(Pty, ConcurrentDevPtsOpenAndPtmxClose) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([] {
+    constexpr int kPtmxThreads = 2;
+    constexpr int kPtsThreads = 2;
+    constexpr int kTotalThreads = kPtmxThreads + kPtsThreads;
+    constexpr int kPtmxBatchSize = 8;
+    constexpr int kPtmxIterationsPerThread = 200;
+    constexpr auto kStallTimeout = std::chrono::seconds(5);
+    constexpr auto kPollInterval = std::chrono::milliseconds(10);
+    constexpr int kPtsOpenFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+
+    std::mutex start_mutex;
+    std::condition_variable start_cv;
+    int ready_threads = 0;
+    bool go = false;
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> ptmx_finished{0};
+    std::atomic<int> pts_finished{0};
+    std::atomic<uint64_t> ptmx_progress{0};
+    std::atomic<uint64_t> pts_progress{0};
+    std::atomic<int> worker_error{0};
+
+    auto record_error = [&](int err) {
+      int expected = 0;
+      worker_error.compare_exchange_strong(expected, err, std::memory_order_acq_rel);
+      stop.store(true, std::memory_order_release);
+    };
+
+    auto wait_for_start = [&] {
+      std::unique_lock<std::mutex> lock(start_mutex);
+      ++ready_threads;
+      if (ready_threads == kTotalThreads) {
+        start_cv.notify_all();
+      }
+      start_cv.wait(lock, [&] { return go; });
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(kTotalThreads);
+
+    for (int i = 0; i < kPtmxThreads; ++i) {
+      threads.emplace_back([&] {
+        wait_for_start();
+        for (int iter = 0; iter < kPtmxIterationsPerThread && !stop.load(std::memory_order_acquire);
+             ++iter) {
+          std::array<fbl::unique_fd, kPtmxBatchSize> fds;
+          for (fbl::unique_fd& fd : fds) {
+            fd.reset(open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC));
+            if (!fd.is_valid()) {
+              record_error(errno);
+              break;
+            }
+          }
+          for (fbl::unique_fd& fd : fds) {
+            fd.reset();
+          }
+          ptmx_progress.fetch_add(1, std::memory_order_release);
+        }
+        ptmx_finished.fetch_add(1, std::memory_order_release);
+      });
+    }
+
+    for (int i = 0; i < kPtsThreads; ++i) {
+      threads.emplace_back([&] {
+        wait_for_start();
+        do {
+          fbl::unique_fd pts_fd(open("/dev/pts", kPtsOpenFlags));
+          if (!pts_fd.is_valid()) {
+            record_error(errno);
+            break;
+          }
+          pts_progress.fetch_add(1, std::memory_order_release);
+        } while (!stop.load(std::memory_order_acquire));
+        pts_finished.fetch_add(1, std::memory_order_release);
+      });
+    }
+
+    {
+      std::unique_lock<std::mutex> lock(start_mutex);
+      start_cv.wait(lock, [&] { return ready_threads == kTotalThreads; });
+      go = true;
+      start_cv.notify_all();
+    }
+
+    bool stalled = false;
+    uint64_t last_ptmx = ptmx_progress.load(std::memory_order_acquire);
+    uint64_t last_pts = pts_progress.load(std::memory_order_acquire);
+    auto last_ptmx_time = std::chrono::steady_clock::now();
+    auto last_pts_time = last_ptmx_time;
+
+    while (ptmx_finished.load(std::memory_order_acquire) < kPtmxThreads) {
+      std::this_thread::sleep_for(kPollInterval);
+      const auto now = std::chrono::steady_clock::now();
+      const uint64_t cur_ptmx = ptmx_progress.load(std::memory_order_acquire);
+      const uint64_t cur_pts = pts_progress.load(std::memory_order_acquire);
+
+      if (cur_ptmx != last_ptmx) {
+        last_ptmx = cur_ptmx;
+        last_ptmx_time = now;
+      }
+      if (cur_pts != last_pts) {
+        last_pts = cur_pts;
+        last_pts_time = now;
+      }
+      if (now - last_ptmx_time > kStallTimeout || now - last_pts_time > kStallTimeout) {
+        stop.store(true, std::memory_order_release);
+        stalled = true;
+        break;
+      }
+    }
+
+    stop.store(true, std::memory_order_release);
+    if (!stalled) {
+      const auto drain_deadline = std::chrono::steady_clock::now() + kStallTimeout;
+      while (pts_finished.load(std::memory_order_acquire) < kPtsThreads &&
+             std::chrono::steady_clock::now() < drain_deadline) {
+        std::this_thread::sleep_for(kPollInterval);
+      }
+      if (pts_finished.load(std::memory_order_acquire) < kPtsThreads) {
+        stalled = true;
+      }
+    }
+
+    if (stalled) {
+      ADD_FAILURE() << "Concurrent /dev/pts open and /dev/ptmx close stalled (ptmx_progress="
+                    << ptmx_progress.load(std::memory_order_acquire)
+                    << ", pts_progress=" << pts_progress.load(std::memory_order_acquire)
+                    << ", ptmx_finished=" << ptmx_finished.load(std::memory_order_acquire)
+                    << ", pts_finished=" << pts_finished.load(std::memory_order_acquire) << ")";
+      fflush(nullptr);
+      _exit(1);
+    }
+
+    for (std::thread& thread : threads) {
+      thread.join();
+    }
+
+    const int err = worker_error.load(std::memory_order_acquire);
+    ASSERT_EQ(err, 0) << "Worker syscall failed: " << strerror(err) << " (" << err << ")";
+    EXPECT_GT(pts_progress.load(std::memory_order_acquire), 0u);
+
+    // Probe `/dev/ptmx` open responsiveness afterward with a bounded timeout so a post-race
+    // deadlock fails cleanly instead of hanging indefinitely.
+    std::atomic<bool> probe_done{false};
+    std::atomic<int> probe_err{0};
+    std::thread probe_thread([&] {
+      fbl::unique_fd ptmx_fd(open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC));
+      if (!ptmx_fd.is_valid()) {
+        probe_err.store(errno, std::memory_order_release);
+      }
+      probe_done.store(true, std::memory_order_release);
+    });
+
+    const auto probe_deadline = std::chrono::steady_clock::now() + kStallTimeout;
+    while (!probe_done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < probe_deadline) {
+      std::this_thread::sleep_for(kPollInterval);
+    }
+    if (!probe_done.load(std::memory_order_acquire)) {
+      ADD_FAILURE() << "Post-race open(/dev/ptmx) probe timed out";
+      fflush(nullptr);
+      _exit(1);
+    }
+    probe_thread.join();
+
+    const int post_err = probe_err.load(std::memory_order_acquire);
+    ASSERT_EQ(post_err, 0) << "Post-race open(/dev/ptmx) failed: " << strerror(post_err) << " ("
+                           << post_err << ")";
+  });
+
+  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 }  // namespace

@@ -40,7 +40,6 @@ use starnix_uapi::mount_flags::{FileSystemFlags, MountFlags};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::{XATTR_NAME_CAPS, errno, error, ino_t, off_t, statfs};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 // Name and value for the xattr used to mark opaque directories in the upper FS.
@@ -1109,14 +1108,7 @@ impl FsNodeOps for OverlayNodeOps {
         // `NOATIME`).
         if let Some(upper) = self.node.upper.get() {
             if upper.mount().flags().contains(MountFlags::RDONLY)
-                || self
-                    .node
-                    .stack
-                    .upper_fs
-                    .options
-                    .flags
-                    .load(Ordering::Acquire)
-                    .contains(FileSystemFlags::RDONLY)
+                || self.node.stack.upper_fs.flags().contains(FileSystemFlags::RDONLY)
             {
                 return;
             }
@@ -6165,9 +6157,7 @@ mod test {
             //    still-writable `upper_fs` superblock skips `atime` forwarding.
             set_atime_mtime(current_task, &upper_file, OLD_ATIME, OLD_MTIME);
             assert!(!upper_file.entry.node.info().pending_time_access_update);
-            assert!(
-                !upper_fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY)
-            );
+            assert!(!upper_fs.flags().contains(FileSystemFlags::RDONLY));
             let upper_ro_ns = Namespace::new_with_flags(upper_fs.clone(), MountpointFlags::RDONLY);
             let upper_ro_root = upper_ro_ns.root();
             let upperdir_ro = upper_ro_root
@@ -7453,13 +7443,7 @@ mod test {
                 )
                 .expect("new_remotefs_in_root failed");
                 drop(lower_root_proxy);
-                assert!(
-                    lower_fs
-                        .options
-                        .flags
-                        .load(Ordering::Acquire)
-                        .contains(FileSystemFlags::RDONLY)
-                );
+                assert!(lower_fs.flags().contains(FileSystemFlags::RDONLY));
                 let lower_fs_weak = Arc::downgrade(&lower_fs);
 
                 // The upper layer is writable and unleased, so enable negative caching explicitly.

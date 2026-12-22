@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "fx_script_host_tool")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
@@ -17,6 +18,11 @@ _FX_BUILTINS_SRCS = [
     "fx_builtins/use.py",
     "fx_builtins/vendor.py",
     "fx_builtins/workspace.py",
+]
+
+_SET_HELPER_SRCS = [
+    "set_prewarm.py",
+    "set_rbe.py",
 ]
 
 filegroup(
@@ -35,7 +41,7 @@ filegroup(
         "//tools/devshell/lib:agents.txt",
         "//tools/devshell/lib:fx-optional-features.sh",
         "//tools/devshell/lib:platform.sh",
-    ] + _FX_BUILTINS_SRCS,
+    ] + _SET_HELPER_SRCS + _FX_BUILTINS_SRCS,
     visibility = [
         "//scripts/shac:__pkg__",
         "//tools/devshell:__subpackages__",
@@ -189,4 +195,28 @@ host_py_test(
     ],
     imports = ["."],
     deps = ["//build/scripts:lock_utils"],
+)
+
+host_py_test(
+    name = "set_prewarm_test",
+    srcs = [
+        "locator.py",
+        "registry.py",
+        "set_prewarm.py",
+        "set_prewarm_test.py",
+    ],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//tools/integration/fint/proto"],
+)
+
+host_py_test(
+    name = "set_rbe_test",
+    srcs = [
+        "set_rbe.py",
+        "set_rbe_test.py",
+    ],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//tools/integration/fint/proto"],
 )

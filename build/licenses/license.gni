@@ -87,6 +87,13 @@ import("//build/group_with_inputs.gni")
 #   license_files (required)
 #     List of license text file paths, must have at least one item.
 #
+#   bazel_licenses_collection_file (optional)
+#     Path to a JSON file produced by Bazel's license-collection aspect
+#     (matching `write_licenses_collection_json` in
+#     `fuchsia_licenses_collection.bzl`). When provided,
+#     `generated_licenses_spdx()` validates that `unlicensed_targets` in this
+#     file is empty whenever `ignore_collection_errors = false`.
+#
 #   deps (optional)
 #     Targets producing generated `license_files` (for example, a
 #     `cipd_prebuilt()` target staging an on-demand prebuilt license file).
@@ -113,6 +120,10 @@ template("license") {
         target_label = target_label
         public_package_name = invoker.public_package_name
         license_files = invoker.license_files
+        if (defined(invoker.bazel_licenses_collection_file)) {
+          bazel_licenses_collection_file =
+              invoker.bazel_licenses_collection_file
+        }
       },
     ]
   }
@@ -126,6 +137,9 @@ template("license") {
                            ])
     metadata = _metadata
     sources = invoker.license_files
+    if (defined(invoker.bazel_licenses_collection_file)) {
+      sources += [ invoker.bazel_licenses_collection_file ]
+    }
     public_deps = []
   }
 }

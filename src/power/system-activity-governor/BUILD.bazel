@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -31,6 +32,18 @@ exports_files(
         "//src/starnix:__subpackages__",
         "//src/starnix/tests:__pkg__",
     ],
+)
+
+cml_shard(
+    name = "meta/no-suspender-for-test-sag.shard",
+    shard = "meta/no-suspender-for-test-sag.shard.cml",
+    visibility = ["//examples/power/wake_lease/rust:__pkg__"],
+)
+
+cml_shard(
+    name = "meta/no-suspending-token-for-test-sag.shard",
+    shard = "meta/no-suspending-token-for-test-sag.shard.cml",
+    visibility = ["//examples/power/wake_lease/rust:__pkg__"],
 )
 
 _SAG_SOURCES = [

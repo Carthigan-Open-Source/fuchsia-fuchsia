@@ -293,17 +293,12 @@ class DefaultFrameScheduler final : public FrameScheduler {
       frame_render_task_{this};
 
   uint64_t wakeups_without_render_ = 0;
+  zx::time last_successful_update_start_time_ = zx::time(0);
+  zx::time last_successful_target_presentation_time_ = zx::time(0);
 
   inspect::Node inspect_node_;
   inspect::UintProperty inspect_frame_number_;
-  inspect::UintProperty inspect_wakeups_without_render_;
-  inspect::UintProperty inspect_last_successful_update_start_time_;
-  inspect::UintProperty inspect_last_successful_target_presentation_time_;
-
-  // These mirror the inspect properties above, which are write-only.  They are used only for
-  // logging, not for the frame-scheduling algorithm.
-  zx::time last_successful_update_start_time_ = zx::time(0);
-  zx::time last_successful_target_presentation_time_ = zx::time(0);
+  inspect::LazyNode inspect_lazy_values_;
 
   FrameStats stats_;
 

@@ -50,6 +50,10 @@ class DirectoryOutput:
     copy_debug_symbols: bool = False
 
 
+PACKAGE_LICENSES_SPDX_FILENAME = "licenses.spdx.json"
+PACKAGE_LICENSES_COLLECTION_FILENAME = "licenses_collection.json"
+
+
 @dataclasses.dataclass(order=True, frozen=True)
 class PackageOutput:
     """A package created by Bazel that's to be exported back to ninja.
@@ -62,6 +66,7 @@ class PackageOutput:
     archive_path: str
     package_out_dir: str
     copy_debug_symbols: bool = False
+    copy_licenses: bool = False
 
     def extracted_ninja_paths(self) -> list[str]:
         """The Ninja output paths created by extracting the package archive."""
@@ -70,6 +75,24 @@ class PackageOutput:
             os.path.join(self.package_out_dir, "package_manifest.json"),
             os.path.join(self.package_out_dir, "blobs.json"),
         ]
+
+    def all_ninja_paths(self) -> list[str]:
+        """All Ninja output paths produced by this package output."""
+        paths = [self.archive_path] + self.extracted_ninja_paths()
+        if self.copy_licenses:
+            paths.extend(
+                [
+                    os.path.join(
+                        self.package_out_dir,
+                        PACKAGE_LICENSES_SPDX_FILENAME,
+                    ),
+                    os.path.join(
+                        self.package_out_dir,
+                        PACKAGE_LICENSES_COLLECTION_FILENAME,
+                    ),
+                ]
+            )
+        return paths
         # LINT.ThenChange(//build/bazel/bazel_action.gni:extracted_package_outputs)
 
 
@@ -180,6 +203,7 @@ class BazelTargetInfosMap(object):
                         archive_path=entry["ninja_archive"],
                         copy_debug_symbols=entry["copy_debug_symbols"],
                         package_out_dir=entry["ninja_package_out_dir"],
+                        copy_licenses=entry.get("copy_licenses", False),
                     )
                 )
             elif entry_type == "final_symlink":
@@ -211,9 +235,7 @@ class BazelTargetInfosMap(object):
                         target_info,
                     )
             for package_output in target_info.package_outputs:
-                for ninja_path in [
-                    package_output.archive_path
-                ] + package_output.extracted_ninja_paths():
+                for ninja_path in package_output.all_ninja_paths():
                     _check_add_ninja_path_to_map(
                         self._targets_by_ninja_output_paths,
                         ninja_path,
@@ -490,6 +512,12 @@ class AspectManifestOutputs:
     rust_analyzer_manifest_paths: list[str] = dataclasses.field(
         default_factory=list
     )
+    package_licenses_spdx_paths: list[str] = dataclasses.field(
+        default_factory=list
+    )
+    package_licenses_collection_paths: list[str] = dataclasses.field(
+        default_factory=list
+    )
     genquery_output_files: list[str] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict[str, list[str]]:
@@ -503,6 +531,12 @@ class AspectManifestOutputs:
             ),
             "rust_analyzer_manifest_paths": list(
                 self.rust_analyzer_manifest_paths
+            ),
+            "package_licenses_spdx_paths": list(
+                self.package_licenses_spdx_paths
+            ),
+            "package_licenses_collection_paths": list(
+                self.package_licenses_collection_paths
             ),
             "genquery_output_files": list(self.genquery_output_files),
         }
@@ -524,6 +558,12 @@ class AspectManifestOutputs:
             ),
             rust_analyzer_manifest_paths=list(
                 data.get("rust_analyzer_manifest_paths", [])
+            ),
+            package_licenses_spdx_paths=list(
+                data.get("package_licenses_spdx_paths", [])
+            ),
+            package_licenses_collection_paths=list(
+                data.get("package_licenses_collection_paths", [])
             ),
             genquery_output_files=list(data.get("genquery_output_files", [])),
         )
@@ -564,6 +604,28 @@ class AspectManifestOutputs:
             if "buildfiles_genquery" not in f
         ]
 
+        package_licenses_spdx = [
+            f"{build_utils.canonicalize_label(label)},{file_path}"
+            for label, file_path in stream.get_target_output_group_files(
+                "fuchsia_package_licenses_spdx",
+                execroot=execroot,
+                require_success=True,
+            )
+            if "buildfiles_genquery" not in file_path
+            and file_path.endswith(".spdx.json")
+        ]
+
+        package_licenses_collection = [
+            f"{build_utils.canonicalize_label(label)},{file_path}"
+            for label, file_path in stream.get_target_output_group_files(
+                "fuchsia_package_licenses_collection",
+                execroot=execroot,
+                require_success=True,
+            )
+            if "buildfiles_genquery" not in file_path
+            and file_path.endswith(".json")
+        ]
+
         genqueries = [
             f"{build_utils.canonicalize_label(label)},{file_path}"
             for label, file_path in stream.get_target_output_group_files(
@@ -577,6 +639,12 @@ class AspectManifestOutputs:
             source_files_manifest_paths=list(dict.fromkeys(source_files)),
             debug_symbol_manifest_paths=list(dict.fromkeys(debug_symbols)),
             rust_analyzer_manifest_paths=list(dict.fromkeys(rust_manifests)),
+            package_licenses_spdx_paths=list(
+                dict.fromkeys(package_licenses_spdx)
+            ),
+            package_licenses_collection_paths=list(
+                dict.fromkeys(package_licenses_collection)
+            ),
             genquery_output_files=list(dict.fromkeys(genqueries)),
         )
 

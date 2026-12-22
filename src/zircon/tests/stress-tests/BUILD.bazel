@@ -8,10 +8,6 @@ load(
     "fx_test_component",
 )
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
-load(
-    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
-    "fx_packaged_binary",
-)
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load(
     "//build/bazel/rules/testing:fx_test_environment.bzl",
@@ -19,13 +15,6 @@ load(
 )
 
 package(default_applicable_licenses = ["//:license"])
-
-fx_packaged_binary(
-    name = "kstress_packaged",
-    testonly = True,
-    binary = "//src/zircon/bin/kstress",
-    binary_name = "kstress",
-)
 
 fx_component_manifest(
     name = "vm-stress-test-manifest",
@@ -43,7 +32,7 @@ fx_test_component(
     name = "vm-stress-test",
     compiled_manifest = ":vm-stress-test-manifest",
     test_type = "system",
-    deps = [":kstress_packaged"],
+    deps = ["//src/zircon/bin/kstress:kstress_packaged"],
 )
 
 fx_package(

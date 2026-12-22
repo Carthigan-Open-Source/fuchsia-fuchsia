@@ -1,0 +1,56 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:defs.bzl", "go_binary_host_tool")
+load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+go_library(
+    name = "lean_cq_lib",
+    srcs = [
+        "select.go",
+    ],
+    importpath = "go.fuchsia.dev/fuchsia/tools/integration/lean-cq",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//tools/lib/logger",
+    ],
+)
+
+go_library(
+    name = "main",
+    srcs = [
+        "cmd/lean-cq/main.go",
+    ],
+    importpath = "go.fuchsia.dev/fuchsia/tools/integration/lean-cq/main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":lean_cq_lib",
+        "//third_party/golibs:github.com/google/subcommands",
+        "//tools/lib/color",
+        "//tools/lib/logger",
+    ],
+)
+
+go_binary_host_tool(
+    name = "lean-cq",
+    embed = [
+        ":main",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_go_test(
+    name = "lean_cq_lib_tests",
+    srcs = [
+        "select_test.go",
+    ],
+    embed = [
+        ":lean_cq_lib",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

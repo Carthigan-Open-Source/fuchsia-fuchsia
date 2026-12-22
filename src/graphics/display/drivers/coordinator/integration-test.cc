@@ -130,8 +130,6 @@ class TestClientState {
   uint64_t config_latched_count() const;
 
   bool has_display_ownership() const;
-  display::ConfigStamp last_vsync_config_stamp() const;
-  display::VsyncAckCookie last_vsync_ack_cookie() const;
   display::VsyncAckCookie last_vsync2_ack_cookie() const;
   display::ConfigStamp last_latched_config_stamp() const;
   std::vector<EventKind> event_log() const;
@@ -174,11 +172,8 @@ class TestClientState {
   uint64_t vsync_count_ TA_GUARDED(mutex_) = 0;
   uint64_t vsync2_count_ __TA_GUARDED(mutex_) = 0;
   uint64_t config_latched_count_ __TA_GUARDED(mutex_) = 0;
-  display::VsyncAckCookie last_vsync_ack_cookie_ __TA_GUARDED(mutex_) =
-      display::kInvalidVsyncAckCookie;
   display::VsyncAckCookie last_vsync2_ack_cookie_ __TA_GUARDED(mutex_) =
       display::kInvalidVsyncAckCookie;
-  display::ConfigStamp last_vsync_config_stamp_ __TA_GUARDED(mutex_);
   display::ConfigStamp last_latched_config_stamp_ __TA_GUARDED(mutex_);
   std::vector<EventKind> event_log_ __TA_GUARDED(mutex_);
 };
@@ -201,16 +196,6 @@ uint64_t TestClientState::config_latched_count() const {
 bool TestClientState::has_display_ownership() const {
   std::lock_guard lock(mutex_);
   return has_display_ownership_;
-}
-
-display::ConfigStamp TestClientState::last_vsync_config_stamp() const {
-  std::lock_guard lock(mutex_);
-  return last_vsync_config_stamp_;
-}
-
-display::VsyncAckCookie TestClientState::last_vsync_ack_cookie() const {
-  std::lock_guard lock(mutex_);
-  return last_vsync_ack_cookie_;
 }
 
 display::VsyncAckCookie TestClientState::last_vsync2_ack_cookie() const {
@@ -272,10 +257,6 @@ void TestClientState::OnVsync(display::DisplayId display_id, zx::time_monotonic 
                               display::VsyncAckCookie vsync_ack_cookie) {
   std::lock_guard lock(mutex_);
   ++vsync_count_;
-  last_vsync_config_stamp_ = displayed_config_stamp;
-  if (vsync_ack_cookie != display::kInvalidVsyncAckCookie) {
-    last_vsync_ack_cookie_ = vsync_ack_cookie;
-  }
   event_log_.push_back(EventKind::kLegacyVsync);
 }
 
@@ -1286,13 +1267,14 @@ class IntegrationTest : public TestBase {
     return prop->value();
   }
 
-  // Sets up a Display Coordinator client connection that delivers VSync events.
+  // Sets up a Display Coordinator client connection.
   //
   // The returned client is guaranteed to have a connected display. However, the
   // client is not guaranteed to own the displays.
   //
-  // The returned client has requested VSync event delivery. However, the request
-  // may not have been processed by the Display Coordinator.
+  // `OnConfigLatched` events are delivered automatically when committed configs
+  // latch; `OnVsync2` delivery starts disabled until `SetVsyncEnabled()` is
+  // called.
   //
   // Crashes if any error occurs during the setup.
   std::unique_ptr<TestFidlClient> OpenCoordinatorTestFidlClient(
@@ -1399,12 +1381,12 @@ TEST_F(IntegrationTest, VsyncEventForImageConfig) {
   WaitUntil(
       [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
 
-  // Wait for a VSync acknowledging the displayed configuration.
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
+  // Wait for a config latch acknowledging the displayed configuration.
+  ASSERT_EQ(0u, primary_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kInitialConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kInitialConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
 }
 
 TEST_F(IntegrationTest, VsyncEventForImagelessConfig) {
@@ -1423,12 +1405,12 @@ TEST_F(IntegrationTest, VsyncEventForImagelessConfig) {
   WaitUntil(
       [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
 
-  // Wait for a VSync acknowledging the displayed configuration.
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
+  // Wait for a config latch acknowledging the displayed configuration.
+  ASSERT_EQ(0u, primary_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kInitialConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kInitialConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
 }
 
 TEST_F(IntegrationTest, VsyncEventAfterImageLayerConvertsToColorLayer) {
@@ -1445,12 +1427,12 @@ TEST_F(IntegrationTest, VsyncEventAfterImageLayerConvertsToColorLayer) {
   const display::DriverConfigStamp initial_driver_config_stamp =
       DisplayEngineSubmittedConfigStamp();
 
-  // Wait for a VSync acknowledging the displayed configuration.
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
+  // Wait for a config latch acknowledging the displayed configuration.
+  ASSERT_EQ(0u, primary_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kInitialConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kInitialConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
 
   // Replace the image layer with a color layer.
   zx::result<display::LayerId> create_color_layer_result =
@@ -1463,12 +1445,12 @@ TEST_F(IntegrationTest, VsyncEventAfterImageLayerConvertsToColorLayer) {
   ASSERT_OK(primary_client->ApplyLayers(kSecondConfigStamp, {{.layer_id = color_layer_id}}));
   WaitUntil([&]() { return DisplayEngineSubmittedConfigStamp() > initial_driver_config_stamp; });
 
-  // Wait for a VSync acknowledging the configuration with a layer change.
-  ASSERT_EQ(1u, primary_client->state().vsync_count());
+  // Wait for a config latch acknowledging the configuration with a layer change.
+  ASSERT_EQ(1u, primary_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 2; });
-  EXPECT_EQ(kSecondConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(2u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 2; });
+  EXPECT_EQ(kSecondConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(2u, primary_client->state().config_latched_count());
 }
 
 TEST_F(IntegrationTest, DisplayOwnershipChangeEventsWithTwoClients) {
@@ -1583,11 +1565,11 @@ TEST_F(IntegrationTest, VsyncEventAfterOwnerChangeWithImageLayers) {
   const display::DriverConfigStamp virtcon_driver_config_stamp =
       DisplayEngineSubmittedConfigStamp();
 
-  ASSERT_EQ(0u, virtcon_client->state().vsync_count());
+  ASSERT_EQ(0u, virtcon_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return virtcon_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kVirtconConfigStamp, virtcon_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, virtcon_client->state().vsync_count());
+  WaitUntil([&]() { return virtcon_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kVirtconConfigStamp, virtcon_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, virtcon_client->state().config_latched_count());
 
   std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
       &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
@@ -1599,17 +1581,17 @@ TEST_F(IntegrationTest, VsyncEventAfterOwnerChangeWithImageLayers) {
                                         primary_client->CreateFullscreenLayerConfig()));
   WaitUntil([&]() { return DisplayEngineSubmittedConfigStamp() > virtcon_driver_config_stamp; });
 
-  EXPECT_EQ(1u, virtcon_client->state().vsync_count());
-  EXPECT_EQ(kVirtconConfigStamp, virtcon_client->state().last_vsync_config_stamp());
+  EXPECT_EQ(1u, virtcon_client->state().config_latched_count());
+  EXPECT_EQ(kVirtconConfigStamp, virtcon_client->state().last_latched_config_stamp());
 
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
+  ASSERT_EQ(0u, primary_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kPrimaryConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kPrimaryConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
 
-  EXPECT_EQ(1u, virtcon_client->state().vsync_count());
-  EXPECT_EQ(kVirtconConfigStamp, virtcon_client->state().last_vsync_config_stamp());
+  EXPECT_EQ(1u, virtcon_client->state().config_latched_count());
+  EXPECT_EQ(kVirtconConfigStamp, virtcon_client->state().last_latched_config_stamp());
 }
 
 TEST_F(IntegrationTest, VsyncEventAfterOwnerChangeWithColorLayers) {
@@ -1631,11 +1613,11 @@ TEST_F(IntegrationTest, VsyncEventAfterOwnerChangeWithColorLayers) {
   const display::DriverConfigStamp virtcon_driver_config_stamp =
       DisplayEngineSubmittedConfigStamp();
 
-  ASSERT_EQ(0u, virtcon_client->state().vsync_count());
+  ASSERT_EQ(0u, virtcon_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return virtcon_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kVirtconConfigStamp, virtcon_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, virtcon_client->state().vsync_count());
+  WaitUntil([&]() { return virtcon_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kVirtconConfigStamp, virtcon_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, virtcon_client->state().config_latched_count());
 
   std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
       &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
@@ -1652,17 +1634,17 @@ TEST_F(IntegrationTest, VsyncEventAfterOwnerChangeWithColorLayers) {
       primary_client->ApplyLayers(kPrimaryConfigStamp, {{.layer_id = primary_color_layer_id}}));
   WaitUntil([&]() { return DisplayEngineSubmittedConfigStamp() > virtcon_driver_config_stamp; });
 
-  EXPECT_EQ(1u, virtcon_client->state().vsync_count());
-  EXPECT_EQ(kVirtconConfigStamp, virtcon_client->state().last_vsync_config_stamp());
+  EXPECT_EQ(1u, virtcon_client->state().config_latched_count());
+  EXPECT_EQ(kVirtconConfigStamp, virtcon_client->state().last_latched_config_stamp());
 
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
+  ASSERT_EQ(0u, primary_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kPrimaryConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kPrimaryConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
 
-  EXPECT_EQ(1u, virtcon_client->state().vsync_count());
-  EXPECT_EQ(kVirtconConfigStamp, virtcon_client->state().last_vsync_config_stamp());
+  EXPECT_EQ(1u, virtcon_client->state().config_latched_count());
+  EXPECT_EQ(kVirtconConfigStamp, virtcon_client->state().last_latched_config_stamp());
 }
 
 TEST_F(IntegrationTest, VsyncEventsAfterClientChange) {
@@ -1671,7 +1653,7 @@ TEST_F(IntegrationTest, VsyncEventsAfterClientChange) {
   WaitUntil([&]() { return virtcon_client->state().has_display_ownership(); });
 
   // The Virtcon client does not apply any configuration, so it will never be
-  // eligible for VSync events.
+  // eligible for config latch events.
 
   std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
       &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
@@ -1687,11 +1669,11 @@ TEST_F(IntegrationTest, VsyncEventsAfterClientChange) {
   const display::DriverConfigStamp primary1_initial_driver_config_stamp =
       DisplayEngineSubmittedConfigStamp();
 
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
+  ASSERT_EQ(0u, primary_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kPrimary1InitialConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kPrimary1InitialConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
 
   // Replace the image layer with a color layer.
   zx::result<display::LayerId> create_primary_color_layer_result =
@@ -1720,7 +1702,7 @@ TEST_F(IntegrationTest, VsyncEventsAfterClientChange) {
                                                  display::ClientPriority::kCompositor);
   WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
 
-  // The VSync must be routed to the client that applied the configuration,
+  // The latch must be routed to the client that applied the configuration,
   // which is now disconnected. Nothing should be sent to the new client.
   EXPECT_EQ(primary1_second_driver_config_stamp, DisplayEngineSubmittedConfigStamp());
   TriggerDisplayEngineVsync();
@@ -1733,13 +1715,13 @@ TEST_F(IntegrationTest, VsyncEventsAfterClientChange) {
       [&]() { return DisplayEngineSubmittedConfigStamp() > primary1_second_driver_config_stamp; });
 
   // Send a VSync using the config the client applied.
-  EXPECT_EQ(0u, virtcon_client->state().vsync_count());
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
+  EXPECT_EQ(0u, virtcon_client->state().config_latched_count());
+  ASSERT_EQ(0u, primary_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kPrimary2InitialConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, primary_client->state().vsync_count());
-  EXPECT_EQ(0u, virtcon_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kPrimary2InitialConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
+  EXPECT_EQ(0u, virtcon_client->state().config_latched_count());
 }
 
 TEST_F(IntegrationTest, AcknowledgeVsyncAfterQueueFull) {
@@ -1747,13 +1729,16 @@ TEST_F(IntegrationTest, AcknowledgeVsyncAfterQueueFull) {
       &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
   WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
 
+  const display::DisplayId display_id = primary_client->state().display_id();
+  ASSERT_OK(primary_client->SetVsyncEnabled(display_id, /*enabled=*/true));
+
   zx::result<display::LayerId> create_color_layer_result =
       primary_client->CreateFullscreenColorLayer(kFuchsiaBgra);
   ASSERT_OK(create_color_layer_result);
   display::LayerId color_layer_id = create_color_layer_result.value();
 
   // Generate VSync messages with unique configuration stamps.
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
+  ASSERT_EQ(0u, primary_client->state().vsync2_count());
   int64_t generated_vsync_count =
       ClientVsyncQueue::kThrottleWatermark + ClientVsyncQueue::kThrottleBufferSize;
   for (int64_t index = 0; index < generated_vsync_count; ++index) {
@@ -1769,23 +1754,23 @@ TEST_F(IntegrationTest, AcknowledgeVsyncAfterQueueFull) {
   // Collect the throttled VSync messages and the ack cookie.
   {
     static constexpr uint64_t expected_vsync_count = ClientVsyncQueue::kThrottleWatermark;
-    WaitUntil([&]() { return (primary_client->state().vsync_count() >= expected_vsync_count); });
-    EXPECT_EQ(expected_vsync_count, primary_client->state().vsync_count());
-    EXPECT_EQ(display::ConfigStamp(expected_vsync_count),
-              primary_client->state().last_vsync_config_stamp());
+    WaitUntil([&]() { return (primary_client->state().vsync2_count() >= expected_vsync_count); });
+    EXPECT_EQ(expected_vsync_count, primary_client->state().vsync2_count());
   }
-  ASSERT_NE(display::kInvalidVsyncAckCookie, primary_client->state().last_vsync_ack_cookie());
+  ASSERT_NE(display::kInvalidVsyncAckCookie, primary_client->state().last_vsync2_ack_cookie());
 
   // Acknowledge VSync to unblock the throttled messages.
-  ASSERT_OK(primary_client->AcknowledgeVsync(primary_client->state().last_vsync_ack_cookie()));
+  ASSERT_OK(primary_client->AcknowledgeVsync(primary_client->state().last_vsync2_ack_cookie()));
 
   {
     static constexpr uint64_t expected_vsync_count =
         ClientVsyncQueue::kThrottleWatermark + ClientVsyncQueue::kThrottleBufferSize;
-    WaitUntil([&]() { return primary_client->state().vsync_count() >= expected_vsync_count; });
-    EXPECT_EQ(expected_vsync_count, primary_client->state().vsync_count());
+    WaitUntil([&]() { return primary_client->state().vsync2_count() >= expected_vsync_count; });
+    EXPECT_EQ(expected_vsync_count, primary_client->state().vsync2_count());
+    WaitUntil(
+        [&]() { return primary_client->state().config_latched_count() >= expected_vsync_count; });
     EXPECT_EQ(display::ConfigStamp(expected_vsync_count),
-              primary_client->state().last_vsync_config_stamp());
+              primary_client->state().last_latched_config_stamp());
   }
 }
 
@@ -2011,15 +1996,15 @@ TEST_F(IntegrationTest, VsyncGoesToClientWhoAppliedConfig) {
       &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
   WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
 
-  // The Virtcon client should receive VSync events while its config is applied.
-  // This is the case until the primary client applies a config.
-  EXPECT_EQ(0u, primary_client->state().vsync_count());
-  ASSERT_EQ(0u, virtcon_client->state().vsync_count());
+  // The Virtcon client should receive config latch events while its config is
+  // applied. This is the case until the primary client applies a config.
+  EXPECT_EQ(0u, primary_client->state().config_latched_count());
+  ASSERT_EQ(0u, virtcon_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return virtcon_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kVirtconInitialConfigStamp, virtcon_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(0u, primary_client->state().vsync_count());
-  EXPECT_EQ(1u, virtcon_client->state().vsync_count());
+  WaitUntil([&]() { return virtcon_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kVirtconInitialConfigStamp, virtcon_client->state().last_latched_config_stamp());
+  EXPECT_EQ(0u, primary_client->state().config_latched_count());
+  EXPECT_EQ(1u, virtcon_client->state().config_latched_count());
 
   // Present an image from the primary client.
   static constexpr display::ConfigStamp kPrimaryInitialConfigStamp(2);
@@ -2029,14 +2014,14 @@ TEST_F(IntegrationTest, VsyncGoesToClientWhoAppliedConfig) {
   WaitUntil(
       [&]() { return DisplayEngineSubmittedConfigStamp() > virtcon_initial_driver_config_stamp; });
 
-  // Primary client should receive VSync events after applying a config.
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
-  EXPECT_EQ(1u, virtcon_client->state().vsync_count());
+  // Primary client should receive config latch events after applying a config.
+  ASSERT_EQ(0u, primary_client->state().config_latched_count());
+  EXPECT_EQ(1u, virtcon_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kPrimaryInitialConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, primary_client->state().vsync_count());
-  EXPECT_EQ(1u, virtcon_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kPrimaryInitialConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
+  EXPECT_EQ(1u, virtcon_client->state().config_latched_count());
 }
 
 TEST_F(IntegrationTest, VsyncWhenNewOwnerHasCommittedConfig) {
@@ -2069,17 +2054,17 @@ TEST_F(IntegrationTest, VsyncWhenNewOwnerHasCommittedConfig) {
       {{.layer_id = primary_color_layer_id, .image_id = display::kInvalidImageId}}));
 
   // Disconnect the current owner; the incoming owner must immediately apply its
-  // committed config and receive the VSync for its stamp.
+  // committed config and receive the config latch for its stamp.
   test_utility_client.reset();
   WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
   WaitUntil(
       [&]() { return DisplayEngineSubmittedConfigStamp() > test_utility_driver_config_stamp; });
 
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
+  ASSERT_EQ(0u, primary_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kPrimaryConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kPrimaryConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
 }
 
 // This test case covers the basic interaction between CommitConfig() and VSync
@@ -2109,7 +2094,7 @@ TEST_F(IntegrationTest, VsyncReflectsAppliedConfig) {
   ASSERT_OK(create_color_layer_result);
   display::LayerId color_layer_id = create_color_layer_result.value();
 
-  // Apply a config so the client starts receiving VSync events.
+  // Commit an initial configuration so the display latches a baseline stamp.
   static constexpr display::ConfigStamp kInitialConfigStamp(1);
   ASSERT_EQ(display::kInvalidDriverConfigStamp, DisplayEngineSubmittedConfigStamp());
   ASSERT_OK(primary_client->ApplyLayers(kInitialConfigStamp, {{.layer_id = color_layer_id}}));
@@ -2118,11 +2103,11 @@ TEST_F(IntegrationTest, VsyncReflectsAppliedConfig) {
   const display::DriverConfigStamp initial_driver_config_stamp =
       DisplayEngineSubmittedConfigStamp();
 
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
+  ASSERT_EQ(0u, primary_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kInitialConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kInitialConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
 
   zx::result<display::LayerId> create_layer1_result = primary_client->CreateFullscreenImageLayer();
   zx::result<display::ImageId> create_image1_result = primary_client->CreateFullscreenImage();
@@ -2145,11 +2130,11 @@ TEST_F(IntegrationTest, VsyncReflectsAppliedConfig) {
   const display::DriverConfigStamp no_fence1_driver_config_stamp =
       DisplayEngineSubmittedConfigStamp();
 
-  ASSERT_EQ(1u, primary_client->state().vsync_count());
+  ASSERT_EQ(1u, primary_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 2; });
-  EXPECT_EQ(kNoFence1ConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(2u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 2; });
+  EXPECT_EQ(kNoFence1ConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(2u, primary_client->state().config_latched_count());
 
   // Present another image layer without a wait fence.
   static constexpr display::ConfigStamp kNoFence2ConfigStamp(3);
@@ -2160,11 +2145,11 @@ TEST_F(IntegrationTest, VsyncReflectsAppliedConfig) {
   const display::DriverConfigStamp no_fence2_driver_config_stamp =
       DisplayEngineSubmittedConfigStamp();
 
-  ASSERT_EQ(2u, primary_client->state().vsync_count());
+  ASSERT_EQ(2u, primary_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 3; });
-  EXPECT_EQ(kNoFence2ConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(3u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 3; });
+  EXPECT_EQ(kNoFence2ConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(3u, primary_client->state().config_latched_count());
 
   // Hide the image layer and replace it with a color layer.
   static constexpr display::ConfigStamp kNoImageConfigStamp(4);
@@ -2172,40 +2157,43 @@ TEST_F(IntegrationTest, VsyncReflectsAppliedConfig) {
   ASSERT_OK(primary_client->ApplyLayers(kNoImageConfigStamp, {{.layer_id = color_layer_id}}));
   WaitUntil([&]() { return DisplayEngineSubmittedConfigStamp() > no_fence2_driver_config_stamp; });
 
-  ASSERT_EQ(3u, primary_client->state().vsync_count());
+  ASSERT_EQ(3u, primary_client->state().config_latched_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 4; });
-  EXPECT_EQ(kNoImageConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(4u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 4; });
+  EXPECT_EQ(kNoImageConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(4u, primary_client->state().config_latched_count());
 }
 
 // This test case covers CommitConfig() with configurations that include waiting
 // images. This matches the usage pattern of Scenic with GPU composition.
 //
 // When applying configurations with waiting images, the ConfigStamp reported by
-// VSync events should match the latest committed configuration that doesn't have
-// any waiting image.
+// `OnConfigLatched` events should match the latest committed configuration that
+// doesn't have any waiting image.
 //
 // Here we test the following case:
 //
 //  * CommitConfig({layer1: image_without_fence}) ==> kImageWithoutFenceConfigStamp
-//  - Vsync now should have kImageWithoutFenceConfigStamp
+//  - OnConfigLatched now reports kImageWithoutFenceConfigStamp
 //  * CommitConfig({layer1: image_with_fence}) ==> kImageWithFenceConfigStamp
-//  - Vsync now should have kImageWithoutFenceConfigStamp
+//  - OnConfigLatched remains kImageWithoutFenceConfigStamp
 //  * Signal kImageWithoutFenceConfigStamp
-//  - Vsync now should have kImageWithFenceConfigStamp
+//  - OnConfigLatched now reports kImageWithFenceConfigStamp
 TEST_F(IntegrationTest, CommitConfigWithWaitingImage) {
   // Create and bind primary client.
   std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
       &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
   WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
 
+  const display::DisplayId display_id = primary_client->state().display_id();
+  ASSERT_OK(primary_client->SetVsyncEnabled(display_id, /*enabled=*/true));
+
   zx::result<display::LayerId> create_color_layer_result =
       primary_client->CreateFullscreenColorLayer(kFuchsiaBgra);
   ASSERT_OK(create_color_layer_result);
   display::LayerId color_layer_id = create_color_layer_result.value();
 
-  // Apply a config so the client starts receiving VSync events.
+  // Commit an initial configuration so the display latches a baseline stamp.
   static constexpr display::ConfigStamp kInitialConfigStamp(1);
   ASSERT_EQ(display::kInvalidDriverConfigStamp, DisplayEngineSubmittedConfigStamp());
   ASSERT_OK(primary_client->ApplyLayers(kInitialConfigStamp, {{.layer_id = color_layer_id}}));
@@ -2214,11 +2202,12 @@ TEST_F(IntegrationTest, CommitConfigWithWaitingImage) {
   const display::DriverConfigStamp initial_driver_config_stamp =
       DisplayEngineSubmittedConfigStamp();
 
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
+  ASSERT_EQ(0u, primary_client->state().vsync2_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kInitialConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= 1; });
+  EXPECT_EQ(kInitialConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
+  EXPECT_EQ(1u, primary_client->state().vsync2_count());
 
   zx::result<display::LayerId> create_layer1_result = primary_client->CreateFullscreenImageLayer();
   zx::result<display::ImageId> create_image_without_fence_result =
@@ -2248,30 +2237,32 @@ TEST_F(IntegrationTest, CommitConfigWithWaitingImage) {
   const display::DriverConfigStamp image_without_fence_driver_config_stamp =
       DisplayEngineSubmittedConfigStamp();
 
-  ASSERT_EQ(1u, primary_client->state().vsync_count());
+  ASSERT_EQ(1u, primary_client->state().vsync2_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 2; });
-  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(2u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= 2; });
+  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(2u, primary_client->state().config_latched_count());
+  EXPECT_EQ(2u, primary_client->state().vsync2_count());
 
   // Present an image layer whose image is not ready yet. The Display
-  // Coordinator must wait on the fence. VSync events must report the previous
-  // configuration.
+  // Coordinator must wait on the fence. The latched stamp must remain at the
+  // previous configuration.
   static constexpr display::ConfigStamp kImageWithFenceConfigStamp(3);
   ASSERT_OK(primary_client->ApplyLayers(kImageWithFenceConfigStamp,
                                         {{.layer_id = layer1_id,
                                           .image_id = image_with_fence_id,
                                           .image_ready_wait_event_id = image_ready_fence.id}}));
 
-  ASSERT_EQ(2u, primary_client->state().vsync_count());
+  ASSERT_EQ(2u, primary_client->state().vsync2_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 3; });
-  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(3u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= 3; });
+  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(2u, primary_client->state().config_latched_count());
+  EXPECT_EQ(3u, primary_client->state().vsync2_count());
 
   // Signal the event, marking the image ready. The Coordinator must apply the
   // configuration kImageWithFenceConfigStamp, which includes the image that is
-  // now ready. Once the configuration is applied, the next VSync must reflect
+  // now ready. Once the configuration is applied, the next VSync must latch
   // it.
   ASSERT_EQ(image_without_fence_driver_config_stamp, DisplayEngineSubmittedConfigStamp());
   image_ready_fence.event.signal(0u, ZX_EVENT_SIGNALED);
@@ -2279,27 +2270,28 @@ TEST_F(IntegrationTest, CommitConfigWithWaitingImage) {
     return DisplayEngineSubmittedConfigStamp() > image_without_fence_driver_config_stamp;
   });
 
-  ASSERT_EQ(3u, primary_client->state().vsync_count());
+  ASSERT_EQ(3u, primary_client->state().vsync2_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 4; });
-  EXPECT_EQ(kImageWithFenceConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(4u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= 4; });
+  EXPECT_EQ(kImageWithFenceConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(3u, primary_client->state().config_latched_count());
+  EXPECT_EQ(4u, primary_client->state().vsync2_count());
 }
 
 // This test case covers CommitConfig() when a committed configuration removes a layer
 // with a waiting image from a previously committed configuration.
 //
-// VSync events should never include the ConfigStamp of the configuration with the
-// waiting image, because that image never becomes ready.
+// `OnConfigLatched` events should never include the ConfigStamp of the
+// configuration with the waiting image, because that image never becomes ready.
 //
 // Here we test the following case:
 //
 //  * CommitConfig({layer1: image_without_fence}) ==> kImageWithoutFenceConfigStamp
-//  - Vsync now should have kImageWithoutFenceConfigStamp
+//  - OnConfigLatched now reports kImageWithoutFenceConfigStamp
 //  * CommitConfig({layerA: img1, waiting on fence}) ==> kImageWithFenceConfigStamp
-//  - Vsync now should have kImageWithoutFenceConfigStamp
+//  - OnConfigLatched remains kImageWithoutFenceConfigStamp
 //  * CommitConfig({}) ==> kNoImageConfigStamp
-//  - Vsync now should have kNoImageConfigStamp
+//  - OnConfigLatched now reports kNoImageConfigStamp
 //
 // The fence is never signaled.
 TEST_F(IntegrationTest, CommitConfigRemovesLayerWithWaitingImage) {
@@ -2308,12 +2300,15 @@ TEST_F(IntegrationTest, CommitConfigRemovesLayerWithWaitingImage) {
       &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
   WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
 
+  const display::DisplayId display_id = primary_client->state().display_id();
+  ASSERT_OK(primary_client->SetVsyncEnabled(display_id, /*enabled=*/true));
+
   zx::result<display::LayerId> create_color_layer_result =
       primary_client->CreateFullscreenColorLayer(kFuchsiaBgra);
   ASSERT_OK(create_color_layer_result);
   display::LayerId color_layer_id = create_color_layer_result.value();
 
-  // Apply a config so the client starts receiving VSync events.
+  // Commit an initial configuration so the display latches a baseline stamp.
   static constexpr display::ConfigStamp kInitialConfigStamp(1);
   ASSERT_EQ(display::kInvalidDriverConfigStamp, DisplayEngineSubmittedConfigStamp());
   ASSERT_OK(primary_client->ApplyLayers(kInitialConfigStamp, {{.layer_id = color_layer_id}}));
@@ -2322,11 +2317,12 @@ TEST_F(IntegrationTest, CommitConfigRemovesLayerWithWaitingImage) {
   const display::DriverConfigStamp initial_driver_config_stamp =
       DisplayEngineSubmittedConfigStamp();
 
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
+  ASSERT_EQ(0u, primary_client->state().vsync2_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kInitialConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= 1; });
+  EXPECT_EQ(kInitialConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
+  EXPECT_EQ(1u, primary_client->state().vsync2_count());
 
   zx::result<display::LayerId> create_layer1_result = primary_client->CreateFullscreenImageLayer();
   zx::result<display::ImageId> create_image_without_fence_result =
@@ -2356,15 +2352,16 @@ TEST_F(IntegrationTest, CommitConfigRemovesLayerWithWaitingImage) {
   const display::DriverConfigStamp image_without_fence_driver_config_stamp =
       DisplayEngineSubmittedConfigStamp();
 
-  ASSERT_EQ(1u, primary_client->state().vsync_count());
+  ASSERT_EQ(1u, primary_client->state().vsync2_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 2; });
-  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(2u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= 2; });
+  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(2u, primary_client->state().config_latched_count());
+  EXPECT_EQ(2u, primary_client->state().vsync2_count());
 
   // Present an image layer whose image is not ready yet. The Display
-  // Coordinator must wait on the event. VSync events must report the previous
-  // configuration.
+  // Coordinator must wait on the event. The latched stamp must remain at the
+  // previous configuration.
   static constexpr display::ConfigStamp kImageWithFenceConfigStamp(3);
   ASSERT_EQ(image_without_fence_driver_config_stamp, DisplayEngineSubmittedConfigStamp());
   ASSERT_OK(primary_client->ApplyLayers(kImageWithFenceConfigStamp,
@@ -2372,11 +2369,12 @@ TEST_F(IntegrationTest, CommitConfigRemovesLayerWithWaitingImage) {
                                           .image_id = image_with_fence_id,
                                           .image_ready_wait_event_id = image_ready_fence.id}}));
 
-  ASSERT_EQ(2u, primary_client->state().vsync_count());
+  ASSERT_EQ(2u, primary_client->state().vsync2_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 3; });
-  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(3u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= 3; });
+  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(2u, primary_client->state().config_latched_count());
+  EXPECT_EQ(3u, primary_client->state().vsync2_count());
 
   // Replace the image layer with a solid color fill layer. The Coordinator must
   // "skip over" the image layer that is not ready, and apply the configuration
@@ -2388,38 +2386,39 @@ TEST_F(IntegrationTest, CommitConfigRemovesLayerWithWaitingImage) {
     return DisplayEngineSubmittedConfigStamp() > image_without_fence_driver_config_stamp;
   });
 
-  // On Vsync, the configuration stamp client receives on Vsync event message
-  // will be the latest one applied to the display controller, since the waiting
-  // image has been removed from the configuration.
-  ASSERT_EQ(3u, primary_client->state().vsync_count());
+  // On VSync, the latched config stamp will be the latest one applied to the
+  // display controller, since the waiting image has been removed from the
+  // configuration.
+  ASSERT_EQ(3u, primary_client->state().vsync2_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 4; });
-  EXPECT_EQ(kNoImageConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(4u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= 4; });
+  EXPECT_EQ(kNoImageConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(3u, primary_client->state().config_latched_count());
+  EXPECT_EQ(4u, primary_client->state().vsync2_count());
 }
 
 // This test case covers CommitConfig() assigning two different waiting images to
 // the same layer in two different committed configs. The second image becomes
 // ready at some point, while the first image remains waiting forever.
 //
-// VSync events should never include the ConfigStamp of the configuration with
-// the first waiting image. After the second image's waiting fence is signaled,
-// the ConfigStamp for the configuration using that second image should be
-// included in VSync events.
+// `OnConfigLatched` events should never include the ConfigStamp of the
+// configuration with the first waiting image. After the second image's waiting
+// fence is signaled, the ConfigStamp for the configuration using that second
+// image should be reported by `OnConfigLatched`.
 //
 // Here we test the following case:
 //
 //  * CommitConfig({layer1: image_without_fence}) ==> kImageWithoutFenceConfigStamp
-//  - Vsync now should have kImageWithoutFenceConfigStamp
+//  - OnConfigLatched now reports kImageWithoutFenceConfigStamp
 //  * CommitConfig({layer1: image_with_fence1, waiting on fence1}) ==> kImageWithFence1ConfigStamp
-//  - Vsync now should have kImageWithoutFenceConfigStamp since fence1 is not signaled
+//  - OnConfigLatched remains kImageWithoutFenceConfigStamp since fence1 is not signaled
 //  * CommitConfig({layerA: image_with_fence2, waiting on fence2}) ==> kImageWithFence2ConfigStamp
-//  - Vsync now should have kImageWithoutFenceConfigStamp since fence1 and fence2 are not
+//  - OnConfigLatched remains kImageWithoutFenceConfigStamp since fence1 and fence2 are not
 //  signaled
 //  * Signal fence2
-//  - Vsync now should have kImageWithFence2ConfigStamp.
+//  - OnConfigLatched now reports kImageWithFence2ConfigStamp.
 //  * Signal fence1
-//  - Vsync should still have kImageWithFence2ConfigStamp.
+//  - OnConfigLatched remains kImageWithFence2ConfigStamp.
 //
 // fence1, the first fence, is never signaled.
 TEST_F(IntegrationTest, CommitConfigSkipsConfigWithWaitingImage) {
@@ -2427,6 +2426,9 @@ TEST_F(IntegrationTest, CommitConfigSkipsConfigWithWaitingImage) {
   std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
       &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
   WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
+
+  const display::DisplayId display_id = primary_client->state().display_id();
+  ASSERT_OK(primary_client->SetVsyncEnabled(display_id, /*enabled=*/true));
 
   zx::result<display::LayerId> create_layer1_result = primary_client->CreateFullscreenImageLayer();
   zx::result<display::ImageId> create_image_without_fence_result =
@@ -2456,7 +2458,7 @@ TEST_F(IntegrationTest, CommitConfigSkipsConfigWithWaitingImage) {
   TestFidlClient::EventInfo image_ready_fence2 =
       std::move(create_image_ready_fence2_result.value());
 
-  // Apply a config so the client starts receiving VSync events.
+  // Commit an initial configuration so the display latches a baseline stamp.
   static constexpr display::ConfigStamp kImageWithoutFenceConfigStamp(2);
   ASSERT_EQ(display::kInvalidDriverConfigStamp, DisplayEngineSubmittedConfigStamp());
   ASSERT_OK(
@@ -2467,46 +2469,49 @@ TEST_F(IntegrationTest, CommitConfigSkipsConfigWithWaitingImage) {
   const display::DriverConfigStamp image_without_fence_driver_config_stamp =
       DisplayEngineSubmittedConfigStamp();
 
-  ASSERT_EQ(0u, primary_client->state().vsync_count());
+  ASSERT_EQ(0u, primary_client->state().vsync2_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(1u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= 1; });
+  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
+  EXPECT_EQ(1u, primary_client->state().vsync2_count());
 
   // Present an image layer whose image is not ready yet. The Display
-  // Coordinator must wait on the event. VSync events must report the previous
-  // configuration.
+  // Coordinator must wait on the event. The latched stamp must remain at the
+  // previous configuration.
   static constexpr display::ConfigStamp kImageWithFence1ConfigStamp(3);
   ASSERT_OK(primary_client->ApplyLayers(kImageWithFence1ConfigStamp,
                                         {{.layer_id = layer1_id,
                                           .image_id = image_with_fence1_id,
                                           .image_ready_wait_event_id = image_ready_fence1.id}}));
 
-  ASSERT_EQ(1u, primary_client->state().vsync_count());
+  ASSERT_EQ(1u, primary_client->state().vsync2_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 2; });
-  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(2u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= 2; });
+  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
+  EXPECT_EQ(2u, primary_client->state().vsync2_count());
 
   // Present another image layer whose image is not ready. By the same
-  // reasoning as above, VSync events must still report the same
-  // configuration as above.
+  // reasoning as above, the latched stamp must remain at the same
+  // configuration.
   static constexpr display::ConfigStamp kImageWithFence2ConfigStamp(4);
   ASSERT_OK(primary_client->ApplyLayers(kImageWithFence2ConfigStamp,
                                         {{.layer_id = layer1_id,
                                           .image_id = image_with_fence2_id,
                                           .image_ready_wait_event_id = image_ready_fence2.id}}));
 
-  ASSERT_EQ(2u, primary_client->state().vsync_count());
+  ASSERT_EQ(2u, primary_client->state().vsync2_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 3; });
-  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(3u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= 3; });
+  EXPECT_EQ(kImageWithoutFenceConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
+  EXPECT_EQ(3u, primary_client->state().vsync2_count());
 
   // Signal the second image's event. The Coordinator must "skip over" the
   // configuration that includes the first image, and apply the configuration
   // that includes the second image. Once the configuration is applied, the next
-  // VSync must reflect it.
+  // VSync must latch it.
   ASSERT_EQ(image_without_fence_driver_config_stamp, DisplayEngineSubmittedConfigStamp());
   image_ready_fence2.event.signal(0u, ZX_EVENT_SIGNALED);
   WaitUntil([&]() {
@@ -2515,16 +2520,17 @@ TEST_F(IntegrationTest, CommitConfigSkipsConfigWithWaitingImage) {
   const display::DriverConfigStamp image_with_fence2_driver_config_stamp =
       DisplayEngineSubmittedConfigStamp();
 
-  ASSERT_EQ(3u, primary_client->state().vsync_count());
+  ASSERT_EQ(3u, primary_client->state().vsync2_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 4; });
-  EXPECT_EQ(kImageWithFence2ConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(4u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= 4; });
+  EXPECT_EQ(kImageWithFence2ConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(2u, primary_client->state().config_latched_count());
+  EXPECT_EQ(4u, primary_client->state().vsync2_count());
 
   // Signal the first image's event. Since we have displayed a newer image, signaling the
   // old event associated with the old image shouldn't trigger ReapplyConfig().
-  // We should still see |apply_config_stamp_2| as the latest presented config
-  // stamp in the client.
+  // We should still see kImageWithFence2ConfigStamp as the latest latched
+  // config stamp in the client.
   image_ready_fence1.event.signal(0u, ZX_EVENT_SIGNALED);
 
   // TODO(https://fxbug.dev/388885807): This check can have a false positive
@@ -2539,11 +2545,12 @@ TEST_F(IntegrationTest, CommitConfigSkipsConfigWithWaitingImage) {
   }
   EXPECT_EQ(image_with_fence2_driver_config_stamp, DisplayEngineSubmittedConfigStamp());
 
-  ASSERT_EQ(4u, primary_client->state().vsync_count());
+  ASSERT_EQ(4u, primary_client->state().vsync2_count());
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 5; });
-  EXPECT_EQ(kImageWithFence2ConfigStamp, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(5u, primary_client->state().vsync_count());
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= 5; });
+  EXPECT_EQ(kImageWithFence2ConfigStamp, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(2u, primary_client->state().config_latched_count());
+  EXPECT_EQ(5u, primary_client->state().vsync2_count());
 }
 
 TEST_F(IntegrationTest, SetDisplayPowerModeWithUnknownDisplayFails) {
@@ -2794,21 +2801,15 @@ TEST_F(IntegrationTest, SplitClientReceivesConfigLatchedOnceAndNoLegacyVsync) {
   WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
 
   const display::DisplayId display_id = primary_client->state().display_id();
-  static constexpr std::array<std::string_view, 3> kClientInspectPath = {"display", "clients",
-                                                                         "client-1"};
   const std::string display_node_name = std::format("display-{}", display_id.value());
   const std::array<std::string_view, 2> display_inspect_path = {"display", display_node_name};
 
-  EXPECT_EQ(std::optional<bool>(false), ReadCoordinatorInspectProperty<inspect::BoolPropertyValue>(
-                                            kClientInspectPath, "uses_split_vsync_events"));
   EXPECT_EQ(std::optional<uint64_t>(0u),
             ReadCoordinatorInspectProperty<inspect::UintPropertyValue>(
                 display_inspect_path, "latest_latched_driver_config_stamp"));
 
   ASSERT_OK(primary_client->SetVsyncEnabled(display_id, /*enabled=*/false));
   ASSERT_OK(primary_client->GetLastCommittedConfigStamp());
-  EXPECT_EQ(std::optional<bool>(true), ReadCoordinatorInspectProperty<inspect::BoolPropertyValue>(
-                                           kClientInspectPath, "uses_split_vsync_events"));
 
   zx::result<display::LayerId> create_layer_result =
       primary_client->CreateFullscreenColorLayer(kFuchsiaBgra);
@@ -2895,7 +2896,7 @@ TEST_F(IntegrationTest, SplitClientVsyncEnabledReceivesVsync2) {
   EXPECT_EQ(0u, primary_client->state().vsync_count());
 }
 
-TEST_F(IntegrationTest, SetVsyncEnabledUnknownDisplayIgnoredAfterOptIn) {
+TEST_F(IntegrationTest, SetVsyncEnabledUnknownDisplayIgnored) {
   std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
       &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
   WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
@@ -2912,10 +2913,19 @@ TEST_F(IntegrationTest, SetVsyncEnabledUnknownDisplayIgnoredAfterOptIn) {
   WaitUntil(
       [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
   TriggerDisplayEngineVsync();
-
   WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
-  EXPECT_EQ(1u, primary_client->state().config_latched_count());
-  EXPECT_EQ(kStamp1, primary_client->state().last_latched_config_stamp());
+
+  // Commit and latch a second configuration to fence any `OnVsync2` that could
+  // have been queued after `kStamp1`'s `OnConfigLatched` on the first tick.
+  const display::DriverConfigStamp stamp1_driver = DisplayEngineSubmittedConfigStamp();
+  constexpr display::ConfigStamp kStamp2(2);
+  ASSERT_OK(primary_client->ApplyLayers(kStamp2, {{.layer_id = create_layer_result.value()}}));
+  WaitUntil([&]() { return DisplayEngineSubmittedConfigStamp() != stamp1_driver; });
+  TriggerDisplayEngineVsync();
+
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 2; });
+  EXPECT_EQ(2u, primary_client->state().config_latched_count());
+  EXPECT_EQ(kStamp2, primary_client->state().last_latched_config_stamp());
   EXPECT_EQ(0u, primary_client->state().vsync_count());
   EXPECT_EQ(0u, primary_client->state().vsync2_count());
 }
@@ -2942,7 +2952,7 @@ TEST_F(IntegrationTest, SetVsyncEnabledByNonOwnerAppliesOnOwnershipGain) {
   WaitUntil(
       [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
   TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
   EXPECT_EQ(0u, virtcon_client->state().vsync2_count());
 
   // When primary disconnects, virtcon gains ownership and immediately receives
@@ -3005,35 +3015,6 @@ TEST_F(IntegrationTest, SplitClientReceivesConfigLatchedAfterLosingOwnership) {
   EXPECT_EQ(kVirtconStamp, virtcon_client->state().last_latched_config_stamp());
   EXPECT_EQ(0u, virtcon_client->state().vsync2_count());
   EXPECT_EQ(0u, virtcon_client->state().vsync_count());
-}
-
-TEST_F(IntegrationTest, LegacyClientUnchangedWithSplitCapableCoordinator) {
-  std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
-      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
-  WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
-
-  zx::result<display::LayerId> create_layer_result =
-      primary_client->CreateFullscreenColorLayer(kFuchsiaBgra);
-  ASSERT_OK(create_layer_result);
-
-  constexpr display::ConfigStamp kStamp1(1);
-  ASSERT_OK(primary_client->ApplyLayers(kStamp1, {{.layer_id = create_layer_result.value()}}));
-  WaitUntil(
-      [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
-  TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
-
-  const display::DriverConfigStamp stamp1_driver = DisplayEngineSubmittedConfigStamp();
-  constexpr display::ConfigStamp kStamp2(2);
-  ASSERT_OK(primary_client->ApplyLayers(kStamp2, {{.layer_id = create_layer_result.value()}}));
-  WaitUntil([&]() { return DisplayEngineSubmittedConfigStamp() != stamp1_driver; });
-  TriggerDisplayEngineVsync();
-  WaitUntil([&]() { return primary_client->state().last_vsync_config_stamp() == kStamp2; });
-
-  EXPECT_EQ(2u, primary_client->state().vsync_count());
-  EXPECT_EQ(kStamp2, primary_client->state().last_vsync_config_stamp());
-  EXPECT_EQ(0u, primary_client->state().vsync2_count());
-  EXPECT_EQ(0u, primary_client->state().config_latched_count());
 }
 
 TEST_F(IntegrationTest, ImagesRetiredOnlyOnLatch) {
@@ -3136,54 +3117,6 @@ TEST_F(IntegrationTest, Vsync2AckThrottling) {
     return primary_client->state().vsync2_count() >= kThrottleWatermark + kThrottleBufferSize;
   });
   EXPECT_EQ(0u, primary_client->state().vsync_count());
-}
-
-TEST_F(IntegrationTest, ThrottledLegacyVsyncNotMorphedIntoVsync2AfterOptIn) {
-  std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
-      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
-  WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
-
-  zx::result<display::LayerId> create_layer_result =
-      primary_client->CreateFullscreenColorLayer(kFuchsiaBgra);
-  ASSERT_OK(create_layer_result);
-
-  constexpr display::ConfigStamp kStamp1(1);
-  ASSERT_OK(primary_client->ApplyLayers(kStamp1, {{.layer_id = create_layer_result.value()}}));
-  WaitUntil(
-      [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
-
-  static constexpr uint64_t kThrottleWatermark = ClientVsyncQueue::kThrottleWatermark;
-  static constexpr uint64_t kThrottleBufferSize = ClientVsyncQueue::kThrottleBufferSize;
-  for (uint64_t i = 0; i < kThrottleWatermark + kThrottleBufferSize; ++i) {
-    TriggerDisplayEngineVsync();
-  }
-
-  WaitUntil([&]() { return primary_client->state().vsync_count() >= kThrottleWatermark; });
-  ASSERT_NE(display::kInvalidVsyncAckCookie, primary_client->state().last_vsync_ack_cookie());
-
-  // Wait until all ProcessDisplayVsync tasks have run on driver_dispatcher_
-  // (pushing the trailing kThrottleBufferSize legacy messages into vsync_queue_)
-  // before sending SetVsyncEnabled(false) on the separate Coordinator channel.
-  static constexpr std::array<std::string_view, 2> kVsyncMonitorPath = {"display", "vsync_monitor"};
-  WaitUntil([&]() {
-    std::optional<uint64_t> vsync_count =
-        ReadCoordinatorInspectProperty<inspect::UintPropertyValue>(kVsyncMonitorPath,
-                                                                   "vsync_count");
-    return vsync_count.has_value() && *vsync_count >= kThrottleWatermark + kThrottleBufferSize;
-  });
-
-  // Opt into split mode with VSync disabled while legacy messages are buffered.
-  const display::DisplayId display_id = primary_client->state().display_id();
-  ASSERT_OK(primary_client->SetVsyncEnabled(display_id, /*enabled=*/false));
-
-  // Draining the throttled queue must deliver the pre-switch buffered messages
-  // as legacy OnVsync, not morph them into OnVsync2.
-  ASSERT_OK(primary_client->AcknowledgeVsync(primary_client->state().last_vsync_ack_cookie()));
-  WaitUntil([&]() {
-    return primary_client->state().vsync_count() >= kThrottleWatermark + kThrottleBufferSize;
-  });
-  EXPECT_EQ(kThrottleWatermark + kThrottleBufferSize, primary_client->state().vsync_count());
-  EXPECT_EQ(0u, primary_client->state().vsync2_count());
 }
 
 }  // namespace

@@ -475,7 +475,7 @@ pub fn new_fs(
     let kernel = current_task.kernel();
 
     // EROFS is strictly read-only.
-    if !options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY) {
+    if !options.flags.contains(FileSystemFlags::RDONLY) {
         return Err(errno!(EROFS));
     }
 
@@ -871,7 +871,7 @@ mod tests {
             ] {
                 let options = FileSystemOptions {
                     source: "/image.bin".into(),
-                    flags: FileSystemFlags::RDONLY.into(),
+                    flags: FileSystemFlags::RDONLY,
                     params: MountParams::parse(bad_param.into()).expect("parse MountParams"),
                 };
                 assert_eq!(new_fs(current_task, options).map(|_| ()), error!(EINVAL));
@@ -1402,7 +1402,7 @@ mod tests {
             create_vmo_count,
             true,
             None,
-            FileSystemOptions { flags: FileSystemFlags::RDONLY.into(), ..Default::default() },
+            FileSystemOptions { flags: FileSystemFlags::RDONLY, ..Default::default() },
         );
         let ns = Namespace::new(fs.clone());
         (fs, ns)

@@ -5,6 +5,8 @@
 #ifndef SRC_DEVELOPER_FORENSICS_FEEDBACK_DATA_SYSTEM_LOG_RECORDER_ENCODING_LZ4_ENCODER_H_
 #define SRC_DEVELOPER_FORENSICS_FEEDBACK_DATA_SYSTEM_LOG_RECORDER_ENCODING_LZ4_ENCODER_H_
 
+#include <cstddef>
+#include <optional>
 #include <string>
 
 #include <lz4/lz4.h>
@@ -25,13 +27,13 @@ class Lz4Encoder : public Encoder {
  public:
   Lz4Encoder();
 
-  virtual ~Lz4Encoder();
-
-  virtual EncodingVersion GetEncodingVersion() const { return EncodingVersion::kLz4; }
+  ~Lz4Encoder() override;
 
   // |Encoder|
-  virtual std::string Encode(const std::string& data);
-  virtual void Reset();
+  EncodingVersion GetEncodingVersion() const override { return EncodingVersion::kLz4; }
+  std::optional<size_t> MaxEncodeSize() const override;
+  std::string Encode(const std::string& msg) override;
+  void Reset() override;
 
  private:
   LZ4_stream_t* stream_;

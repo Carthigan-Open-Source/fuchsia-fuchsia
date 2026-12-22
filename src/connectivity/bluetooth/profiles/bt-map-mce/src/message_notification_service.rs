@@ -412,10 +412,7 @@ impl ObexServerHandler for ServerHandler {
         ))
     }
 
-    async fn get_data(
-        &mut self,
-        _headers: HeaderSet,
-    ) -> Result<(Vec<u8>, HeaderSet), ObexOperationError> {
+    async fn get_data(&mut self, _headers: HeaderSet) -> Result<GetResponse, ObexOperationError> {
         Err(new_operation_error(
             OperationResponseCode::MethodNotAllowed,
             "Get Data not yet implemented",

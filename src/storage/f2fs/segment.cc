@@ -4,6 +4,7 @@
 
 #include "src/storage/f2fs/segment.h"
 
+#include <fbl/alloc_checker.h>
 #include <safemath/checked_math.h>
 
 #include "src/storage/f2fs/bcache.h"
@@ -1408,40 +1409,61 @@ zx_status_t SegmentManager::BuildSitInfo() {
   const Checkpoint &ckpt = superblock_info_.GetCheckpoint();
   uint32_t sit_segs;
 
+  // get information related with SIT
+  sit_segs = raw_super.segment_count_sit / 2;
+  auto sit_blocks = safemath::CheckMul<uint32_t>(sit_segs, superblock_info_.GetBlocksPerSeg());
+  if (!sit_blocks.IsValid() ||
+      uint64_t{TotalSegs()} > uint64_t{sit_blocks.ValueOrDie()} * kSitEntryPerBlock) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
   // allocate memory for SIT information
   sit_info_ = std::make_unique<SitInfo>();
 
   SitInfo *sit_i = sit_info_.get();
-  if (sit_i->sentries = std::make_unique<SegmentEntry[]>(TotalSegs()); !sit_i->sentries) {
+  fbl::AllocChecker ac;
+  sit_i->sentries.reset(new (&ac) SegmentEntry[TotalSegs()]);
+  if (!ac.check()) {
     return ZX_ERR_NO_MEMORY;
   }
 
-  sit_i->dirty_sentries_bitmap.Reset(TotalSegs());
+  if (zx_status_t status = sit_i->dirty_sentries_bitmap.Reset(TotalSegs()); status != ZX_OK) {
+    return status;
+  }
 
   for (uint32_t start = 0; start < TotalSegs(); ++start) {
-    sit_i->sentries[start].cur_valid_map.Reset(GetBitSize(kSitVBlockMapSize));
-    sit_i->sentries[start].ckpt_valid_map.Reset(GetBitSize(kSitVBlockMapSize));
+    if (zx_status_t status =
+            sit_i->sentries[start].cur_valid_map.Reset(GetBitSize(kSitVBlockMapSize));
+        status != ZX_OK) {
+      return status;
+    }
+    if (zx_status_t status =
+            sit_i->sentries[start].ckpt_valid_map.Reset(GetBitSize(kSitVBlockMapSize));
+        status != ZX_OK) {
+      return status;
+    }
   }
 
   if (superblock_info_.GetSegsPerSec() > 1) {
-    if (sit_i->sec_entries = std::make_unique<SectionEntry[]>(superblock_info_.GetTotalSections());
-        !sit_i->sec_entries) {
+    fbl::AllocChecker sec_ac;
+    sit_i->sec_entries.reset(new (&sec_ac) SectionEntry[superblock_info_.GetTotalSections()]);
+    if (!sec_ac.check()) {
       return ZX_ERR_NO_MEMORY;
     }
   }
 
   uint32_t bitmap_size = superblock_info_.GetSitBitmapSize();
-  // get information related with SIT
-  sit_segs = raw_super.segment_count_sit / 2;
 
   // setup SIT bitmap from ckeckpoint pack
-  sit_i->sit_bitmap.Reset(GetBitSize(bitmap_size));
+  if (zx_status_t status = sit_i->sit_bitmap.Reset(GetBitSize(bitmap_size)); status != ZX_OK) {
+    return status;
+  }
   CloneBits(sit_i->sit_bitmap, superblock_info_.GetSitBitmap(), 0, GetBitSize(bitmap_size));
 
   auto cur_time = time(nullptr);
 
   sit_i->sit_base_addr = raw_super.sit_blkaddr;
-  sit_i->sit_blocks = sit_segs << superblock_info_.GetLogBlocksPerSeg();
+  sit_i->sit_blocks = sit_blocks.ValueOrDie();
   sit_i->written_valid_blocks = safemath::checked_cast<block_t>(ckpt.valid_block_count.get());
   sit_i->bitmap_size = bitmap_size;
   sit_i->dirty_sentries = 0;

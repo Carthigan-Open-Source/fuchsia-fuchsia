@@ -74,12 +74,23 @@ fn format_claimed_by_other(serial: &str, owner: &str) -> String {
     }
 }
 
+fn format_serial_required(target: &Option<String>) -> String {
+    let subject = match target {
+        Some(spec) if !spec.is_empty() => format!("target {spec:?}"),
+        _ => "the target".to_string(),
+    };
+    format!(
+        "Agent target ownership is enabled, but {subject} has no verifiable serial number. \
+         Run `ffx target list` to find a target with a serial, claim it via \
+         `ffx agent claim id:<serial>`, and target it by `-t id:<serial>` or nodename."
+    )
+}
+
 /// Errors returned by agent session identity resolution and target lockfile operations.
 ///
-/// Variant `String` fields (`InvalidTarget`, `NotClaimed`, and `ClaimedByOther`) retain the raw,
-/// unescaped values so programmatic callers can inspect them verbatim; `Display` escapes terminal
-/// control characters (C0, DEL, and C1). Callers printing extracted fields directly to a terminal
-/// should escape them first.
+/// Variant `String` fields retain the raw, unescaped values so programmatic callers can inspect
+/// them verbatim; `Display` escapes terminal control characters (C0, DEL, and C1). Callers
+/// printing extracted fields directly to a terminal should escape them first.
 #[derive(Debug, Error)]
 pub enum AgentLockError {
     /// Agent environment was detected, but no valid session identifier could be resolved.
@@ -106,7 +117,37 @@ pub enum AgentLockError {
         owner: String,
     },
 
+    /// Agent target ownership requires a target serial number to verify against `<serial>.lock`,
+    /// but either a direct address/transport specifier bypassed discovery or the resolved target
+    /// reported no serial number.
+    #[error("{}", format_serial_required(.target))]
+    TargetSerialRequired {
+        /// Display name or specifier of the target, or `None` if unavailable.
+        target: Option<String>,
+    },
+
     /// I/O error occurred during lockfile operations.
     #[error("I/O error accessing agent lockfile: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl AgentLockError {
+    /// Converts this error into `Error::User` for actionable ownership and specifier failures, or
+    /// `Error::Unexpected` for lockfile I/O errors.
+    pub fn into_command_error(self) -> ffx_command_error::Error {
+        match self {
+            Self::MissingSessionId
+            | Self::InvalidTarget(_)
+            | Self::NotClaimed(_)
+            | Self::ClaimedByOther { .. }
+            | Self::TargetSerialRequired { .. } => ffx_command_error::user_error!(self),
+            Self::Io(_) => ffx_command_error::bug!(self),
+        }
+    }
+}
+
+impl From<AgentLockError> for ffx_command_error::Error {
+    fn from(err: AgentLockError) -> Self {
+        err.into_command_error()
+    }
 }

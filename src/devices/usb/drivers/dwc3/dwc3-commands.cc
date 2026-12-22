@@ -285,9 +285,9 @@ bool Dwc3::CmdEpUpdateTransfer(const Endpoint& ep) {
                       "%s: ep%d has no valid transfer resource ID (rsrc_id=0x%08x)", __func__,
                       ep_num, ep.rsrc_id);
 
-  // The TRBs live in uncached (device) memory and the DEPCMD write is the doorbell that makes the
-  // controller fetch them, so the TRB writes (including HWO) must be complete before it. Update
-  // writes no DEPCMDPARn registers whose MMIO writes might otherwise sit in between.
+  // The TRBs live in uncached (device) or coherent memory and the DEPCMD write is the doorbell that
+  // makes the controller fetch them, so the TRB writes (including HWO) must be complete before it.
+  // Update writes no DEPCMDPARn registers whose MMIO writes might otherwise sit in between.
   const uint32_t cmd_val = DEPCMD::Get(ep_num)
                                .FromValue(0)
                                .set_CMDTYP(DEPCMD::DEPUPDXFER)

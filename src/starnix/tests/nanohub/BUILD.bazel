@@ -1,0 +1,62 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//src/starnix/build:starnix_linux_executable.bzl", "starnix_linux_executable")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = [
+        "src/fake_datachannel.rs",
+        "src/fake_display_server.rs",
+        "src/fake_nanohub_server.rs",
+        "src/fake_socket_tunnel.rs",
+        "src/main.rs",
+    ],
+    binary_name = "starnix_nanohub_module_test",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.google.nanohub:fuchsia.hardware.google.nanohub_rust",
+        "//sdk/fidl/fuchsia.hardware.sockettunnel:fuchsia.hardware.sockettunnel_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-sync",
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+starnix_linux_executable(
+    name = "generate_linux_nanohub_module",
+    testonly = True,
+    srcs = [
+        "src/endpoint_reader.cc",
+        "src/gpio.h",
+    ],
+)
+
+fx_component_manifest(
+    name = "nanohub_container_manifest",
+    component_name = "nanohub_container",
+    includes = ["//src/starnix/containers:container.shard"],
+    manifest = "meta/nanohub_container.cml",
+)
+
+fx_component(
+    name = "nanohub_container",
+    compiled_manifest = ":nanohub_container_manifest",
+)

@@ -57,6 +57,7 @@ rustc_library(
         "//src/starnix/modules/framebuffer",
         "//src/starnix/modules/functionfs",
         "//src/starnix/modules/fuse",
+        "//src/starnix/modules/generic_netlink",
         "//src/starnix/modules/goog_chip_info",
         "//src/starnix/modules/gpu",
         "//src/starnix/modules/gralloc",

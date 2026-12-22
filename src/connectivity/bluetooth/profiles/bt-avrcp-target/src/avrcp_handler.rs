@@ -329,6 +329,7 @@ mod tests {
     use crate::media::media_state::tests::create_player_status;
     use crate::types::MAX_NOTIFICATION_EVENT_QUEUE_SIZE;
     use assert_matches::assert_matches;
+    use core::task::Poll;
     use diagnostics_assertions::{AnyProperty, assert_data_tree};
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_avrcp::{
@@ -342,7 +343,6 @@ mod tests {
     };
     use fuchsia_inspect::Inspector;
     use fuchsia_inspect_derive::WithInspect;
-    use futures::task::Poll;
 
     #[fuchsia::test]
     fn inspect_registration_lifecycle() {

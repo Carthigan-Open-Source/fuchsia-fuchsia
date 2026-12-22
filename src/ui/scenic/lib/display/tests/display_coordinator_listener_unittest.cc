@@ -62,7 +62,8 @@ TEST_F(DisplayCoordinatorListenerBasicTest, ConstructorArgs) {
   auto [listener_client, listener_server] =
       fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
   DisplayCoordinatorListener listener(std::move(listener_server), /*on_displays_changed=*/nullptr,
-                                      /*on_vsync=*/nullptr, /*on_client_ownership_change=*/nullptr);
+                                      /*on_vsync=*/nullptr, /*on_client_ownership_change=*/nullptr,
+                                      /*on_vsync2=*/nullptr, /*on_config_latched=*/nullptr);
 }
 
 TEST_F(DisplayCoordinatorListenerTest, OnDisplaysChanged) {
@@ -76,7 +77,8 @@ TEST_F(DisplayCoordinatorListenerTest, OnDisplaysChanged) {
   };
 
   DisplayCoordinatorListener listener(TakeListenerServerEnd(), std::move(displays_changed_cb),
-                                      /*on_vsync=*/nullptr, /*on_client_ownership_change=*/nullptr);
+                                      /*on_vsync=*/nullptr, /*on_client_ownership_change=*/nullptr,
+                                      /*on_vsync2=*/nullptr, /*on_config_latched=*/nullptr);
 
   WireDisplayMode test_mode = {
       .active_area = fuchsia_math::wire::SizeU{.width = 1024, .height = 800},
@@ -116,7 +118,8 @@ TEST_F(DisplayCoordinatorListenerTest, OnClientOwnershipChangeCallback) {
   auto client_ownership_change_cb = [&has_ownership](bool ownership) { has_ownership = ownership; };
 
   DisplayCoordinatorListener listener(TakeListenerServerEnd(), /*on_displays_changed=*/nullptr,
-                                      /*on_vsync=*/nullptr, std::move(client_ownership_change_cb));
+                                      /*on_vsync=*/nullptr, std::move(client_ownership_change_cb),
+                                      /*on_vsync2=*/nullptr, /*on_config_latched=*/nullptr);
 
   fidl::OneWayStatus result =
       mock_display_coordinator()->listener().sync()->OnClientOwnershipChange(true);
@@ -147,7 +150,8 @@ TEST_F(DisplayCoordinatorListenerTest, OnVsyncCallback) {
     last_config_stamp = stamp;
   };
   DisplayCoordinatorListener listener(TakeListenerServerEnd(), /*on_displays_changed=*/nullptr,
-                                      std::move(vsync_cb), /*on_client_ownership_change=*/nullptr);
+                                      std::move(vsync_cb), /*on_client_ownership_change=*/nullptr,
+                                      /*on_vsync2=*/nullptr, /*on_config_latched=*/nullptr);
 
   const display::WireDisplayId kTestDisplayId = {.value = 1};
   const display::WireDisplayId kInvalidDisplayId = {.value = 2};
@@ -164,6 +168,96 @@ TEST_F(DisplayCoordinatorListenerTest, OnVsyncCallback) {
 
   // Expect no crashes on teardown.
   ResetDisplayCoordinatorListener();
+  RunLoopUntilIdle();
+}
+
+TEST_F(DisplayCoordinatorListenerTest, OnVsync2Callback) {
+  display::WireDisplayId last_display_id = {
+      .value = fuchsia_hardware_display_types::kInvalidDispId,
+  };
+  zx::time_monotonic last_timestamp = zx::time_monotonic::infinite_past();
+  WireVsyncAckCookie last_cookie = {
+      .value = fuchsia_hardware_display_types::kInvalidDispId,
+  };
+
+  auto vsync2_cb = [&](display::WireDisplayId display_id, zx::time_monotonic timestamp,
+                       WireVsyncAckCookie cookie) {
+    last_display_id = display_id;
+    last_timestamp = timestamp;
+    last_cookie = cookie;
+  };
+  DisplayCoordinatorListener listener(TakeListenerServerEnd(), /*on_displays_changed=*/nullptr,
+                                      /*on_vsync=*/nullptr, /*on_client_ownership_change=*/nullptr,
+                                      std::move(vsync2_cb), /*on_config_latched=*/nullptr);
+
+  const display::WireDisplayId kTestDisplayId = {.value = 1};
+  const zx::time_monotonic kTestTimestamp(111111);
+  const WireVsyncAckCookie kCookie = {.value = 7u};
+
+  fidl::OneWayStatus result = mock_display_coordinator()->listener().sync()->OnVsync2(
+      kTestDisplayId, kTestTimestamp, kCookie);
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(fuchsia_hardware_display_types::kInvalidDispId, last_cookie.value);
+  RunLoopUntilIdle();
+  EXPECT_EQ(kTestDisplayId.value, last_display_id.value);
+  EXPECT_EQ(kTestTimestamp, last_timestamp);
+  EXPECT_EQ(kCookie.value, last_cookie.value);
+}
+
+TEST_F(DisplayCoordinatorListenerTest, OnConfigLatchedCallback) {
+  display::WireDisplayId last_display_id = {
+      .value = fuchsia_hardware_display_types::kInvalidDispId,
+  };
+  zx::time_monotonic last_timestamp = zx::time_monotonic::infinite_past();
+  WireConfigStamp last_config_stamp = {
+      .value = fuchsia_hardware_display::kInvalidConfigStampValue,
+  };
+
+  auto config_latched_cb = [&](display::WireDisplayId display_id, zx::time_monotonic timestamp,
+                               WireConfigStamp latched_config_stamp) {
+    last_display_id = display_id;
+    last_timestamp = timestamp;
+    last_config_stamp = latched_config_stamp;
+  };
+  DisplayCoordinatorListener listener(TakeListenerServerEnd(), /*on_displays_changed=*/nullptr,
+                                      /*on_vsync=*/nullptr, /*on_client_ownership_change=*/nullptr,
+                                      /*on_vsync2=*/nullptr, std::move(config_latched_cb));
+
+  const display::WireDisplayId kTestDisplayId = {.value = 1};
+  const zx::time_monotonic kTestTimestamp(222);
+  const WireConfigStamp kConfigStamp = {.value = 5u};
+
+  fidl::OneWayStatus result = mock_display_coordinator()->listener().sync()->OnConfigLatched(
+      kTestDisplayId, kTestTimestamp, kConfigStamp);
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(fuchsia_hardware_display::kInvalidConfigStampValue, last_config_stamp.value);
+  RunLoopUntilIdle();
+  EXPECT_EQ(kTestDisplayId.value, last_display_id.value);
+  EXPECT_EQ(kTestTimestamp, last_timestamp);
+  EXPECT_EQ(kConfigStamp.value, last_config_stamp.value);
+}
+
+TEST_F(DisplayCoordinatorListenerTest, NullCallbacksDoNotCrash) {
+  DisplayCoordinatorListener listener(TakeListenerServerEnd(), /*on_displays_changed=*/nullptr,
+                                      /*on_vsync=*/nullptr, /*on_client_ownership_change=*/nullptr,
+                                      /*on_vsync2=*/nullptr, /*on_config_latched=*/nullptr);
+
+  const display::WireDisplayId kTestDisplayId = {.value = 1};
+  ASSERT_TRUE(mock_display_coordinator()
+                  ->listener()
+                  .sync()
+                  ->OnVsync(kTestDisplayId, zx::time_monotonic(1), {1u}, {0u})
+                  .ok());
+  ASSERT_TRUE(mock_display_coordinator()
+                  ->listener()
+                  .sync()
+                  ->OnVsync2(kTestDisplayId, zx::time_monotonic(2), {0u})
+                  .ok());
+  ASSERT_TRUE(mock_display_coordinator()
+                  ->listener()
+                  .sync()
+                  ->OnConfigLatched(kTestDisplayId, zx::time_monotonic(3), {2u})
+                  .ok());
   RunLoopUntilIdle();
 }
 

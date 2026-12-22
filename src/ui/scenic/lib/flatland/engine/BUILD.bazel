@@ -23,6 +23,7 @@ fx_cc_library(
     srcs = [
         "color_conversion_state_machine.cc",
         "display_compositor.cc",
+        "display_damage_tracker.cc",
         "engine.cc",
         "engine_types.cc",
         "release_fence_manager.cc",
@@ -30,6 +31,7 @@ fx_cc_library(
     hdrs = [
         "color_conversion_state_machine.h",
         "display_compositor.h",
+        "display_damage_tracker.h",
         "engine.h",
         "engine_types.h",
         "release_fence_manager.h",
@@ -73,6 +75,7 @@ fx_cc_library(
     srcs = [
         "color_conversion_state_machine.cc",
         "display_compositor.cc",
+        "display_damage_tracker.cc",
         "engine.cc",
         "engine_types.cc",
         "release_fence_manager.cc",
@@ -80,6 +83,7 @@ fx_cc_library(
     hdrs = [
         "color_conversion_state_machine.h",
         "display_compositor.h",
+        "display_damage_tracker.h",
         "engine.h",
         "engine_types.h",
         "release_fence_manager.h",

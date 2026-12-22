@@ -128,6 +128,11 @@ class BoundedLruCache {
     return map_.size();
   }
 
+  void Clear() {
+    map_.clear();
+    lru_list_.clear();
+  }
+
  private:
   using MapKey = std::reference_wrapper<const Key>;
   using LruListIterator = typename std::list<CacheNode>::iterator;

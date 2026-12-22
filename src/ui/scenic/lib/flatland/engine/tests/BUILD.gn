@@ -32,6 +32,7 @@ cc_test_executable("unittests") {
   sources = [
     "color_conversion_state_machine_unittest.cc",
     "display_compositor_unittest.cc",
+    "display_damage_tracker_unittest.cc",
     "mock_display_coordinator.h",
     "release_fence_manager_unittest.cc",
     "scene_state_unittest.cc",

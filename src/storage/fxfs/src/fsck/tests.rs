@@ -5632,21 +5632,23 @@ async fn test_casefold_non_unavailable_error_not_negative_cached() {
     );
 }
 
+#[test_case(true, 1; "encrypted")]
+#[test_case(false, 1; "unencrypted")]
+#[test_case(true, 0; "encrypted_zero")]
+#[test_case(false, 0; "unencrypted_zero")]
 #[fuchsia::test]
-async fn test_bad_last_object_id() {
+async fn test_bad_last_object_id(encrypted: bool, bad_last_object_id: u64) {
     let mut test = FsckTest::new().await;
 
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
+        let crypt = encrypted.then(|| test.get_crypt() as Arc<dyn Crypt>);
         let store = root_volume
             .new_volume(
                 "vol",
                 NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
+                    options: StoreOptions { crypt, ..StoreOptions::default() },
                     ..NewChildStoreOptions::default()
                 },
             )
@@ -5670,7 +5672,7 @@ async fn test_bad_last_object_id() {
         }
         transaction.commit().await.expect("commit failed");
 
-        store.test_set_last_object_id(1);
+        store.test_set_last_object_id(bad_last_object_id);
 
         // This ensures the last object ID gets written to StoreInfo.
         fs.journal().force_compact().await.unwrap();
@@ -5683,11 +5685,69 @@ async fn test_bad_last_object_id() {
         .await
         .expect_err("Fsck should fail");
     assert_matches!(
-        test.errors()[..],
+        &test.errors()[..],
         [
-            FsckIssue::Error(FsckError::NextObjectIdInUse(_, _)),
-            FsckIssue::Error(FsckError::BadLastObjectId(_, _)),
-        ]
+            FsckIssue::Error(FsckError::NextObjectIdInUse(sid, _)),
+            FsckIssue::Error(FsckError::BadLastObjectId(_, last_id)),
+        ] if *sid == store_id && *last_id == bad_last_object_id
+    );
+}
+
+#[test_case(0; "zero")]
+#[test_case(1; "nonzero")]
+#[test_case(u32::MAX as u64; "at_roll_boundary")]
+#[fuchsia::test]
+async fn test_bad_last_object_id_encrypted_hi_rollback(bad_last_object_id: u64) {
+    let mut test = FsckTest::new().await;
+
+    let store_id = {
+        let fs = test.filesystem();
+        let root_volume = root_volume(fs.clone()).await.unwrap();
+        let store = root_volume
+            .new_volume(
+                "vol",
+                NewChildStoreOptions {
+                    options: StoreOptions {
+                        crypt: Some(test.get_crypt()),
+                        ..StoreOptions::default()
+                    },
+                    reserve_32bit_object_ids: true,
+                    ..NewChildStoreOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        let root_directory =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), root_directory.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        root_directory
+            .create_child_file(&mut transaction, "child_file")
+            .await
+            .expect("create_child_file failed");
+        transaction.commit().await.expect("commit failed");
+
+        store.test_set_last_object_id(bad_last_object_id);
+
+        // This ensures the last object ID gets written to StoreInfo.
+        fs.journal().force_compact().await.unwrap();
+
+        store.store_object_id()
+    };
+
+    test.remount().await.expect("Remount failed");
+    test.run(TestOptions { volume_store_id: Some(store_id), ..TestOptions::default() })
+        .await
+        .expect_err("Fsck should fail");
+    assert_eq!(
+        test.errors(),
+        vec![FsckIssue::Error(FsckError::BadLastObjectId(0x1_0000_0000, bad_last_object_id))]
     );
 }
 

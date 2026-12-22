@@ -65,6 +65,12 @@ pub trait Interface: Send + Sync + Unpin + 'static {
     /// Returns the BlockService implementation for this interface.
     ///
     /// By default, returns the fallback [`DefaultCallbackBlockService`].
+    ///
+    /// # Panics
+    ///
+    /// The default implementation panics under the same conditions as
+    /// [`DefaultCallbackBlockService::new`] (for example, outside an active `fuchsia_async`
+    /// executor).
     fn into_block_service(
         self: Arc<Self>,
         orchestrator: &Arc<Self::Orchestrator>,
@@ -326,6 +332,12 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
 
 impl<I: Interface + ?Sized> SessionManager<I> {
     /// Returns the memoized [`BlockService`] for this session manager.
+    ///
+    /// # Panics
+    ///
+    /// Panics on first initialization if [`Interface::into_block_service`] panics (for example,
+    /// when using the default [`DefaultCallbackBlockService`] outside an active `fuchsia_async`
+    /// executor).
     pub fn into_block_service(&self, orchestrator: &Arc<I::Orchestrator>) -> Arc<dyn BlockService> {
         self.block_service
             .get_or_init(|| self.interface.clone().into_block_service(orchestrator))

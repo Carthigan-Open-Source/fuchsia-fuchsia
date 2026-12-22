@@ -66,10 +66,35 @@ class HealthInspectorTest : public ::testing::Test {
     return prop->value();
   }
 
-  void EnableStalledVsyncDisplay() {
+  static std::shared_ptr<display::Display> MakeDisplay(bool is_vrr) {
+    if (!is_vrr) {
+      return std::make_shared<display::Display>(display::WireDisplayId{.value = 1}, 640, 480, 1);
+    }
+    const display::WireDisplayMode mode{
+        .active_area = {.width = 640, .height = 480},
+        .refresh_rate_millihertz = 120'000,
+        .flags = fuchsia_hardware_display_types::wire::ModeFlags::kVariableRefreshRate,
+    };
+    fuchsia_hardware_display_types::VrrConfig vrr_config;
+    vrr_config.min_frame_interval(8'333'333);
+    vrr_config.vsync_period(8'333'333);
+    return std::make_shared<display::Display>(
+        display::WireDisplayId{.value = 1}, mode, /*width_in_mm=*/0, /*height_in_mm=*/0,
+        /*max_layer_count=*/1,
+        std::vector<fuchsia_images2::PixelFormat>{fuchsia_images2::PixelFormat::kB8G8R8A8},
+        std::move(vrr_config));
+  }
+
+  void EnableStalledVsyncDisplay(bool is_vrr = false) {
     display_manager_.emplace([] {});
-    display_ = std::make_shared<display::Display>(display::WireDisplayId{.value = 1}, 640, 480, 1);
-    display_->OnVsync(zx::time_monotonic(zx_clock_get_monotonic()) - zx::sec(10), {});
+    display_ = MakeDisplay(is_vrr);
+    const zx::time_monotonic stalled_time =
+        zx::time_monotonic(zx_clock_get_monotonic()) - zx::sec(10);
+    if (is_vrr) {
+      display_->AddVsyncCallback([](display::DisplayId, zx::time_monotonic) {});
+    }
+    display_->set_vsync_ticks_requested_since_for_testing(stalled_time);
+    display_->OnVsync(stalled_time);
     display_manager_->SetDefaultDisplayForTests(display_);
     display_power_manager_.emplace(inspector_.GetRoot(),
                                    [](fuchsia_hardware_display_types::PowerMode) { return ZX_OK; });
@@ -134,13 +159,99 @@ TEST_F(HealthInspectorTest, ReportsUnhealthyWhenVsyncsStall) {
   EXPECT_GE(*time_since_last_vsync_ms, 10'000);
   EXPECT_EQ(health->GetByPath({"ERROR_omitted_layers"}), nullptr);
 
-  display_->OnVsync(zx::time_monotonic(zx_clock_get_monotonic()), {});
+  display_->OnVsync(zx::time_monotonic(zx_clock_get_monotonic()));
   {
     const std::optional<inspect::Hierarchy> recovered = ReadHealth();
     ASSERT_TRUE(recovered.has_value());
     EXPECT_EQ(GetString(*recovered, "overall_health"), "NOT_UNHEALTHY");
     EXPECT_EQ(recovered->GetByPath({"ERROR_not_receiving_vsyncs_when_display_is_on"}), nullptr);
   }
+}
+
+TEST_F(HealthInspectorTest, HealthyWithinGracePeriodAfterContinuousAttach) {
+  display_manager_.emplace([] {});
+  display_ = MakeDisplay(/*is_vrr=*/false);
+  display_manager_->SetDefaultDisplayForTests(display_);
+  display_power_manager_.emplace(inspector_.GetRoot(),
+                                 [](fuchsia_hardware_display_types::PowerMode) { return ZX_OK; });
+
+  flatland::OmittedLayerTracker tracker;
+  HealthInspector health_inspector(display_manager_, display_power_manager_, inspector_.GetRoot(),
+                                   [&tracker] { return &tracker; });
+
+  const std::optional<inspect::Hierarchy> health = ReadHealth();
+  ASSERT_TRUE(health.has_value());
+  EXPECT_EQ(GetString(*health, "overall_health"), "NOT_UNHEALTHY");
+  EXPECT_EQ(health->GetByPath({"ERROR_not_receiving_vsyncs_when_display_is_on"}), nullptr);
+}
+
+TEST_F(HealthInspectorTest, HealthyWhenIdleWithVsyncDisabledOnVrrDisplay) {
+  display_manager_.emplace([] {});
+  display_ = MakeDisplay(/*is_vrr=*/true);
+  // Stale last vsync / latch time, but no VSync tick callbacks registered (idle screen).
+  const zx::time_monotonic stale_time = zx::time_monotonic(zx_clock_get_monotonic()) - zx::sec(10);
+  display_->OnConfigLatched(stale_time, {.value = 1u});
+  display_manager_->SetDefaultDisplayForTests(display_);
+  display_power_manager_.emplace(inspector_.GetRoot(),
+                                 [](fuchsia_hardware_display_types::PowerMode) { return ZX_OK; });
+
+  flatland::OmittedLayerTracker tracker;
+  HealthInspector health_inspector(display_manager_, display_power_manager_, inspector_.GetRoot(),
+                                   [&tracker] { return &tracker; });
+
+  const std::optional<inspect::Hierarchy> health = ReadHealth();
+  ASSERT_TRUE(health.has_value());
+  EXPECT_EQ(GetString(*health, "overall_health"), "NOT_UNHEALTHY");
+  EXPECT_EQ(health->GetByPath({"ERROR_not_receiving_vsyncs_when_display_is_on"}), nullptr);
+}
+
+TEST_F(HealthInspectorTest, HealthyWithinGracePeriodAfterReEnablingVsyncDemandOnVrrDisplay) {
+  display_manager_.emplace([] {});
+  display_ = MakeDisplay(/*is_vrr=*/true);
+  // Stale last VSync tick time from before an idle period, then a fresh callback re-enables demand
+  // (so `vsync_ticks_requested_since()` is now, within `kGracePeriod`).
+  const zx::time_monotonic stale_time = zx::time_monotonic(zx_clock_get_monotonic()) - zx::sec(10);
+  display_->OnVsync(stale_time);
+  display_->AddVsyncCallback([](display::DisplayId, zx::time_monotonic) {});
+  display_manager_->SetDefaultDisplayForTests(display_);
+  display_power_manager_.emplace(inspector_.GetRoot(),
+                                 [](fuchsia_hardware_display_types::PowerMode) { return ZX_OK; });
+
+  flatland::OmittedLayerTracker tracker;
+  HealthInspector health_inspector(display_manager_, display_power_manager_, inspector_.GetRoot(),
+                                   [&tracker] { return &tracker; });
+
+  const std::optional<inspect::Hierarchy> health = ReadHealth();
+  ASSERT_TRUE(health.has_value());
+  EXPECT_EQ(GetString(*health, "overall_health"), "NOT_UNHEALTHY");
+  EXPECT_EQ(health->GetByPath({"ERROR_not_receiving_vsyncs_when_display_is_on"}), nullptr);
+}
+
+TEST_F(HealthInspectorTest, ReportsUnhealthyWhenRequestedVsyncsStallOnVrrDisplay) {
+  EnableStalledVsyncDisplay(/*is_vrr=*/true);
+  flatland::OmittedLayerTracker tracker;
+  HealthInspector health_inspector(display_manager_, display_power_manager_, inspector_.GetRoot(),
+                                   [&tracker] { return &tracker; });
+
+  const std::optional<inspect::Hierarchy> health = ReadHealth();
+  ASSERT_TRUE(health.has_value());
+  EXPECT_EQ(GetString(*health, "overall_health"), "UNHEALTHY");
+  EXPECT_NE(health->GetByPath({"ERROR_not_receiving_vsyncs_when_display_is_on"}), nullptr);
+}
+
+TEST_F(HealthInspectorTest, ReportsUnhealthyWhenTicksStallDespiteFreshConfigLatched) {
+  EnableStalledVsyncDisplay();
+  // A fresh `OnConfigLatched` must not mask a stalled `OnVsync` tick stream while demand is active.
+  display_->OnConfigLatched(zx::time_monotonic(zx_clock_get_monotonic()), {.value = 42u});
+
+  flatland::OmittedLayerTracker tracker;
+  HealthInspector health_inspector(display_manager_, display_power_manager_, inspector_.GetRoot(),
+                                   [&tracker] { return &tracker; });
+
+  const std::optional<inspect::Hierarchy> health = ReadHealth();
+  ASSERT_TRUE(health.has_value());
+  EXPECT_EQ(GetString(*health, "overall_health"), "UNHEALTHY");
+  EXPECT_NE(health->GetByPath({"ERROR_not_receiving_vsyncs_when_display_is_on"}), nullptr);
 }
 
 TEST_F(HealthInspectorTest, ReportsBothFailuresInOneSnapshot) {

@@ -36,7 +36,6 @@ fidl("fuchsia.logger") {
   stable = true
   visibility = [ "*" ]
   public_deps = [
-    "//sdk/fidl/fuchsia.diagnostics",
     "//sdk/fidl/fuchsia.diagnostics.types",
     "//zircon/vdso/zx",
   ]

@@ -7,9 +7,12 @@
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
+#include <lib/async/cpp/executor.h>
+#include <lib/fpromise/bridge.h>
 #include <lib/syslog/cpp/macros.h>
 
 #include <cstddef>
+#include <optional>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -21,6 +24,7 @@
 #include "src/ui/scenic/lib/flatland/renderer/tests/common.h"
 #include "src/ui/scenic/lib/flatland/renderer/vk_renderer.h"
 #include "src/ui/scenic/lib/screen_capture/screen_capture_buffer_collection_importer.h"
+#include "src/ui/scenic/lib/screen_capture/tests/fallback_expectations.h"
 #include "src/ui/scenic/lib/utils/helpers.h"
 #include "src/ui/scenic/tests/utils/promise.h"
 
@@ -28,6 +32,9 @@ namespace screen_capture::test {
 
 using allocation::BufferCollectionUsage;
 using fuchsia_images2::PixelFormat;
+using integration_tests::ReturnPromise;
+using testing::_;
+using testing::Return;
 
 class ScreenCaptureBufferCollectionTest : public flatland::RendererTest {
  public:
@@ -547,8 +554,12 @@ TEST_F(ScreenCaptureBufferCollectionMockTest,
 
   EXPECT_TRUE(RunPromise(importer_->ImportBufferImage(metadata2)));
 
+  // The fallback keeps the `kReadback` registration, so releasing the collection releases it along
+  // with the fallback `kRenderTarget` registration.
   EXPECT_CALL(*mock_renderer_,
               ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget));
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback));
   importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
 }
 
@@ -583,9 +594,11 @@ TEST_F(ScreenCaptureBufferCollectionMockTest, ResetRenderTargetsForReadback_Fall
   }
 
   EXPECT_FALSE(RunPromise(importer_->ImportBufferImage(metadata)));
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
 
-  EXPECT_CALL(*mock_renderer_,
-              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget));
+  // The failed fallback already released both registrations, so releasing the collection must not
+  // release either of them again.
+  EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(_, _)).Times(0);
   importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
 }
 
@@ -635,6 +648,985 @@ TEST_F(ScreenCaptureBufferCollectionMockTest,
   EXPECT_CALL(*mock_renderer_,
               ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget));
   importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+}
+
+TEST_F(ScreenCaptureBufferCollectionMockTest,
+       ImportBufferCollectionRollsBackPartialRendererRegistration) {
+  // Case 1: `kRenderTarget` succeeds, `kReadback` fails -> `kRenderTarget` is released.
+  {
+    const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+    auto [local_token, dup_token] = flatland::SysmemTokens::Create(sysmem_allocator_);
+
+    EXPECT_CALL(*mock_renderer_, ImportBufferCollection(collection_id, _, _,
+                                                        BufferCollectionUsage::kRenderTarget, _))
+        .Times(1)
+        .WillOnce(ReturnPromise(fpromise::ok()));
+    EXPECT_CALL(*mock_renderer_,
+                ImportBufferCollection(collection_id, _, _, BufferCollectionUsage::kReadback, _))
+        .Times(1)
+        .WillOnce(ReturnPromise(fpromise::error()));
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+        .Times(1)
+        .WillOnce(Return());
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+        .Times(0);
+
+    EXPECT_FALSE(RunPromise(
+        importer_->ImportBufferCollection(collection_id, sysmem_allocator_, std::move(dup_token),
+                                          BufferCollectionUsage::kRenderTarget)));
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+  }
+
+  // Case 2: `kRenderTarget` fails, `kReadback` succeeds -> `kReadback` is released.
+  {
+    const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+    auto [local_token, dup_token] = flatland::SysmemTokens::Create(sysmem_allocator_);
+
+    EXPECT_CALL(*mock_renderer_, ImportBufferCollection(collection_id, _, _,
+                                                        BufferCollectionUsage::kRenderTarget, _))
+        .Times(1)
+        .WillOnce(ReturnPromise(fpromise::error()));
+    EXPECT_CALL(*mock_renderer_,
+                ImportBufferCollection(collection_id, _, _, BufferCollectionUsage::kReadback, _))
+        .Times(1)
+        .WillOnce(ReturnPromise(fpromise::ok()));
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+        .Times(0);
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+        .Times(1)
+        .WillOnce(Return());
+
+    EXPECT_FALSE(RunPromise(
+        importer_->ImportBufferCollection(collection_id, sysmem_allocator_, std::move(dup_token),
+                                          BufferCollectionUsage::kRenderTarget)));
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+  }
+}
+
+TEST_F(ScreenCaptureBufferCollectionMockTest,
+       ReleaseBufferCollectionReleasesReadbackWhenNotYetReleased) {
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+  auto [local_token, dup_token] = flatland::SysmemTokens::Create(sysmem_allocator_);
+
+  EXPECT_CALL(*mock_renderer_,
+              ImportBufferCollection(collection_id, _, _, BufferCollectionUsage::kRenderTarget, _))
+      .Times(1)
+      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_renderer_,
+              ImportBufferCollection(collection_id, _, _, BufferCollectionUsage::kReadback, _))
+      .Times(1)
+      .WillOnce(ReturnPromise(fpromise::ok()));
+
+  EXPECT_TRUE(RunPromise(importer_->ImportBufferCollection(collection_id, sysmem_allocator_,
+                                                           std::move(dup_token),
+                                                           BufferCollectionUsage::kRenderTarget)));
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // Releasing the collection before any image import has released `kReadback` must release both
+  // `kRenderTarget` and `kReadback` from `renderer_`.
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .Times(1)
+      .WillOnce(Return());
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+}
+
+TEST_F(ScreenCaptureBufferCollectionMockTest, ImportBufferImageRollsBackPartialImageImports) {
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+  const uint32_t kWidth = 32;
+  const uint32_t kHeight = 32;
+  const uint32_t kBufferCount = 2;
+  ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  const allocation::ImageMetadata image1 = {
+      .collection_id = collection_id,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = kWidth,
+      .height = kHeight,
+  };
+
+  // Initial `kRenderTarget` import fails -> `ResetRenderTargetsForReadback()` releases the original
+  // `kRenderTarget` collection and imports the fallback `kRenderTarget` collection -> fallback
+  // `kReadback` image import succeeds -> fallback `kRenderTarget` image import fails ->
+  // `ReleaseBufferImage(image1.identifier)` rolls back the `kReadback` image.
+  auto fallback_completer = ExpectRenderTargetFailureThenFallback(
+      *mock_renderer_, image1, collection_id, FallbackImport::kAllocatable,
+      utils::CreateDefaultConstraints(kBufferCount, kWidth, kHeight, PixelFormat::kB8G8R8A8));
+  async::Executor executor(loop_.dispatcher());
+  bool import_done = false;
+  bool import_ok = true;
+  executor.schedule_task(importer_->ImportBufferImage(image1).then([&](fpromise::result<>& res) {
+    import_done = true;
+    import_ok = res.is_ok();
+  }));
+  loop_.RunUntilIdle();
+  ASSERT_FALSE(import_done);
+  ASSERT_TRUE(*fallback_completer);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(image1, BufferCollectionUsage::kReadback))
+        .WillOnce(ReturnPromise(fpromise::ok()));
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(image1, BufferCollectionUsage::kRenderTarget))
+        .WillOnce(ReturnPromise(fpromise::error()));
+    EXPECT_CALL(*mock_renderer_, ReleaseBufferImage(image1.identifier)).WillOnce(Return());
+  }
+  fallback_completer->complete_ok();
+  loop_.RunUntilIdle();
+  EXPECT_TRUE(import_done);
+  EXPECT_FALSE(import_ok);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // On a second image in the now-reset collection, if `kRenderTarget` succeeds and `kReadback`
+  // fails, `ReleaseBufferImage(image2.identifier)` must be called to roll back `kRenderTarget`
+  // without re-entering `ResetRenderTargetsForReadback()`.
+  const allocation::ImageMetadata image2 = {
+      .collection_id = collection_id,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 1,
+      .width = kWidth,
+      .height = kHeight,
+  };
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(image2, BufferCollectionUsage::kRenderTarget))
+        .WillOnce(ReturnPromise(fpromise::ok()));
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(image2, BufferCollectionUsage::kReadback))
+        .WillOnce(ReturnPromise(fpromise::error()));
+    EXPECT_CALL(*mock_renderer_, ReleaseBufferImage(image2.identifier)).WillOnce(Return());
+  }
+  EXPECT_FALSE(RunPromise(importer_->ImportBufferImage(image2)));
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // A failed `kRenderTarget` import on the already-reset collection must fail immediately, without
+  // retrying the readback fallback or calling `ReleaseBufferImage()` on its identifier.
+  const allocation::ImageMetadata image3 = {
+      .collection_id = collection_id,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = kWidth,
+      .height = kHeight,
+  };
+  EXPECT_CALL(*mock_renderer_, ImportBufferImage(image3, BufferCollectionUsage::kRenderTarget))
+      .WillOnce(ReturnPromise(fpromise::error()));
+  EXPECT_CALL(*mock_renderer_, ImportBufferImage(image3, BufferCollectionUsage::kReadback))
+      .Times(0);
+  EXPECT_CALL(*mock_renderer_, ImportBufferCollection(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(_, _)).Times(0);
+  EXPECT_CALL(*mock_renderer_, ReleaseBufferImage(_)).Times(0);
+  EXPECT_FALSE(RunPromise(importer_->ImportBufferImage(image3)));
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // Destroying the importer releases the registrations that are still live.
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .Times(1)
+      .WillOnce(Return());
+  importer_.reset();
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+}
+
+// `ImportBufferImage()` must not import into the renderer until its promise is polled, so dropping
+// the promise unpolled leaks no `kRenderTarget` image, and releasing the collection before the
+// first poll fails the import without touching the renderer.
+TEST_F(ScreenCaptureBufferCollectionMockTest, ImportBufferImageDefersRendererImportUntilPolled) {
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+  const uint32_t kWidth = 32;
+  const uint32_t kHeight = 32;
+  const uint32_t kBufferCount = 2;
+  ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+  const allocation::ImageMetadata metadata = {
+      .collection_id = collection_id,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = kWidth,
+      .height = kHeight,
+  };
+
+  EXPECT_CALL(*mock_renderer_, ImportBufferImage(_, _)).Times(0);
+  {
+    auto dropped = importer_->ImportBufferImage(metadata);
+  }
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  auto pending = importer_->ImportBufferImage(metadata);
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .WillOnce(Return());
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_, ImportBufferImage(_, _)).Times(0);
+  EXPECT_CALL(*mock_renderer_, ImportBufferCollection(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(_, _)).Times(0);
+  EXPECT_FALSE(RunPromise(std::move(pending)));
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+}
+
+// On the zero-copy path, the first image import releases `kReadback` once; a later failed image
+// import does not tear down `kRenderTarget` or enter fallback, and `ReleaseBufferCollection()`
+// releases only `kRenderTarget`.
+TEST_F(ScreenCaptureBufferCollectionMockTest, ZeroCopyImportReleasesReadbackOnce) {
+  const uint32_t kWidth = 32;
+  const uint32_t kHeight = 32;
+  const uint32_t kBufferCount = 2;
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+  ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_, ImportBufferImage(_, BufferCollectionUsage::kRenderTarget))
+      .Times(kBufferCount)
+      .WillRepeatedly(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .Times(1)
+      .WillOnce(Return());
+  for (uint32_t i = 0; i < kBufferCount; ++i) {
+    EXPECT_TRUE(
+        RunPromise(importer_->ImportBufferImage({.collection_id = collection_id,
+                                                 .identifier = allocation::GenerateUniqueImageId(),
+                                                 .vmo_index = i,
+                                                 .width = kWidth,
+                                                 .height = kHeight})));
+  }
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // Once zero-copy succeeded and released `kReadback`, a later failed `ImportBufferImage()` on
+  // `collection_id` must fail without tearing down `kRenderTarget` or entering readback fallback,
+  // keeping `collection_id` usable for subsequent valid imports.
+  EXPECT_CALL(*mock_renderer_, ImportBufferImage(_, BufferCollectionUsage::kRenderTarget))
+      .WillOnce(ReturnPromise(fpromise::error()));
+  EXPECT_CALL(*mock_renderer_, ImportBufferCollection(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(_, _)).Times(0);
+  EXPECT_FALSE(
+      RunPromise(importer_->ImportBufferImage({.collection_id = collection_id,
+                                               .identifier = allocation::GenerateUniqueImageId(),
+                                               .vmo_index = 0,
+                                               .width = kWidth,
+                                               .height = kHeight})));
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_, ImportBufferImage(_, BufferCollectionUsage::kRenderTarget))
+      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_TRUE(
+      RunPromise(importer_->ImportBufferImage({.collection_id = collection_id,
+                                               .identifier = allocation::GenerateUniqueImageId(),
+                                               .vmo_index = 0,
+                                               .width = kWidth,
+                                               .height = kHeight})));
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+      .Times(1)
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .Times(0);
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+}
+
+// When the fallback `ImportBufferCollection()` fails, `ResetRenderTargetsForReadback()` releases
+// `kReadback` once, and neither a second `ImportBufferImage()` nor `ReleaseBufferCollection()`
+// re-enters fallback or double-releases either registration.
+TEST_F(ScreenCaptureBufferCollectionMockTest, FailedFallbackImportReleasesReadbackOnce) {
+  const uint32_t kWidth = 32;
+  const uint32_t kHeight = 32;
+  const uint32_t kBufferCount = 2;
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+  ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  auto fallback_completer = ExpectRenderTargetFailureThenFallback(*mock_renderer_, _, collection_id,
+                                                                  FallbackImport::kUnallocatable);
+  async::Executor executor(loop_.dispatcher());
+  bool import_done = false;
+  bool import_ok = true;
+  executor.schedule_task(importer_
+                             ->ImportBufferImage({.collection_id = collection_id,
+                                                  .identifier = allocation::GenerateUniqueImageId(),
+                                                  .vmo_index = 0,
+                                                  .width = kWidth,
+                                                  .height = kHeight})
+                             .then([&](fpromise::result<>& res) {
+                               import_done = true;
+                               import_ok = res.is_ok();
+                             }));
+  loop_.RunUntilIdle();
+  ASSERT_FALSE(import_done);
+  ASSERT_TRUE(*fallback_completer);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+      .Times(0);
+  fallback_completer->complete_error();
+  loop_.RunUntilIdle();
+  EXPECT_TRUE(import_done);
+  EXPECT_FALSE(import_ok);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // A subsequent `ImportBufferImage()` on the failed collection must fail immediately without
+  // calling the renderer or re-entering `ResetRenderTargetsForReadback()`.
+  EXPECT_CALL(*mock_renderer_, ImportBufferImage(_, _)).Times(0);
+  EXPECT_CALL(*mock_renderer_, ImportBufferCollection(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(_, _)).Times(0);
+  EXPECT_FALSE(
+      RunPromise(importer_->ImportBufferImage({.collection_id = collection_id,
+                                               .identifier = allocation::GenerateUniqueImageId(),
+                                               .vmo_index = 1,
+                                               .width = kWidth,
+                                               .height = kHeight})));
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+      .Times(0);
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .Times(0);
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+}
+
+// When fallback `ImportBufferCollection()` succeeds but sysmem allocation of the fallback
+// collection fails, both the fallback `kRenderTarget` registration and `kReadback` are released
+// once, and a later `ReleaseBufferCollection()` releases neither.
+TEST_F(ScreenCaptureBufferCollectionMockTest,
+       FallbackAllocationFailureRollsBackRenderTargetAndReadback) {
+  const uint32_t kWidth = 32;
+  const uint32_t kHeight = 32;
+  const uint32_t kBufferCount = 2;
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+  ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  auto fallback_completer = ExpectRenderTargetFailureThenFallback(*mock_renderer_, _, collection_id,
+                                                                  FallbackImport::kUnallocatable);
+  async::Executor executor(loop_.dispatcher());
+  bool import_done = false;
+  bool import_ok = true;
+  executor.schedule_task(importer_
+                             ->ImportBufferImage({.collection_id = collection_id,
+                                                  .identifier = allocation::GenerateUniqueImageId(),
+                                                  .vmo_index = 0,
+                                                  .width = kWidth,
+                                                  .height = kHeight})
+                             .then([&](fpromise::result<>& res) {
+                               import_done = true;
+                               import_ok = res.is_ok();
+                             }));
+  loop_.RunUntilIdle();
+  ASSERT_FALSE(import_done);
+  ASSERT_TRUE(*fallback_completer);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_, ImportBufferImage(_, _)).Times(0);
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .WillOnce(Return());
+  fallback_completer->complete_ok();
+  loop_.RunUntilIdle();
+  EXPECT_TRUE(import_done);
+  EXPECT_FALSE(import_ok);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(_, _)).Times(0);
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+}
+
+// When `ReleaseBufferCollection()` runs while fallback `ImportBufferCollection()` is pending, the
+// fallback continuation must see that the collection was released and roll back the newly
+// registered `kRenderTarget` without double-releasing `kReadback`.
+TEST_F(ScreenCaptureBufferCollectionMockTest,
+       ReleaseDuringPendingFallbackRollsBackCompletedFallback) {
+  const uint32_t kWidth = 32;
+  const uint32_t kHeight = 32;
+  const uint32_t kBufferCount = 2;
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+  ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  auto fallback_completer = ExpectRenderTargetFailureThenFallback(
+      *mock_renderer_, _, collection_id, FallbackImport::kAllocatable,
+      utils::CreateDefaultConstraints(kBufferCount, kWidth, kHeight, PixelFormat::kB8G8R8A8));
+  async::Executor executor(loop_.dispatcher());
+  bool import_done = false;
+  bool import_ok = true;
+  executor.schedule_task(importer_
+                             ->ImportBufferImage({.collection_id = collection_id,
+                                                  .identifier = allocation::GenerateUniqueImageId(),
+                                                  .vmo_index = 0,
+                                                  .width = kWidth,
+                                                  .height = kHeight})
+                             .then([&](fpromise::result<>& res) {
+                               import_done = true;
+                               import_ok = res.is_ok();
+                             }));
+  loop_.RunUntilIdle();
+  ASSERT_FALSE(import_done);
+  ASSERT_TRUE(*fallback_completer);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // Release the collection while fallback `ImportBufferCollection()` is still pending: `kReadback`
+  // is released now, and `kRenderTarget` is not double-released.
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+      .Times(0);
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .WillOnce(Return());
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // When the pending fallback `ImportBufferCollection()` completes `ok()`, the continuation sees
+  // the collection was released and immediately rolls back the newly registered `kRenderTarget`
+  // without releasing `kReadback` a second time.
+  EXPECT_CALL(*mock_renderer_, ImportBufferImage(_, _)).Times(0);
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .Times(0);
+  fallback_completer->complete_ok();
+  loop_.RunUntilIdle();
+  EXPECT_TRUE(import_done);
+  EXPECT_FALSE(import_ok);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+}
+
+// While a fallback `ImportBufferCollection()` is pending (`kReadback` still registered,
+// `kRenderTarget` already removed), a second `ImportBufferImage()` must fail immediately without
+// calling the renderer, releasing `kRenderTarget` again, or starting a second fallback.
+TEST_F(ScreenCaptureBufferCollectionMockTest,
+       SecondImportDuringPendingFallbackFailsWithoutStartingAnotherFallback) {
+  const uint32_t kWidth = 32;
+  const uint32_t kHeight = 32;
+  const uint32_t kBufferCount = 2;
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+  ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  auto fallback_completer = ExpectRenderTargetFailureThenFallback(
+      *mock_renderer_, _, collection_id, FallbackImport::kAllocatable,
+      utils::CreateDefaultConstraints(kBufferCount, kWidth, kHeight, PixelFormat::kB8G8R8A8));
+  {
+    async::Executor executor(loop_.dispatcher());
+    executor.schedule_task(
+        importer_->ImportBufferImage({.collection_id = collection_id,
+                                      .identifier = allocation::GenerateUniqueImageId(),
+                                      .vmo_index = 0,
+                                      .width = kWidth,
+                                      .height = kHeight}));
+    loop_.RunUntilIdle();
+    ASSERT_TRUE(*fallback_completer);
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(_, _)).Times(0);
+    EXPECT_CALL(*mock_renderer_, ImportBufferCollection(_, _, _, _, _)).Times(0);
+    EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(_, _)).Times(0);
+    EXPECT_FALSE(
+        RunPromise(importer_->ImportBufferImage({.collection_id = collection_id,
+                                                 .identifier = allocation::GenerateUniqueImageId(),
+                                                 .vmo_index = 1,
+                                                 .width = kWidth,
+                                                 .height = kHeight})));
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+    // Tear down the pending first import when `executor` goes out of scope.
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+        .Times(0);
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+        .WillOnce(Return());
+  }
+  EXPECT_TRUE(fallback_completer->was_canceled());
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(_, _)).Times(0);
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+}
+
+// Canceling `ImportBufferImage()` while fallback `ImportBufferCollection()` is still pending
+// (or after `complete_error()`) must release `kReadback` once without calling
+// `ReleaseBufferCollection(..., kRenderTarget)` a second time.
+TEST_F(ScreenCaptureBufferCollectionMockTest, CanceledPendingFallbackReleasesReadbackOnly) {
+  const uint32_t kWidth = 32;
+  const uint32_t kHeight = 32;
+  const uint32_t kBufferCount = 2;
+
+  for (const bool complete_with_error : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "complete_with_error=" << complete_with_error);
+    const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+    ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+    auto fallback_completer = ExpectRenderTargetFailureThenFallback(
+        *mock_renderer_, _, collection_id, FallbackImport::kAllocatable,
+        utils::CreateDefaultConstraints(kBufferCount, kWidth, kHeight, PixelFormat::kB8G8R8A8));
+    {
+      async::Executor executor(loop_.dispatcher());
+      executor.schedule_task(
+          importer_->ImportBufferImage({.collection_id = collection_id,
+                                        .identifier = allocation::GenerateUniqueImageId(),
+                                        .vmo_index = 0,
+                                        .width = kWidth,
+                                        .height = kHeight}));
+      loop_.RunUntilIdle();
+      ASSERT_TRUE(*fallback_completer);
+      testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+      if (complete_with_error) {
+        fallback_completer->complete_error();
+      }
+      EXPECT_CALL(*mock_renderer_,
+                  ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+          .Times(0);
+      EXPECT_CALL(*mock_renderer_,
+                  ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+          .WillOnce(Return());
+    }
+    if (!complete_with_error) {
+      EXPECT_TRUE(fallback_completer->was_canceled());
+    }
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+        .Times(0);
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+        .Times(0);
+    importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+  }
+}
+
+// Canceling `ImportBufferImage()` (e.g. `~ScreenCapture()` destroying its `executor_` on client
+// disconnect) after fallback `ImportBufferCollection()` completed `ok()` before the executor
+// re-polls the import task must still release both the fallback `kRenderTarget` registration and
+// `kReadback`.
+TEST_F(ScreenCaptureBufferCollectionMockTest, CanceledCompletedFallbackReleasesBothRegistrations) {
+  const uint32_t kWidth = 32;
+  const uint32_t kHeight = 32;
+  const uint32_t kBufferCount = 2;
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+  ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  auto fallback_completer = ExpectRenderTargetFailureThenFallback(
+      *mock_renderer_, _, collection_id, FallbackImport::kAllocatable,
+      utils::CreateDefaultConstraints(kBufferCount, kWidth, kHeight, PixelFormat::kB8G8R8A8));
+  {
+    async::Executor executor(loop_.dispatcher());
+    executor.schedule_task(
+        importer_->ImportBufferImage({.collection_id = collection_id,
+                                      .identifier = allocation::GenerateUniqueImageId(),
+                                      .vmo_index = 0,
+                                      .width = kWidth,
+                                      .height = kHeight}));
+    loop_.RunUntilIdle();
+    ASSERT_TRUE(*fallback_completer);
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+    // `complete_ok()` posts a wakeup task on `loop_`, but `executor` is destroyed before it
+    // re-polls the import task, so the task never observes the completed fallback import.
+    fallback_completer->complete_ok();
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+        .WillOnce(Return());
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+        .WillOnce(Return());
+  }
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+      .Times(0);
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .Times(0);
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+}
+
+// If the renderer abandons the fallback `ImportBufferCollection()` (drops its completer without
+// completing), the executor destroys the import task. Tearing it down must not poll the abandoned
+// fallback promise again, must release `kReadback`, and must not release a fallback `kRenderTarget`
+// registration that never completed.
+TEST_F(ScreenCaptureBufferCollectionMockTest, RendererAbandonedFallbackIsNotRepolled) {
+  const uint32_t kWidth = 32;
+  const uint32_t kHeight = 32;
+  const uint32_t kBufferCount = 2;
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+  ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+  {
+    testing::InSequence seq;
+    (void)ExpectRenderTargetFailureThenFallback(*mock_renderer_, _, collection_id,
+                                                FallbackImport::kAbandoned);
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+        .WillOnce(Return());
+  }
+  async::Executor executor(loop_.dispatcher());
+  bool import_done = false;
+  executor.schedule_task(importer_
+                             ->ImportBufferImage({.collection_id = collection_id,
+                                                  .identifier = allocation::GenerateUniqueImageId(),
+                                                  .vmo_index = 0,
+                                                  .width = kWidth,
+                                                  .height = kHeight})
+                             .then([&import_done](fpromise::result<>&) { import_done = true; }));
+  loop_.RunUntilIdle();
+  EXPECT_FALSE(import_done);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(_, _)).Times(0);
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+}
+
+// Releasing and re-importing the same `collection_id` while an earlier generation's fallback
+// import is pending (or a queued `ImportBufferImage()` promise from the earlier generation has not
+// yet been polled) must leave the re-imported collection's renderer registrations intact.
+TEST_F(ScreenCaptureBufferCollectionMockTest,
+       ReleaseAndReimportDuringPendingFallbackLeavesNewCollectionIntact) {
+  constexpr uint32_t kWidth = 32;
+  constexpr uint32_t kHeight = 32;
+  constexpr uint32_t kBufferCount = 2;
+
+  for (const bool cancel_stale_fallback : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "cancel_stale_fallback=" << cancel_stale_fallback);
+    const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+    ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+    // Queue an unpolled image import against generation 1 before buffer 0 starts its fallback.
+    auto queued_stale_import =
+        importer_->ImportBufferImage({.collection_id = collection_id,
+                                      .identifier = allocation::GenerateUniqueImageId(),
+                                      .vmo_index = 1,
+                                      .width = kWidth,
+                                      .height = kHeight});
+
+    auto fallback_completer = ExpectRenderTargetFailureThenFallback(
+        *mock_renderer_, _, collection_id, FallbackImport::kAllocatable,
+        utils::CreateDefaultConstraints(kBufferCount, kWidth, kHeight, PixelFormat::kB8G8R8A8));
+    bool stale_fallback_done = false;
+    bool stale_fallback_ok = true;
+    std::optional<async::Executor> executor(std::in_place, loop_.dispatcher());
+    executor->schedule_task(
+        importer_
+            ->ImportBufferImage({.collection_id = collection_id,
+                                 .identifier = allocation::GenerateUniqueImageId(),
+                                 .vmo_index = 0,
+                                 .width = kWidth,
+                                 .height = kHeight})
+            .then([&](fpromise::result<>& res) {
+              stale_fallback_done = true;
+              stale_fallback_ok = res.is_ok();
+            }));
+    loop_.RunUntilIdle();
+    ASSERT_FALSE(stale_fallback_done);
+    ASSERT_TRUE(*fallback_completer);
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+    // Release generation 1 while its fallback is pending: releases only `kReadback`.
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+        .Times(0);
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+        .WillOnce(Return());
+    importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+    // Re-import the same `collection_id` as generation 2.
+    ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+    // Polling generation 1's queued `ImportBufferImage()` must fail without touching generation 2.
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(_, _)).Times(0);
+    EXPECT_CALL(*mock_renderer_, ImportBufferCollection(_, _, _, _, _)).Times(0);
+    EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(_, _)).Times(0);
+    EXPECT_FALSE(RunPromise(std::move(queued_stale_import)));
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+    // Completing (with error, matching `VkRenderer` rejecting a duplicate `(collection_id,
+    // kRenderTarget)` once generation 2 owns it) or canceling generation 1's pending fallback must
+    // not strip generation 2's `kReadback` or `kRenderTarget` registrations.
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(_, _)).Times(0);
+    EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(_, _)).Times(0);
+    if (cancel_stale_fallback) {
+      executor.reset();
+      EXPECT_TRUE(fallback_completer->was_canceled());
+    } else {
+      fallback_completer->complete_error();
+      loop_.RunUntilIdle();
+      EXPECT_TRUE(stale_fallback_done);
+      EXPECT_FALSE(stale_fallback_ok);
+    }
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+    // Generation 2 still has both `kRenderTarget` and `kReadback` registered: a zero-copy image
+    // import succeeds and releases generation 2's `kReadback`, and releasing generation 2 then
+    // releases its `kRenderTarget`.
+    const allocation::ImageMetadata gen2_image = {
+        .collection_id = collection_id,
+        .identifier = allocation::GenerateUniqueImageId(),
+        .vmo_index = 0,
+        .width = kWidth,
+        .height = kHeight,
+    };
+    EXPECT_CALL(*mock_renderer_,
+                ImportBufferImage(gen2_image, BufferCollectionUsage::kRenderTarget))
+        .WillOnce(ReturnPromise(fpromise::ok()));
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+        .WillOnce(Return());
+    EXPECT_TRUE(RunPromise(importer_->ImportBufferImage(gen2_image)));
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+        .WillOnce(Return());
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+        .Times(0);
+    importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+    testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+  }
+}
+
+// If generation 1's pending fallback completes `ok()` after generation 1 was released, re-imported
+// under the same `collection_id` as generation 2, and generation 2 also entered fallback (leaving
+// `(collection_id, kRenderTarget)` vacant in the renderer), generation 1's continuation must see
+// the generation mismatch, roll back only its own fallback `kRenderTarget`, and leave generation
+// 2's pending fallback and `kReadback` intact.
+TEST_F(ScreenCaptureBufferCollectionMockTest,
+       StaleCompletedFallbackRollsBackWithoutAffectingReimportedFallback) {
+  constexpr uint32_t kWidth = 32;
+  constexpr uint32_t kHeight = 32;
+  constexpr uint32_t kBufferCount = 2;
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+
+  ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  auto gen1_completer = ExpectRenderTargetFailureThenFallback(
+      *mock_renderer_, _, collection_id, FallbackImport::kAllocatable,
+      utils::CreateDefaultConstraints(kBufferCount, kWidth, kHeight, PixelFormat::kB8G8R8A8));
+  bool gen1_done = false;
+  bool gen1_ok = true;
+  async::Executor gen1_executor(loop_.dispatcher());
+  gen1_executor.schedule_task(
+      importer_
+          ->ImportBufferImage({.collection_id = collection_id,
+                               .identifier = allocation::GenerateUniqueImageId(),
+                               .vmo_index = 0,
+                               .width = kWidth,
+                               .height = kHeight})
+          .then([&](fpromise::result<>& res) {
+            gen1_done = true;
+            gen1_ok = res.is_ok();
+          }));
+  loop_.RunUntilIdle();
+  ASSERT_FALSE(gen1_done);
+  ASSERT_TRUE(*gen1_completer);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // Release generation 1 while its fallback is pending and re-import `collection_id` as generation
+  // 2.
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+      .Times(0);
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .WillOnce(Return());
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  ImportCollectionWithMockRenderer(collection_id, kBufferCount, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // Start generation 2's own fallback, vacating `(collection_id, kRenderTarget)` in `renderer_`.
+  const allocation::ImageMetadata gen2_image = {
+      .collection_id = collection_id,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = kWidth,
+      .height = kHeight,
+  };
+  auto gen2_completer = ExpectRenderTargetFailureThenFallback(
+      *mock_renderer_, gen2_image, collection_id, FallbackImport::kAllocatable,
+      utils::CreateDefaultConstraints(kBufferCount, kWidth, kHeight, PixelFormat::kB8G8R8A8));
+  bool gen2_done = false;
+  bool gen2_ok = false;
+  async::Executor gen2_executor(loop_.dispatcher());
+  gen2_executor.schedule_task(
+      importer_->ImportBufferImage(gen2_image).then([&](fpromise::result<>& res) {
+        gen2_done = true;
+        gen2_ok = res.is_ok();
+      }));
+  loop_.RunUntilIdle();
+  ASSERT_FALSE(gen2_done);
+  ASSERT_TRUE(*gen2_completer);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // Generation 1's fallback now completes `ok()`: its continuation must fail on the generation
+  // mismatch, roll back only its own fallback `kRenderTarget` registration, and leave generation
+  // 2's `kReadback` and pending fallback intact.
+  EXPECT_CALL(*mock_renderer_, ImportBufferImage(_, _)).Times(0);
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .Times(0);
+  gen1_completer->complete_ok();
+  loop_.RunUntilIdle();
+  EXPECT_TRUE(gen1_done);
+  EXPECT_FALSE(gen1_ok);
+  EXPECT_FALSE(gen2_done);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // Generation 2's fallback completes cleanly and imports both readback and render-target images.
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(gen2_image, BufferCollectionUsage::kReadback))
+        .WillOnce(ReturnPromise(fpromise::ok()));
+    EXPECT_CALL(*mock_renderer_,
+                ImportBufferImage(gen2_image, BufferCollectionUsage::kRenderTarget))
+        .WillOnce(ReturnPromise(fpromise::ok()));
+  }
+  EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(_, _)).Times(0);
+  gen2_completer->complete_ok();
+  loop_.RunUntilIdle();
+  EXPECT_TRUE(gen2_done);
+  EXPECT_TRUE(gen2_ok);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget))
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback))
+      .WillOnce(Return());
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+}
+
+// Destroying `importer_` without explicit `ReleaseBufferCollection()` calls must release only the
+// renderer registrations still live for each collection, rather than iterating
+// `buffer_collections_` and double-releasing already-released `kReadback` or failed-fallback
+// registrations.
+TEST_F(ScreenCaptureBufferCollectionMockTest, DestructorReleasesOnlyLiveRendererRegistrations) {
+  constexpr uint32_t kWidth = 32;
+  constexpr uint32_t kHeight = 32;
+  constexpr uint32_t kBufferCount = 1;
+
+  // Collection 1 (zero-copy): `kReadback` is released during `ImportBufferImage()`, leaving only
+  // `kRenderTarget` live at teardown.
+  const auto zero_copy_id = allocation::GenerateUniqueBufferCollectionId();
+  ImportCollectionWithMockRenderer(zero_copy_id, kBufferCount, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  const allocation::ImageMetadata zero_copy_image = {
+      .collection_id = zero_copy_id,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = kWidth,
+      .height = kHeight,
+  };
+  EXPECT_CALL(*mock_renderer_,
+              ImportBufferImage(zero_copy_image, BufferCollectionUsage::kRenderTarget))
+      .WillOnce(ReturnPromise(fpromise::ok()));
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(zero_copy_id, BufferCollectionUsage::kReadback))
+      .WillOnce(Return());
+  EXPECT_TRUE(RunPromise(importer_->ImportBufferImage(zero_copy_image)));
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // Collection 2 (failed fallback): `ResetRenderTargetsForReadback()` releases `kRenderTarget` and
+  // rolls back `kReadback` on failure, leaving neither renderer registration live at teardown.
+  const auto failed_fallback_id = allocation::GenerateUniqueBufferCollectionId();
+  ImportCollectionWithMockRenderer(failed_fallback_id, kBufferCount, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  auto fallback_completer = ExpectRenderTargetFailureThenFallback(
+      *mock_renderer_, _, failed_fallback_id, FallbackImport::kUnallocatable);
+  async::Executor executor(loop_.dispatcher());
+  bool import_done = false;
+  bool import_ok = true;
+  executor.schedule_task(importer_
+                             ->ImportBufferImage({.collection_id = failed_fallback_id,
+                                                  .identifier = allocation::GenerateUniqueImageId(),
+                                                  .vmo_index = 0,
+                                                  .width = kWidth,
+                                                  .height = kHeight})
+                             .then([&](fpromise::result<>& res) {
+                               import_done = true;
+                               import_ok = res.is_ok();
+                             }));
+  loop_.RunUntilIdle();
+  ASSERT_FALSE(import_done);
+  ASSERT_TRUE(*fallback_completer);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(failed_fallback_id, BufferCollectionUsage::kReadback))
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(failed_fallback_id, BufferCollectionUsage::kRenderTarget))
+      .Times(0);
+  fallback_completer->complete_error();
+  loop_.RunUntilIdle();
+  EXPECT_TRUE(import_done);
+  EXPECT_FALSE(import_ok);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // Teardown must release only `zero_copy_id`'s live `kRenderTarget` registration.
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(zero_copy_id, BufferCollectionUsage::kRenderTarget))
+      .WillOnce(Return());
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(zero_copy_id, BufferCollectionUsage::kReadback))
+      .Times(0);
+  EXPECT_CALL(*mock_renderer_, ReleaseBufferCollection(failed_fallback_id, _)).Times(0);
+  importer_.reset();
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
 }
 
 }  // namespace screen_capture::test

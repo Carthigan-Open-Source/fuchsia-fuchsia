@@ -1055,11 +1055,15 @@ impl MemoryManagerState {
     // from `mmap_top` downwards.
     pub fn find_next_unused_range(&self, length: usize) -> Option<UserAddress> {
         let gap_size = length as u64;
+        let min_addr = UserAddress::from_ptr(RESTRICTED_ASPACE_BASE);
         let mut upper_bound = self.mmap_top;
 
         loop {
             let gap_end = self.mappings.find_gap_end(gap_size, &upper_bound);
             let candidate = gap_end.checked_sub(length)?;
+            if candidate < min_addr {
+                return None;
+            }
 
             // Is there a next mapping? If not, the candidate is already good.
             let Some((occupied_range, mapping)) = self.mappings.get(gap_end) else {
@@ -2389,9 +2393,11 @@ impl MemoryManagerState {
         //     segment or a segment mapped with the MAP_GROWSDOWN flag
         //     set).
         let mut start = range.start;
-        while let Some((range, mapping)) =
-            self.mappings.get(start.saturating_sub(*PAGE_SIZE as usize))
-        {
+        while let Some(prev_addr) = start.checked_sub(*PAGE_SIZE as usize) {
+            let Some((range, mapping)) = self.mappings.get(prev_addr) else {
+                break;
+            };
+            debug_assert!(range.start < start);
             if !mapping.flags().contains(MappingFlags::GROWSDOWN)
                 || mapping.flags().access_flags() != access_flags
             {
@@ -4696,8 +4702,15 @@ impl MemoryManagerState {
             return Ok(brk.current);
         }
 
-        let old_end = brk.current.round_up(*PAGE_SIZE).unwrap();
-        let new_end = addr.round_up(*PAGE_SIZE).unwrap();
+        let Ok(old_end) = brk.current.round_up(*PAGE_SIZE) else {
+            return Ok(brk.current);
+        };
+        let Ok(new_end) = addr.round_up(*PAGE_SIZE) else {
+            return Ok(brk.current);
+        };
+        if new_end > mm.maximum_valid_user_address {
+            return Ok(brk.current);
+        }
 
         match new_end.cmp(&old_end) {
             std::cmp::Ordering::Less => {
@@ -6563,9 +6576,25 @@ impl MemoryManager {
     }
 
     pub fn initialize_brk_origin(&self, executable_end: UserAddress) -> Result<(), Errno> {
-        self.state.write().brk_origin = executable_end
-            .checked_add(generate_random_offset_for_aslr())
-            .ok_or_else(|| errno!(EINVAL))?;
+        self.initialize_brk_origin_with_aslr(executable_end, generate_random_offset_for_aslr())
+    }
+
+    fn initialize_brk_origin_with_aslr(
+        &self,
+        executable_end: UserAddress,
+        aslr_offset: usize,
+    ) -> Result<(), Errno> {
+        if executable_end >= self.maximum_valid_user_address {
+            return error!(ENOMEM);
+        }
+        let max_offset = round_down_to_system_page_size(
+            (self.maximum_valid_user_address - executable_end).saturating_sub(1),
+        )?;
+        let clamped_offset = std::cmp::min(aslr_offset, max_offset);
+        let brk_origin =
+            executable_end.checked_add(clamped_offset).ok_or_else(|| errno!(ENOMEM))?;
+        debug_assert!(brk_origin < self.maximum_valid_user_address);
+        self.state.write().brk_origin = brk_origin;
         Ok(())
     }
 
@@ -8227,7 +8256,7 @@ mod tests {
     use starnix_uapi::user_address::{UserCString, UserRef};
     use starnix_uapi::{
         MAP_ANONYMOUS, MAP_FIXED, MAP_GROWSDOWN, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE,
-        PROT_READ, PROT_WRITE,
+        PROT_READ, PROT_WRITE, rlimit,
     };
     use test_case::test_case;
     use zerocopy::{FromBytes, Immutable, KnownLayout};
@@ -8542,6 +8571,142 @@ mod tests {
                 .expect("failed to drastically shrink brk to zero");
             assert_eq!(addr5, base_addr);
             assert_eq!(get_range(base_addr), None);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_initialize_brk_origin_bounds() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let initial_brk_origin = mm.state.read().brk_origin;
+
+            // Executable end at or beyond the user address space limit must be rejected without
+            // modifying `brk_origin`.
+            assert_eq!(mm.initialize_brk_origin(mm.maximum_valid_user_address), error!(ENOMEM));
+            assert_eq!(mm.state.read().brk_origin, initial_brk_origin);
+            assert_eq!(
+                mm.initialize_brk_origin(UserAddress::from(0xffffff00_0000_0000)),
+                error!(ENOMEM)
+            );
+            assert_eq!(
+                mm.initialize_brk_origin(UserAddress::from(u64::MAX - 0x7ff)),
+                error!(ENOMEM)
+            );
+
+            // An executable end inside user space with an ASLR offset that would reach or exceed
+            // `maximum_valid_user_address` clamps the offset to the remaining page-aligned space.
+            let last_user_page = (mm.maximum_valid_user_address - *PAGE_SIZE).unwrap();
+            assert_eq!(
+                mm.initialize_brk_origin_with_aslr(last_user_page, *PAGE_SIZE as usize),
+                Ok(())
+            );
+            assert_eq!(mm.state.read().brk_origin, last_user_page);
+            assert_eq!(mm.initialize_brk_origin_with_aslr(last_user_page, usize::MAX), Ok(()));
+            assert_eq!(mm.state.read().brk_origin, last_user_page);
+
+            let two_pages_below = (mm.maximum_valid_user_address - (*PAGE_SIZE * 2)).unwrap();
+            assert_eq!(
+                mm.initialize_brk_origin_with_aslr(two_pages_below, (*PAGE_SIZE * 5) as usize),
+                Ok(())
+            );
+            assert_eq!(mm.state.read().brk_origin, last_user_page);
+            assert_eq!(
+                mm.initialize_brk_origin_with_aslr(two_pages_below, *PAGE_SIZE as usize),
+                Ok(())
+            );
+            assert_eq!(mm.state.read().brk_origin, last_user_page);
+
+            // `0` succeeds for ELFs with no `PT_LOAD` segments.
+            assert_eq!(mm.initialize_brk_origin(UserAddress::NULL), Ok(()));
+            assert!(mm.state.read().brk_origin < mm.maximum_valid_user_address);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_brk_top_page_overflow_does_not_panic() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            // Lower RLIMIT_DATA so `brk.base + rlimit_data` stays within `u64` in the top page
+            // and reaches page-rounding logic in `set_brk`.
+            current_task
+                .thread_group()
+                .limits
+                .lock()
+                .set(Resource::DATA, rlimit { rlim_cur: 0x400, rlim_max: 0x400 });
+
+            // Unaligned `brk_origin` in the top page: `brk.current.round_up(*PAGE_SIZE)` fails.
+            let top_page_unaligned = UserAddress::from(u64::MAX - 0x7ff);
+            {
+                let mut state = mm.state.write();
+                state.brk = None;
+                state.brk_origin = top_page_unaligned;
+            }
+            let requested = UserAddress::from(u64::MAX - 0x5ff);
+            assert_eq!(mm.set_brk(&current_task, requested), Ok(top_page_unaligned));
+
+            // Page-aligned `brk_origin` at the start of the top page: `brk.current.round_up`
+            // succeeds while `addr.round_up(*PAGE_SIZE)` fails.
+            let top_page_start = UserAddress::from(u64::MAX - (*PAGE_SIZE - 1));
+            {
+                let mut state = mm.state.write();
+                state.brk = None;
+                state.brk_origin = top_page_start;
+            }
+            let requested_in_top_page = UserAddress::from(top_page_start.ptr() as u64 + 0x100);
+            assert_eq!(mm.set_brk(&current_task, requested_in_top_page), Ok(top_page_start));
+
+            // Out-of-user-space `brk_origin` below the top page must not advance `brk.current`
+            // even when `old_end == new_end`.
+            let non_canonical = UserAddress::from(0xffffff00_0000_0001);
+            {
+                let mut state = mm.state.write();
+                state.brk = None;
+                state.brk_origin = non_canonical;
+            }
+            let requested_non_canonical = UserAddress::from(0xffffff00_0000_0100);
+            assert_eq!(mm.set_brk(&current_task, requested_non_canonical), Ok(non_canonical));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_brk_user_address_upper_bound() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let last_user_page = (mm.maximum_valid_user_address - *PAGE_SIZE).unwrap();
+            assert_eq!(mm.initialize_brk_origin_with_aslr(last_user_page, 0), Ok(()));
+            mm.state.write().brk = None;
+
+            // Ensure RLIMIT_DATA permits requests past `maximum_valid_user_address` so the
+            // rejection below is enforced by the user-space upper bound.
+            current_task
+                .thread_group()
+                .limits
+                .lock()
+                .set(Resource::DATA, rlimit { rlim_cur: *PAGE_SIZE * 4, rlim_max: *PAGE_SIZE * 4 });
+
+            // Attempting to grow past `maximum_valid_user_address` from a valid origin is
+            // rejected without advancing `brk.current`.
+            let past_max = (mm.maximum_valid_user_address + 1u64).unwrap();
+            assert_eq!(mm.set_brk(&current_task, past_max), Ok(last_user_page));
+            assert_eq!(mm.set_brk(&current_task, UserAddress::NULL), Ok(last_user_page));
+
+            // Growing up to `maximum_valid_user_address` succeeds and maps the final user page.
+            assert_eq!(
+                mm.set_brk(&current_task, mm.maximum_valid_user_address),
+                Ok(mm.maximum_valid_user_address)
+            );
+            assert!(mm.state.read().mappings.get(last_user_page).is_some());
+
+            // Growing further past `maximum_valid_user_address` is rejected without advancing
+            // `brk.current`.
+            assert_eq!(mm.set_brk(&current_task, past_max), Ok(mm.maximum_valid_user_address));
+            assert_eq!(
+                mm.set_brk(&current_task, UserAddress::NULL),
+                Ok(mm.maximum_valid_user_address)
+            );
         })
         .await;
     }
@@ -9079,6 +9244,249 @@ mod tests {
 
             // Searching for more memory than available should fail.
             assert_eq!(mm.state.read().find_next_unused_range(mmap_top), None);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_find_next_unused_range_respects_restricted_aspace_base() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let base = UserAddress::from_ptr(RESTRICTED_ASPACE_BASE);
+            let mmap_top = mm.state.read().mmap_top;
+            let total_available = mmap_top - base;
+
+            // With no mappings, an allocation filling `[RESTRICTED_ASPACE_BASE, mmap_top)` fits at
+            // `RESTRICTED_ASPACE_BASE`, while anything larger fails rather than dropping below it.
+            assert_eq!(mm.state.read().find_next_unused_range(total_available), Some(base));
+            assert_eq!(mm.state.read().find_next_unused_range(total_available + page_size), None);
+
+            // Fill `[RESTRICTED_ASPACE_BASE, mmap_top)` so the lowest mapping starts at
+            // `RESTRICTED_ASPACE_BASE` and no gaps exist.
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Fixed(base),
+                    total_available,
+                    ProtectionFlags::empty(),
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                ),
+                Ok(base),
+            );
+            assert_eq!(mm.state.read().find_next_unused_range(RESTRICTED_ASPACE_BASE), None);
+            assert_eq!(mm.state.read().find_next_unused_range(page_size), None);
+            assert_eq!(mm.state.read().find_next_unused_range(RESTRICTED_ASPACE_BASE / 2), None);
+
+            // Opening a single page at `RESTRICTED_ASPACE_BASE` fits exactly one page.
+            mm.unmap(base, page_size).expect("unmap lowest page");
+            assert_eq!(mm.state.read().find_next_unused_range(page_size), Some(base));
+            assert_eq!(mm.state.read().find_next_unused_range(2 * page_size), None);
+            assert_eq!(mm.state.read().find_next_unused_range(RESTRICTED_ASPACE_BASE), None);
+
+            // Clear `[RESTRICTED_ASPACE_BASE, mmap_top)` and test GROWSDOWN guard-page exhaustion.
+            mm.unmap((base + page_size).unwrap(), total_available - page_size)
+                .expect("unmap remainder");
+
+            let check_growsdown_boundary =
+                |growsdown_addr: UserAddress,
+                 expected_one_page: Option<UserAddress>,
+                 larger_len: usize| {
+                    assert_eq!(
+                        mm.map_anonymous(
+                            DesiredAddress::Fixed(growsdown_addr),
+                            page_size,
+                            ProtectionFlags::READ | ProtectionFlags::WRITE,
+                            MappingOptions::ANONYMOUS | MappingOptions::GROWSDOWN,
+                            MappingName::None,
+                        ),
+                        Ok(growsdown_addr),
+                    );
+                    let filler_start = (growsdown_addr + page_size).unwrap();
+                    assert_eq!(
+                        mm.map_anonymous(
+                            DesiredAddress::Fixed(filler_start),
+                            mmap_top - filler_start,
+                            ProtectionFlags::empty(),
+                            MappingOptions::ANONYMOUS,
+                            MappingName::None,
+                        ),
+                        Ok(filler_start),
+                    );
+                    assert_eq!(
+                        mm.state.read().find_next_unused_range(page_size),
+                        expected_one_page
+                    );
+                    assert_eq!(mm.state.read().find_next_unused_range(larger_len), None);
+                    mm.unmap(growsdown_addr, mmap_top - growsdown_addr)
+                        .expect("unmap growsdown and filler");
+                };
+
+            let guard_size = GUARD_PAGE_COUNT_FOR_GROWSDOWN_MAPPINGS * page_size;
+
+            // A GROWSDOWN mapping within `GUARD_PAGE_COUNT_FOR_GROWSDOWN_MAPPINGS` pages of
+            // `RESTRICTED_ASPACE_BASE` inflates its guard region below `RESTRICTED_ASPACE_BASE`,
+            // consuming all space below it.
+            let near_base_growsdown = (base + 10 * page_size).unwrap();
+            check_growsdown_boundary(near_base_growsdown, None, RESTRICTED_ASPACE_BASE);
+
+            // Placing the GROWSDOWN mapping exactly `GUARD_PAGE_COUNT_FOR_GROWSDOWN_MAPPINGS`
+            // pages above `RESTRICTED_ASPACE_BASE` leaves zero usable pages below its guard region;
+            // shifting it up by one page leaves exactly one page at `RESTRICTED_ASPACE_BASE`.
+            let exact_guard_growsdown = (base + guard_size).unwrap();
+            check_growsdown_boundary(exact_guard_growsdown, None, RESTRICTED_ASPACE_BASE);
+
+            let one_page_above_guard_growsdown = (base + (guard_size + page_size)).unwrap();
+            check_growsdown_boundary(one_page_above_guard_growsdown, Some(base), 2 * page_size);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_protection_range_at_null_terminates() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let page_one = (UserAddress::NULL + page_size).unwrap();
+            let page_two = (UserAddress::NULL + 2 * page_size).unwrap();
+            let growsdown_flags = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::ANONYMOUS | MappingOptions::GROWSDOWN,
+            );
+            let low_mapping = Mapping::new_private_anonymous(
+                growsdown_flags,
+                MappingName::None,
+                MappingMode::Eager,
+            );
+            let high_mapping = Mapping::new_private_anonymous(
+                growsdown_flags,
+                MappingName::Stack,
+                MappingMode::Eager,
+            );
+
+            let mut state = mm.state.write();
+            let _ = state.mappings.insert(UserAddress::NULL..page_one, low_mapping);
+            assert_eq!(
+                state.protection_range(
+                    UserAddress::NULL,
+                    page_one,
+                    ProtectionFlags::READ | ProtectionFlags::GROWSDOWN,
+                ),
+                Ok(UserAddress::NULL..page_one),
+            );
+
+            // Insert a distinct adjacent GROWSDOWN mapping above page 0 so `protection_range`
+            // walks down to `UserAddress::NULL` and stops without looping.
+            let _ = state.mappings.insert(page_one..page_two, high_mapping);
+            assert_eq!(state.mappings.get(page_one).unwrap().0, &(page_one..page_two));
+            assert_eq!(
+                state.protection_range(
+                    page_one,
+                    page_two,
+                    ProtectionFlags::READ | ProtectionFlags::GROWSDOWN,
+                ),
+                Ok(UserAddress::NULL..page_two),
+            );
+
+            let _ = state.mappings.remove(UserAddress::NULL..page_two);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remap_move_forked_lazy_growsdown_exhausted_aspace_returns_enomem() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let base = UserAddress::from_ptr(RESTRICTED_ASPACE_BASE);
+            let mmap_top = mm.state.read().mmap_top;
+            let growsdown_len = RESTRICTED_ASPACE_BASE / 2;
+            let target_len = RESTRICTED_ASPACE_BASE;
+            assert_eq!(growsdown_len * 2, target_len);
+
+            // Place a MAP_GROWSDOWN mapping at `RESTRICTED_ASPACE_BASE` and fill the rest of
+            // `[RESTRICTED_ASPACE_BASE, mmap_top)` immediately above it so in-place growth is
+            // blocked and no gap fits the remapped size.
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Fixed(base),
+                    growsdown_len,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS | MappingOptions::GROWSDOWN,
+                    MappingName::None,
+                ),
+                Ok(base),
+            );
+            current_task.write_memory(base, b"growsdown").expect("write growsdown page");
+
+            let blocker_start = (base + growsdown_len).unwrap();
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Fixed(blocker_start),
+                    mmap_top - blocker_start,
+                    ProtectionFlags::empty(),
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                ),
+                Ok(blocker_start),
+            );
+
+            // Fork so the child inherits the MAP_GROWSDOWN mapping as `MappingMode::Lazy`.
+            let child = current_task.clone_task_for_test(0, None);
+            let child_mm = child.mm().unwrap();
+            {
+                let state = child_mm.state.read();
+                let (_, mapping) = state.mappings.get(base).expect("forked growsdown mapping");
+                assert_eq!(mapping.mapping_mode(), MappingMode::Lazy);
+                assert!(mapping.flags().contains(MappingFlags::GROWSDOWN));
+            }
+
+            // Growing to `RESTRICTED_ASPACE_BASE` or `growsdown_len + page_size` must fail with
+            // `ENOMEM` instead of placing a lazy mapping at `UserAddress::NULL` or below
+            // `RESTRICTED_ASPACE_BASE`.
+            assert_eq!(
+                child_mm.remap(
+                    &child,
+                    base,
+                    growsdown_len,
+                    target_len,
+                    MremapFlags::MAYMOVE,
+                    UserAddress::NULL,
+                ),
+                error!(ENOMEM),
+            );
+            assert_eq!(
+                child_mm.remap(
+                    &child,
+                    base,
+                    growsdown_len,
+                    growsdown_len + page_size,
+                    MremapFlags::MAYMOVE,
+                    UserAddress::NULL,
+                ),
+                error!(ENOMEM),
+            );
+
+            {
+                let state = child_mm.state.read();
+                assert!(state.mappings.range(UserAddress::NULL..base).next().is_none());
+                let (range, mapping) =
+                    state.mappings.get(base).expect("original growsdown mapping preserved");
+                assert_eq!(range, &(base..blocker_start));
+                assert_eq!(mapping.mapping_mode(), MappingMode::Lazy);
+                assert!(mapping.flags().contains(MappingFlags::GROWSDOWN));
+            }
+
+            assert_eq!(
+                child_mm.protect(
+                    &child,
+                    UserAddress::NULL,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::GROWSDOWN,
+                ),
+                error!(EINVAL),
+            );
+            assert_eq!(child.read_memory_to_array::<9>(base).unwrap(), *b"growsdown");
         })
         .await;
     }

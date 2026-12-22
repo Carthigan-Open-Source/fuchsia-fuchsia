@@ -39,9 +39,6 @@ host_py_test(
     name = "fx_cmd_test",
     srcs = ["tests/test_fx_cmd.py"],
     main = "tests/test_fx_cmd.py",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
-    # tests/test_fx_cmd.py (implicit-any-lambda) and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     test_args = ["-v"],
     deps = [
         ":fx_cmd",

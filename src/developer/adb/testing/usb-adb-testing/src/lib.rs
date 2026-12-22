@@ -433,17 +433,6 @@ impl UsbAdbHarness {
         self.realm.destroy().await.map_err(Into::into)
     }
 
-    async fn destroy_adb_client(&self) -> anyhow::Result<()> {
-        let child_ref = fdecl::ChildRef {
-            name: ADB_CLIENT_NAME.to_string(),
-            collection: Some(ADB_CLIENT_COLLECTION.to_string()),
-        };
-        match self.realm_proxy.destroy_child(&child_ref).await? {
-            Ok(()) | Err(fcomponent::Error::InstanceNotFound) => Ok(()),
-            Err(e) => Err(anyhow!("Failed to destroy adb_client: {e:?}")),
-        }
-    }
-
     /// Destroys any previous `adb_client` instance in [`ADB_CLIENT_COLLECTION`] and launches a
     /// fresh one so stale USB endpoint handles from an earlier enumeration are released.
     ///
@@ -452,11 +441,14 @@ impl UsbAdbHarness {
     /// Returns an error if destroying or creating the child component or connecting to
     /// `fuchsia.testing.adb.Client` fails.
     pub async fn restart_adb_client(&self) -> anyhow::Result<fadb_test::ClientProxy> {
-        self.destroy_adb_client().await?;
         let child_ref = fdecl::ChildRef {
             name: ADB_CLIENT_NAME.to_string(),
             collection: Some(ADB_CLIENT_COLLECTION.to_string()),
         };
+        match self.realm_proxy.destroy_child(&child_ref).await? {
+            Ok(()) | Err(fcomponent::Error::InstanceNotFound) => {}
+            Err(e) => return Err(anyhow!("Failed to destroy adb_client: {e:?}")),
+        }
 
         self.realm_proxy
             .create_child(
@@ -552,13 +544,13 @@ impl UsbAdbHarness {
 
     /// Simulates a USB cable unplug and replug by disconnecting the virtual bus, clearing
     /// peripheral functions, waiting for the host `usb-device` node to unbind, running
-    /// `before_reconnect`, destroying the previous `adb_client`, re-adding the ADB function, and
-    /// retrying host `Setup()` + `Connect()` via [`Self::connect`] until the handshake completes.
+    /// `before_reconnect`, restarting `adb_client`, re-adding the ADB function, and completing a
+    /// fresh host `Setup()` + `Connect()` handshake.
     ///
     /// # Errors
     ///
-    /// Returns an error if tearing down the peripheral, running `before_reconnect`, destroying the
-    /// previous `adb_client`, or re-configuring the peripheral fails.
+    /// Returns an error if tearing down the peripheral, running `before_reconnect`, re-configuring
+    /// the peripheral, or reconnecting `adb_client` fails.
     pub async fn cycle_peripheral(
         &self,
         before_reconnect: impl Future<Output = anyhow::Result<()>>,
@@ -569,15 +561,14 @@ impl UsbAdbHarness {
 
         before_reconnect.await?;
 
-        // Destroy any previous `adb_client` before re-configuring the peripheral so stale USB
-        // endpoint bindings from the previous enumeration are released first.
-        self.destroy_adb_client().await?;
+        // Restart `adb_client` before re-configuring the peripheral so stale USB endpoint bindings
+        // from the previous enumeration are released first.
+        let client = self.restart_adb_client().await?;
         self.bus.setup_adb_peripheral().await?;
 
-        // Re-binding `usb-adb-function` can trigger a USB reset if host enumeration beats the ADB
-        // daemon's external-endpoint `StartAdb` handoff, so retry until the handshake succeeds.
         info!("Running ADB host Setup and Connect after peripheral cycle");
-        Ok(self.connect().await)
+        let banner = Self::setup_and_connect(&client, "after peripheral cycle").await?;
+        Ok((client, banner))
     }
 }
 

@@ -44,7 +44,6 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::{F2FS_SUPER_MAGIC, errno, error, ino_t, off_t, statfs};
 use std::future::Future;
 use std::ops::Range;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
@@ -229,7 +228,7 @@ impl F2fsFileSystem {
 
         // Check `RDONLY` after validating the source device so invalid sources return
         // `ENOENT`/`ENOTBLK`/`ENODEV` rather than `EROFS`, matching Linux `mount_bdev`.
-        if !options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY) {
+        if !options.flags.contains(FileSystemFlags::RDONLY) {
             log_warn!("f2fs: only read-only mounts are supported (source={:?})", options.source);
             return error!(EROFS);
         }
@@ -759,7 +758,7 @@ mod tests {
     fn mount_options(source: &FsStr, flags: FileSystemFlags) -> FileSystemOptions {
         FileSystemOptions {
             source: source.to_owned().into(),
-            flags: flags.into(),
+            flags,
             params: MountParams::default(),
         }
     }

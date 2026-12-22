@@ -165,13 +165,13 @@ impl SearchSet {
 mod tests {
     use super::*;
 
+    use core::task::Poll;
     use fidl::endpoints::{create_proxy, create_proxy_and_stream};
     use fidl_fuchsia_bluetooth_bredr::{SearchResultsMarker, SearchResultsRequest};
     use fuchsia_async as fasync;
     use fuchsia_bluetooth::profile::Psm;
     use fuchsia_bluetooth::types::PeerId;
     use futures::stream::StreamExt;
-    use futures::task::Poll;
     use std::pin::pin;
 
     use crate::profile::tests::a2dp_service_definition;

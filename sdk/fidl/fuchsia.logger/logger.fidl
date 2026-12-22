@@ -5,7 +5,6 @@
 library fuchsia.logger;
 
 using zx;
-using fuchsia.diagnostics;
 using fuchsia.diagnostics.types;
 
 /// Log levels used with log related filtering.
@@ -75,12 +74,7 @@ type LogMessage = struct {
     pid uint64;
     tid uint64;
 
-    /// [zx_clock_get_monotonic](https://fuchsia.dev/fuchsia-src/reference/syscalls/clock_get_monotonic.md)
-    @available(replaced=25)
-    time zx.Time;
-
     /// [zx_clock_get_boot](https://fuchsia.dev/fuchsia-src/reference/syscalls/clock_get_boot.md)
-    @available(added=25)
     time zx.InstantBoot;
 
     severity int32;
@@ -103,24 +97,6 @@ closed protocol Log {
         log_listener client_end:LogListenerSafe;
         options box<LogFilterOptions>;
     });
-
-    /// Dumps all cached logs by calling LogMany() followed by Done() on `log_listener`.
-    /// A null `options` indicates no filtering is requested.
-    @available(removed=27)
-    strict DumpLogsSafe(resource struct {
-        log_listener client_end:LogListenerSafe;
-        options box<LogFilterOptions>;
-    });
-
-    /// Listens to new log entries by calling Log() on `log_listener`.
-    /// A null `options` indicates no filtering is requested.
-    @available(removed=27)
-    strict ListenSafeWithSelectors(resource struct {
-        log_listener client_end:LogListenerSafe;
-        options box<LogFilterOptions>;
-        selectors
-                vector<fuchsia.diagnostics.LogInterestSelector>:fuchsia.diagnostics.MAX_LOG_SELECTORS;
-    });
 };
 
 // TODO(https://fxbug.dev/42055808): Change this from `strict` to `flexible`. #strictaudit
@@ -133,7 +109,7 @@ type InterestChangeError = strict enum : uint32 {
 
 /// Drains a program's logs.
 @discoverable(server="platform")
-closed(removed=26) open(added=26) protocol LogSink {
+open protocol LogSink {
     /// This event is sent whenever Archivist accepts a new connection. Clients may use
     /// the returned IOBuffer to write logs.
     @available(added=28)
@@ -141,20 +117,6 @@ closed(removed=26) open(added=26) protocol LogSink {
         1: buffer zx.Handle:IOB;
         2: interest fuchsia.diagnostics.types.Interest;
     });
-
-    /// Send this socket to be drained.
-    ///
-    /// See [wire_format.h](https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/system/ulib/syslog/include/lib/syslog/wire_format.h)
-    /// for what is expected to be received over the socket.
-    @available(removed=26)
-    strict Connect(resource struct {
-        socket zx.Handle:SOCKET;
-    });
-
-    @available(replaced=27)
-    strict WaitForInterestChange() -> (struct {
-        data fuchsia.diagnostics.Interest;
-    }) error InterestChangeError;
 
     /// LogSink implementers will return to this hanging-get whenever the scope of
     /// their interest changes. Clients are expected to emit messages based on
@@ -167,15 +129,6 @@ closed(removed=26) open(added=26) protocol LogSink {
     strict WaitForInterestChange() -> (struct {
         data fuchsia.diagnostics.types.Interest;
     }) error InterestChangeError;
-
-    /// Send this socket to be drained, using the structured logs format.
-    ///
-    /// See [Encoding structured records](https://fuchsia.dev/fuchsia-src/reference/platform-spec/diagnostics/logs-encoding)
-    /// for what is expected to be received over the socket.
-    @available(removed=29)
-    strict ConnectStructured(resource struct {
-        socket zx.Handle:SOCKET;
-    });
 };
 
 /// Max log bytes per call to a listener.

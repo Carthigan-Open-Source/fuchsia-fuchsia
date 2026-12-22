@@ -5,6 +5,7 @@
 """Host unit tests for battery/charger Inspect & Android status verification."""
 
 import types
+import typing
 import unittest
 from unittest import mock
 
@@ -101,11 +102,17 @@ def _snapshot(
 
 
 def _make_fuchsia_dut() -> mock.MagicMock:
-    return mock.create_autospec(fuchsia_device.FuchsiaDevice, instance=True)
+    return typing.cast(
+        mock.MagicMock,
+        mock.create_autospec(fuchsia_device.FuchsiaDevice, instance=True),
+    )
 
 
 def _make_android_dut() -> mock.MagicMock:
-    dut = mock.create_autospec(android_device.AndroidDevice, instance=True)
+    dut = typing.cast(
+        mock.MagicMock,
+        mock.create_autospec(android_device.AndroidDevice, instance=True),
+    )
     dut.adb = mock.create_autospec(
         adb_transport.Adb, instance=True, spec_set=True
     )

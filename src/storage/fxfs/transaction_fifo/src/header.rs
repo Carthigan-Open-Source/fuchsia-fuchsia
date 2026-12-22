@@ -2,8 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-pub use fxfs::object_store::transaction::TRANSACTION_METADATA_MAX_AMOUNT;
 use std::fmt;
+
+#[cfg(not(loom))]
+pub use fxfs::object_store::transaction::TRANSACTION_METADATA_MAX_AMOUNT;
+/// Symbolic metadata credit unit for host Loom model checking (decouples host Loom builds from
+/// `//src/storage/fxfs:lib`; the ring protocol is parametric in the credit unit and Fuchsia
+/// builds/tests use the real Fxfs constant).
+#[cfg(loom)]
+pub const TRANSACTION_METADATA_MAX_AMOUNT: u64 = 4096;
 
 /// Byte offset from the start of the VMO where the slots region begins.
 /// We allocate 64 bytes (one cacheline) at offset 0 for `shared_state`,

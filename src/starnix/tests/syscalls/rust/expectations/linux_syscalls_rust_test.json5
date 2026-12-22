@@ -45,6 +45,8 @@
             matchers: [
                 // TODO(https://fxbug.dev/555172047): Machina kernel is missing the dm-verity mod.
                 "device_mapper_test::dm_list_versions",
+                "device_mapper_test::dm_table_load_malformed_verity_bounds",
+                "device_mapper_test::dm_table_load_malformed_verity_parameters",
                 "device_mapper_test::dm_table_status_buffer_full",
                 "device_mapper_test::dm_table_status_corrupt::test_case_*_create_verity_target_shared_loop_device_expects",
                 "device_mapper_test::dm_table_status_corrupt::test_case_*_create_verity_target_two_loop_devices_sha256_expects",
@@ -52,6 +54,10 @@
                 "device_mapper_test::dm_table_status_flag",
                 "device_mapper_test::dm_table_status_no_active_table",
                 "device_mapper_test::dm_table_status_valid",
+                "device_mapper_test::dm_verity_empty_salt_and_table_status_round_trip",
+                "device_mapper_test::dm_verity_loop_cycle_returns_eloop",
+                "device_mapper_test::dm_verity_nested_read_and_ioctl_delegation",
+                "device_mapper_test::dm_verity_pread_and_misaligned_preserves_valid_status",
                 "device_mapper_test::read_corrupted_dm_verity_device::test_case_*_create_verity_target_shared_loop_device_expects",
                 "device_mapper_test::read_corrupted_dm_verity_device::test_case_*_create_verity_target_two_loop_devices_sha256_expects",
                 "device_mapper_test::read_corrupted_dm_verity_device::test_case_*_create_verity_target_two_loop_devices_sha512_expects",

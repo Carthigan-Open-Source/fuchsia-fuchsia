@@ -66,31 +66,23 @@ impl Procedure for VolumeSynchronizationProcedure {
     // TODO(https://fxbug.dev/42152169): This procedure is a good example of some room for improvement in the
     // procedure design. See bug for details.
     fn hf_update(&mut self, update: at::Command, _state: &mut SlcState) -> ProcedureRequest {
-        match (self.state, &update) {
-            (State::Start, at::Command::Vgs { level }) => {
-                self.state.transition();
-                match (*level).try_into() {
-                    Ok(level) => SlcRequest::SpeakerVolumeSynchronization {
-                        level,
-                        response: Box::new(|| AgUpdate::Ok),
-                    }
-                    .into(),
-                    Err(_) => ProcedureError::InvalidHfArgument(update).into(),
-                }
-            }
-            (State::Start, at::Command::Vgm { level }) => {
-                self.state.transition();
-                match (*level).try_into() {
-                    Ok(level) => SlcRequest::MicrophoneVolumeSynchronization {
-                        level,
-                        response: Box::new(|| AgUpdate::Ok),
-                    }
-                    .into(),
-                    Err(_) => ProcedureError::InvalidHfArgument(update).into(),
-                }
-            }
-            _ => ProcedureError::UnexpectedHf(update).into(),
-        }
+        let (level, is_speaker) = match (self.state, &update) {
+            (State::Start, at::Command::Vgs { level }) => (*level, true),
+            (State::Start, at::Command::Vgm { level }) => (*level, false),
+            _ => return ProcedureError::UnexpectedHf(update).into(),
+        };
+        let Ok(level) = level.try_into() else {
+            self.state = State::Terminated;
+            return ProcedureError::InvalidHfArgument(update).into();
+        };
+        self.state.transition();
+        let response = Box::new(|| AgUpdate::Ok);
+        let request = if is_speaker {
+            SlcRequest::SpeakerVolumeSynchronization { level, response }
+        } else {
+            SlcRequest::MicrophoneVolumeSynchronization { level, response }
+        };
+        request.into()
     }
 
     fn ag_update(&mut self, update: AgUpdate, _state: &mut SlcState) -> ProcedureRequest {
@@ -134,10 +126,12 @@ mod tests {
         let mut proc = VolumeSynchronizationProcedure::new();
         let req = proc.hf_update(at::Command::Vgs { level: 16 }, &mut SlcState::default());
         assert_matches!(req, ProcedureRequest::Error(err) if matches!(*err, ProcedureError::InvalidHfArgument(_)));
+        assert!(proc.is_terminated());
 
         let mut proc = VolumeSynchronizationProcedure::new();
         let req = proc.hf_update(at::Command::Vgm { level: 16 }, &mut SlcState::default());
         assert_matches!(req, ProcedureRequest::Error(err) if matches!(*err, ProcedureError::InvalidHfArgument(_)));
+        assert!(proc.is_terminated());
     }
 
     #[test]

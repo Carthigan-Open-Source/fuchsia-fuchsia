@@ -75,9 +75,25 @@ prebuilt_package(
 )
 
 package_from_fuchsia_platform(
-    name = "bazel_bootfs_test_files_package",
+    name = "validated_bootfs_tests",
     testonly = True,
     package = "//src/bringup/tests:bootfs_tests_package",
+)
+
+package_from_fuchsia_platform(
+    name = "bootfs_tests_no_elf_validation",
+    testonly = True,
+    package = "//src/bringup/tests:bootfs_tests_no_elf_validation_package",
+)
+
+# Both public and vendor products combine this with their own GN tests.
+merge_bootfs_files_packages(
+    name = "bazel_bootfs_test_files_package",
+    testonly = True,
+    packages = [
+        ":bootfs_tests_no_elf_validation",
+        ":validated_bootfs_tests",
+    ],
     visibility = ["//vendor/google/products:__subpackages__"],
 )
 

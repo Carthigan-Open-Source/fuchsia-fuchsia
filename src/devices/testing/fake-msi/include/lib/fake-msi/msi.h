@@ -52,6 +52,10 @@ class Msi final : public fake_object::Object {
       }
     }
 
+    if (!interrupt->is_valid()) {
+      return ZX_ERR_BAD_HANDLE;
+    }
+
     ftracef("Add: handle %#x = %u\n", interrupt->get(), msi_id);
     zx_handle_t local_handle;
     zx_status_t status = zx_handle_duplicate(interrupt->get(), ZX_RIGHT_SAME_RIGHTS, &local_handle);

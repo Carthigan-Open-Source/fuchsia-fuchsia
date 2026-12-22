@@ -38,6 +38,7 @@ source_set("engine") {
   sources = [
     "color_conversion_state_machine.cc",
     "display_compositor.cc",
+    "display_damage_tracker.cc",
     "engine.cc",
     "engine_types.cc",
     "release_fence_manager.cc",
@@ -45,6 +46,7 @@ source_set("engine") {
   public = [
     "color_conversion_state_machine.h",
     "display_compositor.h",
+    "display_damage_tracker.h",
     "engine.h",
     "engine_types.h",
     "release_fence_manager.h",
@@ -83,6 +85,7 @@ source_set("engine_host_accessible_framebuffers") {
   sources = [
     "color_conversion_state_machine.cc",
     "display_compositor.cc",
+    "display_damage_tracker.cc",
     "engine.cc",
     "engine_types.cc",
     "release_fence_manager.cc",
@@ -90,6 +93,7 @@ source_set("engine_host_accessible_framebuffers") {
   public = [
     "color_conversion_state_machine.h",
     "display_compositor.h",
+    "display_damage_tracker.h",
     "engine.h",
     "engine_types.h",
     "release_fence_manager.h",

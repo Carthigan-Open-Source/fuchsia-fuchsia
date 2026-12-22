@@ -12,6 +12,7 @@ load("//build/bazel/rules/assembly:platform_artifacts.bzl", "platform_artifacts"
 load("//build/bazel/rules/icu:icu_assembly_input_bundle.bzl", "icu_assembly_input_bundle")
 load("//build/bazel/rules/icu:icu_names.bzl", "icu_flavored_name")
 load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_files_package")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//third_party/sbase:binaries.bzl", "sbase_binaries")
 load(
     ":platform_aibs.bzl",
@@ -111,13 +112,27 @@ assembly_input_bundle(
 # WARNING:  The only way to remove items from this AIB for a given product is to
 # move them to other AIBs that are included by all other products.
 #
+resource(
+    name = "minimum_utc_stamp",
+    src = "//build/info:minimum_utc_stamp",
+    dest = "config/build_info/minimum_utc_stamp",
+)
+
+fx_bootfs_files_package(
+    name = "embeddable.bootfs_files_package",
+    resources = [
+        ":minimum_utc_stamp",
+        "//src/bringup:bringup-config",
+    ],
+)
+
 # buildifier: leave-alone
 assembly_input_bundle(
     name = "embeddable",
     auto_include_in = [
         "everything",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:embeddable.bootfs_files_package",
+    bootfs_files_package = ":embeddable.bootfs_files_package",
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/bringup/bin/critical-services:package",
         "//src/diagnostics/archivist:package",
@@ -676,6 +691,19 @@ assembly_input_bundle(
     bootfs_files_package = "//bundles/assembly/bazel_inputs:psutils.bootfs_files_package",
 )
 
+fx_bootfs_files_package(
+    name = "bootstrap_userdebug.bootfs_files_package",
+    resources = [
+        "//src/connectivity/network/bin/ping:ping_packaged",
+        "//src/devices/block/bin/fvm-check:fvm-check_packaged",
+        "//src/storage/bin/dd:dd_packaged",
+        "//src/storage/bin/df:df_packaged",
+        "//src/zircon/bin/kstress:kstress_packaged",
+        "//src/zircon/bin/ktrace:ktrace_packaged",
+        "//src/zircon/bin/loadgen:loadgen_packaged",
+    ],
+)
+
 # The most minimal AIB that is included in userdebug and eng assembled systems
 # that are meant to be standalone.
 #
@@ -690,7 +718,7 @@ assembly_input_bundle(
         "utility::userdebug",
         "utility::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:bootstrap_userdebug.bootfs_files_package",
+    bootfs_files_package = ":bootstrap_userdebug.bootfs_files_package",
 )
 
 # The most-common, most-basic, AIB that is included in all eng systems.
@@ -741,7 +769,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/hci/transport/uart/cpp:uart",
+            "package_target": "//src/connectivity/bluetooth/hci/transport/uart/cpp:package",
             "driver_components": ["meta/bt-transport-uart.cm"],
         },
     ],
@@ -922,7 +950,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/block/drivers/ufs:ufs-pdev-package",
+            "package_target": "//src/devices/block/drivers/ufs:ufs-pdev-package",
             "driver_components": ["meta/ufs-pdev.cm"],
         },
     ],
@@ -1044,7 +1072,7 @@ assembly_input_bundle(
     allowed_in = [
         "eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:lspci.bootfs_files_package",
+    bootfs_files_package = "//src/devices/pci/bin/lspci:bootfs",
 )
 
 # spmi-ctl shell utility. Used in products that use SPMI and have shell commands enabled.
@@ -1057,7 +1085,7 @@ assembly_input_bundle(
         "utility::eng",
         "standard::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:spmi-ctl.bootfs_files_package",
+    bootfs_files_package = "//src/devices/spmi/bin/spmi-ctl:bootfs",
 )
 
 # batteryutil shell utility. Used in products with battery support on eng builds.
@@ -1070,7 +1098,7 @@ assembly_input_bundle(
         "utility::eng",
         "standard::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:batteryutil.bootfs_files_package",
+    bootfs_files_package = "//src/devices/power/bin/batteryutil:bootfs",
 )
 
 # The kernel_debug_broker AIB is included by all eng and userdebug products.

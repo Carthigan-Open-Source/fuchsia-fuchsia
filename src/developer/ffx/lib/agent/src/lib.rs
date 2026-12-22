@@ -14,8 +14,8 @@ mod session;
 
 pub use error::AgentLockError;
 pub use lock::{
-    LOCK_FILE_SUFFIX, claim_target, is_valid_serial, lock_dir, release_target,
-    verify_target_ownership,
+    LOCK_FILE_SUFFIX, claim_target, enforce_target_serial_ownership, is_valid_serial, lock_dir,
+    release_target, verify_target_ownership,
 };
 pub use session::{
     DEFAULT_TARGET_OWNERSHIP_ENABLED, is_invoked_by_agent, is_target_ownership_active,

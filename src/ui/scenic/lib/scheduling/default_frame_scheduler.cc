@@ -44,11 +44,16 @@ DefaultFrameScheduler::DefaultFrameScheduler(std::unique_ptr<FramePredictor> pre
   FX_DCHECK(frame_predictor_);
 
   inspect_frame_number_ = inspect_node_.CreateUint("most_recent_frame_number", frame_number_);
-  inspect_wakeups_without_render_ = inspect_node_.CreateUint("wakeups_without_rendering", 0);
-  inspect_last_successful_update_start_time_ =
-      inspect_node_.CreateUint("last_successful_update_start_time", 0);
-  inspect_last_successful_target_presentation_time_ =
-      inspect_node_.CreateUint("last_successful_target_presentation_time", 0);
+  inspect_lazy_values_ = inspect_node_.CreateLazyValues("FrameSchedulerStats", [this] {
+    inspect::Inspector inspector;
+    inspect::Node& root = inspector.GetRoot();
+    root.CreateUint("wakeups_without_rendering", wakeups_without_render_, &inspector);
+    root.CreateUint("last_successful_update_start_time", last_successful_update_start_time_.get(),
+                    &inspector);
+    root.CreateUint("last_successful_target_presentation_time",
+                    last_successful_target_presentation_time_.get(), &inspector);
+    return fpromise::make_ok_promise(std::move(inspector));
+  });
 }
 
 DefaultFrameScheduler::~DefaultFrameScheduler() {}
@@ -335,7 +340,6 @@ void DefaultFrameScheduler::MaybeRenderFrame(async_dispatcher_t*, async::TaskBas
       ApplyUpdates(target_presentation_time, wakeup_time_, frame_number);
 
   if (needs_render) {
-    inspect_last_successful_update_start_time_.Set(update_start_time.get());
     last_successful_update_start_time_ = update_start_time;
   }
 
@@ -350,7 +354,7 @@ void DefaultFrameScheduler::MaybeRenderFrame(async_dispatcher_t*, async::TaskBas
                          << "  target_presentation_time=" << target_presentation_time.get()
                          << "  skipping render because there is nothing to render.";
 
-    inspect_wakeups_without_render_.Set(++wakeups_without_render_);
+    ++wakeups_without_render_;
 
     TRACE_FLOW_END("gfx", "scenic_frame", frame_number);
 
@@ -524,7 +528,6 @@ void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time
     zx::duration duration =
         std::max(timestamps.render_done_time - render_start_time, zx::duration(0));
     scheduling_policy_->ReportRenderDuration(zx::duration(duration));
-    inspect_last_successful_target_presentation_time_.Set(target_presentation_time.get());
     last_successful_target_presentation_time_ = target_presentation_time;
   }
 

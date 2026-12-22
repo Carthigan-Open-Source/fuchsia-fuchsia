@@ -3568,7 +3568,8 @@ TEST_F(ImageImporterImplTest, PostCommitDeferralDisplayedTimeoutAndSkippedFrame)
   ASSERT_TRUE(coll.registered_ok);
 
   // Commit a direct frame with stamp 10 under a long deadline; the post-commit deferral defers
-  // idle-window display `ImportImage()` calls deterministically until `OnVsync()` reaches stamp 10.
+  // idle-window display `ImportImage()` calls deterministically until `OnDisplayConfigLatched()`
+  // reaches stamp 10.
   auto seed = importer_->ImportImage(MakeMetadata(coll.id, 0), ImageReadinessPolicy::kOptimistic,
                                      reply_holder_, nullptr);
   RunLoopUntil([&] { return seed->display_state() == ImportState::kReady; });
@@ -3592,16 +3593,16 @@ TEST_F(ImageImporterImplTest, PostCommitDeferralDisplayedTimeoutAndSkippedFrame)
   EXPECT_EQ(deferred_until_vsync->display_state(), ImportState::kQueued);
 
   // Vsync with older stamp 9 keeps deferring; stamp 10 ends the deferral and starts the call.
-  importer_->OnVsync(display::WireConfigStamp{9}, async::Now(dispatcher()));
+  importer_->OnDisplayConfigLatched(display::WireConfigStamp{9});
   RunLoopUntilIdle();
   EXPECT_EQ(mock_coordinator_->import_image_count(), imports_before);
 
-  importer_->OnVsync(display::WireConfigStamp{10}, async::Now(dispatcher()));
+  importer_->OnDisplayConfigLatched(display::WireConfigStamp{10});
   RunLoopUntil([&] { return deferred_until_vsync->display_state() == ImportState::kReady; });
 
   // First defer `deferred_until_timeout` under a long deadline and verify `RunLoopUntilIdle()`
   // leaves it `kQueued`. Then arm a short deadline with `deferred_until_timeout` already queued and
-  // no `OnVsync()` so only the deferral's timeout task can end it.
+  // no `OnDisplayConfigLatched()` so only the deferral's timeout task can end it.
   importer_->OnFrameCommitted(FrameReport{
       .outcome = FrameOutcome::kDirect,
       .images = seed_arr,
@@ -4271,35 +4272,38 @@ TEST_F(ImageImporterImplTest, CheckDisplayStatesCoversAllFallbackReasons) {
 }
 
 TEST_F(ImageImporterImplTest, NeverShownImportsHonorsWhenIdleAndNever) {
-  // 1. `kWhenIdle`: stamp-0 jobs stay queued until `OnVsync()` arrives after `idle_after`.
+  // 1. `kWhenIdle`: stamp-0 jobs stay queued until the idle timer runs at `idle_after`.
   ImageImporterImpl::Config idle_cfg;
   idle_cfg.enable_direct_to_display = false;
   idle_cfg.never_shown_imports = NeverShownImports::kWhenIdle;
   idle_cfg.idle_after = zx::sec(10);
   CreateImporter(idle_cfg);
+  EXPECT_TRUE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
 
   auto coll = RegisterCollection(CollectionSpec{.buffer_count = 3});
   ASSERT_TRUE(coll.registered_ok);
 
-  const zx::time t0 = async::Now(dispatcher());
+  const zx::time_monotonic t0 = ImageImporterImplTestPeer::LastFrameTime(*importer_);
   auto img = importer_->ImportImage(MakeMetadata(coll.id, 0), ImageReadinessPolicy::kOptimistic,
                                     reply_holder_, nullptr);
   RunLoopUntilIdle();
   EXPECT_EQ(img->gpu_state(), ImportState::kQueued);
 
-  // Vsync before `idle_after` does not mark idle.
-  importer_->OnVsync(display::WireConfigStamp{1}, t0 + zx::sec(5));
+  // Timer before `idle_after` does not mark idle.
+  ImageImporterImplTestPeer::RunIdleTimer(*importer_, t0 + zx::sec(5));
   RunLoopUntilIdle();
   EXPECT_EQ(img->gpu_state(), ImportState::kQueued);
 
-  // Vsync at `>= idle_after` wakes the worker for Class 3 jobs.
-  importer_->OnVsync(display::WireConfigStamp{2}, t0 + zx::sec(10));
+  // Timer at `>= idle_after` wakes the worker for Class 3 jobs.
+  ImageImporterImplTestPeer::RunIdleTimer(*importer_, t0 + zx::sec(10));
   RunLoopUntil([&] { return img->gpu_state() == ImportState::kReady; });
+  EXPECT_FALSE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
 
-  // Composing a frame resets `idle_` to false.
+  // Composing a frame resets `idle_` to false and re-arms the idle timer.
   importer_->OnFrameCommitted(FrameReport{
       .outcome = FrameOutcome::kGpuForced,
   });
+  EXPECT_TRUE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
   auto img_after_frame = importer_->ImportImage(
       MakeMetadata(coll.id, 1), ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
   RunLoopUntilIdle();
@@ -4310,13 +4314,15 @@ TEST_F(ImageImporterImplTest, NeverShownImportsHonorsWhenIdleAndNever) {
   never_cfg.enable_direct_to_display = false;
   never_cfg.never_shown_imports = NeverShownImports::kNever;
   CreateImporter(never_cfg);
+  EXPECT_FALSE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
 
   auto coll2 = RegisterCollection(CollectionSpec{.buffer_count = 2});
   ASSERT_TRUE(coll2.registered_ok);
 
   auto img2 = importer_->ImportImage(MakeMetadata(coll2.id, 0), ImageReadinessPolicy::kOptimistic,
                                      reply_holder_, nullptr);
-  importer_->OnVsync(display::WireConfigStamp{1}, async::Now(dispatcher()) + zx::sec(5));
+  importer_->OnDisplayConfigLatched(display::WireConfigStamp{1});
+  ImageImporterImplTestPeer::RunIdleTimer(*importer_, async::Now(dispatcher()) + zx::sec(60));
   RunLoopUntilIdle();
   EXPECT_EQ(img2->gpu_state(), ImportState::kQueued);
 
@@ -4565,7 +4571,7 @@ TEST_F(ImageImporterImplTest, DeduplicationWastedCountersAndInspectMetrics) {
   RunLoopUntilIdle();
   importer_->OnCpuWorkDone();
   RunLoopUntilIdle();
-  importer_->OnVsync(display::WireConfigStamp{99}, async::Now(dispatcher()));
+  importer_->OnDisplayConfigLatched(display::WireConfigStamp{99});
 
   // Drive async `SignalWhenReady()` waits on both `kWaitForImports` and `kOptimistic` images
   // on an unallocated collection so both `present_delay_*` histograms record samples.
@@ -4760,7 +4766,7 @@ TEST_F(ImageImporterImplTest, MultiThreadedConcurrentSessionsWorkersAndFramesStr
       }
       importer_->OnCpuWorkDone();
       RunLoopUntilIdle();
-      importer_->OnVsync(display::WireConfigStamp{stamp}, async::Now(dispatcher()) + zx::msec(8));
+      importer_->OnDisplayConfigLatched(display::WireConfigStamp{stamp});
       ++stamp;
     }
     RunLoopUntilIdle();
@@ -4905,7 +4911,7 @@ TEST_F(ImageImporterImplTest, ReleaseQueuedClass3ImagePrunesQueueWithoutLaterImp
 TEST_F(ImageImporterImplTest, SteadySceneTakesNoImporterMutexesOnMain) {
   ImageImporterImpl::Config cfg;
   cfg.never_shown_imports = NeverShownImports::kWhenIdle;
-  cfg.idle_after = zx::msec(50);
+  cfg.idle_after = zx::sec(10);
   CreateImporter(cfg);
 
   auto disp_coll = RegisterCollection(CollectionSpec{.buffer_count = 1});
@@ -4947,7 +4953,9 @@ TEST_F(ImageImporterImplTest, SteadySceneTakesNoImporterMutexesOnMain) {
         .target_presentation_time = frame_now + zx::msec(8),
         .vsync_interval = zx::msec(8),
     });
-    importer_->OnVsync(display::WireConfigStamp{10}, frame_now + zx::sec(1));
+    importer_->OnDisplayConfigLatched(display::WireConfigStamp{10});
+    ImageImporterImplTestPeer::RunIdleTimer(*importer_, frame_now + zx::sec(15));
+    EXPECT_TRUE(ImageImporterImplTestPeer::IsIdle(*importer_));
     importer_->OnCpuWorkDone();
     RunLoopUntilIdle();
 
@@ -4966,7 +4974,7 @@ TEST_F(ImageImporterImplTest, SteadySceneTakesNoImporterMutexesOnMain) {
           .target_presentation_time = frame_now + zx::msec(8),
           .vsync_interval = zx::msec(8),
       });
-      importer_->OnVsync(display::WireConfigStamp{stamp}, frame_now + zx::msec(16));
+      importer_->OnDisplayConfigLatched(display::WireConfigStamp{stamp});
       importer_->OnCpuWorkDone();
       RunLoopUntilIdle();
     }
@@ -4978,7 +4986,7 @@ TEST_F(ImageImporterImplTest, UnpresentedSpareImageTakesNoMutexOnActiveFrames) {
     SCOPED_TRACE(::testing::Message() << "never_shown_imports=" << static_cast<uint32_t>(mode));
     ImageImporterImpl::Config cfg;
     cfg.never_shown_imports = mode;
-    cfg.idle_after = zx::msec(50);
+    cfg.idle_after = zx::sec(10);
     CreateImporter(cfg);
 
     auto disp_coll = RegisterCollection(CollectionSpec{.buffer_count = 2});
@@ -5035,7 +5043,7 @@ TEST_F(ImageImporterImplTest, UnpresentedSpareImageTakesNoMutexOnActiveFrames) {
             .vsync_interval = zx::msec(8),
         });
         importer_->OnCpuWorkDone();
-        importer_->OnVsync(display::WireConfigStamp{stamp}, frame_now + zx::msec(8));
+        importer_->OnDisplayConfigLatched(display::WireConfigStamp{stamp});
         RunLoopUntilIdle();
 
         EXPECT_FALSE(importer_->SignalWhenReady(gpu_arr).is_valid());
@@ -5050,14 +5058,15 @@ TEST_F(ImageImporterImplTest, UnpresentedSpareImageTakesNoMutexOnActiveFrames) {
             .vsync_interval = zx::msec(8),
         });
         importer_->OnCpuWorkDone();
-        importer_->OnVsync(display::WireConfigStamp{stamp + 10}, frame_now + zx::msec(16));
+        importer_->OnDisplayConfigLatched(display::WireConfigStamp{stamp + 10});
         RunLoopUntilIdle();
       }
 
       if (mode == NeverShownImports::kNever) {
-        // Under `kNever`, even a vsync past `idle_after` must stay lock-free and leave `spare_img`
-        // queued on both sides.
-        importer_->OnVsync(display::WireConfigStamp{13}, async::Now(dispatcher()) + zx::sec(1));
+        // Under `kNever`, even a config latch and idle timer past `idle_after` must stay lock-free
+        // and leave `spare_img` queued on both sides.
+        importer_->OnDisplayConfigLatched(display::WireConfigStamp{13});
+        ImageImporterImplTestPeer::RunIdleTimer(*importer_, async::Now(dispatcher()) + zx::sec(15));
         RunLoopUntilIdle();
       }
     });
@@ -5065,8 +5074,8 @@ TEST_F(ImageImporterImplTest, UnpresentedSpareImageTakesNoMutexOnActiveFrames) {
     EXPECT_EQ(spare_img->gpu_state(), ImportState::kQueued);
 
     if (mode == NeverShownImports::kWhenIdle) {
-      // Once `idle_after` elapses on a vsync, `spare_img` becomes eligible and pre-imports cleanly.
-      importer_->OnVsync(display::WireConfigStamp{13}, async::Now(dispatcher()) + zx::sec(1));
+      // Once `idle_after` elapses, the idle timer marks `spare_img` eligible and pre-imports it.
+      ImageImporterImplTestPeer::RunIdleTimer(*importer_, async::Now(dispatcher()) + zx::sec(15));
       RunLoopUntil([&] {
         return spare_img->display_state() == ImportState::kReady &&
                spare_img->gpu_state() == ImportState::kReady;
@@ -5078,7 +5087,7 @@ TEST_F(ImageImporterImplTest, UnpresentedSpareImageTakesNoMutexOnActiveFrames) {
 TEST_F(ImageImporterImplTest, OnGpuOnlyImagePresentedTakesNoMutexWithOnlySpareQueued) {
   ImageImporterImpl::Config cfg;
   cfg.never_shown_imports = NeverShownImports::kWhenIdle;
-  cfg.idle_after = zx::msec(50);
+  cfg.idle_after = zx::sec(10);
   CreateImporter(cfg);
 
   auto disp_coll = RegisterCollection(CollectionSpec{.buffer_count = 1});
@@ -5147,9 +5156,9 @@ TEST_F(ImageImporterImplTest, OnVsyncDispatchesDeferredNamedDisplayJobWhenGpuQue
     ASSERT_EQ(named_img->display_state(), ImportState::kQueued);
     ASSERT_NE(named_img->frame_stamp(), 0u);
 
-    // Delivering vsync for the committed stamp (well before `idle_after` so `kWhenIdle` stays
-    // active) must see the named job in `display_queue_` and dispatch it to `kReady`.
-    importer_->OnVsync(display::WireConfigStamp{1}, frame_now + zx::msec(8));
+    // Delivering a config latch for the committed stamp (well before `idle_after` so `kWhenIdle`
+    // stays active) must see the named job in `display_queue_` and dispatch it to `kReady`.
+    importer_->OnDisplayConfigLatched(display::WireConfigStamp{1});
     RunLoopUntil([&] { return named_img->display_state() == ImportState::kReady; });
   }
 }
@@ -5158,7 +5167,7 @@ TEST_F(ImageImporterImplTest, RunDispatcherTakesNoMutexWhenIdleClearedBeforePost
   ImageImporterImpl::Config cfg;
   cfg.enable_direct_to_display = false;
   cfg.never_shown_imports = NeverShownImports::kWhenIdle;
-  cfg.idle_after = zx::msec(50);
+  cfg.idle_after = zx::sec(10);
   cfg.worker_pool_size = 0;
   CreateImporter(cfg);
 
@@ -5170,8 +5179,9 @@ TEST_F(ImageImporterImplTest, RunDispatcherTakesNoMutexWhenIdleClearedBeforePost
   ASSERT_EQ(spare_img->gpu_state(), ImportState::kQueued);
   ASSERT_EQ(spare_img->frame_stamp(), 0u);
 
-  // An idle vsync sets `idle_ = true` and posts `RunDispatcher()`, without pumping the loop.
-  importer_->OnVsync(display::WireConfigStamp{1}, async::Now(dispatcher()) + zx::sec(1));
+  // Firing the idle timer sets `idle_ = true` and posts `RunDispatcher()`, without pumping the
+  // loop.
+  ImageImporterImplTestPeer::RunIdleTimer(*importer_, async::Now(dispatcher()) + zx::sec(15));
   ASSERT_TRUE(ImageImporterImplTestPeer::DispatchPosted(*importer_));
 
   // A committed frame clears `idle_` back to `false` before the posted `RunDispatcher()` runs.
@@ -5511,11 +5521,13 @@ TEST_P(ReplyThreadModeTest, PrepareForDirectToDisplayPipelinesMultipleMissingImp
   mock_coordinator_->set_import_image_result(ZX_OK);
 }
 
-TEST_F(ImageImporterImplTest, NeverShownWhenIdleDefersDisplayJobsUntilVsyncIdle) {
+TEST_F(ImageImporterImplTest, NeverShownWhenIdleDefersDisplayJobsUntilIdleTimer) {
   ImageImporterImpl::Config cfg;
   cfg.enable_direct_to_display = true;
   cfg.never_shown_imports = NeverShownImports::kWhenIdle;
-  cfg.idle_after = zx::msec(50);
+  // Use a long `idle_after` so real wall-clock time during collection setup never fires
+  // `idle_timer_task_` before the deterministic `RunIdleTimer()` calls below.
+  cfg.idle_after = zx::sec(10);
   CreateImporter(cfg);
 
   auto coll = RegisterCollection(CollectionSpec{.buffer_count = 1});
@@ -5526,15 +5538,101 @@ TEST_F(ImageImporterImplTest, NeverShownWhenIdleDefersDisplayJobsUntilVsyncIdle)
   RunLoopUntilIdle();
   EXPECT_EQ(img->display_state(), ImportState::kQueued);
 
-  // A vsync before `idle_after` elapses does not start the never-shown display job.
-  const zx::time now = async::Now(dispatcher());
-  importer_->OnVsync(display::WireConfigStamp{1}, now + zx::msec(10));
+  const zx::time_monotonic t0 = ImageImporterImplTestPeer::LastFrameTime(*importer_);
+  // Config latches and an early timer check before `idle_after` do not mark Scenic idle.
+  importer_->OnDisplayConfigLatched(display::WireConfigStamp{1});
+  ImageImporterImplTestPeer::RunIdleTimer(*importer_, t0 + zx::sec(1));
   RunLoopUntilIdle();
   EXPECT_EQ(img->display_state(), ImportState::kQueued);
 
-  // A vsync at or past `idle_after` marks Scenic idle and runs the Class 3 display import.
-  importer_->OnVsync(display::WireConfigStamp{2}, now + zx::msec(60));
+  // Firing the idle timer at or past `idle_after` marks Scenic idle and runs the Class 3 import
+  // with no `OnDisplayConfigLatched()` event needed.
+  ImageImporterImplTestPeer::RunIdleTimer(*importer_, t0 + zx::sec(10));
   RunLoopUntil([&] { return img->display_state() == ImportState::kReady; });
+}
+
+TEST_F(ImageImporterImplTest, NeverShownWhenIdleDeadlineMovesWithNewFrames) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = true;
+  cfg.never_shown_imports = NeverShownImports::kWhenIdle;
+  cfg.idle_after = zx::sec(10);
+  CreateImporter(cfg);
+  EXPECT_TRUE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
+
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 1});
+  ASSERT_TRUE(coll.registered_ok);
+
+  auto img = importer_->ImportImage(MakeMetadata(coll.id, 0), ImageReadinessPolicy::kWaitForImports,
+                                    reply_holder_, nullptr);
+  // First frame at `t0`: `CreateImporter()` already armed `idle_timer_task_`, and
+  // `OnFrameCommitted()` updates `last_frame_time_` without cancelling/reposting on every frame.
+  importer_->OnFrameCommitted(FrameReport{.outcome = FrameOutcome::kDirect});
+  const zx::time_monotonic t0 = ImageImporterImplTestPeer::LastFrameTime(*importer_);
+  EXPECT_TRUE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
+
+  // Second frame at `t0 + 0.8 * idle_after` shifts `last_frame_time_` forward while the first
+  // timer is still pending.
+  importer_->OnFrameCommitted(FrameReport{.outcome = FrameOutcome::kDirect});
+  ImageImporterImplTestPeer::SetLastFrameTime(*importer_, t0 + zx::sec(8));
+  EXPECT_TRUE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
+
+  // At `t0 + 1.2 * idle_after`, only 0.4 * idle_after elapsed since frame 2: must stay `kQueued`
+  // and lazily re-arm `idle_timer_task_` for `t0 + 1.8 * idle_after`.
+  ImageImporterImplTestPeer::RunIdleTimer(*importer_, t0 + zx::sec(12));
+  RunLoopUntilIdle();
+  EXPECT_FALSE(ImageImporterImplTestPeer::IsIdle(*importer_));
+  EXPECT_TRUE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
+  EXPECT_EQ(ImageImporterImplTestPeer::IdleTimerDeadline(*importer_), t0 + zx::sec(18));
+  EXPECT_EQ(img->display_state(), ImportState::kQueued);
+
+  // At `t0 + 1.8 * idle_after`, the moved deadline elapses and runs the Class 3 display import.
+  ImageImporterImplTestPeer::RunIdleTimer(*importer_, t0 + zx::sec(18));
+  RunLoopUntil([&] { return img->display_state() == ImportState::kReady; });
+  EXPECT_TRUE(ImageImporterImplTestPeer::IsIdle(*importer_));
+  EXPECT_FALSE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
+}
+
+TEST_F(ImageImporterImplTest, IdleTimerCancelledByStopOnMain) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = true;
+  cfg.never_shown_imports = NeverShownImports::kWhenIdle;
+  cfg.idle_after = zx::sec(10);
+  CreateImporter(cfg);
+
+  importer_->OnFrameCommitted(FrameReport{.outcome = FrameOutcome::kDirect});
+  const zx::time_monotonic t0 = ImageImporterImplTestPeer::LastFrameTime(*importer_);
+  ASSERT_TRUE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
+  ASSERT_FALSE(ImageImporterImplTestPeer::IsIdle(*importer_));
+
+  importer_->StopOnMain();
+  EXPECT_FALSE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
+
+  // Passing the deadline after `StopOnMain()` must not transition to idle or re-arm the timer.
+  ImageImporterImplTestPeer::RunIdleTimer(*importer_, t0 + zx::sec(20));
+  EXPECT_FALSE(ImageImporterImplTestPeer::IsIdle(*importer_));
+  EXPECT_FALSE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
+}
+
+TEST_F(ImageImporterImplTest, RealIdleTimerTaskFiresOnDispatcherAndDispatchesDeferredImport) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = false;
+  cfg.never_shown_imports = NeverShownImports::kWhenIdle;
+  // Use `idle_after = 0` so the real `idle_timer_task_` handler fires immediately when the main
+  // dispatcher runs, verifying timer wiring with zero wall-clock wait and no pre-expiry race.
+  cfg.idle_after = zx::duration(0);
+  CreateImporter(cfg);
+  ASSERT_FALSE(ImageImporterImplTestPeer::IsIdle(*importer_));
+  ASSERT_TRUE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
+
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 1});
+  ASSERT_TRUE(coll.registered_ok);
+  auto img = importer_->ImportImage(MakeMetadata(coll.id, 0), ImageReadinessPolicy::kOptimistic,
+                                    reply_holder_, nullptr);
+
+  RunLoopUntil([&] {
+    return ImageImporterImplTestPeer::IsIdle(*importer_) && img->gpu_state() == ImportState::kReady;
+  });
+  EXPECT_FALSE(ImageImporterImplTestPeer::IsIdleTimerPending(*importer_));
 }
 
 TEST_F(ImageImporterImplTest, CleanUpOfHigherPriorityGpuJobSchedulesWaitingDisplayJob) {
@@ -5813,9 +5911,9 @@ TEST_F(ImageImporterImplTest, StopOnMainReapsUnsampledGpuImageOutsideQueueMutex)
 }
 
 TEST_F(ImageImporterImplTest, InlineGpuPathArmsDisplayDeferralTimeoutAndRefreshesDeferredFlag) {
-  // 1. Dark display (`OnVsync()` never arrives) with `worker_pool_size = 0`: running a Class 1 GPU
-  // job inline unblocks a deferred Class 2 display job and arms `undisplayed_frame_deferral_`'s
-  // timeout so the display job runs once the deadline elapses.
+  // 1. Dark display (`OnDisplayConfigLatched()` never arrives) with `worker_pool_size = 0`: running
+  // a Class 1 GPU job inline unblocks a deferred Class 2 display job and arms
+  // `undisplayed_frame_deferral_`'s timeout so the display job runs once the deadline elapses.
   {
     ImageImporterImpl::Config cfg;
     cfg.enable_direct_to_display = true;
@@ -5858,7 +5956,8 @@ TEST_F(ImageImporterImplTest, InlineGpuPathArmsDisplayDeferralTimeoutAndRefreshe
     importer_->OnCpuWorkDone();
     RunLoopUntil([&] { return g1->gpu_state() == ImportState::kReady; });
     EXPECT_EQ(g1_ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr), ZX_OK);
-    // Without calling `OnVsync()` or `OnCpuWorkDone()`, the armed timeout expires and runs `d2`.
+    // Without calling `OnDisplayConfigLatched()` or `OnCpuWorkDone()`, the armed timeout expires
+    // and runs `d2`.
     RunLoopUntil([&] { return d2->display_state() == ImportState::kReady; });
   }
 
@@ -6068,6 +6167,44 @@ TEST_F(ImageImporterImplTest, OplockOptInGpuOnlyOptsInRootOnly) {
   EXPECT_EQ(peers[0].wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed),
             ZX_OK);
   EXPECT_NE(observed & ZX_EVENTPAIR_PEER_CLOSED, 0u);
+}
+
+TEST_F(ImageImporterImplTest, CollectionStoresAllocatedPixelFormat) {
+  ImageImporterImpl::Config cfg;
+  cfg.never_shown_imports = NeverShownImports::kWhenFree;
+  CreateImporter(cfg);
+
+  for (const bool display_branch_succeeds : {true, false}) {
+    SCOPED_TRACE(::testing::Message() << "display_branch_succeeds=" << display_branch_succeeds);
+    const auto expected_state = display_branch_succeeds ? ImportedCollection::State::kDisplayCapable
+                                                        : ImportedCollection::State::kGpuOnly;
+
+    auto rgba_coll = RegisterCollection(CollectionSpec{
+        .display_branch_succeeds = display_branch_succeeds,
+        .pixel_format = fuchsia_images2::PixelFormat::kR8G8B8A8,
+    });
+    ASSERT_TRUE(rgba_coll.registered_ok);
+    auto rgba_img =
+        importer_->ImportImage(MakeMetadata(rgba_coll.id, /*vmo_index=*/0, 16, 16),
+                               ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+    ASSERT_NE(rgba_img, nullptr);
+    RunLoopUntil([&] { return rgba_img->gpu_state() == ImportState::kReady; });
+    EXPECT_EQ(rgba_img->collection()->state(), expected_state);
+    EXPECT_FALSE(rgba_img->collection()->is_subsampled_yuv());
+
+    auto nv12_coll = RegisterCollection(CollectionSpec{
+        .display_branch_succeeds = display_branch_succeeds,
+        .pixel_format = fuchsia_images2::PixelFormat::kNv12,
+    });
+    ASSERT_TRUE(nv12_coll.registered_ok);
+    auto nv12_img =
+        importer_->ImportImage(MakeMetadata(nv12_coll.id, /*vmo_index=*/0, 16, 16),
+                               ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+    ASSERT_NE(nv12_img, nullptr);
+    RunLoopUntil([&] { return nv12_img->gpu_state() == ImportState::kReady; });
+    EXPECT_EQ(nv12_img->collection()->state(), expected_state);
+    EXPECT_TRUE(nv12_img->collection()->is_subsampled_yuv());
+  }
 }
 
 }  // namespace

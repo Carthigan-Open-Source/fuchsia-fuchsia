@@ -5,6 +5,7 @@
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load(
     "//build/bazel/rules/testing:fx_unittest_package.bzl",
     "fx_unittest_package",
@@ -36,6 +37,13 @@ fx_cc_binary(
         ":common",
         "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
     ],
+)
+
+fx_packaged_binary(
+    name = "serialutil_packaged",
+    binary = ":serialutil",
+    binary_name = "serialutil",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 # Tests for the `serialutil` program.

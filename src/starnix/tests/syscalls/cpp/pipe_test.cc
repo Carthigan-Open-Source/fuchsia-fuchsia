@@ -55,10 +55,10 @@ TEST(PipeTest, BlockingSmallWrites) {
   SAFE_SYSCALL(pipe2(pipefd, O_NONBLOCK));
   SAFE_SYSCALL(fcntl(pipefd[1], F_SETPIPE_SZ, getpagesize()));
   const int kWriteSize = getpagesize() - 128;
-  char buf[kWriteSize];
-  ASSERT_EQ(write(pipefd[1], buf, kWriteSize), kWriteSize);
+  std::vector<char> buf(kWriteSize);
+  ASSERT_EQ(write(pipefd[1], buf.data(), kWriteSize), kWriteSize);
   // Trying to write 256 bytes must returns EAGAIN
-  ASSERT_EQ(write(pipefd[1], buf, 256), -1);
+  ASSERT_EQ(write(pipefd[1], buf.data(), 256), -1);
   ASSERT_EQ(errno, EAGAIN);
 }
 

@@ -33,6 +33,21 @@ bazel_action("target_tests") {
   # building, while they're guaranteed to be on disk.
   export_test_packages = true
 
+  deps = [
+    # Needed for direct `fx build --fuchsia_platform` builds of IDK targets and
+    # `//build/bazel/bazel_idk/tests` (via `//sdk/lib/zbi-format:zbi-format_idk`
+    # and `:test-source-library_idk`), which, like all
+    # `fx build --fuchsia_platform` targets, reuse `tests_json.gn_targets` and
+    # `target_tests.bazel_inputs`.
+    # In Bazel, `//sdk/fidl/zbi:zbi.c.checked-in` is only visible to those two
+    # packages, and as a non-IDK implementation dep, `idk_cc_source_library()`
+    # attaches it only to `*_idk` atom targets (not the underlying
+    # `fx_cc_library` targets).
+    # TODO(https://fxbug.dev/427976639): Remove once `zither_golden_files` is
+    # migrated to Bazel.
+    "//sdk/fidl/zbi:zbi.c.checked-in.bazel_input",
+  ]
+
   copy_outputs = [
     {
       bazel = "{{BAZEL_TARGET_OUT_DIR}}/target_tests.stamp"

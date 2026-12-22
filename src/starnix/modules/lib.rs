@@ -46,6 +46,7 @@ use starnix_modules_fastrpc::fastrpc_device_init;
 pub use starnix_modules_framebuffer::Framebuffer;
 use starnix_modules_functionfs::FunctionFs;
 use starnix_modules_fuse::{new_fuse_fs, new_fusectl_fs, open_fuse_device};
+use starnix_modules_generic_netlink::generic_netlink_init;
 use starnix_modules_goog_chip_info::goog_chip_info_device_init;
 use starnix_modules_gpu::gpu_device_init;
 use starnix_modules_gralloc::gralloc_device_init;
@@ -452,6 +453,10 @@ pub fn register_common_socket_domains(kernel: &Kernel) {
     let registry = kernel.expando.get::<SocketDomainRegistry>();
     registry.register(SocketDomain::Qipcrtr, new_qipcrtr_socket);
     registry.register(SocketDomain::Vsock, new_vsock_socket);
+}
+
+pub fn register_common_netlink_protocols(kernel: &Kernel) {
+    generic_netlink_init(kernel);
 }
 
 pub fn register_common_syscalls(kernel: &Kernel) {

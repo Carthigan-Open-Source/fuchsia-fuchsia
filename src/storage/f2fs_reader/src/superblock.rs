@@ -92,6 +92,7 @@ pub const FEATURE_LOST_FOUND: u32 = 0x00000200;
 pub const FEATURE_VERITY: u32 = 0x00000400;
 pub const FEATURE_SB_CHKSUM: u32 = 0x00000800;
 pub const FEATURE_CASEFOLD: u32 = 0x00001000;
+pub const FEATURE_COMPRESSION: u32 = 0x00002000;
 
 pub const SUPPORTED_FEATURES: u32 = FEATURE_ENCRYPT
     | FEATURE_EXTRA_ATTR
@@ -112,7 +113,24 @@ pub struct Device {
     pub total_segments: u32,
 }
 
+fn region_end(start: u32, segments: u32) -> Result<u32, Error> {
+    let blocks = segments
+        .checked_mul(BLOCKS_PER_SEGMENT as u32)
+        .ok_or_else(|| anyhow!("Segment block count overflow"))?;
+    start.checked_add(blocks).ok_or_else(|| anyhow!("Region block address overflow"))
+}
+
 impl SuperBlock {
+    /// Returns the exclusive end block address of the main area.
+    pub(crate) fn main_end_blkaddr(&self) -> Result<u32, Error> {
+        region_end(self.main_blkaddr, self.segment_count_main)
+    }
+
+    /// Returns the exclusive end block address covered by `segment_count`.
+    pub(crate) fn seg_end_blkaddr(&self) -> Result<u32, Error> {
+        region_end(self.segment0_blkaddr, self.segment_count)
+    }
+
     /// Reads the superblock from a device/image at byte `offset`.
     pub async fn read_from_device(
         device: &dyn storage_device::Device,
@@ -131,7 +149,14 @@ impl SuperBlock {
         block
             .subslice(offset_in_block..offset_in_block + std::mem::size_of::<SuperBlock>())
             .copy_to_slice(&mut buf);
-        Self::parse_bytes(&buf)
+        let superblock = Self::parse_bytes(&buf)?;
+        let device_blocks = device.size() / BLOCK_SIZE as u64;
+        let seg_end = superblock.seg_end_blkaddr()?;
+        ensure!(
+            u64::from(seg_end) <= device_blocks,
+            "Superblock layout ({seg_end} blocks) exceeds device block count ({device_blocks})"
+        );
+        Ok(superblock)
     }
 
     pub(crate) fn parse_bytes(buffer: &[u8]) -> Result<Self, Error> {
@@ -180,19 +205,76 @@ impl SuperBlock {
             }
         }
 
-        let cp_payload = superblock.cp_payload as usize;
-        let sit_ver_bitmap_bytesize = (((superblock.segment_count_sit as u64 / 2)
-            << superblock.log_blocks_per_seg)
-            / 8) as usize;
-        let nat_ver_bitmap_bytesize = (((superblock.segment_count_nat as u64 / 2)
-            << superblock.log_blocks_per_seg)
-            / 8) as usize;
+        let segment_count_ckpt = superblock.segment_count_ckpt;
+        let segment_count_sit = superblock.segment_count_sit;
+        let segment_count_nat = superblock.segment_count_nat;
+        let segment_count_ssa = superblock.segment_count_ssa;
+        let segment_count_main = superblock.segment_count_main;
+        let segment0_blkaddr = superblock.segment0_blkaddr;
+        let cp_blkaddr = superblock.cp_blkaddr;
+        let sit_blkaddr = superblock.sit_blkaddr;
+        let nat_blkaddr = superblock.nat_blkaddr;
+        let ssa_blkaddr = superblock.ssa_blkaddr;
+        let main_blkaddr = superblock.main_blkaddr;
+        let block_count = superblock.block_count;
+
+        ensure!(segment_count_ckpt == 2, "Invalid segment_count_ckpt: {segment_count_ckpt}");
+        ensure!(
+            segment_count_sit >= 2 && segment_count_sit % 2 == 0,
+            "Invalid segment_count_sit: {segment_count_sit}"
+        );
+        ensure!(
+            segment_count_nat >= 2 && segment_count_nat % 2 == 0,
+            "Invalid segment_count_nat: {segment_count_nat}"
+        );
+        ensure!(segment_count_ssa >= 1, "Invalid segment_count_ssa: {segment_count_ssa}");
+        ensure!(segment_count_main >= 1, "Invalid segment_count_main: {segment_count_main}");
+
+        // Blocks 0 and 1 hold the primary and backup superblocks.
+        ensure!(segment0_blkaddr >= 2, "Invalid segment0_blkaddr: {segment0_blkaddr}");
+        ensure!(
+            cp_blkaddr == segment0_blkaddr,
+            "Mismatch between segment0_blkaddr ({segment0_blkaddr}) and cp_blkaddr ({cp_blkaddr})"
+        );
+        ensure!(
+            region_end(cp_blkaddr, segment_count_ckpt)? == sit_blkaddr,
+            "Invalid checkpoint/SIT boundary"
+        );
+        ensure!(
+            region_end(sit_blkaddr, segment_count_sit)? == nat_blkaddr,
+            "Invalid SIT/NAT boundary"
+        );
+        ensure!(
+            region_end(nat_blkaddr, segment_count_nat)? == ssa_blkaddr,
+            "Invalid NAT/SSA boundary"
+        );
+        ensure!(
+            region_end(ssa_blkaddr, segment_count_ssa)? == main_blkaddr,
+            "Invalid SSA/main boundary"
+        );
+        let main_end = superblock.main_end_blkaddr()?;
+        let seg_end = superblock.seg_end_blkaddr()?;
+        ensure!(main_end <= seg_end, "Main area exceeds segment_count");
+        ensure!(
+            u64::from(seg_end) <= block_count,
+            "Superblock segments exceed block_count ({seg_end} > {block_count})"
+        );
+
+        let cp_payload = superblock.cp_payload;
+        ensure!(
+            cp_payload as usize <= BLOCKS_PER_SEGMENT - 3,
+            "cp_payload exceeds segment capacity"
+        );
+        let sit_ver_bitmap_bytesize =
+            ((segment_count_sit as u64 / 2) << superblock.log_blocks_per_seg) / 8;
+        let nat_ver_bitmap_bytesize =
+            ((segment_count_nat as u64 / 2) << superblock.log_blocks_per_seg) / 8;
         // Standard layout places NAT in block 0 (<= MAX_BITMAP_BYTES) and SIT in cp_payload;
         // CP_LARGE_NAT_BITMAP_FLAG packs NAT+SIT contiguously across block 0 + cp_payload.
         // CheckpointPack::parse_checkpoint enforces the layout-specific bounds.
-        let total_capacity = cp_payload
-            .checked_mul(BLOCK_SIZE)
-            .and_then(|v| v.checked_add(MAX_BITMAP_BYTES))
+        let total_capacity = (cp_payload as u64)
+            .checked_mul(BLOCK_SIZE as u64)
+            .and_then(|v| v.checked_add(MAX_BITMAP_BYTES as u64))
             .ok_or_else(|| anyhow!("Checkpoint capacity overflow"))?;
         let total_bitmap_bytes = sit_ver_bitmap_bytesize
             .checked_add(nat_ver_bitmap_bytesize)
@@ -224,20 +306,48 @@ mod tests {
     use storage_device::fake_device::FakeDevice;
     use zerocopy::FromZeros;
 
-    fn make_superblock_device(feature: u32) -> FakeDevice {
-        let mut superblock = SuperBlock::new_zeroed();
-        superblock.magic = F2FS_MAGIC;
-        superblock.log_blocksize = 12;
-        superblock.log_blocks_per_seg = 9;
-        superblock.feature = feature;
-        superblock.segment_count_sit = 2;
-        superblock.segment_count_nat = 2;
-        if feature & FEATURE_SB_CHKSUM != 0 {
+    fn update_layout_and_crc(sb: &mut SuperBlock) {
+        let blocks_per_seg = BLOCKS_PER_SEGMENT as u32;
+        sb.cp_blkaddr = sb.segment0_blkaddr;
+        sb.sit_blkaddr = sb.cp_blkaddr + sb.segment_count_ckpt * blocks_per_seg;
+        sb.nat_blkaddr = sb.sit_blkaddr + sb.segment_count_sit * blocks_per_seg;
+        sb.ssa_blkaddr = sb.nat_blkaddr + sb.segment_count_nat * blocks_per_seg;
+        sb.main_blkaddr = sb.ssa_blkaddr + sb.segment_count_ssa * blocks_per_seg;
+        sb.segment_count = sb.segment_count_ckpt
+            + sb.segment_count_sit
+            + sb.segment_count_nat
+            + sb.segment_count_ssa
+            + sb.segment_count_main;
+        sb.block_count = u64::from(sb.segment0_blkaddr + sb.segment_count * blocks_per_seg);
+        if sb.feature & FEATURE_SB_CHKSUM != 0 {
             let offset = std::mem::offset_of!(SuperBlock, crc);
-            superblock.checksum_offset = offset as u32;
-            superblock.crc = f2fs_crc32(F2FS_MAGIC, &superblock.as_bytes()[..offset]);
+            sb.checksum_offset = offset as u32;
+            sb.crc = f2fs_crc32(F2FS_MAGIC, &sb.as_bytes()[..offset]);
         }
-        let mut image = vec![0u8; BLOCK_SIZE * 2];
+    }
+
+    fn make_valid_superblock() -> SuperBlock {
+        let mut sb = SuperBlock::new_zeroed();
+        sb.magic = F2FS_MAGIC;
+        sb.log_blocksize = 12;
+        sb.log_blocks_per_seg = 9;
+        sb.segment0_blkaddr = BLOCKS_PER_SEGMENT as u32;
+        sb.segment_count_ckpt = 2;
+        sb.segment_count_sit = 2;
+        sb.segment_count_nat = 2;
+        sb.segment_count_ssa = 1;
+        sb.segment_count_main = 1;
+        sb.feature = FEATURE_SB_CHKSUM;
+        update_layout_and_crc(&mut sb);
+        sb
+    }
+
+    fn make_superblock_device(feature: u32) -> FakeDevice {
+        let mut superblock = make_valid_superblock();
+        superblock.feature = feature;
+        update_layout_and_crc(&mut superblock);
+        let total_blocks = superblock.block_count as usize;
+        let mut image = vec![0u8; total_blocks * BLOCK_SIZE];
         let start = SUPERBLOCK_OFFSET as usize;
         image[start..start + std::mem::size_of::<SuperBlock>()]
             .copy_from_slice(superblock.as_bytes());
@@ -269,22 +379,6 @@ mod tests {
         assert!(SuperBlock::read_from_device(&device, SUPERBLOCK_OFFSET).await.is_err());
     }
 
-    fn make_valid_superblock() -> SuperBlock {
-        let mut sb = SuperBlock::new_zeroed();
-        sb.magic = F2FS_MAGIC;
-        sb.log_blocksize = 12;
-        sb.log_blocks_per_seg = 9;
-        sb.segment0_blkaddr = 0x200;
-        sb.segment_count_sit = 2;
-        sb.segment_count_nat = 2;
-        sb.feature = FEATURE_SB_CHKSUM;
-        sb.checksum_offset =
-            (std::mem::size_of::<SuperBlock>() - std::mem::size_of::<u32>()) as u32;
-        let offset = sb.checksum_offset as usize;
-        sb.crc = f2fs_crc32(F2FS_MAGIC, &sb.as_bytes()[..offset]);
-        sb
-    }
-
     #[fuchsia::test]
     fn test_checksum_offset_must_match_crc_field() {
         let sb_size = std::mem::size_of::<SuperBlock>();
@@ -310,14 +404,126 @@ mod tests {
         // 4 SIT segments -> (4/2 * 512) / 8 = 128 B; total 5248 <= 3900 + 4096 = 7996 B.
         sb.segment_count_nat = 160;
         sb.segment_count_sit = 4;
-        let offset = sb.checksum_offset as usize;
-        sb.crc = f2fs_crc32(F2FS_MAGIC, &sb.as_bytes()[..offset]);
+        update_layout_and_crc(&mut sb);
         assert!(SuperBlock::parse_bytes(sb.as_bytes()).is_ok());
 
         // Exceeding MAX_BITMAP_BYTES + cp_payload * BLOCK_SIZE must be rejected.
         sb.segment_count_nat = 260; // 8320 B > 7996 B
-        sb.crc = f2fs_crc32(F2FS_MAGIC, &sb.as_bytes()[..offset]);
+        update_layout_and_crc(&mut sb);
         assert!(SuperBlock::parse_bytes(sb.as_bytes()).is_err());
+    }
+
+    #[fuchsia::test]
+    fn test_layout_validation_rejects_invalid_addresses_and_counts() {
+        let resign = |sb: &mut SuperBlock| {
+            let offset = sb.checksum_offset as usize;
+            sb.crc = f2fs_crc32(F2FS_MAGIC, &sb.as_bytes()[..offset]);
+        };
+
+        // Contiguous regions reaching addition overflow in region_end on NAT.
+        let mut sb = make_valid_superblock();
+        let blocks_per_seg = BLOCKS_PER_SEGMENT as u32;
+        sb.segment_count_ckpt = 2;
+        sb.segment_count_sit = 2;
+        sb.segment_count_nat = 2;
+        sb.segment0_blkaddr = u32::MAX - 2 * blocks_per_seg * 2 - (blocks_per_seg / 2);
+        sb.cp_blkaddr = sb.segment0_blkaddr;
+        sb.sit_blkaddr = sb.cp_blkaddr + sb.segment_count_ckpt * blocks_per_seg;
+        sb.nat_blkaddr = sb.sit_blkaddr + sb.segment_count_sit * blocks_per_seg;
+        resign(&mut sb);
+        let err = SuperBlock::parse_bytes(sb.as_bytes())
+            .expect_err("region block address overflow must fail");
+        assert!(
+            err.to_string().contains("Region block address overflow"),
+            "unexpected error: {err}"
+        );
+
+        // Oversized segment count causing multiplication overflow in region_end.
+        let mut sb = make_valid_superblock();
+        sb.segment_count_sit = (u32::MAX / blocks_per_seg) + 1;
+        resign(&mut sb);
+        let err = SuperBlock::parse_bytes(sb.as_bytes())
+            .expect_err("segment block count overflow must fail");
+        assert!(
+            err.to_string().contains("Segment block count overflow"),
+            "unexpected error: {err}"
+        );
+
+        // Mismatched SIT/NAT boundary.
+        let mut sb = make_valid_superblock();
+        sb.nat_blkaddr = 0xFFFF_FF00;
+        resign(&mut sb);
+        let err = SuperBlock::parse_bytes(sb.as_bytes()).expect_err("SIT/NAT mismatch must fail");
+        assert!(err.to_string().contains("Invalid SIT/NAT boundary"), "unexpected error: {err}");
+
+        // Understated main_blkaddr (0) leaving metadata unreserved.
+        let mut sb = make_valid_superblock();
+        sb.main_blkaddr = 0;
+        resign(&mut sb);
+        assert!(SuperBlock::parse_bytes(sb.as_bytes()).is_err());
+
+        // segment0_blkaddr overlapping superblocks (blocks 0 and 1).
+        let mut sb = make_valid_superblock();
+        sb.segment0_blkaddr = 1;
+        update_layout_and_crc(&mut sb);
+        assert!(SuperBlock::parse_bytes(sb.as_bytes()).is_err());
+
+        // Mismatched cp_blkaddr.
+        let mut sb = make_valid_superblock();
+        sb.cp_blkaddr = sb.segment0_blkaddr + 1;
+        resign(&mut sb);
+        assert!(SuperBlock::parse_bytes(sb.as_bytes()).is_err());
+
+        // Invalid segment counts: ckpt != 2, odd/small sit/nat, zero ssa/main.
+        for mutate in [
+            (|sb: &mut SuperBlock| sb.segment_count_ckpt = 1) as fn(&mut SuperBlock),
+            |sb| sb.segment_count_ckpt = 4,
+            |sb| sb.segment_count_sit = 1,
+            |sb| sb.segment_count_sit = 3,
+            |sb| sb.segment_count_nat = 0,
+            |sb| sb.segment_count_nat = 3,
+            |sb| sb.segment_count_ssa = 0,
+            |sb| sb.segment_count_main = 0,
+        ] {
+            let mut sb = make_valid_superblock();
+            mutate(&mut sb);
+            update_layout_and_crc(&mut sb);
+            assert!(SuperBlock::parse_bytes(sb.as_bytes()).is_err());
+        }
+
+        // Unbounded cp_payload (> BLOCKS_PER_SEGMENT - 3).
+        for bad_payload in [(BLOCKS_PER_SEGMENT - 2) as u32, u32::MAX] {
+            let mut sb = make_valid_superblock();
+            sb.cp_payload = bad_payload;
+            resign(&mut sb);
+            assert!(SuperBlock::parse_bytes(sb.as_bytes()).is_err());
+        }
+
+        // Main area exceeding segment_count and segments exceeding block_count.
+        let mut sb = make_valid_superblock();
+        sb.segment_count = sb.segment_count - 1;
+        resign(&mut sb);
+        assert!(SuperBlock::parse_bytes(sb.as_bytes()).is_err());
+
+        let mut sb = make_valid_superblock();
+        sb.block_count = sb.block_count - 1;
+        resign(&mut sb);
+        assert!(SuperBlock::parse_bytes(sb.as_bytes()).is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_read_from_device_rejects_layout_exceeding_device() {
+        let superblock = make_valid_superblock();
+        // Device only has 2 blocks, far smaller than superblock.seg_end_blkaddr().
+        let mut image = vec![0u8; BLOCK_SIZE * 2];
+        let start = SUPERBLOCK_OFFSET as usize;
+        image[start..start + std::mem::size_of::<SuperBlock>()]
+            .copy_from_slice(superblock.as_bytes());
+        let device = FakeDevice::from_vec(image, BLOCK_SIZE as u32);
+        let err = SuperBlock::read_from_device(&device, SUPERBLOCK_OFFSET)
+            .await
+            .expect_err("superblock layout exceeding device size must fail");
+        assert!(err.to_string().contains("exceeds device block count"), "unexpected error: {err}");
     }
 
     #[fuchsia::test]

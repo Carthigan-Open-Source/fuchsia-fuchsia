@@ -5,6 +5,8 @@
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/driver/fake-bti/cpp/fake-bti.h>
+#include <lib/fpromise/single_threaded_executor.h>
+#include <lib/inspect/cpp/reader.h>
 #include <lib/sync/cpp/completion.h>
 
 #include <algorithm>
@@ -10509,6 +10511,167 @@ TEST_F(Dwc3EndpointsTestBase, DisconnectEndpointRejectsInvalidAddress) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Dwc3EndpointsTestCases, Dwc3EndpointsTest, testing::Bool());
+
+using Dwc3CoherentEndpointsTest = Dwc3EndpointsTestFixture<UnmanagedTestFixture>;
+
+TEST_F(Dwc3CoherentEndpointsTest, BulkOutOngoingMultiTrbShortPacketInspectAndCancel) {
+  dut_.RunInEnvironmentTypeContext([](Environment& env) { env.SetIoCoherentDma(true); });
+  SetUpAndPowerOnDriver();
+  auto teardown = fit::defer([&]() {
+    ep_client_ = {};
+    dci_ = {};
+    TearDownAndPowerOffDriver();
+  });
+
+  auto dci_service = dut_.Connect<fdci::UsbDciService::Device>();
+  ASSERT_TRUE(dci_service.is_ok()) << dci_service.status_string();
+  dci_.Bind(std::move(*dci_service));
+  fidl::WireResult start_res = dci_->StartController();
+  ASSERT_OK(start_res.status());
+  ASSERT_TRUE(start_res.value().is_ok());
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+  RegisterVmo(2, 4096);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    ASSERT_TRUE(drv.io_coherent_dma());
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.fifo.cache_mode(), DmaCacheMode::kCachedCoherent);
+    TriggerEpTransferNotReady(drv, ep_num, 0);
+  });
+  ASSERT_FALSE(HasFatalFailure());
+  dut_.runtime().RunUntilIdle();
+
+  // Queue a 2-region scatter-gather Bulk OUT request, generating 2 chained TRBs on a coherent ring.
+  {
+    frequest::BufferRegion region1;
+    region1.vmo_id(1);
+    region1.offset(0);
+    region1.size(512);
+
+    frequest::BufferRegion region2;
+    region2.vmo_id(2);
+    region2.offset(0);
+    region2.size(512);
+
+    std::vector<frequest::BufferRegion> regions;
+    regions.reserve(2);
+    regions.push_back(std::move(region1));
+    regions.push_back(std::move(region2));
+
+    frequest::Request req;
+    req.data(std::move(regions));
+    req.defer_completion(false);
+    req.information(frequest::RequestInfo::WithBulk(frequest::BulkRequestInfo{}));
+    req.short_(false);
+
+    std::vector<frequest::Request> reqs;
+    reqs.push_back(std::move(req));
+    fit::result result = ep_client_->QueueRequests({std::move(reqs)});
+    ASSERT_TRUE(result.is_ok()) << "QueueRequests failed: "
+                                << result.error_value().FormatDescription();
+  }
+
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  WaitForActiveCount(ep_num, 1u);
+
+  dwc3_trb_t* first_trb = nullptr;
+  dwc3_trb_t* second_trb = nullptr;
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    ASSERT_EQ(uep.fifo.GetActiveCount(), 2u);
+    ASSERT_EQ(uep.ep.queued_trbs, 2u);
+    first_trb = uep.fifo.current_read();
+    dwc3_trb_t* fifo_base = first_trb - uep.fifo.ReadOffset();
+    second_trb = fifo_base + ((uep.fifo.ReadOffset() + 1) % uep.fifo.TotalSlots());
+
+    // Exercise coherent Fifo::Read() in dwc3-metrics.cc while active TRBs are pending.
+    auto hierarchy = fpromise::run_single_threaded(
+                         inspect::ReadFromInspector(Dwc3TestHelper::RecordMetrics(drv)))
+                         .take_value();
+    const auto* coherent_prop =
+        hierarchy.node().get_property<inspect::BoolPropertyValue>("io_coherent_dma");
+    ASSERT_NE(coherent_prop, nullptr);
+    EXPECT_TRUE(coherent_prop->value());
+
+    const auto* active_trbs = hierarchy.GetByPath(
+        {"endpoints", std::format("endpoint-0x{:02x}", ep_num), "trb_fifo", "active_trbs"});
+    ASSERT_NE(active_trbs, nullptr);
+    EXPECT_EQ(active_trbs->children().size(), 2u);
+    for (const auto& child : active_trbs->children()) {
+      const auto* hwo = child.node().get_property<inspect::BoolPropertyValue>("hardware_owned");
+      ASSERT_NE(hwo, nullptr);
+      EXPECT_TRUE(hwo->value());
+    }
+
+    TriggerEpTransferStarted(drv, ep_num, kResourceId);
+  });
+  ASSERT_FALSE(HasFatalFailure());
+  WaitForState(ep_num, TransferState::kActiveOngoing);
+
+  // Simulate hardware completing TRB 0 with a short packet (128 bytes received -> 384 residual).
+  // Exercises coherent TrbFifo::ReadOne() and coherent TrbFifo::SkipTrbs() on the trailing TRB.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    first_trb->status = TRB_BUFSIZ(384) | TRB_SPR;
+    first_trb->control &= ~TRB_HWO;
+    Dwc3TestHelper::HandleEpTransferInProgressEvent(drv, ep_num);
+  });
+  dut_.runtime().RunUntilIdle();
+
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_OK(completions[0].status);
+  EXPECT_EQ(completions[0].transfer_size, 128UL);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.fifo.IsEmpty());
+    EXPECT_EQ(uep.ep.queued_trbs, 0u);
+    EXPECT_EQ(second_trb->control & TRB_HWO, 0u);
+  });
+
+  // Queue another request on the live coherent ongoing ring (DEPUPDXFER) and cancel it.
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 1u);
+
+  dwc3_trb_t* canceled_trb = nullptr;
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    ASSERT_EQ(uep.fifo.GetActiveCount(), 1u);
+    canceled_trb = uep.fifo.current_read();
+    EXPECT_NE(canceled_trb->control & TRB_HWO, 0u);
+  });
+  ASSERT_FALSE(HasFatalFailure());
+
+  auto cancel_result =
+      std::make_shared<std::optional<fidl::Result<fendpoint::Endpoint::CancelAll>>>();
+  auto cancel_completed = std::make_shared<libsync::Completion>();
+  ep_client_->CancelAll().Then(
+      [cancel_result, cancel_completed](fidl::Result<fendpoint::Endpoint::CancelAll>& res) {
+        *cancel_result = std::move(res);
+        cancel_completed->Signal();
+      });
+  WaitForState(ep_num, TransferState::kCanceling);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  dut_.runtime().RunUntil([&]() { return cancel_completed->signaled(); });
+  ASSERT_TRUE(cancel_result->has_value());
+  EXPECT_TRUE((*cancel_result)->is_ok());
+
+  std::vector<CompletionResult> cancel_completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(cancel_completions.size(), 1UL);
+  EXPECT_STATUS(cancel_completions[0].status, ZX_ERR_CANCELED);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.fifo.IsEmpty());
+    EXPECT_EQ(uep.ep.queued_trbs, 0u);
+    EXPECT_EQ(canceled_trb->control & TRB_HWO, 0u);
+  });
+}
 
 }  // namespace
 

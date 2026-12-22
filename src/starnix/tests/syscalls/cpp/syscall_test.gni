@@ -185,9 +185,6 @@ template("syscall_test") {
       "//build/config:rtti",
       "//build/config:thread_safety_annotations",
 
-      # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
-      "//build/config:Wno-vla-cxx-extension",
-
       # TODO(b/307959737): Compile syscall test on target with the bionic
       # toolchain and then move this to the bionic toolchain.
       "//src/starnix/tests/syscalls/cpp:march",

@@ -10,7 +10,7 @@ use crate::bpf::btf::BpfTypeFormat;
 use crate::bpf::check_cap_or_sys_admin;
 use crate::bpf::fs::{BpfFsDir, BpfHandle, get_bpf_map, get_bpf_object, resolve_pinned_bpf_object};
 use crate::bpf::map::{self, BpfMap, BpfMapHandle};
-use crate::bpf::program::{Program, bpf_prog_run};
+use crate::bpf::program::{Program, VerifierLogLevel, bpf_prog_run};
 use crate::mm::{MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
 use crate::security::{self, PermissionFlags};
 use crate::task::CurrentTask;
@@ -51,6 +51,9 @@ use starnix_uapi::{
     error,
 };
 use zerocopy::{FromBytes, IntoBytes};
+
+/// Maximum accepted BPF verifier/BTF log buffer size (1 GiB - 1), matching Linux 6.4+.
+const BPF_LOG_MAX_SIZE: u32 = u32::MAX >> 2;
 
 /// Read the arguments for a BPF command. The ABI works like this: If the arguments struct
 /// passed is larger than the kernel knows about, the excess must be zeros. Similarly, if the
@@ -137,6 +140,81 @@ fn map_btf_error(err: BtfError) -> Errno {
         BtfErrorKind::TooBig => errno!(E2BIG, err),
         BtfErrorKind::Cycle => errno!(EEXIST, err),
     }
+}
+
+fn parse_btf_log_level(
+    btf_attr: &bpf_attr__bindgen_ty_12,
+) -> Result<Option<VerifierLogLevel>, Errno> {
+    if btf_attr.btf_log_size > BPF_LOG_MAX_SIZE {
+        return error!(EINVAL);
+    }
+    let has_buf = btf_attr.btf_log_buf != 0;
+    let has_size = btf_attr.btf_log_size != 0;
+    if has_buf != has_size {
+        return error!(EINVAL);
+    }
+    if btf_attr.btf_log_level == 0 {
+        if has_buf {
+            return error!(EINVAL);
+        }
+        return Ok(None);
+    }
+    let level =
+        VerifierLogLevel::from_bits(btf_attr.btf_log_level).ok_or_else(|| errno!(EINVAL))?;
+    Ok(Some(level))
+}
+
+fn write_btf_log_true_size(
+    current_task: &CurrentTask,
+    attr_addr: UserAddress,
+    attr_size: u32,
+    true_size: usize,
+) -> Result<(), Errno> {
+    let true_size_offset = std::mem::offset_of!(bpf_attr__bindgen_ty_12, btf_log_true_size);
+    if attr_size as usize >= true_size_offset + std::mem::size_of::<u32>() {
+        let true_size_addr =
+            attr_addr.checked_add(true_size_offset).ok_or_else(|| errno!(EFAULT))?;
+        let true_size_u32 = u32::try_from(true_size).unwrap_or(u32::MAX);
+        current_task.write_object(UserRef::new(true_size_addr), &true_size_u32)?;
+    }
+    Ok(())
+}
+
+fn write_btf_log(
+    current_task: &CurrentTask,
+    attr_addr: UserAddress,
+    attr_size: u32,
+    btf_attr: &bpf_attr__bindgen_ty_12,
+    level: VerifierLogLevel,
+    log: &str,
+) -> Result<(), Errno> {
+    let log_bytes = log.as_bytes();
+    let true_size = log_bytes.len().saturating_add(1);
+    let buf_size = btf_attr.btf_log_size as usize;
+    let write_result = if buf_size > 0 {
+        let truncated = true_size > buf_size;
+        let copy_len = buf_size - 1;
+        let slice = if !truncated {
+            log_bytes
+        } else if level.contains(VerifierLogLevel::FIXED) {
+            &log_bytes[..copy_len]
+        } else {
+            &log_bytes[log_bytes.len() - copy_len..]
+        };
+        let buf_addr = UserAddress::from(btf_attr.btf_log_buf);
+        let write_slice =
+            if slice.is_empty() { Ok(0) } else { current_task.write_memory(buf_addr, slice) };
+        write_slice.and_then(|_| {
+            let nul_addr = buf_addr.checked_add(slice.len()).ok_or_else(|| errno!(EFAULT))?;
+            current_task.write_memory(nul_addr, b"\0")?;
+            if truncated { error!(ENOSPC) } else { Ok(()) }
+        })
+    } else {
+        Ok(())
+    };
+
+    write_btf_log_true_size(current_task, attr_addr, attr_size, true_size)?;
+    write_result
 }
 
 fn get_bpf_btf_info(
@@ -663,16 +741,23 @@ pub fn sys_bpf(
             if btf_attr.btf_size as usize > BTF_MAX_SIZE {
                 return error!(E2BIG);
             }
-            if btf_attr.btf_log_level != 0
-                || btf_attr.btf_log_size != 0
-                || btf_attr.btf_log_buf != 0
+            let log_level = parse_btf_log_level(&btf_attr)?;
+            let data = match current_task
+                .read_memory_to_vec(UserAddress::from(btf_attr.btf), btf_attr.btf_size as usize)
             {
-                track_stub!(TODO("https://fxbug.dev/598215434"), "BPF_BTF_LOAD log buffer");
-                return error!(EINVAL);
+                Ok(data) => data,
+                Err(err) => {
+                    write_btf_log_true_size(current_task, attr_addr, attr_size, 0)?;
+                    return Err(err);
+                }
+            };
+            let (parse_result, log) = BtfTypes::parse_with_log(data, log_level.is_some());
+            if let Some(level) = log_level {
+                write_btf_log(current_task, attr_addr, attr_size, &btf_attr, level, &log)?;
+            } else {
+                write_btf_log_true_size(current_task, attr_addr, attr_size, 0)?;
             }
-            let data = current_task
-                .read_memory_to_vec(UserAddress::from(btf_attr.btf), btf_attr.btf_size as usize)?;
-            let btf = BtfTypes::parse(data).map_err(map_btf_error)?;
+            let btf = parse_result.map_err(map_btf_error)?;
             let handle = BpfTypeFormat::new(current_task, btf)?;
             install_bpf_fd(current_task, handle, OpenFlags::RDONLY)
         }

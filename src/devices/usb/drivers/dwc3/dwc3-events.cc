@@ -275,7 +275,7 @@ void Dwc3::HandleIrq(async_dispatcher_t* dispatcher, async::IrqBase* irq, zx_sta
     event_fifo_.Advance(event_count);
     // Order the event_fifo_.Read() DMA buffer loads before the GEVNTCOUNT MMIO write below that
     // releases these ring slots back to the DWC3 DMA engine.
-    ReadDataMemoryBarrier();
+    ReadDataSynchronizationBarrier();
 
     // Acknowledge the consumed bytes in GEVNTCOUNT with EVNT_HANDLER_BUSY=0 immediately after
     // copying them out of the ring so the controller can reuse those ring slots during event
@@ -338,7 +338,7 @@ zx_status_t Dwc3::StartEvents() {
     uep.ep.stale_cancels_to_ignore = 0;
     uep.ep.sync_failed_start_events = 0;
   }
-  zx::result result = event_fifo_.Init(bti_, /*cached=*/true);
+  zx::result result = event_fifo_.Init(bti_, CachedFifoMode());
   if (result.is_error()) {
     fdf::error("Failed to init event fifo {}", result);
     return result.status_value();
@@ -413,7 +413,7 @@ void Dwc3::StopEvents() {
       event_fifo_.Advance(event_count);
       // Order the event_fifo_.Read() DMA buffer loads before the GEVNTCOUNT MMIO write below that
       // releases these ring slots back to the DWC3 DMA engine.
-      ReadDataMemoryBarrier();
+      ReadDataSynchronizationBarrier();
     }
     GEVNTCOUNT::Get(0).FromValue(0).set_EVNT_HANDLER_BUSY(0).set_EVNTCOUNT(ack_bytes).WriteTo(mmio);
   }

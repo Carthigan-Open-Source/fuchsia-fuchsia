@@ -696,15 +696,15 @@ void UsbAudioStream::SetGain(audio_fidl::wire::GainState state,
   }
 
   if (state.has_muted()) {
-    state.muted() = path.SetMute(parent_.usb_proto(), state.muted());
+    state.muted() = path.SetMute(parent_.usb_client(), state.muted());
   }
 
   if (state.has_agc_enabled()) {
-    state.agc_enabled() = path.SetAgc(parent_.usb_proto(), state.agc_enabled());
+    state.agc_enabled() = path.SetAgc(parent_.usb_client(), state.agc_enabled());
   }
 
   if (state.has_gain_db()) {
-    state.gain_db() = path.SetGain(parent_.usb_proto(), state.gain_db());
+    state.gain_db() = path.SetGain(parent_.usb_client(), state.gain_db());
   }
 
   fbl::AutoLock channel_lock(&lock_);
@@ -868,57 +868,68 @@ void UsbAudioStream::GetVmo(GetVmoRequestView request, GetVmoCompleter::Sync& co
 }
 
 void UsbAudioStream::Start(StartCompleter::Sync& completer) {
-  fbl::AutoLock lock(&lock_);
-  fbl::AutoLock req_lock(&req_lock_);
-
+  zx_status_t start_status = ZX_OK;
   {
-    if (!rb_vmo_fetched_) {
-      zxlogf(ERROR, "Did not start, VMO not fetched");
+    fbl::AutoLock lock(&lock_);
+    fbl::AutoLock req_lock(&req_lock_);
+
+    {
+      if (!rb_vmo_fetched_) {
+        zxlogf(ERROR, "Did not start, VMO not fetched");
+        completer.Close(ZX_ERR_BAD_STATE);
+        return;
+      }
+    }
+
+    if (ring_buffer_state_ != RingBufferState::STOPPED) {
+      // The ring buffer is running, do not linger in the lock while we send
+      // the error code back to the user.
+      LOG(ERROR, "Attempt to start an already started ring buffer");
       completer.Close(ZX_ERR_BAD_STATE);
       return;
     }
+
+    // We are idle, all of our usb requests should be sitting in the free list.
+    ZX_DEBUG_ASSERT(ep_.RequestsFull());
+
+    // Activate the format.
+    zx_status_t status = ifc_->ActivateFormat(selected_format_ndx_, selected_frame_rate_);
+    if (status != ZX_OK) {
+      LOG(ERROR, "Failed to activate format %d", status);
+      ifc_->ActivateIdleFormat();
+      completer.Close(status);
+      return;
+    }
+
+    // Initialize the counters used to...
+    // 1) generate the short/long packet cadence.
+    // 2) generate notifications.
+    // 3) track the position in the ring buffer.
+    fractional_bpp_acc_ = 0;
+    notification_acc_ = 0;
+    ring_buffer_offset_ = 0;
+    ring_buffer_pos_ = 0;
+
+    // Flag ourselves as being in the starting state, then queue up all of our
+    // transactions.
+    ring_buffer_state_ = RingBufferState::STARTING;
+    state_.Set("starting");
+    status = StartRequests();
+    if (status != ZX_OK) {
+      zxlogf(ERROR, "Could not start Request Thread %d", status);
+      ring_buffer_state_ = RingBufferState::STOPPED;
+      state_.Set("stopped_start_failed");
+      ifc_->ActivateIdleFormat();
+      start_status = status;
+    } else {
+      start_completer_.emplace(completer.ToAsync());
+    }
   }
 
-  if (ring_buffer_state_ != RingBufferState::STOPPED) {
-    // The ring buffer is running, do not linger in the lock while we send
-    // the error code back to the user.
-    LOG(ERROR, "Attempt to start an already started ring buffer");
-    completer.Close(ZX_ERR_BAD_STATE);
-    return;
+  if (start_status != ZX_OK) {
+    ep_.Close();
+    completer.Close(start_status);
   }
-
-  // We are idle, all of our usb requests should be sitting in the free list.
-  ZX_DEBUG_ASSERT(ep_.RequestsFull());
-
-  // Activate the format.
-  zx_status_t status = ifc_->ActivateFormat(selected_format_ndx_, selected_frame_rate_);
-  if (status != ZX_OK) {
-    LOG(ERROR, "Failed to activate format %d", status);
-    completer.Reply(zx::clock::get_monotonic().get());
-    return;
-  }
-
-  // Initialize the counters used to...
-  // 1) generate the short/long packet cadence.
-  // 2) generate notifications.
-  // 3) track the position in the ring buffer.
-  fractional_bpp_acc_ = 0;
-  notification_acc_ = 0;
-  ring_buffer_offset_ = 0;
-  ring_buffer_pos_ = 0;
-
-  // Flag ourselves as being in the starting state, then queue up all of our
-  // transactions.
-  ring_buffer_state_ = RingBufferState::STARTING;
-  state_.Set("starting");
-  status = StartRequests();
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "Could not start Request Thread %d", status);
-    completer.Close(status);
-    return;
-  }
-
-  start_completer_.emplace(completer.ToAsync());
 }
 
 void UsbAudioStream::Stop(StopCompleter::Sync& completer) {
@@ -1133,7 +1144,12 @@ zx_status_t UsbAudioStream::StartRequests() {
   }
 
   // Schedule the frame number which the first transaction will go out on.
-  usb_frame_num_ = usb_get_current_frame(&parent_.usb_proto());
+  const fidl::WireResult frame_result = fidl::WireCall(parent_.usb_client())->GetCurrentFrame();
+  if (!frame_result.ok()) {
+    LOG(ERROR, "Failed to get current USB frame: %s", frame_result.FormatDescription().c_str());
+    return frame_result.status();
+  }
+  usb_frame_num_ = frame_result->frame;
 
   status = QueueRequestLocked();
   if (status != ZX_OK) {

@@ -50,7 +50,6 @@ group("tests") {
     "fidlgen_rust:tests",
     "fidlgen_rust_next:tests",
     "fidlgen_syzkaller:tests",
-    "gidl:tests",
     "lib:tests",
   ]
 }

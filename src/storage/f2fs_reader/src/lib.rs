@@ -18,13 +18,17 @@ pub use checkpoint::{
 };
 pub use dir::{DirEntry, FileType};
 pub use fsverity::FsVerityDescriptor;
-pub use inode::{AdviseFlags, Flags, InlineFlags, Inode, InodeExtraAttr, Mode};
-pub use reader::{F2fsReader, NEW_ADDR, NULL_ADDR};
+pub use inode::{
+    AdviseFlags, CompressedDataExtent, CompressionParams, Flags, InlineFlags, Inode,
+    InodeExtraAttr, Mode,
+};
+pub use reader::{BlockAddr, COMPRESS_ADDR, F2fsReader, NEW_ADDR, NULL_ADDR};
 pub use superblock::{
-    BLOCK_SIZE, F2FS_MAGIC, FEATURE_CASEFOLD, FEATURE_ENCRYPT, FEATURE_EXTRA_ATTR,
-    FEATURE_FLEXIBLE_INLINE_XATTR, FEATURE_INODE_CHKSUM, FEATURE_INODE_CRTIME, FEATURE_LOST_FOUND,
-    FEATURE_PROJECT_QUOTA, FEATURE_QUOTA_INO, FEATURE_SB_CHKSUM, FEATURE_VERITY,
-    SUPERBLOCK_BACKUP_OFFSET, SUPERBLOCK_OFFSET, SUPPORTED_FEATURES, SuperBlock, f2fs_crc32,
+    BLOCK_SIZE, F2FS_MAGIC, FEATURE_CASEFOLD, FEATURE_COMPRESSION, FEATURE_ENCRYPT,
+    FEATURE_EXTRA_ATTR, FEATURE_FLEXIBLE_INLINE_XATTR, FEATURE_INODE_CHKSUM, FEATURE_INODE_CRTIME,
+    FEATURE_LOST_FOUND, FEATURE_PROJECT_QUOTA, FEATURE_QUOTA_INO, FEATURE_SB_CHKSUM,
+    FEATURE_VERITY, SUPERBLOCK_BACKUP_OFFSET, SUPERBLOCK_OFFSET, SUPPORTED_FEATURES, SuperBlock,
+    f2fs_crc32,
 };
 pub use xattr::{Index as XattrIndex, XattrEntry};
 

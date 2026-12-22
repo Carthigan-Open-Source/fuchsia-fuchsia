@@ -664,8 +664,6 @@ type setArgs struct {
 	enableCxxRbe  bool
 	disableCxxRbe bool
 
-	buildEventService string
-
 	mainPbLabel string
 
 	includeClippy bool
@@ -726,8 +724,6 @@ func parseArgsAndEnv(args []string, env map[string]string) (*setArgs, error) {
 	flagSet.BoolVar(&cmd.disableCxxRbe, "no-cxx-rbe", false, "")
 	flagSet.BoolVar(&cmd.enableLinkRbe, "link-rbe", false, "")
 	flagSet.BoolVar(&cmd.enableBazelRbe, "bazel-rbe", false, "")
-
-	flagSet.StringVar(&cmd.buildEventService, "bes", "", "")
 
 	flagSet.StringVar(&cmd.mainPbLabel, "main-pb", "", "")
 
@@ -953,10 +949,6 @@ func constructStaticSpec(checkoutDir string, args *setArgs, canUseRbe bool) (*fi
 
 	// fint already translates the *_rbe_enable variables into GN args.
 
-	if args.buildEventService != "" {
-		gnArgs = append(gnArgs, fmt.Sprintf("bazel_upload_build_events = \"%s\"", args.buildEventService))
-	}
-
 	if args.includeClippy {
 		gnArgs = append(gnArgs, "include_clippy=true")
 	}
@@ -980,7 +972,6 @@ func constructStaticSpec(checkoutDir string, args *setArgs, canUseRbe bool) (*fi
 		RustRbeEnable:     args.enableRustRbe,
 		LinkRbeEnable:     args.enableLinkRbe,
 		BazelRbeEnable:    args.enableBazelRbe,
-		BuildEventService: args.buildEventService,
 		IdeFiles:          args.ideFiles,
 		JsonIdeScripts:    args.jsonIDEScripts,
 		ExportRustProject: true,

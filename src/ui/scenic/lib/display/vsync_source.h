@@ -37,8 +37,7 @@ class VsyncSource : public fidl::Server<fuchsia_ui_display_singleton::VsyncSourc
   void GetLastVsync(GetLastVsyncCompleter::Sync& completer) override;
 
   // Registered as a callback with the default display.
-  void OnVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
-               display::WireConfigStamp displayed_config_stamp);
+  void OnVsync(display::DisplayId display_id, zx::time_monotonic timestamp);
 
   std::shared_ptr<Display> ResolveDisplay() const;
   void UpdateVsyncCallbackRegistration(bool enabled);
@@ -48,7 +47,7 @@ class VsyncSource : public fidl::Server<fuchsia_ui_display_singleton::VsyncSourc
   DisplayManager& display_manager_;
   const std::optional<DisplayId> target_display_id_;
   std::weak_ptr<Display> registered_display_;
-  std::optional<Display::VsyncCallbackId> callback_id_;
+  std::optional<Display::CallbackId> callback_id_;
 };
 
 }  // namespace display

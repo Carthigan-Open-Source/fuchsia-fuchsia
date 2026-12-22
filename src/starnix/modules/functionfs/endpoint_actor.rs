@@ -17,7 +17,7 @@ use starnix_core::power::{mark_all_proxy_messages_handled, mark_proxy_message_ha
 use starnix_core::task::{WaitQueue, Waiter};
 use starnix_core::vfs::{AsyncReadCompleter, AsyncWriteCompleter};
 use starnix_logging::{log_info, log_warn};
-use starnix_sync::{FunctionFsStateLock, LockDepMutex};
+use starnix_sync::{FunctionFsStateLock, FunctionFsTxBudgetLock, LockDepMutex};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
@@ -63,7 +63,7 @@ impl TxWriteBudgetInner {
 
 /// Bounds queued and in-flight bulk IN writes by both operation count and payload bytes.
 pub(crate) struct TxWriteBudget {
-    inner: LockDepMutex<TxWriteBudgetInner, FunctionFsStateLock>,
+    inner: LockDepMutex<TxWriteBudgetInner, FunctionFsTxBudgetLock>,
 }
 
 impl TxWriteBudget {
@@ -2603,6 +2603,30 @@ pub(crate) mod tests {
         budget.close();
         assert_eq!(budget.try_acquire(1).err(), Some(AcquirePermitError::Closed));
         drop(p_hold);
+    }
+
+    #[fuchsia::test]
+    fn test_tx_write_budget_lock_level_orders_below_functionfs_state_lock() {
+        use starnix_sync::{LockLevel, WaitQueueImplLock};
+
+        const _: () = assert!(FunctionFsStateLock::LOCK_ID < FunctionFsTxBudgetLock::LOCK_ID);
+        const _: () = assert!(FunctionFsTxBudgetLock::LOCK_ID < WaitQueueImplLock::LOCK_ID);
+
+        let state =
+            LockDepMutex::<FunctionFsState, FunctionFsStateLock>::new(FunctionFsState::default());
+        let budget = Arc::new(TxWriteBudget::new());
+
+        let _state_guard = state.lock();
+        let mut permit = budget.try_acquire(MAX_PENDING_TX_BYTES).expect("acquire under state");
+        let waiter = Waiter::new();
+        assert_eq!(
+            budget.try_acquire_or_register_waiter(1, &waiter).err(),
+            Some(AcquirePermitError::Full)
+        );
+        permit.update_bytes(32);
+        drop(permit);
+        budget.close();
+        assert_eq!(budget.try_acquire(1).err(), Some(AcquirePermitError::Closed));
     }
 
     #[fuchsia::test]

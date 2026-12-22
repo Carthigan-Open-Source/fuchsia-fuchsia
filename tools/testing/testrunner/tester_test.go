@@ -96,12 +96,18 @@ type fakeCmdRunner struct {
 	runErrs  []error
 	runCalls int
 	lastCmd  []string
+	cmds     [][]string
 	onRun    func(context.Context)
+	onRunCmd func(context.Context, []string, subprocess.RunOptions)
 }
 
-func (r *fakeCmdRunner) Run(ctx context.Context, command []string, _ subprocess.RunOptions) error {
+func (r *fakeCmdRunner) Run(ctx context.Context, command []string, opts subprocess.RunOptions) error {
 	r.runCalls++
 	r.lastCmd = command
+	r.cmds = append(r.cmds, command)
+	if r.onRunCmd != nil {
+		r.onRunCmd(ctx, command, opts)
+	}
 	if r.onRun != nil {
 		r.onRun(ctx)
 	}
@@ -481,6 +487,9 @@ func TestSubprocessTester(t *testing.T) {
 			name              string
 			dmcPath           string
 			powerCycleTimeout time.Duration
+			usbDiagTimeout    time.Duration
+			usbDiagErr        error
+			hangUSBDiag       bool
 			hangPowerCycle    bool
 			wantPowerCycle    bool
 			wantErr           bool
@@ -489,6 +498,27 @@ func TestSubprocessTester(t *testing.T) {
 				name:           "succeeds with default power cycle timeout",
 				dmcPath:        "/path/to/dmc",
 				wantPowerCycle: true,
+			},
+			{
+				name:           "runs power cycle even when usb-diag errors",
+				dmcPath:        "/path/to/dmc",
+				usbDiagErr:     errors.New("usb-diag failed"),
+				wantPowerCycle: true,
+			},
+			{
+				name:           "runs power cycle even when usb-diag times out",
+				dmcPath:        "/path/to/dmc",
+				usbDiagTimeout: time.Millisecond,
+				hangUSBDiag:    true,
+				wantPowerCycle: true,
+			},
+			{
+				name:              "hung usb-diag does not starve shorter power cycle timeout",
+				dmcPath:           "/path/to/dmc",
+				usbDiagTimeout:    50 * time.Millisecond,
+				powerCycleTimeout: 30 * time.Millisecond,
+				hangUSBDiag:       true,
+				wantPowerCycle:    true,
 			},
 			{
 				name:              "fails when power cycle times out",
@@ -507,7 +537,7 @@ func TestSubprocessTester(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Setenv(constants.DMCPathEnvKey, tc.dmcPath)
 				runner := &fakeCmdRunner{
-					runErrs: []error{exit40Err},
+					runErrs: []error{exit40Err, tc.usbDiagErr},
 				}
 				oldNewRunner := newRunner
 				t.Cleanup(func() {
@@ -521,6 +551,7 @@ func TestSubprocessTester(t *testing.T) {
 					localOutputDir:    tmpDir,
 					testRuns:          make(map[string]subprocessTestRun),
 					powerCycleTimeout: tc.powerCycleTimeout,
+					usbDiagTimeout:    tc.usbDiagTimeout,
 				}
 				outDir := filepath.Join(tmpDir, failingTest)
 				test := testsharder.Test{
@@ -533,9 +564,24 @@ func TestSubprocessTester(t *testing.T) {
 				if runner.runCalls != 1 {
 					t.Fatalf("tester.Test ran %d commands, want 1 (power cycle must run in ProcessResult)", runner.runCalls)
 				}
-				if tc.hangPowerCycle {
-					runner.onRun = func(ctx context.Context) {
+				var usbDiagDone time.Time
+				runner.onRunCmd = func(ctx context.Context, cmd []string, _ subprocess.RunOptions) {
+					if len(cmd) <= 1 {
+						return
+					}
+					if tc.hangUSBDiag && cmd[1] == "usb-diag" {
 						<-ctx.Done()
+						usbDiagDone = time.Now()
+					}
+					if cmd[1] == "set-power-state" {
+						if tc.hangUSBDiag && !tc.wantErr && tc.powerCycleTimeout > 0 {
+							if deadline, ok := ctx.Deadline(); !ok || deadline.Before(usbDiagDone) {
+								t.Errorf("powerCycleCtx deadline (%v, ok=%v) was starved by usb-diag finishing at %v", deadline, ok, usbDiagDone)
+							}
+						}
+						if tc.hangPowerCycle {
+							<-ctx.Done()
+						}
 					}
 				}
 				testResult.DataSinks = runtests.DataSinkMap{
@@ -553,6 +599,13 @@ func TestSubprocessTester(t *testing.T) {
 					if !errors.Is(err, context.DeadlineExceeded) {
 						t.Fatalf("tester.ProcessResult got error %v, want %v", err, context.DeadlineExceeded)
 					}
+					wantCmds := [][]string{
+						{"/path/to/dmc", "usb-diag", "-nodename", "device-nodename", "-timeout", "5"},
+						{"/path/to/dmc", "set-power-state", "--nodename", "device-nodename", "--state", "cycle"},
+					}
+					if diff := cmp.Diff(wantCmds, runner.cmds[1:]); diff != "" {
+						t.Errorf("Unexpected ProcessResult commands (-want +got):\n%s", diff)
+					}
 					return
 				}
 				if err != nil {
@@ -567,12 +620,15 @@ func TestSubprocessTester(t *testing.T) {
 					}
 					return
 				}
-				if runner.runCalls != 2 {
-					t.Fatalf("after ProcessResult got %d commands run, want 2", runner.runCalls)
+				if runner.runCalls != 3 {
+					t.Fatalf("after ProcessResult got %d commands run, want 3", runner.runCalls)
 				}
-				wantCmd := []string{"/path/to/dmc", "set-power-state", "--nodename", "device-nodename", "--state", "cycle"}
-				if diff := cmp.Diff(wantCmd, runner.lastCmd); diff != "" {
-					t.Errorf("Unexpected power cycle command (-want +got):\n%s", diff)
+				wantCmds := [][]string{
+					{"/path/to/dmc", "usb-diag", "-nodename", "device-nodename", "-timeout", "5"},
+					{"/path/to/dmc", "set-power-state", "--nodename", "device-nodename", "--state", "cycle"},
+				}
+				if diff := cmp.Diff(wantCmds, runner.cmds[1:]); diff != "" {
+					t.Errorf("Unexpected ProcessResult commands (-want +got):\n%s", diff)
 				}
 			})
 		}
@@ -1560,38 +1616,6 @@ func TestProfileDestRelPath(t *testing.T) {
 			t.Errorf("profileDestRelPath(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
-}
-
-type fakeDataSinkCopier struct {
-	reconnectCalls int
-	remoteDirs     map[string]struct{}
-}
-
-func (c *fakeDataSinkCopier) GetAllDataSinks(remoteDir string) ([]runtests.DataSink, error) {
-	c.remoteDirs[remoteDir] = struct{}{}
-	return []runtests.DataSink{{Name: "sink", File: filepath.Join("sink_type", "sink")}}, nil
-}
-
-func (c *fakeDataSinkCopier) GetReferences(remoteDir string) (map[string]runtests.DataSinkMap, error) {
-	c.remoteDirs[remoteDir] = struct{}{}
-	return map[string]runtests.DataSinkMap{}, nil
-}
-
-func (*fakeDataSinkCopier) Copy(_ []runtests.DataSinkMap, _ string) (runtests.DataSinkMap, error) {
-	return runtests.DataSinkMap{}, nil
-}
-
-func (*fakeDataSinkCopier) RemoveAll(_ string) error {
-	return nil
-}
-
-func (c *fakeDataSinkCopier) Reconnect() error {
-	c.reconnectCalls++
-	return nil
-}
-
-func (*fakeDataSinkCopier) Close() error {
-	return nil
 }
 
 func TestFFXTester(t *testing.T) {

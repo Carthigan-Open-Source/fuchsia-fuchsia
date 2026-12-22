@@ -197,8 +197,8 @@ class FsckWorker {
   zx_status_t BuildCurseg();
   zx_status_t BuildSegmentManager();
   void BuildNatAreaBitmap();
-  void BuildSitAreaBitmap();
-  void BuildSitEntries();
+  zx_status_t BuildSitAreaBitmap();
+  zx_status_t BuildSitEntries();
 
   zx_status_t ReadCompactedSummaries();
   zx_status_t ReadNormalSummaries(CursegType type);
@@ -211,9 +211,9 @@ class FsckWorker {
   std::pair<SegType, Summary> GetSummaryEntry(uint32_t block_address);
   void ResetCurseg(CursegType type);
   zx_status_t RestoreCursegSummaries();
-  std::unique_ptr<BlockBuffer<SitBlock>> GetCurrentSitPage(uint32_t segno);
+  zx::result<std::unique_ptr<BlockBuffer<SitBlock>>> GetCurrentSitPage(uint32_t segno);
   void SegmentInfoFromRawSit(SegmentEntry &segment_entry, const SitEntry &raw_sit);
-  void CheckBlockCount(uint32_t segno, const SitEntry &raw_sit);
+  zx_status_t CheckBlockCount(uint32_t segno, const SitEntry &raw_sit);
   zx::result<RawNatEntry> LookupNatInJournal(nid_t nid);
   zx::result<RawNatEntry> GetNatEntry(nid_t nid);
   SegmentEntry &GetSegmentEntry(uint32_t segno);
@@ -276,7 +276,7 @@ class FsckWorker {
   bool mounted_ = false;
 
   RawBitmap sit_area_bitmap_;
-  uint32_t sit_area_bitmap_size_ = 0;
+  size_t sit_area_bitmap_size_ = 0;
   ChildList inode_list_;
 };
 

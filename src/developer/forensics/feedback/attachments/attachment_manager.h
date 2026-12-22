@@ -24,11 +24,18 @@ namespace forensics::feedback {
 // Responsible for the storage and collection of attachments.
 class AttachmentManager {
  public:
+  // |allowlist| entries may be exact attachment keys or patterns containing '*' (matches zero or
+  // more characters); all other characters (including '.' and '?') are matched literally. Exact
+  // entries must match exactly one provider, while patterns may match zero or more provider keys.
+  //
   // |GetAttachments| invokes |providers| in the order given.
   explicit AttachmentManager(async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
                              const std::set<std::string>& allowlist,
                              const std::vector<AttachmentProvider*>& providers = {},
                              const std::vector<AttachmentProvider*>& opt_in_providers = {});
+
+  // Returns the concrete attachment keys matched by |allowlist|.
+  const AttachmentKeys& Allowlist() const { return allowlist_; }
 
   ::fpromise::promise<Attachments> GetAttachments(zx::duration timeout,
                                                   const AttachmentKeys& opt_in_keys = {});
@@ -42,6 +49,7 @@ class AttachmentManager {
   async_dispatcher_t* dispatcher_;
   timekeeper::Clock* clock_;
 
+  AttachmentKeys allowlist_;
   std::vector<ActiveProvider> providers_;
   std::vector<ActiveProvider> opt_in_providers_;
   uint64_t next_ticket_{0};

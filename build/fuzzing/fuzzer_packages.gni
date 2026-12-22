@@ -50,6 +50,7 @@ core_common_fuzzer_base_packages = [
   "//src/storage/fvm/fuzzers:fvm-rust-fuzzers_package",
   "//src/storage/fuzzers:ftl-fuzzers_package",
   "//src/storage/fxfs:fxfs-fuzzers_package",
+  "//src/storage/gpt/rust/fuzzers:gpt-rust-fuzzers_package",
   "//src/storage/lib/super_parser/fuzzers:super_parser-fuzzers_package",
   "//src/storage/lib/vfs/cpp:fs-fuzzers_package",
   "//src/storage/lib/vfs/cpp/journal:journal-fuzzers_package",

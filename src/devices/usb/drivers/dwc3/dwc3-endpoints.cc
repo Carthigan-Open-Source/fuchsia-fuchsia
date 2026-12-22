@@ -86,7 +86,7 @@ zx_status_t Dwc3::EpStartSingleTransfer(Endpoint& ep, TrbFifo& fifo, uint32_t ty
   // Order the TRB pointer and status writes before the TRB_HWO write as observed by the controller
   // (system domain), so it never fetches a TRB it owns with stale contents.
   WriteDataMemoryBarrier();
-  trb->control = type | TRB_LST | TRB_IOC | TRB_HWO;
+  static_cast<volatile dwc3_trb_t*>(trb)->control = type | TRB_LST | TRB_IOC | TRB_HWO;
   zx_paddr_t trb_phys = fifo.Write(trb, 1);
 
   ep.queued_trbs++;
@@ -385,7 +385,7 @@ Dwc3::QueueRequestResult Dwc3::QueueNextRequest(UserEndpoint& uep, bool is_singl
       if (trb_idx == 1) {
         second_trb = trb;
       }
-      trb->control = control;
+      static_cast<volatile dwc3_trb_t*>(trb)->control = control;
     }
     trb_idx++;
   };
@@ -449,7 +449,7 @@ Dwc3::QueueRequestResult Dwc3::QueueNextRequest(UserEndpoint& uep, bool is_singl
   // the first TRB's TRB_HWO write as observed by the controller (system domain), so it never
   // follows the chain into TRBs whose contents are not yet visible to it.
   WriteDataMemoryBarrier();
-  first_trb->control = first_trb_control;
+  static_cast<volatile dwc3_trb_t*>(first_trb)->control = first_trb_control;
   zx_paddr_t first_trb_phys = uep.fifo.Write(first_trb, 1);
 
   uep.ep.queued_trbs += total_trbs;

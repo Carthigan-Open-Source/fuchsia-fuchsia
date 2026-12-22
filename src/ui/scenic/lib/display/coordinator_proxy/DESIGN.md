@@ -188,6 +188,10 @@ blocking [fxb/446042966](https://fxbug.dev/446042966)).
   justification.
 - Calls are made from Scenic's main thread; the proxy does not lock against
   concurrent calls.
+- `SetVsyncEnabled()` stays one-way and independent of draft and applied state,
+  because the coordinator applies it without `CommitConfig()` and Scenic's tick
+  demand follows `VsyncSource` subscribers and display mode rather than frames,
+  so it may be called while a layout is validated.
 - Replies run on the dispatcher the FIDL client was bound to at construction,
   which need not be the calling thread, and a canceled reply can run after the
   proxy is destroyed. So the proxy keeps the few fields its reply handlers

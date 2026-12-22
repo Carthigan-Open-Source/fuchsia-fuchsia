@@ -61,32 +61,58 @@ FlatlandPresenterImpl::Fences FlatlandPresenterImpl::TakeFences() {
   return taken_fences;
 }
 
+void FlatlandPresenterImpl::ScheduleUpdateForSessionOnMain(
+    zx::time requested_presentation_time, scheduling::SchedulingIdPair id_pair, bool unsquashable,
+    std::vector<zx::event> release_fences, std::vector<zx::counter> release_counters,
+    std::vector<zx::counter> present_fences, bool schedule_asap) {
+  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+  FX_DCHECK(!pending_fences_.contains(id_pair));
+  pending_fences_.emplace(id_pair, Fences{
+                                       .release_fences = std::move(release_fences),
+                                       .release_counters = std::move(release_counters),
+                                       .present_fences = std::move(present_fences),
+                                   });
+  frame_scheduler_.ScheduleUpdateForSession(requested_presentation_time, id_pair, !unsquashable,
+                                            schedule_asap);
+}
+
 void FlatlandPresenterImpl::ScheduleUpdateForSession(
     zx::time requested_presentation_time, scheduling::SchedulingIdPair id_pair, bool unsquashable,
     std::vector<zx::event> release_fences, std::vector<zx::counter> release_counters,
     std::vector<zx::counter> present_fences, bool schedule_asap) {
-  // TODO(https://fxbug.dev/42139440): The FrameScheduler is not thread-safe, but a lock is not
-  // sufficient since GFX sessions may access the FrameScheduler without passing through this
-  // object. Post a task to the main thread, which is where GFX runs, to account for thread safety.
+  // Run inline when already on `main_dispatcher_` (e.g. sessions bound to the main loop) to avoid
+  // an unnecessary `async::PostTask()` hop. Off-thread callers still post to `main_dispatcher_`
+  // because `FrameScheduler` is not thread-safe.
+  if (main_dispatcher_ != nullptr && async_get_default_dispatcher() == main_dispatcher_) {
+    ScheduleUpdateForSessionOnMain(requested_presentation_time, id_pair, unsquashable,
+                                   std::move(release_fences), std::move(release_counters),
+                                   std::move(present_fences), schedule_asap);
+    return;
+  }
+
   async::PostTask(
       main_dispatcher_,
       [thiz = shared_from_this(), requested_presentation_time, id_pair, unsquashable,
        release_fences = std::move(release_fences), release_counters = std::move(release_counters),
        present_fences = std::move(present_fences), schedule_asap]() mutable {
         TRACE_DURATION("gfx", "FlatlandPresenterImpl::ScheduleUpdateForSession[task]");
-        FX_DCHECK(!thiz->pending_fences_.contains(id_pair));
-        thiz->pending_fences_.emplace(id_pair,
-                                      Fences{.release_fences = std::move(release_fences),
-                                             .release_counters = std::move(release_counters),
-                                             .present_fences = std::move(present_fences)});
-        thiz->frame_scheduler_.ScheduleUpdateForSession(requested_presentation_time, id_pair,
-                                                        !unsquashable, schedule_asap);
+        thiz->ScheduleUpdateForSessionOnMain(requested_presentation_time, id_pair, unsquashable,
+                                             std::move(release_fences), std::move(release_counters),
+                                             std::move(present_fences), schedule_asap);
       });
 }
 
 void FlatlandPresenterImpl::NotifyExpectedPresent(scheduling::SessionId session_id,
                                                   zx::time expected_present_time,
                                                   zx::duration frame_interval, bool schedule_asap) {
+  // Match `ScheduleUpdateForSession()`'s inline fast path on `main_dispatcher_` so calls from a
+  // main-thread session remain in FIFO order with `ScheduleUpdateForSession()`.
+  if (main_dispatcher_ != nullptr && async_get_default_dispatcher() == main_dispatcher_) {
+    frame_scheduler_.NotifyExpectedPresent(session_id, expected_present_time, frame_interval,
+                                           schedule_asap);
+    return;
+  }
+
   async::PostTask(main_dispatcher_, [thiz = shared_from_this(), session_id, expected_present_time,
                                      frame_interval, schedule_asap] {
     TRACE_DURATION("gfx", "FlatlandPresenterImpl::NotifyExpectedPresent[task]");

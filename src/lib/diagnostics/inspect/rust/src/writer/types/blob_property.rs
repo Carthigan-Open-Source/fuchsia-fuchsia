@@ -155,10 +155,12 @@ impl InnerType for InnerBlobPropertyType {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::{ReadableTree, ReaderError};
     use crate::writer::BoundsError;
     use crate::writer::blob_buffer::BLOB_HEADER_SIZE_BYTES;
     use crate::writer::testing_utils::GetBlockExt;
     use crate::writer::types::{Inspector, InspectorConfig};
+    use assert_matches::assert_matches;
     use inspect_format::{Block, BlockType, Link, LinkNodeDisposition, constants};
 
     #[cfg(target_os = "fuchsia")]
@@ -407,5 +409,120 @@ mod tests {
             assert!(matches!(guard.frozen_vmo_copy(), Err(Error::ExpectedLockState(false))));
             guard.header_mut().unlock();
         }
+    }
+
+    #[fuchsia::test]
+    fn blob_names_returns_concurrent_transaction_during_atomic_update() {
+        let inspector = Inspector::default();
+        let _blob = inspector.atomic_update(|root| {
+            let blob = root.create_blob_property("events", 16);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    assert_matches!(
+                        futures::executor::block_on(inspector.blob_names()),
+                        Err(ReaderError::FailedToLockState(Error::ConcurrentTransaction(1)))
+                    );
+                });
+            });
+            blob
+        });
+        assert_eq!(
+            futures::executor::block_on(inspector.blob_names()).unwrap(),
+            vec!["events-0".to_string()]
+        );
+    }
+
+    #[fuchsia::test]
+    fn copy_blob_vmo_data_returns_concurrent_transaction_during_atomic_update() {
+        let inspector = Inspector::default();
+        let _blob = inspector.atomic_update(|root| {
+            let blob = root.create_blob_property("events", 16);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    assert_eq!(
+                        inspector.copy_blob_vmo_data("events-0"),
+                        Err(Error::ConcurrentTransaction(1))
+                    );
+                });
+            });
+            blob.write_at(0, b"initialized_blob").unwrap();
+            blob
+        });
+
+        let raw = inspector.copy_blob_vmo_data("events-0").unwrap();
+        assert_eq!(&raw[BLOB_HEADER_SIZE_BYTES..], b"initialized_blob");
+    }
+
+    #[fuchsia::test]
+    fn record_blob_property_hides_blob_during_initialize() {
+        let inspector = Inspector::default();
+        inspector.root().record_blob_property("events", 16, |blob| {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    assert_eq!(
+                        inspector.copy_blob_vmo_data("events-0"),
+                        Err(Error::ConcurrentTransaction(1))
+                    );
+                    assert_matches!(
+                        futures::executor::block_on(inspector.blob_names()),
+                        Err(ReaderError::FailedToLockState(Error::ConcurrentTransaction(1)))
+                    );
+                });
+            });
+            blob.write_at(0, b"recorded_payload").unwrap();
+        });
+
+        let raw = inspector.copy_blob_vmo_data("events-0").unwrap();
+        assert_eq!(&raw[BLOB_HEADER_SIZE_BYTES..], b"recorded_payload");
+    }
+
+    #[fuchsia::test]
+    async fn blob_lookups_do_not_increment_parent_generation_count() {
+        let inspector = Inspector::default();
+        let _blob = inspector.root().create_blob_property("events", 16);
+        let state = inspector.state().unwrap();
+        let mut generation_before = 0;
+        state.with_current_header(|header| {
+            generation_before = header.generation_count();
+        });
+
+        assert_eq!(inspector.blob_names().await.unwrap(), vec!["events-0".to_string()]);
+        assert!(inspector.copy_blob_vmo_data("events-0").is_ok());
+
+        state.with_current_header(|header| {
+            assert_eq!(header.generation_count(), generation_before);
+        });
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    #[fuchsia::test]
+    fn duplicate_and_frozen_blob_vmo_return_concurrent_transaction_during_atomic_update() {
+        let inspector = Inspector::default();
+        let _blob = inspector.atomic_update(|root| {
+            let blob = root.create_blob_property("events", 16);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    assert_eq!(
+                        inspector.duplicate_blob_vmo("events-0"),
+                        Err(Error::ConcurrentTransaction(1))
+                    );
+                    assert_eq!(
+                        inspector.frozen_blob_vmo_copy("events-0"),
+                        Err(Error::ConcurrentTransaction(1))
+                    );
+                    assert_eq!(
+                        inspector.copy_blob_vmo("events-0"),
+                        Err(Error::ConcurrentTransaction(1))
+                    );
+                });
+            });
+            blob.write_at(0, b"initialized_blob").unwrap();
+            blob
+        });
+
+        let vmo = inspector.frozen_blob_vmo_copy("events-0").unwrap();
+        let mut payload = [0u8; 16];
+        vmo.read(&mut payload, BLOB_HEADER_SIZE_BYTES as u64).unwrap();
+        assert_eq!(&payload, b"initialized_blob");
     }
 }

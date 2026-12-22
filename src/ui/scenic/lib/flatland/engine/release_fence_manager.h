@@ -51,13 +51,13 @@ namespace flatland {
 //
 // `ReleaseFenceManager` is very simple to use.  Each frame number must be reported by the caller
 // (typically `DisplayCompositor`) through exactly one of `OnGpuCompositedFrame()`,
-// `OnDirectScanoutFrame()`, or `OnSkippedFrame()` (for frames that are not rendered).  The caller
-// has two other responsibilities:
+// `OnReusedGpuFrame()`, `OnDirectScanoutFrame()`, or `OnSkippedFrame()` (for frames that are not
+// rendered).  The caller has two other responsibilities:
 //
 // 1) for GPU-composited frames, to signal the `render_finished_event` (typically done via a Vulkan
 //    semaphore).
 //
-// 2) to call `OnVsync()` when a frame is presented on the display
+// 2) to call `OnDisplayConfigLatched()` when a frame is presented on the display
 //
 // === Thread Safety ===
 //
@@ -77,7 +77,7 @@ class ReleaseFenceManager final {
   // previous frame.  Later, when it is safe, signals `release_fences` (see class comment).
   // Invokes `frame_presented_callback` when:
   //   - `render_finished_fence` has been signaled, and:
-  //   - corresponding `OnVsync()` has been called, and:
+  //   - corresponding `OnDisplayConfigLatched()` has been called, and:
   //   - all previous callbacks have been invoked
   void OnGpuCompositedFrame(uint64_t frame_number, zx::event render_finished_fence,
                             std::vector<zx::event> release_fences,
@@ -85,10 +85,23 @@ class ReleaseFenceManager final {
                             std::vector<zx::counter> present_fences,
                             scheduling::FramePresentedCallback frame_presented_callback);
 
+  // Stores a record for a GPU-composited frame that skipped rendering because the scene had zero
+  // damage and reused the previous GPU render target. `frame_number` must be one larger than the
+  // previous frame, and no earlier GPU render may still be in flight (`!HasInFlightGpuRender()`).
+  // Signals `release_fences` and `release_counters` immediately when following a GPU-composited
+  // frame (or when nothing of the client's is on screen), or defers them until
+  // `OnDisplayConfigLatched()` when following a direct-scanout frame. Invokes
+  // `frame_presented_callback` once `OnDisplayConfigLatched()` has been called and all previous
+  // callbacks have been invoked.
+  void OnReusedGpuFrame(uint64_t frame_number, std::vector<zx::event> release_fences,
+                        std::vector<zx::counter> release_counters,
+                        std::vector<zx::counter> present_fences,
+                        scheduling::FramePresentedCallback frame_presented_callback);
+
   // Stores a record for a new direct-scanout frame.  `frame_number` must be one larger than the
   // previous frame.  Later, when it is safe, signals `release_fences` (see class comment).
   // Invokes `frame_presented_callback` when:
-  //   - corresponding `OnVsync()` has been called, and:
+  //   - corresponding `OnDisplayConfigLatched()` has been called, and:
   //   - all previous callbacks have been invoked
   void OnDirectScanoutFrame(uint64_t frame_number, std::vector<zx::event> release_fences,
                             std::vector<zx::counter> release_counters,
@@ -112,15 +125,15 @@ class ReleaseFenceManager final {
                       std::vector<zx::counter> present_fences,
                       scheduling::FramePresentedCallback frame_presented_callback);
 
-  // Called when the specified frame has appeared on screen.  `frame_number` must monotonically
+  // Called when the specified frame has latched on screen. `frame_number` must monotonically
   // increase with each subsequent call (repeats are OK).
-  void OnVsync(uint64_t frame_number, zx::time_monotonic timestamp);
+  void OnDisplayConfigLatched(uint64_t frame_number, zx::time_monotonic timestamp);
 
   // Treats every frame that has not been presented as presented at `timestamp`.
-  // Used when the display is powered off: no vsync will ever acknowledge those
-  // frames. Equivalent to `OnVsync()` for the newest frame, so a GPU-composited
-  // frame that is still rendering invokes its callback when rendering finishes,
-  // as usual.
+  // Used when the display is powered off: no config latch will ever acknowledge
+  // those frames. Equivalent to `OnDisplayConfigLatched()` for the newest frame,
+  // so a GPU-composited frame that is still rendering invokes its callback when
+  // rendering finishes, as usual.
   void MarkAllFramesPresented(zx::time_monotonic timestamp);
 
   // Clears `direct_scanout_on_screen_` and signals any carried-forward skip-frame
@@ -128,6 +141,9 @@ class ReleaseFenceManager final {
   // Used when a direct-scanout display goes dark or disconnects while another
   // non-direct-scanout display remains active.
   void ClearDirectScanoutOnScreen(zx::time_monotonic timestamp);
+
+  // Returns true iff any tracked GPU-composited frame has not yet finished rendering on the GPU.
+  bool HasInFlightGpuRender() const;
 
   // For testing.  Return the number of frame records currently held by the manager.
   size_t frame_record_count() const { return frame_records_.size(); }
@@ -185,8 +201,8 @@ class ReleaseFenceManager final {
 
   // The strategy used for signaling release fences depends on whether the *previous* frame was
   // GPU-composited, direct-scanout, or skipped, not only the current frame. Therefore, we factor
-  // this into a separate method called from `OnGpuCompositedFrame()`, `OnDirectScanoutFrame()`,
-  // and `OnSkippedFrame()`.
+  // this into a separate method called from `OnGpuCompositedFrame()`, `OnReusedGpuFrame()`,
+  // `OnDirectScanoutFrame()`, and `OnSkippedFrame()`.
   void SignalOrScheduleSignalForReleaseFences(uint64_t frame_number,
                                               FrameRecord& current_frame_record,
                                               std::vector<zx::event> release_fences,

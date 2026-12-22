@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 
+#include <fbl/alloc_checker.h>
 #include <safemath/checked_math.h>
 
 #include "src/storage/f2fs/common.h"
@@ -609,18 +610,27 @@ zx_status_t FsckWorker::TraverseInode(nid_t ino, FileType ftype) {
 }
 
 zx_status_t FsckWorker::CheckOrphanNodes() {
-  block_t start_blk, orphan_blkaddr;
-
   if (!superblock_info_->TestCpFlags(CpFlag::kCpOrphanPresentFlag)) {
     return ZX_OK;
   }
 
-  start_blk = superblock_info_->StartCpAddr() + 1 + superblock_info_->GetSuperblock().cp_payload;
-  orphan_blkaddr = superblock_info_->StartSumAddr() - 1;
+  const block_t cp_payload = superblock_info_->GetNumCpPayload();
+  const block_t start_sum_addr = superblock_info_->StartSumAddr();
+  if (start_sum_addr <= cp_payload) {
+    return ZX_ERR_INTERNAL;
+  }
+  const block_t start_blk = superblock_info_->StartCpAddr() + 1 + cp_payload;
+  const block_t orphan_blkaddr = start_sum_addr - 1 - cp_payload;
 
   for (block_t i = 0; i < orphan_blkaddr; ++i) {
     BlockBuffer<OrphanBlock> orphan_block;
-    ZX_ASSERT(ReadBlock(orphan_block.get(), start_blk + i) == ZX_OK);
+    if (zx_status_t status = ReadBlock(orphan_block.get(), start_blk + i); status != ZX_OK) {
+      return status;
+    }
+    if (orphan_block->entry_count > kOrphansPerBlock) {
+      FX_LOGS(ERROR) << "Invalid orphan entry count: " << orphan_block->entry_count;
+      return ZX_ERR_INTERNAL;
+    }
 
     for (block_t j = 0; j < orphan_block->entry_count; ++j) {
       nid_t ino = orphan_block->ino[j];
@@ -670,11 +680,18 @@ zx::result<bool> FsckWorker::CheckXattrBlock(uint32_t ino, uint32_t x_nid) {
 
 zx_status_t FsckWorker::Init() {
   fsck_ = FsckInfo{};
-  fsck_.nr_main_blocks = segment_manager_->GetMainSegmentsCount()
+  fsck_.nr_main_blocks = static_cast<uint64_t>(segment_manager_->GetMainSegmentsCount())
                          << superblock_info_->GetLogBlocksPerSeg();
   fsck_.main_area_bitmap_size = CheckedDivRoundUp<uint64_t>(fsck_.nr_main_blocks, kBitsPerByte);
   ZX_ASSERT(fsck_.main_area_bitmap_size == sit_area_bitmap_size_);
-  fsck_.main_area_bitmap.Reset(GetBitSize(fsck_.main_area_bitmap_size));
+  auto bitmap_bits = safemath::CheckMul<size_t>(fsck_.main_area_bitmap_size, kBitsPerByte);
+  if (!bitmap_bits.IsValid()) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+  if (zx_status_t status = fsck_.main_area_bitmap.Reset(bitmap_bits.ValueOrDie());
+      status != ZX_OK) {
+    return status;
+  }
 
   BuildNatAreaBitmap();
 
@@ -910,9 +927,10 @@ zx_status_t FsckWorker::RepairSit() {
   uint8_t *raw_main_bitmap =
       static_cast<uint8_t *>(fsck_.main_area_bitmap.StorageUnsafe()->GetData());
   for (uint32_t segno = 0; segno < sit_area_bitmap_size_ / kSitVBlockMapSize; ++segno) {
-    uint32_t sit_byte_offset = segno * kSitVBlockMapSize;
+    size_t sit_byte_offset = static_cast<size_t>(segno) * kSitVBlockMapSize;
     if (memcmp(raw_sit_bitmap + sit_byte_offset, raw_main_bitmap + sit_byte_offset,
-               std::min(kSitVBlockMapSize, sit_area_bitmap_size_ - sit_byte_offset)) == 0x0) {
+               std::min<size_t>(kSitVBlockMapSize, sit_area_bitmap_size_ - sit_byte_offset)) ==
+        0x0) {
       continue;
     }
 
@@ -937,7 +955,11 @@ zx_status_t FsckWorker::RepairSit() {
     }
 
     // If not found in journal, go for the Sit.
-    std::unique_ptr<BlockBuffer<SitBlock>> sit_block = GetCurrentSitPage(segno);
+    zx::result sit_block_or = GetCurrentSitPage(segno);
+    if (sit_block_or.is_error()) {
+      return sit_block_or.error_value();
+    }
+    std::unique_ptr<BlockBuffer<SitBlock>> sit_block = std::move(*sit_block_or);
     uint32_t offset = SitBlockOffset(segno);
     block_t sit_block_addr = sit_i.sit_base_addr + offset;
 
@@ -1399,19 +1421,39 @@ zx_status_t FsckWorker::BuildSitInfo() {
     return ZX_ERR_NO_MEMORY;
   }
 
-  sit_i->sentries = std::make_unique<SegmentEntry[]>(segment_manager_->TotalSegs());
+  sit_segs = raw_sb.segment_count_sit / 2;
+  auto sit_blocks = safemath::CheckMul<uint32_t>(sit_segs, superblock_info_->GetBlocksPerSeg());
+  if (!sit_blocks.IsValid() || uint64_t{segment_manager_->TotalSegs()} >
+                                   uint64_t{sit_blocks.ValueOrDie()} * kSitEntryPerBlock) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  fbl::AllocChecker ac;
+  sit_i->sentries.reset(new (&ac) SegmentEntry[segment_manager_->TotalSegs()]);
+  if (!ac.check()) {
+    return ZX_ERR_NO_MEMORY;
+  }
 
   for (uint32_t start = 0; start < segment_manager_->TotalSegs(); ++start) {
-    sit_i->sentries[start].cur_valid_map.Reset(GetBitSize(kSitVBlockMapSize));
-    sit_i->sentries[start].ckpt_valid_map.Reset(GetBitSize(kSitVBlockMapSize));
+    if (zx_status_t status =
+            sit_i->sentries[start].cur_valid_map.Reset(GetBitSize(kSitVBlockMapSize));
+        status != ZX_OK) {
+      return status;
+    }
+    if (zx_status_t status =
+            sit_i->sentries[start].ckpt_valid_map.Reset(GetBitSize(kSitVBlockMapSize));
+        status != ZX_OK) {
+      return status;
+    }
   }
-  sit_segs = raw_sb.segment_count_sit / 2;
   bitmap_size = superblock_info_->GetSitBitmapSize();
-  sit_i->sit_bitmap.Reset(GetBitSize(bitmap_size));
+  if (zx_status_t status = sit_i->sit_bitmap.Reset(GetBitSize(bitmap_size)); status != ZX_OK) {
+    return status;
+  }
   CloneBits(sit_i->sit_bitmap, superblock_info_->GetSitBitmap(), 0, GetBitSize(bitmap_size));
 
   sit_i->sit_base_addr = raw_sb.sit_blkaddr;
-  sit_i->sit_blocks = sit_segs << superblock_info_->GetLogBlocksPerSeg();
+  sit_i->sit_blocks = sit_blocks.ValueOrDie();
   sit_i->written_valid_blocks = safemath::checked_cast<uint32_t>(ckpt.valid_block_count.get());
   sit_i->bitmap_size = bitmap_size;
   sit_i->dirty_sentries = 0;
@@ -1587,29 +1629,37 @@ zx_status_t FsckWorker::BuildCurseg() {
   return RestoreCursegSummaries();
 }
 
-std::unique_ptr<BlockBuffer<SitBlock>> FsckWorker::GetCurrentSitPage(uint32_t segno) {
+zx::result<std::unique_ptr<BlockBuffer<SitBlock>>> FsckWorker::GetCurrentSitPage(uint32_t segno) {
+  if (!segment_manager_->IsValidSegmentNumber(segno)) {
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
   SitInfo &sit_i = segment_manager_->GetSitInfo();
   uint32_t offset = SitBlockOffset(segno);
+  if (offset >= sit_i.sit_blocks) {
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
   block_t block_address = sit_i.sit_base_addr + offset;
   auto sit_block_ptr = std::make_unique<BlockBuffer<SitBlock>>();
-
-  ZX_ASSERT(segment_manager_->IsValidSegmentNumber(segno));
 
   // calculate sit block address
   if (sit_i.sit_bitmap.GetOne(ToMsbFirst(offset))) {
     block_address += sit_i.sit_blocks;
   }
 
-  ReadBlock(sit_block_ptr->get(), block_address);
+  if (zx_status_t status = ReadBlock(sit_block_ptr->get(), block_address); status != ZX_OK) {
+    return zx::error(status);
+  }
 
-  return sit_block_ptr;
+  return zx::ok(std::move(sit_block_ptr));
 }
 
-void FsckWorker::CheckBlockCount(uint32_t segno, const SitEntry &raw_sit) {
-  ZX_ASSERT(raw_sit.IsValid(superblock_info_->GetBlocksPerSeg()));
-
-  // check boundary of a given segment number
-  ZX_ASSERT(segment_manager_->IsValidSegmentNumber(segno));
+zx_status_t FsckWorker::CheckBlockCount(uint32_t segno, const SitEntry &raw_sit) {
+  if (!raw_sit.IsValid(superblock_info_->GetBlocksPerSeg()) ||
+      !segment_manager_->IsValidSegmentNumber(segno)) {
+    FX_LOGS(ERROR) << "Invalid SIT entry for segment " << segno;
+    return ZX_ERR_INTERNAL;
+  }
+  return ZX_OK;
 }
 
 void FsckWorker::SegmentInfoFromRawSit(SegmentEntry &segment_entry, const SitEntry &raw_sit) {
@@ -1727,7 +1777,7 @@ zx::result<NodeInfo> FsckWorker::GetNodeInfo(nid_t nid) {
   return zx::ok(node_info);
 }
 
-void FsckWorker::BuildSitEntries() {
+zx_status_t FsckWorker::BuildSitEntries() {
   SitInfo &sit_i = segment_manager_->GetSitInfo();
   CursegInfo *curseg = segment_manager_->CURSEG_I(CursegType::kCursegColdData);
   SummaryBlock *sum = curseg->sum_blk.get();
@@ -1745,12 +1795,18 @@ void FsckWorker::BuildSitEntries() {
       }
     }
     if (!found) {
-      std::unique_ptr<BlockBuffer<SitBlock>> sit_block = GetCurrentSitPage(segno);
-      sit = (*sit_block)->entries[segment_manager_->SitEntryOffset(segno)];
+      zx::result sit_block = GetCurrentSitPage(segno);
+      if (sit_block.is_error()) {
+        return sit_block.error_value();
+      }
+      sit = (**sit_block)->entries[segment_manager_->SitEntryOffset(segno)];
     }
-    CheckBlockCount(segno, sit);
+    if (zx_status_t status = CheckBlockCount(segno, sit); status != ZX_OK) {
+      return status;
+    }
     SegmentInfoFromRawSit(segment_entry, sit);
   }
+  return ZX_OK;
 }
 
 zx_status_t FsckWorker::BuildSegmentManager() {
@@ -1780,14 +1836,27 @@ zx_status_t FsckWorker::BuildSegmentManager() {
   if (auto status = BuildCurseg(); status != ZX_OK) {
     return status;
   }
-  BuildSitEntries();
-  return ZX_OK;
+  return BuildSitEntries();
 }
 
-void FsckWorker::BuildSitAreaBitmap() {
+zx_status_t FsckWorker::BuildSitAreaBitmap() {
+  sit_area_bitmap_size_ = 0;
   uint32_t vblocks = 0;
-  sit_area_bitmap_size_ = segment_manager_->GetMainSegmentsCount() * kSitVBlockMapSize;
-  sit_area_bitmap_.Reset(GetBitSize(sit_area_bitmap_size_));
+  auto checked_bitmap_size =
+      safemath::CheckMul<size_t>(segment_manager_->GetMainSegmentsCount(), kSitVBlockMapSize);
+  if (!checked_bitmap_size.IsValid()) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+  const size_t bitmap_size = checked_bitmap_size.ValueOrDie();
+  auto checked_bitmap_bits = safemath::CheckMul<size_t>(bitmap_size, kBitsPerByte);
+  if (!checked_bitmap_bits.IsValid()) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+  if (zx_status_t status = sit_area_bitmap_.Reset(checked_bitmap_bits.ValueOrDie());
+      status != ZX_OK) {
+    return status;
+  }
+  sit_area_bitmap_size_ = bitmap_size;
   uint8_t *raw_bitmap = static_cast<uint8_t *>(sit_area_bitmap_.StorageUnsafe()->GetData());
   for (uint32_t segno = 0; segno < segment_manager_->GetMainSegmentsCount(); ++segno) {
     SegmentEntry &segment_entry = GetSegmentEntry(segno);
@@ -1795,23 +1864,16 @@ void FsckWorker::BuildSitAreaBitmap() {
                              GetBitSize(kSitVBlockMapSize));
     vblocks = 0;
     for (uint64_t j = 0; j < kSitVBlockMapSize; ++j) {
-      vblocks += std::bitset<8>(*raw_bitmap++).count();
+      vblocks += std::popcount(*raw_bitmap++);
     }
-    ZX_ASSERT(vblocks == segment_entry.valid_blocks);
-
-    if (segment_entry.valid_blocks == 0x0) {
-      if (superblock_info_->GetCheckpoint().cur_node_segno[0] == segno ||
-          superblock_info_->GetCheckpoint().cur_data_segno[0] == segno ||
-          superblock_info_->GetCheckpoint().cur_node_segno[1] == segno ||
-          superblock_info_->GetCheckpoint().cur_data_segno[1] == segno ||
-          superblock_info_->GetCheckpoint().cur_node_segno[2] == segno ||
-          superblock_info_->GetCheckpoint().cur_data_segno[2] == segno) {
-        continue;
-      }
-    } else {
-      ZX_ASSERT(segment_entry.valid_blocks <= 512);
+    if (vblocks != segment_entry.valid_blocks ||
+        segment_entry.valid_blocks > superblock_info_->GetBlocksPerSeg()) {
+      FX_LOGS(ERROR) << "Invalid SIT valid block count for segment " << segno
+                     << ": bitmap=" << vblocks << ", valid_blocks=" << segment_entry.valid_blocks;
+      return ZX_ERR_INTERNAL;
     }
   }
+  return ZX_OK;
 }
 
 zx::result<RawNatEntry> FsckWorker::LookupNatInJournal(nid_t nid) {
@@ -1923,7 +1985,10 @@ zx_status_t FsckWorker::DoMount() {
     return status;
   }
 
-  BuildSitAreaBitmap();
+  if (auto status = BuildSitAreaBitmap(); status != ZX_OK) {
+    FX_LOGS(ERROR) << "\tbuild_sit_area_bitmap failed: " << status;
+    return status;
+  }
 
   mounted_ = true;
   return ZX_OK;

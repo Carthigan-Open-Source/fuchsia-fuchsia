@@ -87,6 +87,10 @@ class FlatlandManager {
   // Called at FrameScheduler OnCpuWorkDone time.
   void SendHintsToStartRendering();
 
+  // Returns true if any updated session has pending hints or credits for
+  // `SendHintsToStartRendering()`. Main thread only.
+  bool HasPendingHintsToStartRendering() const { return !flatland_instances_updated_.empty(); }
+
   // Called at FrameScheduler OnFramePresented time.
   void OnFramePresented(
       const std::unordered_map<scheduling::SessionId,

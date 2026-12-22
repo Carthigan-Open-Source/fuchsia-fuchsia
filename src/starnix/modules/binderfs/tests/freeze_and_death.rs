@@ -116,12 +116,12 @@ async fn flush_kicks_threads() {
             }
         });
 
-        let context = OperationContext {
+        let context = OperationContext::new(
             current_task,
-            binder_proc: &binder_proc,
-            binder_thread: &binder_thread,
-            memory_accessor: binder_proc.get_memory_accessor(current_task, None),
-        };
+            &binder_proc,
+            &binder_thread,
+            binder_proc.get_memory_accessor(current_task, None),
+        );
         let read_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
         let bytes_read = device
             .handle_thread_read(
@@ -529,12 +529,12 @@ async fn frozen_info_reports_pending_transactions() {
         // Dequeue `BR_TRANSACTION` on the receiver thread and free the transaction buffer
         // (`BC_FREE_BUFFER`). While the transaction remains on `receiver.thread`'s
         // `transactions` stack, bit 1 of `sync_recv` stays set.
-        let receiver_context = OperationContext {
-            current_task: receiver.task(),
-            binder_proc: &receiver.proc,
-            binder_thread: &receiver.thread,
-            memory_accessor: receiver.task().task.deref(),
-        };
+        let receiver_context = OperationContext::new(
+            receiver.task(),
+            &receiver.proc,
+            &receiver.thread,
+            receiver.task().task.deref(),
+        );
         let receiver_read_buf = map_memory(receiver.task(), UserAddress::default(), *PAGE_SIZE);
         device
             .handle_thread_read(

@@ -391,8 +391,11 @@ fx_cc_test_binary(
     ],
     deps = [
         ":fs_test",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/fdio",
         "//src/lib/fxl/test:gtest_main",
         "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
     ],
 )
 

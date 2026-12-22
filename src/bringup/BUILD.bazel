@@ -10,4 +10,5 @@ resource(
     name = "bringup-config",
     src = "config/bringup.profiles",
     dest = "config/profiles/bringup.profiles",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

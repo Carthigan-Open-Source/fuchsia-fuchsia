@@ -14,7 +14,6 @@ use iquery_fdomain::commands::{
 };
 use serde::Serialize;
 use std::fmt;
-use std::io::Write;
 use target_holders::{RemoteControlProxyHolder, toolbox};
 
 mod accessor_provider;
@@ -94,12 +93,12 @@ where
     let provider = HostArchiveReader::new(diagnostics_proxy, realm_query);
     let result = cmd.execute(&provider).await.map_err(|e| anyhow!(ffx_error!("{}", e)))?;
     let result = InspectOutput::from(result);
-    if writer.is_machine() {
-        writer.machine(&result)?;
-    } else {
-        writeln!(writer, "{}", result)?;
+    const BROKEN_PIPE_EXIT_CODE: i32 = 141;
+    match writer.item(&result) {
+        Ok(()) => Ok(()),
+        Err(e) if e.is_broken_pipe() => Err(fho::Error::ExitWithCode(BROKEN_PIPE_EXIT_CODE).into()),
+        Err(e) => Err(e.into()),
     }
-    Ok(())
 }
 
 macro_rules! impl_inspect_output {

@@ -101,11 +101,13 @@ class EngineImageImporter {
   // (DESIGN.md#dispatcher).
   virtual void OnFrameCommitted(const FrameReport& report) = 0;
 
-  // Called on every vsync with the stamp of the displayed config. Ends the
-  // deferral of idle-window display `ImportImage()` calls once `stamp` reaches
-  // the last committed frame's stamp (DESIGN.md#dispatcher), and marks Scenic
-  // idle once `idle_after` has elapsed without a frame (DESIGN.md#config).
-  virtual void OnVsync(display::WireConfigStamp stamp, zx::time_monotonic timestamp) = 0;
+  // Called on every display config latch with the stamp of the latched config.
+  // Clears per-frame blocked counters (DESIGN.md#metrics) and ends the deferral
+  // of idle-window display `ImportImage()` calls once `stamp` reaches the last
+  // committed frame's stamp (DESIGN.md#dispatcher). Idle transitions for
+  // `NeverShownImports::kWhenIdle` are driven by the importer's own timer
+  // rather than by this callback.
+  virtual void OnDisplayConfigLatched(display::WireConfigStamp stamp) = 0;
 };
 
 }  // namespace flatland

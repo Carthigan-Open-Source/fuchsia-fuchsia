@@ -18,6 +18,9 @@ must remain decoupled from [`fx_builtins/`](../fx_builtins/README.md).
     -   [`registry.py`](../registry.py): No intra-package imports. Owns
         `fx_host_tools.json` schema validation, loading, merging, and the
         `fx registry` management CLI.
+    -   [`set_rbe.py`](../set_rbe.py): No intra-package imports. Owns `fx set`
+        RBE/ccache settings, `git remote -v` RBE access probing, vendor host
+        class detection, and Linux xattr probing (`user.ping`).
     -   [`test_utils.py`](../test_utils.py): No intra-package imports. Shared
         test fixtures and helpers for `*_test.py` suites.
 -   **Layer 1 (Core services)**:
@@ -32,6 +35,9 @@ must remain decoupled from [`fx_builtins/`](../fx_builtins/README.md).
     -   [`helpdoc.py`](../helpdoc.py): Imports `metadata` and `registry`. Owns
         standalone Markdown/TOC generation, archive creation, and Ninja
         depfiles.
+    -   [`set_prewarm.py`](../set_prewarm.py): Imports `locator` and `registry`.
+        Owns `fx set` prewarm configuration (`FX_SET_PREWARM`,
+        `.fx/config/prewarm`), provider discovery, and execution.
 -   **Layer 2 (Built-in subcommand package)**:
     -   [`fx_builtins/`](../fx_builtins/README.md): Contains `common.py`
         (`builder`, `locator`, `metadata`, `registry`), `use.py` (`common`,

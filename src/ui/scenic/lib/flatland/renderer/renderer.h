@@ -99,7 +99,13 @@ class Renderer {
   // dimensions on `token`.
   //
   // Registrations are keyed by `(collection_id, usage)`. The promise resolves to an error if that
-  // pair is already registered.
+  // pair is already registered. Destroying the returned promise before the renderer resolves it
+  // cancels the import so no registration is left behind; callers dropping a promise that may have
+  // already resolved `ok()` must poll it and call `ReleaseBufferCollection()` if it succeeded.
+  // Callers may poll the promise with a custom `fpromise::context` that is not an `async::Context`,
+  // whose `executor()` may be `nullptr`, and whose `suspend_task()` may return empty (used for
+  // synchronous cancellation checks and abandonment tracking), so implementations must not call
+  // `context.executor()` or `context.as<async::Context>()`.
   virtual fpromise::promise<> ImportBufferCollection(
       allocation::GlobalBufferCollectionId collection_id,
       fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,

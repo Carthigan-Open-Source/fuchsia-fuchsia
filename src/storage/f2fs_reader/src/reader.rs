@@ -8,8 +8,8 @@ use crate::dir::{DentryBlock, DirEntry};
 use crate::inode::{self, Inode};
 use crate::nat::{Nat, NatJournal, RawNatEntry, SummaryBlock};
 use crate::superblock::{
-    BLOCK_SIZE, BLOCKS_PER_SEGMENT, F2FS_MAGIC, SEGMENT_SIZE, SUPERBLOCK_BACKUP_OFFSET,
-    SUPERBLOCK_OFFSET, SuperBlock, f2fs_crc32,
+    BLOCK_SIZE, BLOCKS_PER_SEGMENT, F2FS_MAGIC, SUPERBLOCK_BACKUP_OFFSET, SUPERBLOCK_OFFSET,
+    SuperBlock, f2fs_crc32,
 };
 use anyhow::{Error, anyhow, bail, ensure};
 use async_trait::async_trait;
@@ -21,10 +21,37 @@ use storage_device::Device;
 use storage_device::buffer::Buffer;
 use zerocopy::FromBytes;
 
-// Used to indicate zero pages (when used as block_addr) and end of list (when used as nid).
+// On-disk F2FS block address sentinels (from Linux `include/linux/f2fs_fs.h`).
+// `NULL_ADDR` indicates a zero page (when used as block_addr) or end of list (when used as nid),
+// `COMPRESS_ADDR` marks slot 0 of a compressed cluster (slots 1..=k hold compressed blocks),
+// and `NEW_ADDR` indicates a preallocated page that has not been written on disk yet.
 pub const NULL_ADDR: u32 = 0;
-// Used to indicate a new page that hasn't been allocated yet.
+pub const COMPRESS_ADDR: u32 = 0xffff_fffe;
 pub const NEW_ADDR: u32 = 0xffffffff;
+
+/// Decoded on-disk F2FS block address from an inode or direct node table.
+///
+/// Maps the sentinel constants defined by the F2FS on-disk format (`NULL_ADDR`, `NEW_ADDR`, and
+/// `COMPRESS_ADDR`) into explicit variants.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BlockAddr {
+    /// Sparse or preallocated-unwritten zero block (`NULL_ADDR` or `NEW_ADDR`).
+    Unallocated,
+    /// Slot-0 marker for a compressed cluster (`COMPRESS_ADDR`).
+    Compressed,
+    /// Allocated physical block address on disk.
+    Block(u32),
+}
+
+impl From<u32> for BlockAddr {
+    fn from(raw: u32) -> Self {
+        match raw {
+            NULL_ADDR | NEW_ADDR => Self::Unallocated,
+            COMPRESS_ADDR => Self::Compressed,
+            addr => Self::Block(addr),
+        }
+    }
+}
 
 /// This trait is exposed to allow unit testing of Inode and other structs.
 /// It is implemented by F2fsReader.
@@ -48,6 +75,11 @@ pub(super) trait Reader {
     /// Returns the superblock feature flags (`SuperBlock::feature`).
     fn superblock_features(&self) -> u32 {
         0
+    }
+
+    /// Returns the maximum number of node blocks a single inode may load.
+    fn max_node_blocks(&self) -> usize {
+        usize::MAX
     }
 
     /// Attempt to obtain a decryptor for a given crypto context.
@@ -113,7 +145,7 @@ impl F2fsReader {
                 superblock,
                 checkpoint,
                 cp_start_block,
-                nat: Nat::new(0, vec![], HashMap::new()),
+                nat: Nat::new(0, 0, vec![], HashMap::new()),
                 orphan_inodes: HashSet::new(),
                 keys: HashMap::with_capacity(16),
                 cache: BlockCache::new(1024, BLOCK_SIZE),
@@ -139,6 +171,7 @@ impl F2fsReader {
                     this.orphan_inodes = orphans;
                     this.nat = Nat::new(
                         this.superblock.nat_blkaddr,
+                        this.superblock.segment_count_nat,
                         this.checkpoint.nat_bitmap.clone(),
                         nat_journal,
                     );
@@ -168,7 +201,10 @@ impl F2fsReader {
         let superblock = SuperBlock::read_from_device(device, superblock_offset).await?;
         let checkpoint_addr = superblock.cp_blkaddr;
         let checkpoint_a_offset = BLOCK_SIZE as u64 * checkpoint_addr as u64;
-        let checkpoint_b_offset = checkpoint_a_offset + SEGMENT_SIZE as u64;
+        let checkpoint_b_addr = checkpoint_addr
+            .checked_add(BLOCKS_PER_SEGMENT as u32)
+            .ok_or_else(|| anyhow!("Checkpoint B block address overflow"))?;
+        let checkpoint_b_offset = BLOCK_SIZE as u64 * checkpoint_b_addr as u64;
 
         let mut checkpoints = Vec::new();
 
@@ -183,7 +219,7 @@ impl F2fsReader {
             CheckpointPack::read_from_device(device, checkpoint_b_offset, superblock.cp_payload)
                 .await
         {
-            checkpoints.push((cp, checkpoint_addr + BLOCKS_PER_SEGMENT as u32));
+            checkpoints.push((cp, checkpoint_b_addr));
         }
 
         if checkpoints.is_empty() {
@@ -290,7 +326,11 @@ impl F2fsReader {
     async fn read_orphan_inodes(&mut self) -> Result<HashSet<u32>, Error> {
         let mut orphans = HashSet::new();
         if self.checkpoint.header.ckpt_flags & CP_ORPHAN_PRESENT_FLAG != 0 {
-            let start_blk = self.checkpoint_start_addr() + 1 + self.superblock.cp_payload;
+            let start_blk = self
+                .checkpoint_start_addr()
+                .checked_add(1)
+                .and_then(|v| v.checked_add(self.superblock.cp_payload))
+                .ok_or_else(|| anyhow!("Orphan block start address overflow"))?;
             let end_blk = self.summary_block_addr();
             ensure!(start_blk < end_blk, "CP_ORPHAN_PRESENT_FLAG set with zero orphan blocks");
             let total_orphan_blocks = (end_blk - start_blk) as u16;
@@ -384,13 +424,33 @@ impl F2fsReader {
             let mut entries = Vec::new();
 
             // Entries are stored in a series of increasingly larger hash tables.
-            // The number of these that exist are based on inode.dir_depth.
-            // Thankfully, we don't need to worry about this as the total number of blocks is
-            // bound to inode.header.size and we can just skip NULL blocks.
-            for mut extent in inode.data_blocks() {
-                for _ in 0..extent.length {
+            // Bound iteration to `inode.header.size` so extents past EOF are not walked as
+            // directory blocks.
+            let dir_size = inode.header.size;
+            ensure!(
+                dir_size <= BLOCK_SIZE as u64 * u32::MAX as u64,
+                "Directory size {dir_size} exceeds maximum supported size"
+            );
+            let dir_blocks = dir_size.div_ceil(BLOCK_SIZE as u64);
+            let mut visited_blocks = HashSet::new();
+            for extent in inode.data_blocks() {
+                if extent.logical_block_num as u64 >= dir_blocks {
+                    break;
+                }
+                let end_logical =
+                    (extent.logical_block_num as u64 + extent.length as u64).min(dir_blocks);
+                let count = (end_logical - extent.logical_block_num as u64) as u32;
+                for i in 0..count {
+                    let block_addr = extent
+                        .physical_block_num
+                        .checked_add(i)
+                        .ok_or_else(|| anyhow!("Directory block address overflow"))?;
+                    ensure!(
+                        visited_blocks.insert(block_addr),
+                        "Duplicate directory block address {block_addr} in inode {ino}"
+                    );
                     let dentry_block = self
-                        .read_raw_block(extent.physical_block_num)
+                        .read_raw_block(block_addr)
                         .await?
                         .as_ptr_slice()
                         .read::<DentryBlock>()
@@ -401,7 +461,6 @@ impl F2fsReader {
                         flags.contains(inode::Flags::Casefold),
                         &decryptor,
                     )?);
-                    extent.physical_block_num += 1;
                 }
             }
             Ok(entries)
@@ -422,8 +481,9 @@ impl F2fsReader {
         } else {
             // Targets too large to be inlined are stored in the first data block.
             ensure!(inode.header.size < BLOCK_SIZE as u64, "invalid symlink size");
-            let block_addr = inode.data_block_addr(0);
-            ensure!(block_addr != NULL_ADDR && block_addr != NEW_ADDR, "missing symlink block");
+            let BlockAddr::Block(block_addr) = inode.data_block_addr(0) else {
+                bail!("missing symlink block");
+            };
             self.read_raw_block(block_addr).await?.subslice(..inode.header.size as usize).to_vec()
         };
         if inode.header.advise_flags.contains(inode::AdviseFlags::Encrypted) {
@@ -465,11 +525,30 @@ impl F2fsReader {
             !inline_flags.contains(crate::InlineFlags::Data),
             "Can't use read_data() on inline file."
         );
-        let block_addr = inode.data_block_addr(block_num);
-        if block_addr == NULL_ADDR || block_addr == NEW_ADDR {
-            // Treat as an empty page
-            return Ok(None);
+        // Check compressed-cluster membership before returning `Ok(None)` on `Unallocated` so
+        // trailing saved slots `k+1..cluster_blocks-1` fail closed instead of appearing as sparse
+        // zeros.
+        let mut cached_block_addr = None;
+        if let Some(params) = inode.compression_params()? {
+            let cluster_blocks = 1u32 << params.log_cluster_size;
+            let cluster_start = (block_num / cluster_blocks) * cluster_blocks;
+            let cluster_addr = inode.data_block_addr(cluster_start);
+            ensure!(
+                cluster_addr != BlockAddr::Compressed,
+                "Block {block_num} belongs to a compressed cluster; use compressed_data_extents()"
+            );
+            if block_num == cluster_start {
+                cached_block_addr = Some(cluster_addr);
+            }
         }
+        let block_addr = match cached_block_addr.unwrap_or_else(|| inode.data_block_addr(block_num))
+        {
+            BlockAddr::Unallocated => return Ok(None),
+            BlockAddr::Compressed => {
+                bail!("Cannot read compressed cluster slot directly via read_data()")
+            }
+            BlockAddr::Block(addr) => addr,
+        };
         let buffer = self.read_raw_block(block_addr).await?;
         let mut data = buffer.to_vec();
         if let Some(decryptor) = self.get_decryptor_for_inode(inode) {
@@ -477,18 +556,46 @@ impl F2fsReader {
         }
         Ok(Some(data))
     }
+
+    /// Reads and (when encrypted and the key is registered) decrypts a single physical block
+    /// belonging to a compressed cluster at `logical_block_num`, using `logical_block_num` as the
+    /// fscrypt DUN (matching F2FS's `COMPRESS_ADDR` slot-shifted encryption tweak).
+    pub async fn read_compressed_block_bytes(
+        &self,
+        inode: &Inode,
+        logical_block_num: u32,
+        physical_block_num: u32,
+    ) -> Result<Vec<u8>, Error> {
+        let main_end = self.superblock.main_end_blkaddr()?;
+        ensure!(
+            matches!(BlockAddr::from(physical_block_num), BlockAddr::Block(_))
+                && (self.superblock.main_blkaddr..main_end).contains(&physical_block_num),
+            "Invalid compressed physical block address {physical_block_num}"
+        );
+        let mut data = self.read_raw_block(physical_block_num).await?.to_vec();
+        if let Some(decryptor) = self.get_decryptor_for_inode(inode) {
+            decryptor.decrypt_data(inode.footer.ino, logical_block_num, &mut data);
+        }
+        Ok(data)
+    }
 }
 
 #[async_trait]
 impl Reader for F2fsReader {
     /// `block_addr` is the physical block offset on the device.
     async fn read_raw_block(&self, block_addr: u32) -> Result<Buffer<'_>, Error> {
+        let device_blocks = self.device.size() / BLOCK_SIZE as u64;
+        ensure!(
+            (block_addr as u64) < device_blocks,
+            "Block address {block_addr} out of bounds (device has {device_blocks} blocks)"
+        );
         if let Some(block) = self.cache.get_buffer(block_addr, self.device.as_ref()).await {
             return Ok(block);
         }
 
         const READAHEAD: u64 = 16;
-        let end = std::cmp::min(block_addr as u64 + READAHEAD, self.device.block_count());
+        let max_end = std::cmp::min(device_blocks, u32::MAX as u64 + 1);
+        let end = std::cmp::min(block_addr as u64 + READAHEAD, max_end);
         let count = end.saturating_sub(block_addr as u64).max(1) as usize;
 
         let mut buffer = self.device.allocate_buffer(count * BLOCK_SIZE).await;
@@ -498,15 +605,32 @@ impl Reader for F2fsReader {
             .map_err(|_| anyhow!("device read failed"))?;
 
         for i in 0..count {
+            let Some(addr) = block_addr.checked_add(i as u32) else {
+                break;
+            };
             let subslice = buffer.as_ptr_slice().subslice(i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE);
-            self.cache.insert(block_addr + i as u32, subslice.to_vec());
+            self.cache.insert(addr, subslice.to_vec());
         }
         Ok(self.cache.get_buffer(block_addr, self.device.as_ref()).await.unwrap())
     }
 
     async fn read_node(&self, nid: u32) -> Result<Buffer<'_>, Error> {
         let nat_entry = self.get_nat_entry(nid).await?;
-        self.read_raw_block(nat_entry.block_addr).await
+        let block_addr = nat_entry.block_addr;
+        let entry_ino = nat_entry.ino;
+        let main_start = self.superblock.main_blkaddr;
+        let main_end = self.superblock.main_end_blkaddr()?;
+        ensure!(
+            entry_ino != NULL_ADDR && entry_ino != NEW_ADDR,
+            "Invalid NAT ino {entry_ino} for nid {nid}"
+        );
+        ensure!(
+            block_addr != NULL_ADDR
+                && block_addr != NEW_ADDR
+                && (main_start..main_end).contains(&block_addr),
+            "Invalid node block address {block_addr} for nid {nid}"
+        );
+        self.read_raw_block(block_addr).await
     }
 
     fn get_key(&self, identifier: &[u8; 16]) -> Option<&[u8; 64]> {
@@ -519,6 +643,13 @@ impl Reader for F2fsReader {
 
     fn superblock_features(&self) -> u32 {
         self.superblock.feature
+    }
+
+    fn max_node_blocks(&self) -> usize {
+        let valid_nodes = self.checkpoint.header.valid_node_count as usize;
+        let main_blocks =
+            (self.superblock.segment_count_main as usize).saturating_mul(BLOCKS_PER_SEGMENT);
+        valid_nodes.min(main_blocks)
     }
 
     async fn get_nat_entry(&self, nid: u32) -> Result<RawNatEntry, Error> {
@@ -541,6 +672,7 @@ impl Reader for F2fsReader {
 mod test {
     use super::*;
     use crate::dir::FileType;
+    use crate::inode::{Flags, InodeExtraAttr, InodeHeader, Mode};
     use crate::nat::NatJournalEntry;
     use crate::{open_f2fs_test_image, xattr};
     use std::collections::HashSet;
@@ -903,7 +1035,19 @@ mod test {
 
         // ...now try with the key
         f2fs.add_key(&[0u8; 64]);
-        resolve_inode_path(&f2fs, "/fscrypt/a/b/regular").await.expect("resolve fscrypt regular");
+        let regular_ino = resolve_inode_path(&f2fs, "/fscrypt/a/b/regular")
+            .await
+            .expect("resolve fscrypt regular");
+        let regular = f2fs.read_inode(regular_ino).await.expect("read fscrypt regular inode");
+        let BlockAddr::Block(regular_block_addr) = regular.data_block_addr(1) else {
+            panic!("expected allocated block for /fscrypt/a/b/regular slot 1");
+        };
+        // The fixture's second block uses the same fscrypt tweak as a payload in slot 1.
+        let payload = f2fs
+            .read_compressed_block_bytes(&regular, 1, regular_block_addr)
+            .await
+            .expect("read_compressed_block_bytes");
+        assert_eq!(&payload[..5], b"asdf\n");
         let inlined_ino = resolve_inode_path(&f2fs, "/fscrypt/a/b/inlined")
             .await
             .expect("resolve fscrypt inlined");
@@ -1075,5 +1219,182 @@ mod test {
             .expect("write invalid summary block");
         drop(block);
         assert!(F2fsReader::open_device(device).await.is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_read_node_and_raw_block_bounds() {
+        let device: Arc<dyn Device> = Arc::new(open_f2fs_test_image());
+        let block_count = device.block_count();
+        let mut f2fs = F2fsReader::open_device(device).await.expect("open ok");
+        let main_start = f2fs.superblock().main_blkaddr;
+        let main_end = f2fs.superblock().main_end_blkaddr().expect("main_end");
+
+        // Out-of-bounds physical block read must fail.
+        assert!(f2fs.read_raw_block(block_count as u32).await.is_err());
+
+        // Node NAT entries with NULL_ADDR, NEW_ADDR, metadata-region, or out-of-range block
+        // addresses, or zero ino, must be rejected by read_node.
+        const TEST_NID: u32 = 9999;
+        for bad_entry in [
+            RawNatEntry { version: 0, ino: TEST_NID, block_addr: NULL_ADDR },
+            RawNatEntry { version: 0, ino: TEST_NID, block_addr: NEW_ADDR },
+            RawNatEntry { version: 0, ino: TEST_NID, block_addr: main_start - 1 },
+            RawNatEntry { version: 0, ino: TEST_NID, block_addr: main_end },
+            RawNatEntry { version: 0, ino: NULL_ADDR, block_addr: main_start },
+        ] {
+            f2fs.nat.nat_journal.insert(TEST_NID, bad_entry);
+            assert!(
+                f2fs.read_node(TEST_NID).await.is_err(),
+                "read_node should reject {bad_entry:?}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_readdir_bounded_by_inode_size_while_verity_preserves_past_eof() {
+        let device: Arc<dyn Device> = Arc::new(open_f2fs_test_image());
+        let f2fs = F2fsReader::open_device(device.clone()).await.expect("open ok");
+
+        // fs-verity files store Merkle/descriptor blocks past `header.size`, so `data_blocks()`
+        // must still yield extents past EOF.
+        let verity_ino =
+            resolve_inode_path(&f2fs, "/verity/merkle_layers.dat").await.expect("resolve verity");
+        let verity_inode = f2fs.read_inode(verity_ino).await.expect("load verity inode");
+        let verity_eof_block = verity_inode.header.size.div_ceil(BLOCK_SIZE as u64) as u32;
+        assert!(
+            verity_inode.data_blocks().any(|e| e.logical_block_num >= verity_eof_block),
+            "fs-verity inode should yield Merkle/descriptor extents past i_size"
+        );
+
+        // Shrink `/large_dir`'s `header.size` to 0 on disk while leaving its data blocks intact;
+        // `readdir` must bound iteration to `header.size` and return no entries.
+        let large_dir_ino =
+            resolve_inode_path(&f2fs, "/large_dir").await.expect("resolve large_dir");
+        let large_dir_inode = f2fs.read_inode(large_dir_ino).await.expect("load large_dir");
+        assert!(large_dir_inode.data_blocks().next().is_some());
+        let inode_blkaddr = large_dir_inode.block_addrs[0];
+        drop(f2fs);
+
+        let mut block = device.allocate_buffer(BLOCK_SIZE).await;
+        let offset = inode_blkaddr as u64 * BLOCK_SIZE as u64;
+        device.read(offset, block.as_mut()).await.expect("read dir inode");
+        let mut data = block.to_vec();
+        let size_offset = std::mem::offset_of!(inode::InodeHeader, size);
+        data[size_offset..size_offset + std::mem::size_of::<u64>()]
+            .copy_from_slice(&0u64.to_le_bytes());
+        block.copy_from_slice(&data);
+        device.write(offset, block.as_ref()).await.expect("write patched dir inode");
+        drop(block);
+
+        let f2fs = F2fsReader::open_device(device).await.expect("reopen ok");
+        let patched_dir = f2fs.read_inode(large_dir_ino).await.expect("reload large_dir");
+        assert!(patched_dir.data_blocks().next().is_some());
+        assert!(f2fs.readdir(large_dir_ino).await.expect("readdir ok").is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn test_readdir_rejects_duplicate_dentry_block_address() {
+        let device: Arc<dyn Device> = Arc::new(open_f2fs_test_image());
+        let f2fs = F2fsReader::open_device(device.clone()).await.expect("open ok");
+        let large_dir_ino =
+            resolve_inode_path(&f2fs, "/large_dir").await.expect("resolve large_dir");
+        let large_dir_inode = f2fs.read_inode(large_dir_ino).await.expect("load large_dir");
+        let BlockAddr::Block(first_addr) = large_dir_inode.data_block_addr(0) else {
+            panic!("expected allocated directory block");
+        };
+        let inode_blkaddr = large_dir_inode.block_addrs[0];
+        let extra_size = large_dir_inode.extra.as_ref().map_or(0, |e| { e.extra_size } as usize);
+        let addrs_offset = std::mem::size_of::<inode::InodeHeader>() + extra_size;
+        drop(f2fs);
+
+        let mut block = device.allocate_buffer(BLOCK_SIZE).await;
+        let offset = inode_blkaddr as u64 * BLOCK_SIZE as u64;
+        device.read(offset, block.as_mut()).await.expect("read dir inode");
+        let mut data = block.to_vec();
+        assert_eq!(
+            u32::from_le_bytes(data[addrs_offset..addrs_offset + 4].try_into().unwrap()),
+            first_addr
+        );
+        // Point logical block 1 to the same physical DentryBlock as logical block 0, and ensure
+        // header.size spans at least 2 blocks.
+        data[addrs_offset + 4..addrs_offset + 8].copy_from_slice(&first_addr.to_le_bytes());
+        let size_offset = std::mem::offset_of!(inode::InodeHeader, size);
+        let min_size = (2 * BLOCK_SIZE) as u64;
+        let cur_size = u64::from_le_bytes(data[size_offset..size_offset + 8].try_into().unwrap());
+        if cur_size < min_size {
+            data[size_offset..size_offset + 8].copy_from_slice(&min_size.to_le_bytes());
+        }
+        block.copy_from_slice(&data);
+        device.write(offset, block.as_ref()).await.expect("write patched dir inode");
+        drop(block);
+
+        let f2fs = F2fsReader::open_device(device).await.expect("reopen ok");
+        let err = f2fs
+            .readdir(large_dir_ino)
+            .await
+            .expect_err("duplicate directory block address must fail");
+        assert!(
+            err.to_string().contains("Duplicate directory block address"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_read_data_and_compressed_block_bounds() {
+        let f2fs = F2fsReader::open_device(Arc::new(open_f2fs_test_image())).await.expect("open");
+        let main_blk = f2fs.superblock.main_blkaddr;
+        let main_end = f2fs.superblock.main_end_blkaddr().expect("main_end");
+        let block_count = f2fs.superblock.block_count as u32;
+
+        let mut header = InodeHeader::new_zeroed();
+        header.mode = Mode::RegularFile;
+        header.flags = Flags::Compression;
+        header.inline_flags = crate::InlineFlags::ExtraAttr;
+        header.size = 8 * BLOCK_SIZE as u64;
+        let mut extra = InodeExtraAttr::new_zeroed();
+        extra.extra_size = std::mem::size_of::<InodeExtraAttr>() as u16;
+        extra.compression_algorithm = 1;
+        extra.log_cluster_size = 2;
+
+        // Cluster 0: compressed (slot 0 marker, slot 1 payload, slot 2 NEW_ADDR, slot 3 NULL_ADDR).
+        // Cluster 1: uncompressed (slot 4 valid block, slot 5 sparse NULL_ADDR).
+        let mut inode = f2fs.read_inode(f2fs.root_ino()).await.expect("read root inode");
+        inode.header = header;
+        inode.extra = Some(extra);
+        inode.inline_data = None;
+        inode.inline_dentry = None;
+        inode.i_addrs =
+            vec![COMPRESS_ADDR, main_blk, NEW_ADDR, NULL_ADDR, main_blk, NULL_ADDR, 0, 0];
+        inode.context = None;
+
+        for slot in 0..4 {
+            assert!(
+                f2fs.read_data(&inode, slot).await.is_err(),
+                "read_data must fail closed on compressed cluster slot {slot}"
+            );
+        }
+        assert!(f2fs.read_data(&inode, 4).await.unwrap().is_some());
+        assert!(f2fs.read_data(&inode, 5).await.unwrap().is_none());
+
+        // `read_compressed_block_bytes` rejects sentinels and out-of-range addresses.
+        for bad_addr in [NULL_ADDR, NEW_ADDR, COMPRESS_ADDR, main_blk - 1, main_end, block_count] {
+            assert!(
+                f2fs.read_compressed_block_bytes(&inode, 1, bad_addr).await.is_err(),
+                "expected error for physical block {bad_addr}"
+            );
+        }
+        assert_eq!(
+            f2fs.read_compressed_block_bytes(&inode, 1, main_blk).await.unwrap().len(),
+            BLOCK_SIZE
+        );
+
+        // Misplaced `COMPRESS_ADDR` on an uncompressed inode fails closed.
+        inode.header.flags = Flags::empty();
+        assert!(f2fs.read_data(&inode, 0).await.is_err());
+
+        // `read_raw_symlink` rejects `COMPRESS_ADDR`.
+        inode.header.mode = Mode::from_bits_retain(0o120000);
+        inode.header.size = 4;
+        assert!(f2fs.read_raw_symlink(&inode).await.is_err());
     }
 }

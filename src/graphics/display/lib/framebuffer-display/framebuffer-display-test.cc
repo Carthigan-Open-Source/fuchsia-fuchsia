@@ -8,27 +8,46 @@
 #include <fidl/fuchsia.sysmem2/cpp/wire_test_base.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
+#include <lib/async/cpp/task.h>
 #include <lib/async/cpp/wait.h>
+#include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fit/defer.h>
+#include <lib/sync/cpp/completion.h>
+#include <lib/zx/clock.h>
 #include <lib/zx/object.h>
 #include <lib/zx/result.h>
 #include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/rights.h>
 
+#include <array>
+#include <atomic>
 #include <list>
 #include <memory>
+#include <optional>
+#include <span>
 
 #include <fake-mmio-reg/fake-mmio-reg.h>
 #include <gtest/gtest.h>
 
 #include "src/graphics/display/lib/api-protocols/cpp/display-engine-events-fidl.h"
+#include "src/graphics/display/lib/api-protocols/cpp/display-engine-events-interface.h"
+#include "src/graphics/display/lib/api-types/cpp/alpha-mode.h"
+#include "src/graphics/display/lib/api-types/cpp/color.h"
+#include "src/graphics/display/lib/api-types/cpp/coordinate-transformation.h"
+#include "src/graphics/display/lib/api-types/cpp/display-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-buffer-collection-id.h"
+#include "src/graphics/display/lib/api-types/cpp/driver-config-stamp.h"
+#include "src/graphics/display/lib/api-types/cpp/driver-layer.h"
 #include "src/graphics/display/lib/api-types/cpp/image-buffer-usage.h"
 #include "src/graphics/display/lib/api-types/cpp/image-metadata.h"
 #include "src/graphics/display/lib/api-types/cpp/image-tiling-type.h"
+#include "src/graphics/display/lib/api-types/cpp/mode-id.h"
 #include "src/graphics/display/lib/api-types/cpp/pixel-format.h"
+#include "src/graphics/display/lib/api-types/cpp/rectangle.h"
+#include "src/graphics/display/lib/framebuffer-display/framebuffer-display-driver.h"
 #include "src/lib/fsl/handles/object_info.h"
 #include "src/lib/testing/predicates/status.h"
 
@@ -185,7 +204,7 @@ class MockAllocator : public fidl::testing::WireTestBase<fuchsia_sysmem2::Alloca
   size_t image_byte_size_ = 0;
 };
 
-class FakeSysmem : public FakeSysmemBase {
+class FakeSysmem final : public FakeSysmemBase {
  public:
   explicit FakeSysmem(async_dispatcher_t* dispatcher, zx::unowned_vmo framebuffer_vmo,
                       uint64_t first_buffer_collection_id, size_t collection_image_byte_size)
@@ -462,6 +481,208 @@ TEST_F(FramebufferDisplayTest, DeinitializeMultipleTimesIsSafe) {
 
   display_loop.RunUntilIdle();
   display_loop.Shutdown();
+}
+
+class FakeDisplayEngineEvents final : public display::DisplayEngineEventsInterface {
+ public:
+  void OnDisplayAdded(display::DisplayId display_id,
+                      std::span<const display::ModeAndId> preferred_modes,
+                      std::span<const display::PixelFormat> pixel_formats) override {}
+  void OnDisplayRemoved(display::DisplayId display_id) override {}
+  void OnDisplayVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
+                      display::DriverConfigStamp config_stamp) override {
+    vsync_count_.fetch_add(1, std::memory_order_relaxed);
+    first_vsync_.Signal();
+  }
+  void OnCaptureComplete() override {}
+
+  void WaitForFirstVsync() { first_vsync_.Wait(); }
+  int vsync_count() const { return vsync_count_.load(std::memory_order_relaxed); }
+
+ private:
+  std::atomic<int> vsync_count_{0};
+  libsync::Completion first_vsync_;
+};
+
+zx::result<fdf::MmioBuffer> CreateRamFramebufferMmio(size_t size_bytes) {
+  zx::vmo vmo;
+  zx_status_t status = zx::vmo::create(size_bytes, 0, &vmo);
+  if (status != ZX_OK) {
+    return zx::error(status);
+  }
+  return fdf::MmioBuffer::Create(0, size_bytes, std::move(vmo), ZX_CACHE_POLICY_CACHED);
+}
+
+void SubmitSingleLayerConfig(FramebufferDisplay& display, display::DriverImageId image_id,
+                             display::DriverConfigStamp config_stamp) {
+  static constexpr display::Rectangle kDisplayArea({
+      .x = 0,
+      .y = 0,
+      .width = kDisplayProperties.width_px,
+      .height = kDisplayProperties.height_px,
+  });
+  static constexpr display::ImageMetadata kImageMetadata({
+      .width = kDisplayProperties.width_px,
+      .height = kDisplayProperties.height_px,
+      .tiling_type = display::ImageTilingType::kLinear,
+  });
+  static constexpr std::array<uint8_t, 8> kBlackBytes = {};
+  static constexpr display::Color kBlackColor({
+      .format = kDisplayProperties.pixel_format,
+      .bytes = kBlackBytes,
+  });
+  const display::DriverLayer layer({
+      .display_destination = kDisplayArea,
+      .image_source = kDisplayArea,
+      .image_id = image_id,
+      .image_metadata = kImageMetadata,
+      .fallback_color = kBlackColor,
+  });
+  display.SubmitConfiguration(display::DisplayId(1), display::ModeId(1),
+                              std::span<const display::DriverLayer>(&layer, 1), config_stamp);
+}
+
+struct ActiveVsyncDisplayContext {
+  static constexpr display::DriverBufferCollectionId kBufferCollectionId{1};
+
+  zx::vmo framebuffer_vmo;
+  async::Loop env_loop{&kAsyncLoopConfigNeverAttachToThread};
+  std::optional<FakeSysmem> fake_sysmem;
+  FakeDisplayEngineEvents fake_events;
+  async::Loop display_loop{&kAsyncLoopConfigNeverAttachToThread};
+  std::unique_ptr<FramebufferDisplay> display;
+
+  ~ActiveVsyncDisplayContext() {
+    display_loop.Shutdown();
+    display.reset();
+    env_loop.Shutdown();
+  }
+
+  void SetUpAndWaitForFirstVsync() {
+    ASSERT_OK(zx::vmo::create(kImageByteSize, 0, &framebuffer_vmo));
+    fake_sysmem.emplace(env_loop.dispatcher(), framebuffer_vmo.borrow(),
+                        kBufferCollectionId.value(), kImageByteSize);
+    env_loop.StartThread("env-loop");
+
+    auto sysmem_client_result = fake_sysmem->MakeFakeSysmemAllocator();
+    ASSERT_TRUE(sysmem_client_result.is_ok());
+    zx::result<fdf::MmioBuffer> mmio_result = CreateRamFramebufferMmio(kImageByteSize);
+    ASSERT_OK(mmio_result);
+
+    display_loop.StartThread("framebuffer-display-loop");
+    display = std::make_unique<FramebufferDisplay>(
+        &fake_events, std::move(sysmem_client_result).value(), std::move(mmio_result).value(),
+        kDisplayProperties, display_loop.dispatcher());
+
+    auto token_endpoints = fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+    ASSERT_OK(
+        display->ImportBufferCollection(kBufferCollectionId, std::move(token_endpoints.client)));
+    static constexpr display::ImageMetadata kDisplayImageMetadata({
+        .width = kDisplayProperties.width_px,
+        .height = kDisplayProperties.height_px,
+        .tiling_type = display::ImageTilingType::kLinear,
+    });
+    zx::result<display::DriverImageId> image_result =
+        display->ImportImage(kDisplayImageMetadata, kBufferCollectionId, 0);
+    ASSERT_OK(image_result);
+    SubmitSingleLayerConfig(*display, image_result.value(), display::DriverConfigStamp(1));
+
+    ASSERT_OK(display->Initialize());
+    fake_events.WaitForFirstVsync();
+  }
+};
+
+TEST_F(FramebufferDisplayTest, DeinitializeOnDispatcherThreadCancelsActiveVsync) {
+  ActiveVsyncDisplayContext ctx;
+  ASSERT_NO_FATAL_FAILURE(ctx.SetUpAndWaitForFirstVsync());
+
+  // Cancel VSync on the dispatcher thread so `Deinitialize()` runs serialized
+  // with `OnPeriodicVSync()`.
+  libsync::Completion deinitialized;
+  ASSERT_OK(async::PostTask(ctx.display_loop.dispatcher(), [&] {
+    ctx.display->Deinitialize();
+    deinitialized.Signal();
+  }));
+  deinitialized.Wait();
+
+  const int vsync_count_after_deinit = ctx.fake_events.vsync_count();
+
+  // Destroying `display` while `display_loop` is still running must not invoke
+  // callbacks on the destroyed instance or hit `async::TaskBase` assertions.
+  ctx.display.reset();
+  zx::nanosleep(zx::deadline_after(zx::msec(50)));
+  EXPECT_EQ(ctx.fake_events.vsync_count(), vsync_count_after_deinit);
+}
+
+TEST_F(FramebufferDisplayTest, DispatcherShutdownCancelsActiveVsync) {
+  ActiveVsyncDisplayContext ctx;
+  ASSERT_NO_FATAL_FAILURE(ctx.SetUpAndWaitForFirstVsync());
+
+  // Shutting down the dispatcher before destroying `display` cancels
+  // `vsync_task_` on the dispatcher thread so `~FramebufferDisplay()` is safe.
+  ctx.display_loop.Shutdown();
+  ctx.display.reset();
+}
+
+class FakeSysmemAllocatorServer : public fidl::testing::WireTestBase<fuchsia_sysmem2::Allocator> {
+ public:
+  void SetDebugClientInfo(SetDebugClientInfoRequestView request,
+                          SetDebugClientInfoCompleter::Sync& completer) override {}
+  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {}
+};
+
+class FramebufferDisplayDriverTestEnvironment : public fdf_testing::Environment {
+ public:
+  zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
+    return to_driver_vfs.component().AddUnmanagedProtocol<fuchsia_sysmem2::Allocator>(
+        bindings_.CreateHandler(&allocator_, fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                fidl::kIgnoreBindingClosure));
+  }
+
+ private:
+  FakeSysmemAllocatorServer allocator_;
+  fidl::ServerBindingGroup<fuchsia_sysmem2::Allocator> bindings_;
+};
+
+class TestFramebufferDisplayDriver final : public FramebufferDisplayDriver {
+ public:
+  TestFramebufferDisplayDriver() : FramebufferDisplayDriver("test-framebuffer-display") {}
+
+  static DriverRegistration GetDriverRegistration() {
+    return FUCHSIA_DRIVER_REGISTRATION_V1(
+        fdf_internal::DriverServer2<TestFramebufferDisplayDriver>::initialize,
+        fdf_internal::DriverServer2<TestFramebufferDisplayDriver>::destroy);
+  }
+
+  zx::result<> ConfigureHardware() override { return zx::ok(); }
+  zx::result<fdf::MmioBuffer> GetFrameBufferMmioBuffer() override {
+    return zx::ok(fake_mmio_.MmioBuffer());
+  }
+  zx::result<DisplayProperties> GetDisplayProperties() override {
+    return zx::ok(kDisplayProperties);
+  }
+
+ private:
+  FakeMmio fake_mmio_;
+};
+
+struct FramebufferDisplayDriverTestConfig final {
+  using DriverType = TestFramebufferDisplayDriver;
+  using EnvironmentType = FramebufferDisplayDriverTestEnvironment;
+};
+
+TEST(FramebufferDisplayDriverTest, StartAndStopRepeatedlyWithActiveVsync) {
+  constexpr int kIterations = 100;
+  for (int i = 0; i < kIterations; ++i) {
+    fdf_testing::BackgroundDriverTest<FramebufferDisplayDriverTestConfig> driver_test;
+    ASSERT_OK(driver_test.StartDriver());
+    if (i % 20 == 0) {
+      // Allow at least one periodic 30 Hz VSync tick to run before stopping.
+      zx::nanosleep(zx::deadline_after(zx::msec(35)));
+    }
+    ASSERT_OK(driver_test.StopDriver());
+    driver_test.ShutdownAndDestroyDriver();
+  }
 }
 
 }  // namespace

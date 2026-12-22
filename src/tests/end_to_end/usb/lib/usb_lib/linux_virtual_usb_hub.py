@@ -87,11 +87,8 @@ class _LinuxVirtualUsbPowerHubBase(
         # (see `data_sources` in this directory's BUILD.gn), so it is only
         # present when usb_lib is built with GN.
         try:
-            # pylint: disable-next=import-outside-toplevel
-            from . import data  # type: ignore[attr-defined,unused-ignore]
-
             pid_entries = json.loads(
-                resources.files(data)
+                resources.files("usb_lib.data")
                 .joinpath(_PID_LIST_FILE)
                 .read_text(encoding="utf-8")
             )

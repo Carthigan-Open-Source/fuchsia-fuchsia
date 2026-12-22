@@ -160,6 +160,10 @@ class Engine {
   // cleanup is posted to main
   // (src/ui/scenic/lib/flatland/image_import/DESIGN.md#ownership,
   // src/ui/scenic/lib/flatland/image_import/DESIGN.md#cleanup-on-main).
+  // `ResolvedLayer::ImageContent::hint_damage_rects` spans have a stricter lifetime: they borrow
+  // directly from the live `UberStruct`s in `UberStructSystem` and are invalidated immediately by
+  // `UberStructSystem::UpdateInstances()`, `ForceUpdateAllSessions()`, or `RemoveSession()`
+  // (src/ui/scenic/lib/flatland/image_import/DESIGN.md#ownership).
   Renderables PrepareRenderablesForGpuComposition(const FlatlandDisplay& display);
 
   static constexpr uint32_t kNumDisplayFramebuffers = 2;

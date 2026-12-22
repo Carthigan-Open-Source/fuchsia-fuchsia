@@ -62,6 +62,7 @@ rustc_library("inspect-ringbuffer") {
     "src/format.rs",
     "src/lib.rs",
     "src/varint.rs",
+    "src/writer.rs",
   ]
   crate_name = "inspect_ringbuffer"
   edition = "2024"
@@ -69,6 +70,7 @@ rustc_library("inspect-ringbuffer") {
   version = "0.1.0"
   visibility = [ ":*" ]
   deps = [
+    "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
     "//third_party/rust_crates:thiserror",
     "//third_party/rust_crates:zerocopy",
   ]
@@ -83,15 +85,19 @@ rustc_test("inspect_ringbuffer_test") {
     "src/format.rs",
     "src/lib.rs",
     "src/varint.rs",
+    "src/writer.rs",
   ]
   edition = "2024"
   deps = [
+           "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
            "//third_party/rust_crates:thiserror",
            "//third_party/rust_crates:zerocopy",
          ] +
          [
            "//src/lib/fuchsia",
            "//third_party/rust_crates:assert_matches",
+           "//third_party/rust_crates:rand",
+           "//third_party/rust_crates:rand_xorshift",
          ]
   lint_config = "//build/config/rust/lints:clippy_warn_all"
 }

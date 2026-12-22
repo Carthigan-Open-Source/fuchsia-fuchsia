@@ -741,9 +741,7 @@ def _load_3p_bazel_repo_map():
         workdir,
         "build",
         "bazel_sdk",
-        "bazel_rules_fuchsia",
-        "fuchsia",
-        "private",
+        "fuchsia_rules_common",
         "licenses",
         "collection_policy.bzl",
     )

@@ -67,13 +67,24 @@ std::ostream& operator<<(std::ostream& str, const flatland::ResolvedLayer& rl) {
         << solid.color[2] << "," << solid.color[3] << ")";
   } else {
     const auto& image = std::get<flatland::ResolvedLayer::ImageContent>(rl.content);
-    str << " content:Image(id:" << image.image_id << " size:" << image.width << "x" << image.height;
+    str << " content:Image(id:" << image.image_id << " size:" << image.width << "x" << image.height
+        << " serial:" << image.content_serial;
     if (image.image != nullptr) {
       str << " image:" << static_cast<const void*>(image.image);
     }
+    if (!image.hint_damage_rects.empty()) {
+      str << " hint_damage_rects:[";
+      for (size_t i = 0; i < image.hint_damage_rects.size(); ++i) {
+        if (i > 0) {
+          str << ", ";
+        }
+        str << image.hint_damage_rects[i];
+      }
+      str << "]";
+    }
     str << ")";
   }
-  str << " topology_index:" << rl.topology_index << "]";
+  str << " topology_index:" << rl.topology_index << " layer_handle:" << rl.layer_handle << "]";
   return str;
 }
 

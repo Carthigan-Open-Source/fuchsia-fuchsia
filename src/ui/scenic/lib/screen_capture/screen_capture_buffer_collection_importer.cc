@@ -6,6 +6,7 @@
 
 #include <lib/async/default.h>
 #include <lib/fit/defer.h>
+#include <lib/fpromise/promise.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/trace/event.h>
 
@@ -114,6 +115,98 @@ CreateBufferCollectionSyncClientAndSetEmptyConstraints(
   return local_buffer_collection;
 }
 
+// Lets `FallbackImportCancelGuard`'s destructor see a completion that arrived after the executor's
+// last poll, without arranging a wakeup. `executor()` returns null, so this context may poll only a
+// promise that never calls `executor()`, such as an `fpromise::bridge` consumer or a ready promise.
+class NoopContext final : public fpromise::context {
+ public:
+  fpromise::executor* executor() const override { return nullptr; }
+  fpromise::suspended_task suspend_task() override { return {}; }
+};
+
+// Forwards to `inner` while recording whether the polled promise suspended its task. A promise that
+// returns pending without suspending has been abandoned (e.g. its `fpromise::completer` was
+// dropped) and must not be polled again.
+class SuspendTrackingContext final : public fpromise::context {
+ public:
+  explicit SuspendTrackingContext(fpromise::context& inner) : inner_(inner) {}
+  fpromise::executor* executor() const override { return inner_.executor(); }
+  fpromise::suspended_task suspend_task() override {
+    suspended_ = true;
+    return inner_.suspend_task();
+  }
+  bool suspended() const { return suspended_; }
+
+ private:
+  fpromise::context& inner_;
+  bool suspended_ = false;
+};
+
+// Owns the fallback `kRenderTarget` collection import that `ResetRenderTargetsForReadback()` starts
+// in `renderer`, until `Commit()`. If the guard is destroyed first, because the reset failed or the
+// task polling it was canceled, the destructor releases the renderer registration whenever the
+// import completed `ok()`.
+class FallbackImportCancelGuard {
+ public:
+  FallbackImportCancelGuard(fpromise::promise<> import,
+                            std::shared_ptr<flatland::Renderer> renderer,
+                            allocation::GlobalBufferCollectionId collection_id)
+      : import_(std::move(import)), renderer_(std::move(renderer)), collection_id_(collection_id) {}
+
+  // A moved-from guard has a null `renderer_`, so its destructor does nothing.
+  FallbackImportCancelGuard(FallbackImportCancelGuard&&) = default;
+  FallbackImportCancelGuard(const FallbackImportCancelGuard&) = delete;
+  FallbackImportCancelGuard& operator=(const FallbackImportCancelGuard&) = delete;
+  FallbackImportCancelGuard& operator=(FallbackImportCancelGuard&&) = delete;
+
+  ~FallbackImportCancelGuard() {
+    if (!renderer_) {
+      return;
+    }
+    // This poll catches a completion that arrived after the executor's last poll. A still-pending
+    // import is dropped on purpose: `VkRenderer::ImportBufferCollection()` releases its tokens
+    // without registering the collection when its completer is canceled.
+    if (import_.is_pending() && !import_abandoned_) {
+      NoopContext noop_context;
+      (void)import_(noop_context);
+    }
+    if (import_.is_ok()) {
+      renderer_->ReleaseBufferCollection(collection_id_, BufferCollectionUsage::kRenderTarget);
+    }
+  }
+
+  // Polls the import. Returns pending until the import completes, then its result.
+  fpromise::result<> Poll(fpromise::context& context) {
+    // An abandoned `fpromise::bridge` promise has dropped its state, so polling it again is
+    // invalid.
+    if (import_abandoned_) {
+      return fpromise::pending();
+    }
+    SuspendTrackingContext tracking_context(context);
+    if (!import_(tracking_context)) {
+      import_abandoned_ = !tracking_context.suspended();
+      return fpromise::pending();
+    }
+    return import_.result();
+  }
+
+  // Hands the completed registration over to `render_target_collections`, so the destructor no
+  // longer releases it.
+  void Commit(std::unordered_set<allocation::GlobalBufferCollectionId>& render_target_collections) {
+    FX_DCHECK(import_.is_ok());
+    render_target_collections.insert(collection_id_);
+    renderer_.reset();
+  }
+
+ private:
+  fpromise::future<> import_;
+  std::shared_ptr<flatland::Renderer> renderer_;
+  allocation::GlobalBufferCollectionId collection_id_;
+  // Set when a poll of `import_` returned pending without suspending, which means the renderer
+  // dropped the import's completer.
+  bool import_abandoned_ = false;
+};
+
 }  // anonymous namespace
 
 namespace screen_capture {
@@ -124,10 +217,15 @@ ScreenCaptureBufferCollectionImporter::ScreenCaptureBufferCollectionImporter(
     : sysmem_allocator_(std::move(sysmem_allocator)), renderer_(std::move(renderer)) {}
 
 ScreenCaptureBufferCollectionImporter::~ScreenCaptureBufferCollectionImporter() {
-  for (auto id : buffer_collections_) {
+  for (auto id : render_target_collections_) {
     renderer_->ReleaseBufferCollection(id, BufferCollectionUsage::kRenderTarget);
   }
+  for (auto id : readback_collections_) {
+    renderer_->ReleaseBufferCollection(id, BufferCollectionUsage::kReadback);
+  }
   buffer_collections_.clear();
+  render_target_collections_.clear();
+  readback_collections_.clear();
 }
 
 fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferCollection(
@@ -192,12 +290,22 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferCollectio
       .and_then([this, collection_id, local_buffer_collection = std::move(local_buffer_collection)](
                     std::tuple<fpromise::result<>, fpromise::result<>>& results) mutable
                     -> fpromise::result<> {
-        if (auto& [result, protected_result] = results;
-            result.is_error() || protected_result.is_error()) {
+        auto& [render_target_result, readback_result] = results;
+        if (render_target_result.is_error() || readback_result.is_error()) {
+          // The caller treats this import as failed and never calls `ReleaseBufferCollection()`
+          // for it, so undo whichever renderer registration succeeded.
+          if (render_target_result.is_ok()) {
+            renderer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+          }
+          if (readback_result.is_ok()) {
+            renderer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback);
+          }
           return fpromise::error();
         }
         buffer_collection_sync_clients_[collection_id] = std::move(*local_buffer_collection);
-        buffer_collections_.insert(collection_id);
+        buffer_collections_.emplace(collection_id, next_collection_generation_++);
+        render_target_collections_.insert(collection_id);
+        readback_collections_.insert(collection_id);
         return fpromise::ok();
       });
 }
@@ -205,6 +313,7 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferCollectio
 void ScreenCaptureBufferCollectionImporter::ReleaseBufferCollection(
     allocation::GlobalBufferCollectionId collection_id, BufferCollectionUsage usage) {
   TRACE_DURATION("gfx", "ScreenCaptureBufferCollectionImporter::ReleaseBufferCollection");
+  FX_DCHECK(usage == BufferCollectionUsage::kRenderTarget);
 
   // If the collection is not in the map, then there's nothing to do.
   if (buffer_collections_.find(collection_id) == buffer_collections_.end()) {
@@ -222,7 +331,12 @@ void ScreenCaptureBufferCollectionImporter::ReleaseBufferCollection(
 
   buffer_collection_constraints_.erase(collection_id);
 
-  renderer_->ReleaseBufferCollection(collection_id, usage);
+  if (render_target_collections_.erase(collection_id) > 0) {
+    renderer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+  }
+  if (readback_collections_.erase(collection_id) > 0) {
+    renderer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback);
+  }
 }
 
 fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferImage(
@@ -256,6 +370,8 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferImage(
     return fpromise::make_error_promise();
   }
 
+  const uint64_t generation = collection_itr->second;
+
   const flatland::ValidatedSysmemImageConstraints* constraints =
       GetBufferCollectionConstraints(metadata.collection_id);
   if (!constraints) {
@@ -275,24 +391,62 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferImage(
 
   const uint32_t buffer_count = constraints->buffer_count();
 
-  return renderer_->ImportBufferImage(metadata, BufferCollectionUsage::kRenderTarget)
-      .and_then([this, metadata]() -> fpromise::promise<> {
-        // Render target allocation succeeded. We can use the client buffer as render target and
-        // there is no need for readback buffers.
-        if (!reset_render_targets_.contains(metadata.collection_id)) {
-          renderer_->ReleaseBufferCollection(metadata.collection_id,
-                                             BufferCollectionUsage::kReadback);
-          return fpromise::make_ok_promise();
+  // Defer `renderer_->ImportBufferImage()` until the returned promise is first polled. The renderer
+  // registers the image synchronously, so calling it here would leak the `kRenderTarget` image if
+  // the caller drops the promise unpolled (e.g. `screen_capture::ScreenCapture::Configure()` (v1)
+  // queues each buffer behind a `fpromise::sequencer`). Recheck the collection generation and
+  // `render_target_collections_` in case the collection was released, re-imported, or lost its
+  // render-target registration to an in-flight or failed readback fallback before the first poll.
+  //
+  // `.then()` (rather than `.and_then()` followed by `.or_else()`) keeps a failure after a
+  // successful render target import from falling through to the readback fallback below.
+  return fpromise::make_promise([this, metadata, generation]() -> fpromise::promise<> {
+           if (!IsCurrentCollectionGeneration(metadata.collection_id, generation) ||
+               !render_target_collections_.contains(metadata.collection_id)) {
+             return fpromise::make_error_promise();
+           }
+           return renderer_->ImportBufferImage(metadata, BufferCollectionUsage::kRenderTarget);
+         })
+      .then([this, metadata, buffer_count,
+             generation](fpromise::result<>& render_target_result) -> fpromise::promise<> {
+        if (render_target_result.is_ok()) {
+          // Render target allocation succeeded. We can use the client buffer as render target and
+          // there is no need for readback buffers.
+          if (!reset_render_targets_.contains(metadata.collection_id)) {
+            if (readback_collections_.erase(metadata.collection_id) > 0) {
+              renderer_->ReleaseBufferCollection(metadata.collection_id,
+                                                 BufferCollectionUsage::kReadback);
+            }
+            return fpromise::make_ok_promise();
+          }
+          // Render target allocation succeeded on a buffer where `ResetRenderTargetsForReadback()`
+          // was called, so we need to set the client buffer as a readback buffer. On failure, undo
+          // the render target import, since the caller only releases images that imported
+          // successfully.
+          return renderer_->ImportBufferImage(metadata, BufferCollectionUsage::kReadback)
+              .or_else([this, id = metadata.identifier] {
+                renderer_->ReleaseBufferImage(id);
+                return fpromise::error();
+              });
         }
-        // Render target allocation succeeded on a buffer, where ResetRenderTargetsForReadback()
-        // was called, so we need to set the client buffer as a readback buffer.
-        return renderer_->ImportBufferImage(metadata, BufferCollectionUsage::kReadback);
-      })
-      .or_else([this, metadata, buffer_count]() -> fpromise::promise<> {
+
+        // The collection was released (and possibly re-imported under a newer generation) before
+        // its image could be imported, so there is nothing to fall back to. Report that rather
+        // than a renderer failure.
+        if (!IsCurrentCollectionGeneration(metadata.collection_id, generation)) {
+          FX_LOGS(WARNING) << "Collection with id " << metadata.collection_id
+                           << " was released before its image was imported.";
+          return fpromise::make_error_promise();
+        }
+        // Without a live `kRenderTarget` registration, a readback fallback for this collection is
+        // either already in flight or has already failed or been canceled.
+        if (!render_target_collections_.contains(metadata.collection_id)) {
+          return fpromise::make_error_promise();
+        }
         // Render target allocation failed, so we need to set the client buffer as a readback
         // buffer. Reset the imported buffer collections, reallocate a render target buffer and
         // re-import.
-        return ResetRenderTargetsForReadback(metadata, buffer_count)
+        return ResetRenderTargetsForReadback(metadata, buffer_count, generation)
             .or_else([] {
               FX_LOGS(WARNING) << "Could not reallocate readback render targets";
               return fpromise::error();
@@ -304,12 +458,14 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferImage(
               FX_LOGS(WARNING) << "Could not import fallback readback to VkRenderer";
               return fpromise::error();
             })
-            .and_then([this, metadata]() -> fpromise::promise<> {
-              return renderer_->ImportBufferImage(metadata, BufferCollectionUsage::kRenderTarget);
-            })
-            .or_else([] {
-              FX_LOGS(WARNING) << "Could not import fallback render target to VkRenderer";
-              return fpromise::error();
+            .and_then([this, metadata]() {
+              return renderer_->ImportBufferImage(metadata, BufferCollectionUsage::kRenderTarget)
+                  .or_else([this, id = metadata.identifier] {
+                    FX_LOGS(WARNING) << "Could not import fallback render target to VkRenderer";
+                    // Undo the readback image import above.
+                    renderer_->ReleaseBufferImage(id);
+                    return fpromise::error();
+                  });
             });
       });
 }
@@ -385,22 +541,42 @@ std::optional<BufferCount> ScreenCaptureBufferCollectionImporter::GetBufferColle
   return constraints->buffer_count();
 }
 
+bool ScreenCaptureBufferCollectionImporter::IsCurrentCollectionGeneration(
+    allocation::GlobalBufferCollectionId collection_id, uint64_t generation) const {
+  const auto it = buffer_collections_.find(collection_id);
+  return it != buffer_collections_.end() && it->second == generation;
+}
+
 fpromise::promise<> ScreenCaptureBufferCollectionImporter::ResetRenderTargetsForReadback(
-    const allocation::ImageMetadata& metadata, uint32_t buffer_count) {
-  // Resetting render target for readback only should happen once at the first ImportBufferImage
-  // from that BufferCollection. Don't do it again if this method had already been called for this
-  // |metadata.collection_id|.
+    const allocation::ImageMetadata& metadata, uint32_t buffer_count, uint64_t generation) {
+  FX_DCHECK(IsCurrentCollectionGeneration(metadata.collection_id, generation));
+  // Resetting render targets for readback happens at most once per collection, at the first
+  // `ImportBufferImage()` whose `kRenderTarget` import fails. If `metadata.collection_id` was
+  // already reset, the failed `kRenderTarget` import was against the fallback collection, so
+  // retrying it cannot succeed and its rollback could `ReleaseBufferImage()` an identifier that
+  // belongs to a live image.
   if (reset_render_targets_.contains(metadata.collection_id)) {
-    return fpromise::make_ok_promise();
+    return fpromise::make_error_promise();
+  }
+  // Without a `kReadback` registration there is nothing to fall back to, which happens once an
+  // earlier image took the zero-copy path or a fallback failed or was canceled. Without a
+  // `kRenderTarget` registration, another image's fallback import for this collection is in flight
+  // or a previous fallback failed or was canceled.
+  if (!readback_collections_.contains(metadata.collection_id) ||
+      !render_target_collections_.contains(metadata.collection_id)) {
+    return fpromise::make_error_promise();
   }
 
   FX_LOGS(INFO) << "Could not import render target to VkRenderer; attempting to create fallback";
+  render_target_collections_.erase(metadata.collection_id);
   renderer_->ReleaseBufferCollection(metadata.collection_id, BufferCollectionUsage::kRenderTarget);
 
-  auto deregister_collection =
-      fit::defer([renderer = renderer_, collection_id = metadata.collection_id] {
-        renderer->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback);
-      });
+  auto deregister_readback = fit::defer([this, collection_id = metadata.collection_id, generation] {
+    if (IsCurrentCollectionGeneration(collection_id, generation) &&
+        readback_collections_.erase(collection_id) > 0) {
+      renderer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback);
+    }
+  });
 
   auto [token_client_end, token_server_end] =
       fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
@@ -441,17 +617,32 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ResetRenderTargetsFor
   }
   fidl::SyncClient<fuchsia_sysmem2::BufferCollection> buffer_collection(std::move(bc_client_end));
 
-  return renderer_
-      ->ImportBufferCollection(metadata.collection_id, sysmem_allocator_, std::move(dup_client_end),
-                               BufferCollectionUsage::kRenderTarget,
-                               {{metadata.width, metadata.height}})
-      .or_else([] {
-        FX_LOGS(WARNING) << "Could not register fallback render target with VkRenderer";
-        return fpromise::error();
-      })
-      .and_then([this, collection_id = metadata.collection_id, buffer_count,
-                 deregister_collection = std::move(deregister_collection),
-                 buffer_collection = std::move(buffer_collection)]() mutable -> fpromise::result<> {
+  FallbackImportCancelGuard import_guard(
+      renderer_->ImportBufferCollection(
+          metadata.collection_id, sysmem_allocator_, std::move(dup_client_end),
+          BufferCollectionUsage::kRenderTarget, {{metadata.width, metadata.height}}),
+      renderer_, metadata.collection_id);
+  return fpromise::make_promise(
+      [this, collection_id = metadata.collection_id, buffer_count, generation,
+       deregister_readback = std::move(deregister_readback), import_guard = std::move(import_guard),
+       buffer_collection =
+           std::move(buffer_collection)](fpromise::context& context) mutable -> fpromise::result<> {
+        const fpromise::result<> import_result = import_guard.Poll(context);
+        if (import_result.is_pending()) {
+          return fpromise::pending();
+        }
+        if (import_result.is_error()) {
+          FX_LOGS(WARNING) << "Could not register fallback render target with VkRenderer";
+          return fpromise::error();
+        }
+        // `ReleaseBufferCollection()` (and possibly a re-import of the same ID) may have run during
+        // the fallback import. `ReleaseBufferCollection()` does not know about the fallback
+        // registration, which joins `render_target_collections_` only at the end of this
+        // continuation, so every early return below leaves `import_guard` to release it.
+        if (!IsCurrentCollectionGeneration(collection_id, generation)) {
+          return fpromise::error();
+        }
+
         fuchsia_sysmem2::BufferCollectionSetConstraintsRequest set_constraints_request;
         fuchsia_sysmem2::BufferCollectionConstraints constraints;
         constraints.min_buffer_count(buffer_count);
@@ -479,8 +670,9 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ResetRenderTargetsFor
           return fpromise::error();
         }
 
+        import_guard.Commit(render_target_collections_);
         reset_render_targets_.insert(collection_id);
-        deregister_collection.cancel();
+        deregister_readback.cancel();
         return fpromise::ok();
       });
 }

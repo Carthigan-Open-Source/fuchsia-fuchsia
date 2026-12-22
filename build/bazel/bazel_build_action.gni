@@ -120,6 +120,12 @@ import("//build/bazel/bazel_action.gni")
 #             the package's ELF binaries to the top-level ${root_build_dir}/.build-id/
 #             directory.
 #
+#          copy_licenses: (optional)
+#             A boolean flag; set it to true to collect the package's Bazel
+#             licenses and copy `licenses.spdx.json` and
+#             `licenses_collection.json` into `package_out_dir`.
+#             Default: false
+#
 #   include_host_tools_licenses: (optional)
 #     Set this to true to include the licenses of host tool dependencies in
 #     @gn_targets//:all_licenses.spdx.json.

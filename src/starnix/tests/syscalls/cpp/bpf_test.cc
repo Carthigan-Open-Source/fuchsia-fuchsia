@@ -2655,13 +2655,6 @@ class BpfMapCapabilityTest
 TEST_P(BpfMapCapabilityTest, MapCreation) {
   auto [map_type, unpriv_bpf_disabled, has_bpf, has_net_admin, has_sys_admin] = GetParam();
 
-  bool is_starnix = test_helper::IsStarnix();
-  if (!is_starnix) {
-    if (map_type == BPF_MAP_TYPE_SK_STORAGE) {
-      GTEST_SKIP() << "Linux requires BTF for SK_STORAGE maps";
-    }
-  }
-
   auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(unpriv_bpf_disabled);
   if (unpriv_bpf_disabled_sysctl.is_error() && unpriv_bpf_disabled_sysctl.error_value() == EPERM) {
     GTEST_SKIP() << "/proc/sys/kernel/unprivileged_bpf_disabled is set to 1";
@@ -2693,16 +2686,18 @@ TEST_P(BpfMapCapabilityTest, MapCreation) {
     key_size = 0;
     value_size = 0;
     max_entries = 4096;
-  } else if (map_type == BPF_MAP_TYPE_SK_STORAGE) {
-    key_size = 4;
-    max_entries = 0;
-    map_flags = BPF_F_NO_PREALLOC;
   }
 
   // On some versions of Linux SK_STORAGE maps may need CAP_NET_ADMIN even with
   // CAP_SYS_ADMIN.
   bool may_fail = !test_helper::IsStarnix() && !has_net_admin && has_sys_admin &&
                   map_type == BPF_MAP_TYPE_DEVMAP_HASH;
+
+  fbl::unique_fd btf_fd;
+  if (map_type == BPF_MAP_TYPE_SK_STORAGE) {
+    btf_fd = LoadIntBtf();
+    ASSERT_THAT(btf_fd.get(), SyscallSucceeds());
+  }
 
   test_helper::ForkHelper fork_helper;
   fork_helper.RunInForkedProcess([&]() {
@@ -2716,7 +2711,9 @@ TEST_P(BpfMapCapabilityTest, MapCreation) {
       test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
     }
 
-    auto fd = TryCreateMap(map_type, key_size, value_size, max_entries, map_flags);
+    auto fd = map_type == BPF_MAP_TYPE_SK_STORAGE
+                  ? TryCreateSkStorageMap(btf_fd.get(), BPF_F_NO_PREALLOC)
+                  : TryCreateMap(map_type, key_size, value_size, max_entries, map_flags);
     if (may_fail) {
       EXPECT_THAT(fd.get(), AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EPERM)));
     } else {

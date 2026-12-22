@@ -5,18 +5,20 @@
 use super::{
     BASE_ADDR, BinderProcessFixture, VMO_LENGTH, register_binder_object, send_two_way_transaction,
 };
-use crate::binder::{BinderDevice, OperationContext};
+use crate::binder::{BinderDevice, IntoResolvedSourceFiles, OperationContext, StagedSwap};
 use crate::fs::BinderFs;
 use crate::objects::{
     BinderObject, BinderObjectFlags, FlatBinderObject, Handle, LocalBinderObject, RefCountActions,
     TransactionData,
 };
+use crate::process::BinderProcess;
 use crate::resource_accessor::ResourceAccessor;
 use crate::shared_memory::{SharedMemory, TransactionBuffers};
 use crate::thread::{
-    BinderThread, BinderThreadState, Command, QueuedCommand, RegistrationState, TransactionError,
-    TransactionRole, TransactionSender, WeakBinderPeer,
+    BinderThread, BinderThreadState, Command, QueuedCommand, RegistrationState, StagedSwapCall,
+    TransactionError, TransactionRole, TransactionSender, WeakBinderPeer,
 };
+use crate::user_memory_cursor::UserMemoryCursor;
 use assert_matches::assert_matches;
 use starnix_core::mm::memory::MemoryObject;
 use starnix_core::mm::{MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
@@ -26,7 +28,7 @@ use starnix_core::testing::*;
 use starnix_core::vfs::{
     FdFlags, FdNumber, FileHandle, FileSystemOptions, VecOutputBuffer, WhatToMount,
 };
-use starnix_types::ownership::Releasable;
+use starnix_types::ownership::{Releasable, release_after};
 use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::{EFAULT, EINVAL, ENOMEM, EPROTO};
@@ -41,9 +43,11 @@ use starnix_uapi::{
     binder_extended_error, binder_fd_object, binder_transaction_data,
     binder_transaction_data__bindgen_ty_1, binder_transaction_data__bindgen_ty_2,
     binder_transaction_data__bindgen_ty_2__bindgen_ty_1, binder_transaction_data_sg,
-    binder_uintptr_t, errno, transaction_flags_TF_ONE_WAY, uapi,
+    binder_uintptr_t, binder_write_read, errno, transaction_flags_TF_DEFER_COMPLETE,
+    transaction_flags_TF_ONE_WAY, uapi,
 };
 use std::sync::Arc;
+use zerocopy::IntoBytes;
 
 #[fuchsia::test]
 async fn transaction_error_dispatch() {
@@ -942,12 +946,12 @@ async fn test_process_queue_unhandled_command_stuck_during_synchronous_call() {
 
         // 5. Verify that looper_thread (which was waiting in available_threads) handles
         // the process queue command without requiring proc_a.thread to re-enter handle_thread_read.
-        let looper_context = OperationContext {
-            current_task: &looper_task,
-            binder_proc: &proc_a.proc,
-            binder_thread: &looper_thread,
-            memory_accessor: looper_task.as_memory_accessor().expect("as_memory_accessor"),
-        };
+        let looper_context = OperationContext::new(
+            &looper_task,
+            &proc_a.proc,
+            &looper_thread,
+            looper_task.as_memory_accessor().expect("as_memory_accessor"),
+        );
         device
             .handle_thread_read(
                 &looper_context,
@@ -1083,12 +1087,12 @@ async fn test_reply_with_fd_during_thread_churn() {
         }
 
         // Have the client worker thread initiate a synchronous transaction to the server.
-        let worker_context = OperationContext {
-            current_task: &worker_task,
-            binder_proc: &client.proc,
-            binder_thread: &worker_thread,
-            memory_accessor: worker_task.as_memory_accessor().expect("as_memory_accessor"),
-        };
+        let worker_context = OperationContext::new(
+            &worker_task,
+            &client.proc,
+            &worker_thread,
+            worker_task.as_memory_accessor().expect("as_memory_accessor"),
+        );
         let transaction = binder_transaction_data_sg {
             transaction_data: binder_transaction_data {
                 code: TRANSACTION_CODE,
@@ -1225,12 +1229,12 @@ async fn test_reply_to_auxiliary_thread_when_leader_exits() {
         aux_thread.lock().registration = RegistrationState::Auxiliary;
 
         // Send a synchronous transaction from the auxiliary thread to the server.
-        let aux_context = OperationContext {
-            current_task: &aux_task,
-            binder_proc: &client.proc,
-            binder_thread: &aux_thread,
-            memory_accessor: aux_task.as_memory_accessor().expect("as_memory_accessor"),
-        };
+        let aux_context = OperationContext::new(
+            &aux_task,
+            &client.proc,
+            &aux_thread,
+            aux_task.as_memory_accessor().expect("as_memory_accessor"),
+        );
         let transaction = binder_transaction_data_sg {
             transaction_data: binder_transaction_data {
                 code: TRANSACTION_CODE,
@@ -1697,6 +1701,901 @@ async fn reply_with_empty_stack_returns_eproto_and_failed_reply() {
         let ee = thread_owner.thread.lock().take_extended_error().expect("extended error");
         assert_eq!(ee.command, binder_driver_return_protocol_BR_FAILED_REPLY);
         assert_eq!(ee.param, -(EPROTO.error_code() as i32));
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn test_available_threads_mru_and_deferred_swap_notify() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let receiver = BinderProcessFixture::new(current_task, &device);
+        receiver.proc.lock().max_thread_count = 4;
+        receiver.thread.lock().registration = RegistrationState::Main;
+
+        let clone_flags = (starnix_uapi::CLONE_VM
+            | starnix_uapi::CLONE_THREAD
+            | starnix_uapi::CLONE_SIGHAND
+            | starnix_uapi::CLONE_FILES) as u64;
+        let aux_task = receiver.task().clone_task_for_test(clone_flags, None);
+        let aux_thread =
+            receiver.proc.find_or_register_thread(&aux_task.task).expect("register aux thread");
+        {
+            let mut proc_state = receiver.proc.lock();
+            let mut thread_state = aux_thread.lock();
+            thread_state
+                .handle_looper_registration(&mut proc_state, RegistrationState::Auxiliary)
+                .expect("register auxiliary looper");
+        }
+
+        // Park `receiver.thread` (oldest) then `aux_thread` (newest).
+        let oldest_guard = receiver.thread.lock().begin_wait();
+        let newest_guard = aux_thread.lock().begin_wait();
+        assert!(receiver.thread.lock().is_available());
+        assert!(aux_thread.lock().is_available());
+
+        // `AvailableThreads` is an MRU stack: a plain enqueue (`defer_notify = false`) pops the
+        // newest parked thread first and notifies it immediately, followed by the oldest parked
+        // thread on the second plain enqueue.
+        let selected_first = receiver
+            .proc
+            .enqueue_command(Command::DeadBinder(1).into())
+            .expect("first plain enqueue selects newest parked thread");
+        let selected_second = receiver
+            .proc
+            .enqueue_command(Command::DeadBinder(2).into())
+            .expect("second plain enqueue selects oldest parked thread");
+        assert_eq!(selected_first.tid, aux_thread.tid);
+        assert_eq!(selected_second.tid, receiver.thread.tid);
+        assert_eq!(newest_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        assert_eq!(oldest_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        assert!(matches!(
+            aux_thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::DeadBinder(1))
+        ));
+        assert!(matches!(
+            receiver.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::DeadBinder(2))
+        ));
+        assert!(receiver.proc.available_threads.is_empty());
+
+        // Re-park `receiver.thread` (oldest) then `aux_thread` (newest).
+        let oldest_guard = receiver.thread.lock().begin_wait();
+        let newest_guard = aux_thread.lock().begin_wait();
+
+        // A staged swap enqueue (`defer_notify = true`) also pops MRU (`aux_thread`), with
+        // `command_event` notification deferred for `zx_futex_swap`, leaving `receiver.thread`
+        // for the next enqueue.
+        let caller_event = starnix_sync::InterruptibleEvent::new();
+        let mut caller_guard = caller_event.begin_wait();
+        let (selected_swap, deferred) = receiver
+            .proc
+            .enqueue_command_for_swap(Command::DeadBinder(3).into(), Some(&mut caller_guard))
+            .expect("swap enqueue selects newest parked thread");
+        let selected_rem = receiver
+            .proc
+            .enqueue_command(Command::DeadBinder(4).into())
+            .expect("plain enqueue selects remaining oldest thread");
+        assert!(deferred);
+        assert_eq!(selected_swap.tid, aux_thread.tid);
+        assert_eq!(selected_rem.tid, receiver.thread.tid);
+        selected_swap.command_event.notify();
+        assert_eq!(newest_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        assert_eq!(oldest_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        assert!(matches!(
+            aux_thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::DeadBinder(3))
+        ));
+        assert!(matches!(
+            receiver.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::DeadBinder(4))
+        ));
+        assert!(receiver.proc.available_threads.is_empty());
+
+        drop(selected_first);
+        drop(selected_second);
+        drop(selected_swap);
+        drop(selected_rem);
+        aux_thread.release(&receiver.kernel);
+        receiver.proc.unregister_thread(&receiver.kernel, &aux_task.tid);
+        aux_task.write().set_exiting(ExitStatus::Exit(0));
+    })
+    .await;
+}
+
+fn register_handle_for_test(
+    sender: &BinderProcessFixture,
+    receiver: &BinderProcessFixture,
+) -> Handle {
+    const TARGET_OBJ_ADDR: UserAddress = UserAddress::const_from(0x01);
+    let (_, target_guard) =
+        register_binder_object(&receiver.proc, TARGET_OBJ_ADDR, (TARGET_OBJ_ADDR + 1u64).unwrap());
+    sender
+        .proc
+        .lock()
+        .handles
+        .insert_for_transaction(target_guard, &mut RefCountActions::default_released())
+}
+
+fn make_empty_tx_sg(target_handle: Handle, code: u32) -> binder_transaction_data_sg {
+    binder_transaction_data_sg {
+        transaction_data: binder_transaction_data {
+            code,
+            target: binder_transaction_data__bindgen_ty_1 { handle: target_handle.into() },
+            ..binder_transaction_data::default()
+        },
+        buffers_size: 0,
+    }
+}
+
+fn read_two_br_commands(current_task: &CurrentTask, addr: UserAddress) -> [u32; 2] {
+    let mut cmds = [0u32; 2];
+    current_task.read_memory_to_slice(addr, cmds.as_mut_bytes()).expect("read returned commands");
+    cmds
+}
+
+#[fuchsia::test]
+async fn test_swap_call_staging_and_immediate_reply_wake() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let sender = BinderProcessFixture::new_current(current_task, &device);
+        let receiver = BinderProcessFixture::new_current(current_task, &device);
+        receiver.thread.lock().registration = RegistrationState::Main;
+
+        let make_tx_cmd = || {
+            QueuedCommand::new(
+                Command::Transaction {
+                    sender: WeakBinderPeer::new(&sender.proc, &sender.thread),
+                    data: TransactionData {
+                        peer_pid: Some(sender.proc.key.clone()),
+                        peer_tid: sender.thread.tid.clone(),
+                        peer_euid: current_task.current_creds().euid,
+                        object: FlatBinderObject::Remote { handle: Handle::ContextManager },
+                        code: 1,
+                        flags: 0,
+                        buffers: TransactionBuffers::default(),
+                    },
+                },
+                fuchsia_trace::Id::new(),
+            )
+        };
+
+        // 1. Pool thread waiting => `prepare_swap_call` selects it with deferred notify.
+        let wait_guard = receiver.thread.lock().begin_wait();
+        let mut sender_wait_guard = sender.thread.lock().begin_wait();
+        assert!(
+            BinderProcess::prepare_swap_call(
+                &sender.thread,
+                &mut sender_wait_guard,
+                StagedSwapCall {
+                    target_proc: receiver.proc.weak_self.clone(),
+                    target_thread: None,
+                    target_thread_tid: None,
+                    queued: make_tx_cmd(),
+                    expected_len: 1,
+                },
+            )
+            .0
+            .is_some()
+        );
+        drop(sender_wait_guard);
+        receiver.thread.command_event.notify();
+        assert_eq!(wait_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        assert!(matches!(
+            receiver.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::Transaction { .. })
+        ));
+
+        // 2. When `allow_swap_staging == true` and nothing precedes `BR_TRANSACTION_COMPLETE`,
+        // `handle_transaction` stages a `StagedSwapCall` on `OperationContext`; when
+        // `allow_swap_staging == false`, it dispatches immediately.
+        let target_handle = register_handle_for_test(&sender, &receiver);
+        let tx_input = make_empty_tx_sg(target_handle, 2);
+
+        let ctx_staged = sender.context(current_task);
+        ctx_staged.set_allow_swap_staging(true);
+        let wait_guard_staged = receiver.thread.lock().begin_wait();
+        device
+            .handle_transaction(&ctx_staged, &mut Vec::new(), tx_input)
+            .expect("handle_transaction staged");
+        assert!(matches!(
+            ctx_staged.take_staged_swap(),
+            Some(StagedSwap::Call(StagedSwapCall {
+                queued: QueuedCommand { command: Command::Transaction { .. }, .. },
+                ..
+            }))
+        ));
+        receiver.thread.command_event.notify();
+        assert_eq!(wait_guard_staged.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        receiver.proc.available_threads.remove(&receiver.thread.weak_self);
+        let _ = sender.thread.lock().command_queue.pop_front();
+        let _ = sender.thread.lock().transactions.pop();
+
+        let ctx_immediate = sender.context(current_task);
+        let wait_guard_immediate = receiver.thread.lock().begin_wait();
+        device
+            .handle_transaction(&ctx_immediate, &mut Vec::new(), tx_input)
+            .expect("handle_transaction immediate");
+        assert!(!ctx_immediate.has_staged_swap_call());
+        assert_eq!(wait_guard_immediate.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        assert!(matches!(
+            receiver.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::Transaction { .. })
+        ));
+        let _ = sender.thread.lock().command_queue.pop_front();
+        let _ = sender.thread.lock().transactions.pop();
+
+        // 3. Known target thread + waiting server thread => `prepare_swap_call` returns target;
+        // no waiting pool thread => falls back to process queue and returns `None`.
+        let wait_guard = receiver.thread.lock().begin_wait();
+        let mut sender_wait_guard = sender.thread.lock().begin_wait();
+        assert!(
+            BinderProcess::prepare_swap_call(
+                &sender.thread,
+                &mut sender_wait_guard,
+                StagedSwapCall {
+                    target_proc: receiver.proc.weak_self.clone(),
+                    target_thread: Some(receiver.thread.weak_self.clone()),
+                    target_thread_tid: Some(receiver.thread.tid.clone()),
+                    queued: make_tx_cmd(),
+                    expected_len: 1,
+                },
+            )
+            .0
+            .is_some()
+        );
+        drop(sender_wait_guard);
+        receiver.thread.command_event.notify();
+        assert_eq!(wait_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        assert!(matches!(
+            receiver.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::Transaction { .. })
+        ));
+
+        let mut sender_wait_guard = sender.thread.lock().begin_wait();
+        assert!(
+            BinderProcess::prepare_swap_call(
+                &sender.thread,
+                &mut sender_wait_guard,
+                StagedSwapCall {
+                    target_proc: receiver.proc.weak_self.clone(),
+                    target_thread: None,
+                    target_thread_tid: None,
+                    queued: make_tx_cmd(),
+                    expected_len: 1,
+                },
+            )
+            .0
+            .is_none()
+        );
+        drop(sender_wait_guard);
+        assert!(matches!(
+            receiver.proc.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::Transaction { .. })
+        ));
+
+        // 4. `handle_reply` notifies `sender` immediately and queues `TransactionComplete` on
+        // `receiver` for its read buffer.
+        let read_buf_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        let sender_wait = sender.thread.lock().begin_wait();
+        sender.thread.lock().transactions.push(TransactionRole::Sender(TransactionSender {
+            target_proc: receiver.proc.identifier(),
+            target_thread: Some(receiver.thread.tid.clone()),
+            is_alive: true,
+            target_thread_handle: Some(receiver.thread.thread.clone()),
+            trace_id: fuchsia_trace::Id::new(),
+        }));
+        receiver.thread.lock().transactions.push(TransactionRole::Receiver {
+            peer: WeakBinderPeer::new(&sender.proc, &sender.thread),
+            trace_id: fuchsia_trace::Id::new(),
+        });
+        let reply = binder_transaction_data_sg {
+            transaction_data: binder_transaction_data {
+                code: 7,
+                ..binder_transaction_data::default()
+            },
+            buffers_size: 0,
+        };
+        device
+            .handle_reply(&receiver.context(current_task), &mut Vec::new(), reply)
+            .expect("handle_reply");
+        assert_eq!(sender_wait.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        let bytes_read = device
+            .handle_thread_read(
+                &receiver.context(current_task),
+                &UserBuffer { address: read_buf_addr, length: *PAGE_SIZE as usize },
+            )
+            .expect("read BR_TRANSACTION_COMPLETE");
+        assert_eq!(bytes_read, std::mem::size_of::<u32>());
+        assert!(receiver.thread.lock().transactions.is_empty());
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn test_write_buffer_only_stages_final_command() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let sender = BinderProcessFixture::new_current(current_task, &device);
+        let receiver = BinderProcessFixture::new_current(current_task, &device);
+        receiver.thread.lock().registration = RegistrationState::Main;
+
+        let target_handle: u32 = register_handle_for_test(&sender, &receiver).into();
+
+        // Park `receiver.thread` so `available_threads` is non-empty when the write starts.
+        let wait_guard = receiver.thread.lock().begin_wait();
+        assert!(receiver.thread.lock().is_available());
+
+        // Pack `[BC_TRANSACTION (2-way, code 11), BC_TRANSACTION (2-way, code 22)]` into a
+        // single write buffer and drive `handle_thread_write` one command at a time with
+        // `will_read_and_write == true`, so only the final command may be staged.
+        let mut write_data = vec![];
+        for code in [11, 22] {
+            write_data.extend(uapi::binder_driver_command_protocol_BC_TRANSACTION.as_bytes());
+            write_data.extend(struct_with_union_into_bytes!(binder_transaction_data {
+                target.handle: target_handle,
+                cookie: 0,
+                code: code,
+                flags: 0,
+                sender_pid: 0,
+                sender_euid: 0,
+                data_size: 0,
+                offsets_size: 0,
+                data.ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1::default(),
+            }));
+        }
+
+        let write_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        current_task.write_memory(write_buffer_addr, &write_data).expect("write commands");
+
+        let ctx = sender.context(current_task);
+        let flush_guard = ctx.flush_guard();
+        let mut cursor =
+            UserMemoryCursor::new(ctx.memory_accessor, write_buffer_addr, write_data.len() as u64)
+                .expect("UserMemoryCursor::new");
+        let write_one = |cursor: &mut UserMemoryCursor| {
+            let mut actions = RefCountActions::default();
+            release_after!(actions, (), {
+                device.handle_thread_write(
+                    &ctx,
+                    &mut (&mut Vec::new()).into_resolved(current_task),
+                    cursor,
+                    &mut actions,
+                    /* will_read_and_write */ true,
+                    /* increments_refcount */ false,
+                )
+            })
+        };
+
+        // Command 1 is NOT the final command in the write buffer: it must not be staged, and
+        // must have been dispatched immediately onto the parked `receiver.thread`.
+        assert_eq!(
+            write_one(&mut cursor).expect("Command 1"),
+            uapi::binder_driver_command_protocol_BC_TRANSACTION
+        );
+        assert!(!cursor.is_at_end());
+        assert!(!ctx.has_staged_swap_call());
+        assert_eq!(wait_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        assert_matches!(
+            receiver.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::Transaction { data, .. }) if data.code == 11
+        );
+
+        // Read Command 1's `BR_TRANSACTION_COMPLETE` and park `receiver.thread` again, so the
+        // final command passes the other staging gates.
+        assert_matches!(
+            sender.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::TwoWayTransactionComplete)
+        );
+        let wait_guard = receiver.thread.lock().begin_wait();
+        assert!(receiver.thread.lock().is_available());
+
+        // The final command in the write buffer is staged for `handle_thread_read`.
+        assert_eq!(
+            write_one(&mut cursor).expect("Command 2"),
+            uapi::binder_driver_command_protocol_BC_TRANSACTION
+        );
+        assert!(cursor.is_at_end());
+        assert!(ctx.has_staged_swap_call());
+        assert!(receiver.thread.lock().command_queue.is_empty());
+
+        // Dropping `StagedSwapFlushGuard` dispatches the staged call onto `receiver.thread`.
+        drop(flush_guard);
+        assert!(!ctx.has_staged_swap_call());
+        assert_eq!(wait_guard.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        assert_matches!(
+            receiver.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::Transaction { data, .. }) if data.code == 22
+        );
+        assert!(receiver.proc.lock().command_queue.is_empty());
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn test_staged_swap_call_dead_target_process_generates_dead_reply() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let sender = BinderProcessFixture::new_current(current_task, &device);
+        let read_buf_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+
+        // 1. Target process released while call is staged => `handle_thread_read`
+        // (`prepare_swap_call`) generates `BR_DEAD_REPLY` instead of blocking forever.
+        let receiver = BinderProcessFixture::new_current(current_task, &device);
+        receiver.thread.lock().registration = RegistrationState::Main;
+        let tx_input = make_empty_tx_sg(register_handle_for_test(&sender, &receiver), 101);
+
+        let ctx = sender.context(current_task);
+        ctx.set_allow_swap_staging(true);
+        let wait_guard = receiver.thread.lock().begin_wait();
+        device
+            .handle_transaction(&ctx, &mut Vec::new(), tx_input)
+            .expect("stage 2-way transaction");
+        assert!(ctx.has_staged_swap_call());
+
+        drop(wait_guard);
+        drop(receiver);
+
+        let bytes_read = device
+            .handle_thread_read(
+                &ctx,
+                &UserBuffer { address: read_buf_addr, length: *PAGE_SIZE as usize },
+            )
+            .expect("handle_thread_read returns BR_TRANSACTION_COMPLETE + BR_DEAD_REPLY");
+        assert_eq!(bytes_read, 2 * std::mem::size_of::<u32>());
+        assert_eq!(
+            read_two_br_commands(current_task, read_buf_addr),
+            [
+                uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE,
+                uapi::binder_driver_return_protocol_BR_DEAD_REPLY,
+            ]
+        );
+        assert!(sender.thread.lock().transactions.is_empty());
+
+        // 2. Target process released while call is staged => `StagedSwapFlushGuard` drop
+        // (`flush_active_swap_call`) generates `Command::DeadReply` and pops `Sender`.
+        let receiver2 = BinderProcessFixture::new_current(current_task, &device);
+        receiver2.thread.lock().registration = RegistrationState::Main;
+        let tx_input2 = make_empty_tx_sg(register_handle_for_test(&sender, &receiver2), 102);
+
+        let ctx2 = sender.context(current_task);
+        ctx2.set_allow_swap_staging(true);
+        let flush_guard2 = ctx2.flush_guard();
+        let wait_guard2 = receiver2.thread.lock().begin_wait();
+        device
+            .handle_transaction(&ctx2, &mut Vec::new(), tx_input2)
+            .expect("stage second 2-way transaction");
+        assert!(ctx2.has_staged_swap_call());
+
+        drop(wait_guard2);
+        drop(receiver2);
+        drop(flush_guard2);
+
+        assert!(sender.thread.lock().transactions.is_empty());
+        assert_matches!(
+            sender.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::TwoWayTransactionComplete)
+        );
+        assert_matches!(
+            sender.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::DeadReply)
+        );
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn test_staged_swap_call_dead_target_thread_generates_dead_reply() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let sender = BinderProcessFixture::new_current(current_task, &device);
+        let receiver = BinderProcessFixture::new(current_task, &device);
+        receiver.proc.lock().max_thread_count = 4;
+        receiver.thread.lock().registration = RegistrationState::Main;
+        let read_buf_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        let tx_input = make_empty_tx_sg(register_handle_for_test(&sender, &receiver), 201);
+
+        let clone_flags = (starnix_uapi::CLONE_VM
+            | starnix_uapi::CLONE_THREAD
+            | starnix_uapi::CLONE_SIGHAND
+            | starnix_uapi::CLONE_FILES) as u64;
+
+        // 1. Thread-targeted nested call whose target thread is released while staged =>
+        // `handle_thread_read` (`prepare_swap_call`) generates `BR_DEAD_REPLY` without
+        // blocking and frees the staged transaction buffer (`active_transactions` is empty).
+        let aux_task = receiver.task().clone_task_for_test(clone_flags, None);
+        let aux_thread =
+            receiver.proc.find_or_register_thread(&aux_task.task).expect("register aux thread");
+        sender.thread.lock().transactions.push(TransactionRole::Receiver {
+            peer: WeakBinderPeer::new(&receiver.proc, &aux_thread),
+            trace_id: fuchsia_trace::Id::new(),
+        });
+
+        let ctx = sender.context(current_task);
+        ctx.set_allow_swap_staging(true);
+        device
+            .handle_transaction(&ctx, &mut Vec::new(), tx_input)
+            .expect("stage nested thread-targeted transaction");
+        assert!(ctx.has_staged_swap_call());
+        assert!(receiver.proc.lock().active_transactions.values().any(|t| t.is_pending));
+
+        aux_thread.release(&receiver.kernel);
+        receiver.proc.unregister_thread(&receiver.kernel, &aux_task.tid);
+        aux_task.write().set_exiting(ExitStatus::Exit(0));
+
+        let bytes_read = device
+            .handle_thread_read(
+                &ctx,
+                &UserBuffer { address: read_buf_addr, length: *PAGE_SIZE as usize },
+            )
+            .expect("handle_thread_read returns BR_TRANSACTION_COMPLETE + BR_DEAD_REPLY");
+        assert_eq!(bytes_read, 2 * std::mem::size_of::<u32>());
+        assert_eq!(
+            read_two_br_commands(current_task, read_buf_addr),
+            [
+                uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE,
+                uapi::binder_driver_return_protocol_BR_DEAD_REPLY,
+            ]
+        );
+        assert_eq!(sender.thread.lock().transactions.len(), 1);
+        assert!(receiver.proc.lock().active_transactions.is_empty());
+        sender.thread.lock().transactions.clear();
+
+        // 2. Same scenario via `StagedSwapFlushGuard` drop (`flush_active_swap_call`).
+        let aux_task2 = receiver.task().clone_task_for_test(clone_flags, None);
+        let aux_thread2 =
+            receiver.proc.find_or_register_thread(&aux_task2.task).expect("register aux thread 2");
+        sender.thread.lock().transactions.push(TransactionRole::Receiver {
+            peer: WeakBinderPeer::new(&receiver.proc, &aux_thread2),
+            trace_id: fuchsia_trace::Id::new(),
+        });
+
+        let ctx2 = sender.context(current_task);
+        ctx2.set_allow_swap_staging(true);
+        let flush_guard2 = ctx2.flush_guard();
+        device
+            .handle_transaction(&ctx2, &mut Vec::new(), tx_input)
+            .expect("stage second nested thread-targeted transaction");
+        assert!(ctx2.has_staged_swap_call());
+        assert!(receiver.proc.lock().active_transactions.values().any(|t| t.is_pending));
+
+        aux_thread2.release(&receiver.kernel);
+        receiver.proc.unregister_thread(&receiver.kernel, &aux_task2.tid);
+        aux_task2.write().set_exiting(ExitStatus::Exit(0));
+        drop(flush_guard2);
+
+        assert_eq!(sender.thread.lock().transactions.len(), 1);
+        assert!(receiver.proc.lock().active_transactions.is_empty());
+        assert_matches!(
+            sender.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::TwoWayTransactionComplete)
+        );
+        assert_matches!(
+            sender.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::DeadReply)
+        );
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn test_staged_swap_call_dead_target_thread_closes_undelivered_fds() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let sender = BinderProcessFixture::new_current(current_task, &device);
+        let receiver = BinderProcessFixture::new(current_task, &device);
+        receiver.proc.lock().max_thread_count = 4;
+        receiver.thread.lock().registration = RegistrationState::Main;
+        let read_buf_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        let target_handle = register_handle_for_test(&sender, &receiver);
+
+        // Open a file in the sender and send it as a plain `BINDER_TYPE_FD` object.
+        let file = PanickingFile::new_file(current_task);
+        let sender_fd = current_task.add_file(file, FdFlags::CLOEXEC).expect("add file");
+        let data_bytes = struct_with_union_into_bytes!(binder_fd_object {
+            hdr.type_: BINDER_TYPE_FD,
+            pad_flags: 0,
+            cookie: 0,
+            __bindgen_anon_1.fd: sender_fd.raw() as u32,
+        });
+        let data_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        let offsets_addr = (data_addr
+            + current_task.write_memory(data_addr, &data_bytes).expect("write fd object"))
+        .unwrap();
+        let offset_zero: binder_uintptr_t = 0;
+        current_task.write_object(UserRef::new(offsets_addr), &offset_zero).expect("write offsets");
+        let tx_input = binder_transaction_data_sg {
+            transaction_data: binder_transaction_data {
+                code: 301,
+                target: binder_transaction_data__bindgen_ty_1 { handle: target_handle.into() },
+                data_size: data_bytes.len() as u64,
+                offsets_size: std::mem::size_of::<binder_uintptr_t>() as u64,
+                data: binder_transaction_data__bindgen_ty_2 {
+                    ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
+                        buffer: data_addr.ptr() as u64,
+                        offsets: offsets_addr.ptr() as u64,
+                    },
+                },
+                ..binder_transaction_data::default()
+            },
+            buffers_size: 0,
+        };
+
+        // Stage a thread-targeted nested call carrying the fd, as in
+        // `test_staged_swap_call_dead_target_thread_generates_dead_reply`.
+        let clone_flags = (starnix_uapi::CLONE_VM
+            | starnix_uapi::CLONE_THREAD
+            | starnix_uapi::CLONE_SIGHAND
+            | starnix_uapi::CLONE_FILES) as u64;
+        let aux_task = receiver.task().clone_task_for_test(clone_flags, None);
+        let aux_thread =
+            receiver.proc.find_or_register_thread(&aux_task.task).expect("register aux thread");
+        sender.thread.lock().transactions.push(TransactionRole::Receiver {
+            peer: WeakBinderPeer::new(&receiver.proc, &aux_thread),
+            trace_id: fuchsia_trace::Id::new(),
+        });
+
+        let receiver_fds_before = receiver.task().files().get_all_fds();
+        let ctx = sender.context(current_task);
+        ctx.set_allow_swap_staging(true);
+        device
+            .handle_transaction(&ctx, &mut Vec::new(), tx_input)
+            .expect("stage nested thread-targeted transaction with fd");
+        assert!(ctx.has_staged_swap_call());
+        // The fd is installed in the receiver before the transaction is staged.
+        assert_eq!(receiver.task().files().get_all_fds().len(), receiver_fds_before.len() + 1);
+
+        // Release the target thread while the call is staged, so `BR_TRANSACTION` is never
+        // delivered to the receiver.
+        aux_thread.release(&receiver.kernel);
+        receiver.proc.unregister_thread(&receiver.kernel, &aux_task.tid);
+        aux_task.write().set_exiting(ExitStatus::Exit(0));
+
+        let bytes_read = device
+            .handle_thread_read(
+                &ctx,
+                &UserBuffer { address: read_buf_addr, length: *PAGE_SIZE as usize },
+            )
+            .expect("handle_thread_read returns BR_TRANSACTION_COMPLETE + BR_DEAD_REPLY");
+        assert_eq!(bytes_read, 2 * std::mem::size_of::<u32>());
+        assert_eq!(
+            read_two_br_commands(current_task, read_buf_addr),
+            [
+                uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE,
+                uapi::binder_driver_return_protocol_BR_DEAD_REPLY,
+            ]
+        );
+        assert!(receiver.proc.lock().active_transactions.is_empty());
+        // The fd installed for the undelivered transaction must have been closed.
+        assert_eq!(receiver.task().files().get_all_fds(), receiver_fds_before);
+        sender.thread.lock().transactions.clear();
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn test_staged_swap_call_closed_target_process_closes_undelivered_fds() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let sender = BinderProcessFixture::new_current(current_task, &device);
+        // The receiver's `BinderProcess` shares `current_task`'s thread group, which outlives
+        // it, as when the target closes /dev/binder while its process keeps running.
+        let receiver = BinderProcessFixture::new_current(current_task, &device);
+        receiver.thread.lock().registration = RegistrationState::Main;
+        let read_buf_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        let target_handle = register_handle_for_test(&sender, &receiver);
+
+        // Open a file in the sender and send it as a plain `BINDER_TYPE_FD` object.
+        let file = PanickingFile::new_file(current_task);
+        let sender_fd = current_task.add_file(file, FdFlags::CLOEXEC).expect("add file");
+        let data_bytes = struct_with_union_into_bytes!(binder_fd_object {
+            hdr.type_: BINDER_TYPE_FD,
+            pad_flags: 0,
+            cookie: 0,
+            __bindgen_anon_1.fd: sender_fd.raw() as u32,
+        });
+        let data_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        let offsets_addr = (data_addr
+            + current_task.write_memory(data_addr, &data_bytes).expect("write fd object"))
+        .unwrap();
+        let offset_zero: binder_uintptr_t = 0;
+        current_task.write_object(UserRef::new(offsets_addr), &offset_zero).expect("write offsets");
+        let tx_input = binder_transaction_data_sg {
+            transaction_data: binder_transaction_data {
+                code: 302,
+                target: binder_transaction_data__bindgen_ty_1 { handle: target_handle.into() },
+                data_size: data_bytes.len() as u64,
+                offsets_size: std::mem::size_of::<binder_uintptr_t>() as u64,
+                data: binder_transaction_data__bindgen_ty_2 {
+                    ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
+                        buffer: data_addr.ptr() as u64,
+                        offsets: offsets_addr.ptr() as u64,
+                    },
+                },
+                ..binder_transaction_data::default()
+            },
+            buffers_size: 0,
+        };
+
+        let fds_before = current_task.files().get_all_fds();
+        let ctx = sender.context(current_task);
+        ctx.set_allow_swap_staging(true);
+        let wait_guard = receiver.thread.lock().begin_wait();
+        device
+            .handle_transaction(&ctx, &mut Vec::new(), tx_input)
+            .expect("stage 2-way transaction with fd");
+        assert!(ctx.has_staged_swap_call());
+        // The fd is installed in the receiver before the transaction is staged.
+        assert_eq!(current_task.files().get_all_fds().len(), fds_before.len() + 1);
+
+        // Release the receiver's `BinderProcess` while the call is staged, so `BR_TRANSACTION`
+        // is never delivered and `prepare_swap_call` finds no target process.
+        drop(wait_guard);
+        drop(receiver);
+
+        let bytes_read = device
+            .handle_thread_read(
+                &ctx,
+                &UserBuffer { address: read_buf_addr, length: *PAGE_SIZE as usize },
+            )
+            .expect("handle_thread_read returns BR_TRANSACTION_COMPLETE + BR_DEAD_REPLY");
+        assert_eq!(bytes_read, 2 * std::mem::size_of::<u32>());
+        assert_eq!(
+            read_two_br_commands(current_task, read_buf_addr),
+            [
+                uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE,
+                uapi::binder_driver_return_protocol_BR_DEAD_REPLY,
+            ]
+        );
+        // The fd installed for the undelivered transaction must have been closed by
+        // `TransactionState::release`, since its thread group is still alive.
+        assert_eq!(current_task.files().get_all_fds(), fds_before);
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn test_deferred_reply_swap_staging_and_flush() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let sender = BinderProcessFixture::new_current(current_task, &device);
+        let receiver = BinderProcessFixture::new_current(current_task, &device);
+        receiver.thread.lock().registration = RegistrationState::Main;
+        let read_buf_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+
+        let push_pair = |sender: &BinderProcessFixture, receiver: &BinderProcessFixture| {
+            sender.thread.lock().transactions.push(TransactionRole::Sender(TransactionSender {
+                target_proc: receiver.proc.identifier(),
+                target_thread: Some(receiver.thread.tid.clone()),
+                is_alive: true,
+                target_thread_handle: Some(receiver.thread.thread.clone()),
+                trace_id: fuchsia_trace::Id::new(),
+            }));
+            receiver.thread.lock().transactions.push(TransactionRole::Receiver {
+                peer: WeakBinderPeer::new(&sender.proc, &sender.thread),
+                trace_id: fuchsia_trace::Id::new(),
+            });
+        };
+
+        let deferred_reply = binder_transaction_data_sg {
+            transaction_data: binder_transaction_data {
+                code: 77,
+                flags: transaction_flags_TF_DEFER_COMPLETE,
+                ..binder_transaction_data::default()
+            },
+            buffers_size: 0,
+        };
+
+        // 1. `TF_DEFER_COMPLETE` reply with `allow_swap_staging == true` stages `sender`'s
+        // wake without notifying yet; dropping `StagedSwapFlushGuard` flushes it.
+        push_pair(&sender, &receiver);
+        let sender_wait = sender.thread.lock().begin_wait();
+        let ctx = receiver.context(current_task);
+        ctx.set_allow_swap_staging(true);
+        let flush_guard = ctx.flush_guard();
+        device.handle_reply(&ctx, &mut Vec::new(), deferred_reply).expect("handle_reply staged");
+        assert!(ctx.has_staged_swap_reply());
+        assert!(sender.thread.command_event.is_waiting());
+        drop(flush_guard);
+        assert!(!ctx.has_staged_swap_reply());
+        assert_eq!(sender_wait.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        assert_matches!(
+            sender.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::Reply(data)) if data.code == 77
+        );
+        let _ = sender.thread.lock().transactions.pop();
+        let _ = receiver.thread.lock().command_queue.pop_front();
+
+        // 2. When `handle_thread_read` returns `BR_SPAWN_LOOPER` after a staged deferred
+        // reply, it flushes the staged reply wake before returning.
+        receiver.proc.lock().max_thread_count = 2;
+        push_pair(&sender, &receiver);
+        let sender_wait = sender.thread.lock().begin_wait();
+        let ctx_spawn = receiver.context(current_task);
+        ctx_spawn.set_allow_swap_staging(true);
+        device
+            .handle_reply(&ctx_spawn, &mut Vec::new(), deferred_reply)
+            .expect("handle_reply staged before SpawnLooper");
+        assert!(ctx_spawn.has_staged_swap_reply());
+        let bytes_read = device
+            .handle_thread_read(
+                &ctx_spawn,
+                &UserBuffer { address: read_buf_addr, length: *PAGE_SIZE as usize },
+            )
+            .expect("handle_thread_read returns BR_TRANSACTION_COMPLETE + BR_SPAWN_LOOPER");
+        assert_eq!(bytes_read, 2 * std::mem::size_of::<u32>());
+        assert_eq!(
+            read_two_br_commands(current_task, read_buf_addr),
+            [
+                uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE,
+                uapi::binder_driver_return_protocol_BR_SPAWN_LOOPER,
+            ]
+        );
+        assert!(!ctx_spawn.has_staged_swap_reply());
+        assert_eq!(sender_wait.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        assert_matches!(
+            sender.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::Reply(data)) if data.code == 77
+        );
+        let _ = sender.thread.lock().transactions.pop();
+        receiver.proc.lock().max_thread_count = 0;
+
+        // 3. `[BC_ACQUIRE, BC_REPLY(TF_DEFER_COMPLETE)]` in a single `BINDER_WRITE_READ` with
+        // a read buffer does not defer the reply or block waiting for the next command.
+        let target_handle: u32 = register_handle_for_test(&receiver, &sender).into();
+        push_pair(&sender, &receiver);
+        let sender_wait = sender.thread.lock().begin_wait();
+        let mut write_data = vec![];
+        write_data.extend(uapi::binder_driver_command_protocol_BC_ACQUIRE.as_bytes());
+        write_data.extend(target_handle.as_bytes());
+        write_data.extend(uapi::binder_driver_command_protocol_BC_REPLY.as_bytes());
+        write_data.extend(struct_with_union_into_bytes!(binder_transaction_data {
+            target.handle: 0,
+            cookie: 0,
+            code: 88,
+            flags: transaction_flags_TF_DEFER_COMPLETE,
+            sender_pid: 0,
+            sender_euid: 0,
+            data_size: 0,
+            offsets_size: 0,
+            data.ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1::default(),
+        }));
+        let write_buf_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        current_task.write_memory(write_buf_addr, &write_data).expect("write commands");
+        let write_read_addr = map_object_anywhere(
+            current_task,
+            &binder_write_read {
+                write_size: write_data.len() as u64,
+                write_buffer: write_buf_addr.ptr() as u64,
+                read_size: *PAGE_SIZE,
+                read_buffer: read_buf_addr.ptr() as u64,
+                ..binder_write_read::default()
+            },
+        );
+        device
+            .ioctl(
+                current_task,
+                &receiver.proc,
+                None,
+                uapi::BINDER_WRITE_READ,
+                write_read_addr.into(),
+                Vec::new(),
+            )
+            .expect("BINDER_WRITE_READ ioctl");
+        assert_eq!(sender_wait.block_until(None, zx::MonotonicInstant::ZERO), Ok(()));
+        let write_read = current_task
+            .read_object(UserRef::<binder_write_read>::new(write_read_addr))
+            .expect("read binder_write_read");
+        assert_eq!(write_read.read_consumed, std::mem::size_of::<u32>() as u64);
+        let returned_cmd: u32 = current_task
+            .read_object(UserRef::new(read_buf_addr))
+            .expect("read BR_TRANSACTION_COMPLETE");
+        assert_eq!(returned_cmd, uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE);
+        assert_matches!(
+            sender.thread.lock().command_queue.pop_front().map(|q| q.command),
+            Some(Command::Reply(data)) if data.code == 88
+        );
+        let _ = sender.thread.lock().transactions.pop();
     })
     .await;
 }

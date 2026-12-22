@@ -19,6 +19,28 @@ pub fn new_operation_error(code: ResponseCode, reason: &str) -> ObexOperationErr
 
 pub type ObexResult<T> = Result<T, ObexOperationError>;
 
+/// Response returned by [`ObexServerHandler::get_data`] when accepting a GET request.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GetResponse {
+    /// Informational headers for the initial GET response packet. Must not include `Body` or
+    /// `EndOfBody` headers; `ObexServer` constructs those from `data`.
+    pub headers: HeaderSet,
+    /// Optional payload to send in `Body`/`EndOfBody` headers.
+    /// If `None`, the server sends a headers-only response without `Body` or `EndOfBody`;
+    /// `Some(vec![])` sends a zero-length `EndOfBody`.
+    pub data: Option<Vec<u8>>,
+}
+
+impl GetResponse {
+    pub fn new(data: Vec<u8>, headers: HeaderSet) -> Self {
+        Self { headers, data: Some(data) }
+    }
+
+    pub fn headers_only(headers: HeaderSet) -> Self {
+        Self { headers, data: None }
+    }
+}
+
 /// An interface that implements the OBEX Server role.
 /// This interface roughly corresponds to the operations defined in OBEX v1.5.
 /// `ObexServer` only invokes non-`connect` methods after a `CONNECT` operation has been accepted.
@@ -65,9 +87,9 @@ pub trait ObexServerHandler {
     /// A request to get data from the local OBEX server.
     /// `headers` are the informational headers provided by the remote OBEX client that identify
     /// the payload to be retrieved.
-    /// Returns `Ok` with the payload and optional informational headers if accepted.
+    /// Returns `Ok` with a [`GetResponse`] if accepted.
     /// Returns `Err` with a rejection code and optional headers if rejected.
-    async fn get_data(&mut self, headers: HeaderSet) -> ObexResult<(Vec<u8>, HeaderSet)>;
+    async fn get_data(&mut self, headers: HeaderSet) -> ObexResult<GetResponse>;
 
     /// A request to put data in the local OBEX server.
     /// `data` is the payload to be written.
@@ -95,7 +117,7 @@ pub(crate) mod test_utils {
     #[derive(Default)]
     struct TestApplicationProfileInner {
         generic_response: Option<ObexResult<HeaderSet>>,
-        get_response: Option<Result<(Vec<u8>, HeaderSet), ObexOperationError>>,
+        get_response: Option<ObexResult<GetResponse>>,
         put_response: Option<ObexResult<HeaderSet>>,
         delete_response: Option<ObexResult<HeaderSet>>,
         received_put_data: Option<(Vec<u8>, HeaderSet)>,
@@ -117,7 +139,7 @@ pub(crate) mod test_utils {
             (*self.inner.lock()).generic_response = Some(response);
         }
 
-        pub fn set_get_response(&self, response: (Vec<u8>, HeaderSet)) {
+        pub fn set_get_response(&self, response: GetResponse) {
             (*self.inner.lock()).get_response = Some(Ok(response));
         }
 
@@ -189,7 +211,7 @@ pub(crate) mod test_utils {
                 .unwrap_or_else(|| Err((ResponseCode::NotFound, HeaderSet::new())))
         }
 
-        async fn get_data(&mut self, _headers: HeaderSet) -> ObexResult<(Vec<u8>, HeaderSet)> {
+        async fn get_data(&mut self, _headers: HeaderSet) -> ObexResult<GetResponse> {
             let mut inner = self.inner.lock();
             inner.request_count += 1;
             inner

@@ -242,6 +242,7 @@ mod prelude_tests {
 
     #[test]
     fn test_box_slice_ext() {
+        assert_eq!(Box::<[u32]>::empty_slice().len(), 0);
         assert_eq!(Box::<[u32]>::try_new_uninit_slice(3).unwrap().len(), 3);
         assert_eq!(Box::<[u32]>::try_new_zeroed_slice(4).unwrap().len(), 4);
         let from_fn = Box::<[usize]>::try_from_fn::<AllocError, _>(3, |i| Ok(i * 2)).unwrap();
@@ -257,6 +258,7 @@ mod prelude_tests {
 
     #[test]
     fn test_box_slice_in_ext() {
+        assert_eq!(Box::<[u32], _>::empty_slice_in(DefaultAllocator).len(), 0);
         assert_eq!(Box::<[u32], _>::try_new_uninit_slice_in(3, DefaultAllocator).unwrap().len(), 3);
         assert_eq!(Box::<[u32], _>::try_new_zeroed_slice_in(4, DefaultAllocator).unwrap().len(), 4);
         let from_fn =

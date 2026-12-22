@@ -4,24 +4,29 @@
 
 # Tools supporting Fuchsia Bazel License rules.
 
+load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 
 py_library(
     name = "common_types",
     srcs = ["common_types.py"],
+    target_compatible_with = HOST_CONSTRAINTS,
     visibility = ["//visibility:public"],
+    deps = ["@fuchsia_rules_common//licenses/tools:common_types"],
 )
 
 py_library(
     name = "spdx_types",
     srcs = ["spdx_types.py"],
+    target_compatible_with = HOST_CONSTRAINTS,
     visibility = ["//visibility:public"],
-    deps = [":common_types"],
+    deps = ["@fuchsia_rules_common//licenses/tools:spdx_types"],
 )
 
 py_library(
     name = "classification_types",
     srcs = ["classification_types.py"],
+    target_compatible_with = HOST_CONSTRAINTS,
     visibility = ["//visibility:public"],
     deps = [
         ":common_types",
@@ -32,6 +37,7 @@ py_library(
 py_library(
     name = "generate_licenses_classification_lib",
     srcs = ["generate_licenses_classification.py"],
+    target_compatible_with = HOST_CONSTRAINTS,
     visibility = ["//visibility:public"],
     deps = [
         ":classification_types",
@@ -43,6 +49,7 @@ py_binary(
     name = "generate_licenses_classification",
     srcs = ["generate_licenses_classification.py"],
     main = "generate_licenses_classification.py",
+    target_compatible_with = HOST_CONSTRAINTS,
     visibility = ["//visibility:public"],
     deps = [
         ":classification_types",
@@ -56,6 +63,7 @@ py_binary(
     srcs = ["generate_licenses_notice.py"],
     main = "generate_licenses_notice.py",
     python_version = "PY3",
+    target_compatible_with = HOST_CONSTRAINTS,
     visibility = ["//visibility:public"],
     deps = [
         ":classification_types",
@@ -68,6 +76,7 @@ py_binary(
     srcs = ["generate_licenses_review.py"],
     main = "generate_licenses_review.py",
     python_version = "PY3",
+    target_compatible_with = HOST_CONSTRAINTS,
     visibility = ["//visibility:public"],
     deps = [
         ":classification_types",
@@ -75,13 +84,10 @@ py_binary(
     ],
 )
 
-py_binary(
+alias(
     name = "generate_licenses_spdx",
-    srcs = ["generate_licenses_spdx.py"],
-    main = "generate_licenses_spdx.py",
-    python_version = "PY3",
+    actual = "@fuchsia_rules_common//licenses/tools:generate_licenses_spdx",
     visibility = ["//visibility:public"],
-    deps = [":spdx_types"],
 )
 
 py_binary(
@@ -89,6 +95,7 @@ py_binary(
     srcs = ["verify_licenses_collection.py"],
     main = "verify_licenses_collection.py",
     python_version = "PY3",
+    target_compatible_with = HOST_CONSTRAINTS,
     visibility = ["//visibility:public"],
     deps = [":common_types"],
 )
@@ -98,6 +105,7 @@ py_binary(
     srcs = ["remove_license_segment.py"],
     main = "remove_license_segment.py",
     python_version = "PY3",
+    target_compatible_with = HOST_CONSTRAINTS,
     visibility = ["//visibility:public"],
     deps = [],
 )

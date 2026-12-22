@@ -39,6 +39,7 @@ core_tests_for_wlan_presubmit =
 
 # These tests run in blocking CI (~once per hour).
 core_tests_for_postsubmit = [
+  "//src/connectivity/wlan/tests/core:association_rejection_test",
   "//src/connectivity/wlan/tests/core:connect_to_ap_test",
   "//src/connectivity/wlan/tests/core:firmware_power_modes_test",
   "//src/connectivity/wlan/tests/core:sar_setting_test",
@@ -51,7 +52,6 @@ core_tests_for_postsubmit = [
 # provide much of a safety net. Consider moving it to one of the blocking groups
 # above.
 core_tests_for_fyi = [
-  "//src/connectivity/wlan/tests/core:association_rejection_test",
   "//src/connectivity/wlan/tests/core:phy_compliance_abg_test",
   "//src/connectivity/wlan/tests/core:phy_compliance_ac_test",
   "//src/connectivity/wlan/tests/core:phy_compliance_n_test",

@@ -139,6 +139,15 @@ All four runs should complete with `0` errors and `No error has been found`.
 (`TransactionFifo.cfg` omits `-deadlock` because `SpecFair` + `ClosedTerminal`
 requires deadlock freedom for temporal liveness.)
 
+## Loom Weak-Memory Concurrency Tests
+
+In addition to this sequentially consistent TLA+ model, C11/ARM64 weak-memory
+atomics and signal-waiter races are verified in CQ by host Loom tests:
+
+```bash
+fx test --host //src/storage/fxfs/transaction_fifo:transaction_fifo_loom_test -o
+```
+
 ## Optional Re-Verification Guide (Best-Effort)
 
 ### When Re-Verification Is Most Useful
@@ -190,8 +199,9 @@ boundaries, fail-closed checks, and signal transitions.
    liveness property, or guard, briefly test with an intentional single-change
    mutation in the model (or reversed guard) that TLC produces the expected
    counterexample, then restore the real transition.
-5. **Run CQ-enforced Rust tests**:
+5. **Run CQ-enforced Loom & target Rust tests**:
    ```bash
+   fx test --host //src/storage/fxfs/transaction_fifo:transaction_fifo_loom_test -o
    fx test //src/storage/fxfs/transaction_fifo:transaction-fifo-tests
    ```
 
@@ -223,8 +233,14 @@ The specification models **two distinct threat models**:
 
 **Explicit Out-of-Model Assumptions** (NOT verified by TLC):
 - **Sequential Consistency**: TLC explores sequentially consistent interleavings;
-  `Ordering::Acquire`/`Release`/`AcqRel`/`Relaxed` memory-ordering fences on
-  header atomics and payload slots are audited separately.
+  the load-bearing slot-payload and metadata-credit `Acquire`/`Release`/`AcqRel`
+  happens-before edges on `shared_state` and payload slots are verified
+  exhaustively (`preemption_bound = None`) by the signal-free tests in
+  `//src/storage/fxfs/transaction_fifo:transaction_fifo_loom_test` (defensive
+  barriers on `fifo_state` and non-load-bearing RMW halves are retained without
+  relying on Loom to require them). Concurrent weak-memory signal/waiter
+  wakeup-liveness races are separately verified by the Loom waiter tests (at
+  `preemption_bound = Some(3)` under synchronous signal locking).
 - **Infallible `vmo.signal()` & Fused Atomic+Signal Steps**: `vmo.signal()`
   failure on a valid open VMO handle is unreachable/fatal and assumed
   infallible. Atomic state updates and trailing `vmo.signal()` syscalls are

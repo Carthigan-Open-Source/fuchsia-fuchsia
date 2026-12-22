@@ -558,7 +558,7 @@ impl FlashTool {
     ) -> fho::Result<()> {
         let handle = ffx_target::discover_single_default_target(&self.ctx)
             .await
-            .map_err(anyhow::Error::from)?;
+            .map_err(ffx_target::FfxTargetCrateError::into_command_error)?;
 
         let handle = match &handle.state {
             TargetState::Fastboot(_) => {
@@ -574,8 +574,7 @@ When running in strict mode, this tool does not support Targets in Product mode.
 Reboot the Target to the bootloader and re-run this command."
                     );
                 }
-                let device_proxy =
-                    self.device_proxy.await.bug_context("Initializing device proxy")?;
+                let device_proxy = self.device_proxy.await?;
                 let power_proxy = self.power_proxy.await?;
 
                 reboot_target_to_bootloader_and_rediscover(
@@ -1727,7 +1726,6 @@ mod test {
             ]
         );
     }
-
     #[fuchsia::test]
     fn test_to_manifest_params_forwards_flags_and_config() {
         let env = ffx_config::test_env()
@@ -1767,5 +1765,34 @@ mod test {
         assert_eq!(params.stream_max_chunk_bytes, Some(8_388_608));
         assert_eq!(params.skip_partitions, vec!["modem".to_string()]);
         assert!(params.no_wipe);
+    }
+
+    #[fuchsia::test]
+    async fn test_agent_ownership_denial_is_user_error() {
+        let mut builder = ffx_config::test_env();
+        let lock_dir = builder.isolate_root().join("agent-locks");
+        let env = builder
+            .runtime_config(ffx_config::keys::AGENT_TARGET_OWNERSHIP, true)
+            .runtime_config(ffx_config::keys::AGENT_LOCK_DIR, lock_dir.to_str().unwrap())
+            .runtime_config(ffx_config::keys::TARGET_DEFAULT_KEY, "id:UNCLAIMED")
+            .env_var("ANTIGRAVITY_AGENT", "1")
+            .env_var("ANTIGRAVITY_CONVERSATION_ID", "session-a")
+            .build()
+            .unwrap();
+        let tool = FlashTool {
+            cmd: FlashCommand {
+                product_bundle: Some("unused".to_string()),
+                skip_authorized_keys: true,
+                ..FlashCommand::default()
+            },
+            ctx: env.context.clone(),
+            power_proxy: fho::Deferred::from_output(Err(fho::bug!("unused"))),
+            device_proxy: fho::Deferred::from_output(Err(fho::bug!("unused"))),
+        };
+        let buffers = TestBuffers::default();
+        let writer = VerifiedMachineWriter::new_test(None, &buffers);
+        let err = fho::Error::from(tool.main(writer).await.unwrap_err());
+        assert!(matches!(err, fho::Error::User(_)), "expected Error::User, got {err:?}");
+        assert!(err.to_string().contains("ffx agent claim id:UNCLAIMED"), "{err}");
     }
 }

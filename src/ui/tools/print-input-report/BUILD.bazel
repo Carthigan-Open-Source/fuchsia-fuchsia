@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load(
@@ -48,6 +49,13 @@ rustc_binary(
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:serde_json",
     ],
+)
+
+fx_packaged_binary(
+    name = "print-input-report_packaged",
+    binary = ":bin",
+    binary_name = "print-input-report",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

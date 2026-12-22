@@ -33,7 +33,7 @@ use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::{Access, FileMode};
 use starnix_uapi::inotify_mask::InotifyMask;
-use starnix_uapi::mount_flags::{FileSystemFlags, MountFlags, MountpointFlags};
+use starnix_uapi::mount_flags::{MountFlags, MountpointFlags};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::unmount_flags::UnmountFlags;
 use starnix_uapi::vfs::{FdEvents, ResolveFlags};
@@ -502,6 +502,12 @@ impl Deref for ActiveMount {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeletedSuffix {
+    Append,
+    Omit,
+}
+
 /// Internal passive reference to a directory entry and its [`Mount`], used for mount-tree
 /// traversal and `/proc` reporting without pinning mounts against unmounts.
 #[derive(Clone)]
@@ -644,6 +650,14 @@ impl PassiveNode {
     }
 
     fn path_from_root(&self, root: Option<&PassiveNode>) -> PathWithReachability {
+        self.path_from_root_inner(root, DeletedSuffix::Append)
+    }
+
+    fn path_from_root_inner(
+        &self,
+        root: Option<&PassiveNode>,
+        deleted_suffix: DeletedSuffix,
+    ) -> PathWithReachability {
         let mut path = PathBuilder::new();
         let mut current = self.clone().escape_mount();
         let root = root.map(|r| r.clone().escape_mount());
@@ -678,7 +692,7 @@ impl PassiveNode {
         drop(deferred);
 
         let mut absolute_path = path.build_absolute();
-        if self.entry.is_dead() {
+        if deleted_suffix == DeletedSuffix::Append && self.entry.is_dead() {
             absolute_path.extend_from_slice(b" (deleted)");
         }
 
@@ -1160,17 +1174,12 @@ impl Mount {
     /// Returns the effective flags for the `Mount`, calculated as the union of the mount flags
     /// associated with the `FileSystem`, and with the `Mount` itself.
     fn flags(&self) -> MountFlags {
-        MountFlags::from(self.mount_flags()) | self.fs_flags().into()
+        MountFlags::from(self.mount_flags()) | self.fs.flags().into()
     }
 
     /// Returns the mount flags stored unique to this `Mount`.
     fn mount_flags(&self) -> MountpointFlags {
         MountpointFlags::from_bits_truncate(self.flags.load(Ordering::Acquire))
-    }
-
-    /// Returns the mount flags for the `FileSystem` of this `Mount`.
-    fn fs_flags(&self) -> FileSystemFlags {
-        self.fs.options.flags.load(Ordering::Acquire)
     }
 
     /// Acquires a [`MountWriteGuard`] on both this mount's [`FileSystem`] and this [`Mount`].
@@ -1675,7 +1684,7 @@ impl DynamicFileSource for ProcMountsFileSource {
         // Also has the benefit of correct (i.e. chronological) ordering. But then we have to do
         // extra work to maintain it.
         for_each_visible_mount(&self.root, &self.namespace, &mut |mount, _parent, path| {
-            let source = mount.fs.options.source_for_display();
+            let source = mount.fs.source_for_display();
             let options = mount.fs.format_options(current_task.kernel())?;
             write_escaped_proc_mount_field(sink, source.as_ref(), ProcMountFieldKind::SourceOrType);
             sink.write(b" ");
@@ -1770,7 +1779,7 @@ impl DynamicFileSource for ProcMountinfoFile {
         // extra work to maintain it.
         for_each_visible_mount(&self.root, &self.namespace, &mut |mount, parent, path| {
             let fs_root = path_from_fs_root(&mount.root);
-            let source = mount.fs.options.source_for_display();
+            let source = mount.fs.source_for_display();
             let options = mount.fs.format_options(current_task.kernel())?;
             write!(sink, "{} {} {} ", mount.id, parent.id, mount.root.node.fs().dev_id)?;
             write_escaped_proc_mount_field(
@@ -1793,7 +1802,7 @@ impl DynamicFileSource for ProcMountinfoFile {
             write_escaped_proc_mount_field(sink, source.as_ref(), ProcMountFieldKind::SourceOrType);
             // Options (including LSM options) are associated with the FileSystem rather than
             // the Mount.
-            write!(sink, " {}", mount.fs_flags())?;
+            write!(sink, " {}", mount.fs.flags())?;
             write_escaped_proc_mount_field(
                 sink,
                 options.as_ref(),
@@ -1816,7 +1825,12 @@ fn visible_parent_and_path(
         // Skip mounts detached concurrently during iteration.
         mount.mountpoint_defer_drop(&mut SmallVec::new())?
     };
-    let PathWithReachability::Reachable(path) = mountpoint.path_from_root(Some(root)) else {
+    // On Linux, `/proc/<pid>/mountinfo` and `/proc/<pid>/mounts` report the unlinked mountpoint
+    // path without a `" (deleted)"` suffix (for example, for a single-file bind mount on a closed
+    // `devpts` replica).
+    let PathWithReachability::Reachable(path) =
+        mountpoint.path_from_root_inner(Some(root), DeletedSuffix::Omit)
+    else {
         return None;
     };
     Some((mountpoint.mount, path))
@@ -3272,7 +3286,10 @@ impl Drop for Submount {
 
 #[cfg(test)]
 mod test {
-    use super::{WhatSubmount, for_each_visible_mount, fstorage_cache};
+    use super::{
+        DynamicFileBuf, DynamicFileSource, ProcMountinfoFile, ProcMountsFileSource, WhatSubmount,
+        for_each_visible_mount, fstorage_cache,
+    };
     use crate::fs::tmpfs::TmpFs;
     use crate::mm::PAGE_SIZE;
     use crate::task::CurrentTask;
@@ -4469,7 +4486,7 @@ mod test {
                 kernel,
                 CacheMode::Uncached,
                 CountingAtimeFs,
-                FileSystemOptions { flags: FileSystemFlags::RDONLY.into(), ..Default::default() },
+                FileSystemOptions { flags: FileSystemFlags::RDONLY, ..Default::default() },
             )
             .expect("create readonly counting fs");
             ro_fs.create_root(ro_fs.allocate_ino(), CountingAtimeDir { calls: calls.clone() });
@@ -5264,6 +5281,77 @@ mod test {
             assert!(
                 super::visible_parent_and_path(&detached_passive, &ns, &detached_mount).is_none()
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_for_each_visible_mount_omits_deleted_suffix_for_dead_mountpoint() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            let mnt_fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(root_fs);
+
+            let backing = ns
+                .root()
+                .create_node(&current_task, "backing".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create backing");
+            let mnt_dir = ns
+                .root()
+                .create_node(&current_task, "mnt".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create mnt");
+            mnt_dir
+                .mount(WhatToMount::Fs(mnt_fs.clone()), MountpointFlags::empty())
+                .expect("mount mnt_fs");
+            let mnt_root = lookup(&current_task, &ns.root(), "mnt");
+            let file = mnt_root
+                .create_node(&current_task, "file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create file");
+            file.mount(WhatToMount::Bind(backing), MountpointFlags::empty())
+                .expect("bind mount file");
+
+            mnt_fs.root().remove_child("file".into(), None);
+            assert!(file.entry.is_dead());
+            assert!(file.entry.has_mounts());
+            assert_eq!(
+                file.path_from_root(Some(&ns.root())),
+                PathWithReachability::Reachable("/mnt/file (deleted)".into())
+            );
+
+            let mut paths = Vec::new();
+            for_each_visible_mount(&ns.root(), &ns, &mut |_mount, _parent, path| {
+                paths.push(path);
+                Ok(())
+            })
+            .expect("for_each_visible_mount");
+            assert!(paths.iter().any(|p| p == "/mnt/file"), "paths={paths:?}");
+            assert!(!paths.iter().any(|p| p == "/mnt/file (deleted)"), "paths={paths:?}");
+
+            let mut mounts_buf = DynamicFileBuf::default();
+            ProcMountsFileSource { root: ns.root(), namespace: Arc::clone(&ns) }
+                .generate(&current_task, &mut mounts_buf)
+                .expect("generate /proc/mounts");
+            let mounts = String::from_utf8(Vec::from(mounts_buf)).expect("mounts utf8");
+            assert!(
+                mounts.lines().any(|line| line.split(' ').nth(1) == Some("/mnt/file")),
+                "mounts={mounts}"
+            );
+            assert!(!mounts.contains("/mnt/file\\040(deleted)"), "mounts={mounts}");
+
+            let mut mountinfo_buf = DynamicFileBuf::default();
+            ProcMountinfoFile { root: ns.root(), namespace: Arc::clone(&ns) }
+                .generate(&current_task, &mut mountinfo_buf)
+                .expect("generate /proc/mountinfo");
+            let mountinfo = String::from_utf8(Vec::from(mountinfo_buf)).expect("mountinfo utf8");
+            assert!(
+                mountinfo.lines().any(|line| line.split(' ').nth(4) == Some("/mnt/file")),
+                "mountinfo={mountinfo}"
+            );
+            assert!(!mountinfo.contains("/mnt/file\\040(deleted)"), "mountinfo={mountinfo}");
+
+            std::mem::drop(file);
+            mnt_root.unmount(UnmountFlags::DETACH).expect("detach mnt");
         })
         .await;
     }

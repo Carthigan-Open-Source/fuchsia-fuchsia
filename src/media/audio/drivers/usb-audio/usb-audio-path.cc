@@ -38,7 +38,7 @@ void AudioPath::AddUnit(uint32_t ndx, fbl::RefPtr<AudioUnit> unit) {
   units_[ndx] = std::move(unit);
 }
 
-zx_status_t AudioPath::Setup(const usb_protocol_t& proto) {
+zx_status_t AudioPath::Setup(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb) {
   // If setup is being called, we should have allocated a units_ array, and it
   // must be a minimum of 2 units long (the input and the output terminal).
   // All of its members must be non-null.  The first element in the array must
@@ -138,7 +138,7 @@ zx_status_t AudioPath::Setup(const usb_protocol_t& proto) {
       // unit which has been selected.
       auto& selector_unit = static_cast<SelectorUnit&>(*unit);
       uint8_t upstream_id = static_cast<uint8_t>(units_[i + 1]->id());
-      zx_status_t status = selector_unit.Select(proto, upstream_id);
+      zx_status_t status = selector_unit.Select(usb, upstream_id);
       if (status != ZX_OK) {
         GLOBAL_LOG(ERROR,
                    "AudioPath with in/out term ids = (%u/%u) failed to set "
@@ -171,9 +171,9 @@ zx_status_t AudioPath::Setup(const usb_protocol_t& proto) {
 
   // If this path has a feature unit, then set a default volume, unmuted.
   if (feature_unit_ != nullptr) {
-    feature_unit_->SetMute(proto, false);
-    feature_unit_->SetVol(proto, feature_unit_->GetDefaultVolume());
-    feature_unit_->SetAgc(proto, false);
+    feature_unit_->SetMute(usb, false);
+    feature_unit_->SetVol(usb, feature_unit_->GetDefaultVolume());
+    feature_unit_->SetAgc(usb, false);
   }
 
   return ZX_OK;

@@ -4,7 +4,7 @@
 
 use super::advance_offset;
 use super::circular_slice::CircularSlice;
-use crate::error::{ReadError, WriteError};
+use crate::error::{InternalWriteError, ReadError};
 use std::borrow::Cow;
 
 /// Mutable view over a non-empty circular payload byte slice whose length fits in `u32`.
@@ -60,19 +60,30 @@ impl<'a> CircularSliceMut<'a> {
 
     /// Writes `data` starting at `offset`, wrapping from `capacity` back to `0` if needed.
     ///
-    /// Returns `(next_offset, wrapped)` on success (see [`advance_offset`]), or a [`WriteError`]
-    /// without modifying the buffer if `offset >= capacity`, `data.len() > capacity`, or checked
-    /// arithmetic overflows.
-    pub(crate) fn write_at(&mut self, offset: u32, data: &[u8]) -> Result<(u32, bool), WriteError> {
+    /// Returns `(next_offset, wrapped)` on success (see [`advance_offset`]). Leaves the buffer
+    /// unchanged on error.
+    ///
+    /// # Errors
+    ///
+    /// - [`InternalWriteError::OffsetOutOfBounds`] if `offset >= capacity`.
+    /// - [`InternalWriteError::LengthExceedsCapacity`] if `data.len() > capacity`.
+    /// - [`InternalWriteError::ArithmeticOverflow`] if checked offset or length arithmetic
+    ///   overflows.
+    pub(crate) fn write_at(
+        &mut self,
+        offset: u32,
+        data: &[u8],
+    ) -> Result<(u32, bool), InternalWriteError> {
         if offset >= self.capacity {
-            return Err(WriteError::OffsetOutOfBounds { offset, capacity: self.capacity });
+            return Err(InternalWriteError::OffsetOutOfBounds { offset, capacity: self.capacity });
         }
-        let length = u32::try_from(data.len()).map_err(|_| WriteError::LengthExceedsCapacity {
-            length: data.len(),
-            capacity: self.capacity,
-        })?;
+        let length =
+            u32::try_from(data.len()).map_err(|_| InternalWriteError::LengthExceedsCapacity {
+                length: data.len(),
+                capacity: self.capacity,
+            })?;
         if length > self.capacity {
-            return Err(WriteError::LengthExceedsCapacity {
+            return Err(InternalWriteError::LengthExceedsCapacity {
                 length: data.len(),
                 capacity: self.capacity,
             });
@@ -81,31 +92,36 @@ impl<'a> CircularSliceMut<'a> {
             return Ok((offset, false));
         }
 
-        let (next_offset, wrapped) =
-            advance_offset(offset, length, self.capacity).ok_or(WriteError::ArithmeticOverflow)?;
+        let (next_offset, wrapped) = advance_offset(offset, length, self.capacity)
+            .ok_or(InternalWriteError::ArithmeticOverflow)?;
         let start = offset as usize;
-        let tail = self.capacity.checked_sub(offset).ok_or(WriteError::ArithmeticOverflow)?;
+        let tail =
+            self.capacity.checked_sub(offset).ok_or(InternalWriteError::ArithmeticOverflow)?;
 
         if length <= tail {
-            let end = start.checked_add(data.len()).ok_or(WriteError::ArithmeticOverflow)?;
+            let end =
+                start.checked_add(data.len()).ok_or(InternalWriteError::ArithmeticOverflow)?;
             let destination = self
                 .bytes
                 .get_mut(start..end)
-                .ok_or(WriteError::OffsetOutOfBounds { offset, capacity: self.capacity })?;
+                .ok_or(InternalWriteError::OffsetOutOfBounds { offset, capacity: self.capacity })?;
             destination.copy_from_slice(data);
         } else {
             let tail_usize = tail as usize;
             let (first_source, second_source) =
-                data.split_at_checked(tail_usize).ok_or(WriteError::ArithmeticOverflow)?;
+                data.split_at_checked(tail_usize).ok_or(InternalWriteError::ArithmeticOverflow)?;
             let (head_region, tail_region) = self
                 .bytes
                 .split_at_mut_checked(start)
-                .ok_or(WriteError::OffsetOutOfBounds { offset, capacity: self.capacity })?;
+                .ok_or(InternalWriteError::OffsetOutOfBounds { offset, capacity: self.capacity })?;
             let first_destination = tail_region
                 .get_mut(..first_source.len())
-                .ok_or(WriteError::OffsetOutOfBounds { offset, capacity: self.capacity })?;
+                .ok_or(InternalWriteError::OffsetOutOfBounds { offset, capacity: self.capacity })?;
             let second_destination = head_region.get_mut(..second_source.len()).ok_or(
-                WriteError::LengthExceedsCapacity { length: data.len(), capacity: self.capacity },
+                InternalWriteError::LengthExceedsCapacity {
+                    length: data.len(),
+                    capacity: self.capacity,
+                },
             )?;
             first_destination.copy_from_slice(first_source);
             second_destination.copy_from_slice(second_source);
@@ -181,11 +197,11 @@ mod tests {
         let mut slice = CircularSliceMut::new(&mut buffer).unwrap();
         assert_eq!(
             slice.write_at(6, &[]),
-            Err(WriteError::OffsetOutOfBounds { offset: 6, capacity: 6 })
+            Err(InternalWriteError::OffsetOutOfBounds { offset: 6, capacity: 6 })
         );
         assert_eq!(
             slice.write_at(6, &[0xFF]),
-            Err(WriteError::OffsetOutOfBounds { offset: 6, capacity: 6 })
+            Err(InternalWriteError::OffsetOutOfBounds { offset: 6, capacity: 6 })
         );
         assert_eq!(buffer, [14, 15, 16, 11, 12, 13]);
     }
@@ -196,7 +212,7 @@ mod tests {
         let mut slice = CircularSliceMut::new(&mut buffer).unwrap();
         assert_eq!(
             slice.write_at(0, &[0xFF; 7]),
-            Err(WriteError::LengthExceedsCapacity { length: 7, capacity: 6 })
+            Err(InternalWriteError::LengthExceedsCapacity { length: 7, capacity: 6 })
         );
         assert_eq!(buffer, [14, 15, 16, 11, 12, 13]);
     }

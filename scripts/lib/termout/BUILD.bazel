@@ -29,8 +29,6 @@ host_py_test(
     name = "termout_test",
     srcs = ["tests/termout_test.py"],
     main = "tests/termout_test.py",
-    # TODO(https://fxbug.dev/575968075): Fix implicit-any-lambda in tests/termout_test.py.
-    tags = ["no-pyrefly"],
     test_args = ["-v"],
     deps = [
         ":termout",

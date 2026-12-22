@@ -167,7 +167,7 @@ class TestEventHandler(fc_othertest.CrossLibraryNoopEventHandler):
 
 @implement_missing_abstract_methods
 class FailingFileServer(f_io.FileServer):
-    def read(self, _: f_io.ReadableReadRequest) -> DomainError:
+    def read(self, request: f_io.ReadableReadRequest) -> DomainError:
         return DomainError(FcTransportStatus.FC_ERR_FDOMAIN)
 
 
@@ -241,10 +241,10 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
         # Finally, ensure that the channel is just plain-old closed for new
         # interactions.
-        with self.assertRaises(FcTransportStatus) as cm:  # type: ignore
+        with self.assertRaises(FcTransportStatus) as fc_cm:
             await client.echo_string(value="foobar")
         self.assertEqual(
-            cm.exception.args[0], FcTransportStatus.FC_ERR_CHANNEL_WRITE
+            fc_cm.exception.args[0], FcTransportStatus.FC_ERR_CHANNEL_WRITE
         )
 
     async def test_echo_server_async(self) -> None:
@@ -303,7 +303,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         client, server = ctx.channel_create()
         file_proxy = f_io.FileClient(client)
         print(StubFileServer.get_flags)
-        file_server = StubFileServer(server)  # type: ignore[abstract]
+        file_server = typing.cast(Any, StubFileServer)(server)
         server_task = asyncio.create_task(file_server.serve())
         response = (await file_proxy.read(count=4)).unwrap()
         self.assertEqual(response.data, [1, 2, 3, 4])
@@ -313,7 +313,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         client, server = ctx.channel_create()
         file_proxy = f_io.FileClient(client)
-        file_server = FailingFileServer(server)  # type: ignore[abstract]
+        file_server = typing.cast(Any, FailingFileServer)(server)
         server_task = asyncio.create_task(file_server.serve())
         result = await file_proxy.read(count=4)
         self.assertEqual(result.err, FcTransportStatus.FC_ERR_FDOMAIN)
@@ -323,7 +323,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.TestingClient(client)
-        t_server = TestingServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, TestingServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         return_union_response = await t_client.return_union()
         assert return_union_response.y is not None
@@ -354,7 +354,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.FlexibleMethodTesterClient(client)
-        t_server = FlexibleMethodTesterServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, FlexibleMethodTesterServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         res1 = await t_client.some_method()
         self.assertEqual(res1.framework_err, FrameworkError.UNKNOWN_METHOD)
@@ -389,7 +389,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.FlexibleMethodTesterClient(client)
-        t_server = FlexibleMethodTesterServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, FlexibleMethodTesterServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         res1 = await t_client.some_method()
         self.assertTrue(res1.unwrap().some_bool_value)
@@ -413,7 +413,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.FlexibleMethodTesterClient(client)
-        t_server = FlexibleMethodTesterServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, FlexibleMethodTesterServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         res1 = await t_client.some_method()
         with self.assertRaisesRegex(AssertionError, "Result error"):
@@ -431,13 +431,13 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
         @implement_missing_abstract_methods
         class NoopServer(fc_test.NoopServer):
-            def strict_one_way_union(self, value: Any) -> None:
+            def strict_one_way_union(self, request: Any) -> None:
                 strict_one_way_union_called.set()
 
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.NoopClient(client)
-        t_server = NoopServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, NoopServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         t_client.strict_one_way_union(value=1)
         await asyncio.wait_for(strict_one_way_union_called.wait(), timeout=5.0)
@@ -451,13 +451,13 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_strict_two_way_union(self) -> None:
         @implement_missing_abstract_methods
         class NoopServer(fc_test.NoopServer):
-            def strict_two_way_union(self, value: Any) -> None:
+            def strict_two_way_union(self, request: Any) -> None:
                 return
 
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.NoopClient(client)
-        t_server = NoopServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, NoopServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         await t_client.strict_two_way_union(other_value="foo")
         server_task.cancel()
@@ -469,14 +469,14 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         class FlexibleMethodTesterServer(fc_test.FlexibleMethodTesterServer):
             def flexible_one_way_union(
                 self,
-                value: fc_test.FlexibleMethodTesterFlexibleOneWayUnionRequest,
+                request: fc_test.FlexibleMethodTesterFlexibleOneWayUnionRequest,
             ) -> None:
                 flexible_one_way_union_called.set()
 
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.FlexibleMethodTesterClient(client)
-        t_server = FlexibleMethodTesterServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, FlexibleMethodTesterServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         t_client.flexible_one_way_union(value=1)
         await asyncio.wait_for(
@@ -492,13 +492,13 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_flexible_two_way_union(self) -> None:
         @implement_missing_abstract_methods
         class FlexibleMethodTesterServer(fc_test.FlexibleMethodTesterServer):
-            def flexible_two_way_union(self, value: Any) -> None:
+            def flexible_two_way_union(self, request: Any) -> None:
                 return
 
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.FlexibleMethodTesterClient(client)
-        t_server = FlexibleMethodTesterServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, FlexibleMethodTesterServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         (await t_client.flexible_two_way_union(other_value="foo")).unwrap()
         server_task.cancel()
@@ -518,7 +518,9 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             raise StopEventHandler
 
         # It's okay to use an unimplemented server here since we're not fielding any calls.
-        t_server = NotImplementedCrossLibraryNoopServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, NotImplementedCrossLibraryNoopServer)(
+            server
+        )
         event_handler = TestEventHandler(t_client, random_event_handler)
         t_server.on_random_event(this=THIS_EXPECTED, that=THAT_EXPECTED)
         task = asyncio.create_task(event_handler.serve())
@@ -531,7 +533,9 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         client, server = ctx.channel_create()
         t_client = fc_othertest.CrossLibraryNoopClient(client)
         # It's okay to use an unimplemented server here since we're not fielding any calls.
-        t_server = NotImplementedCrossLibraryNoopServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, NotImplementedCrossLibraryNoopServer)(
+            server
+        )
         event_handler = TestEventHandler(t_client, lambda _: None)
         t_server.on_empty_event()
         task = asyncio.create_task(event_handler.serve())
@@ -545,6 +549,8 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         t_client = fc_othertest.CrossLibraryNoopClient(client)
         del server
         # A generic unimplemented event handler is fine, since we're just making it exit.
-        event_handler = NotImplementedCrossLibraryNoopEventHandler(t_client)  # type: ignore[abstract]
+        event_handler = typing.cast(
+            Any, NotImplementedCrossLibraryNoopEventHandler
+        )(t_client)
         task = asyncio.create_task(event_handler.serve())
         await task

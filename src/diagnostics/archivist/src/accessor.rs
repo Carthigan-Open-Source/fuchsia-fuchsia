@@ -1034,6 +1034,7 @@ mod tests {
     use crate::logs::shared_buffer::create_ring_buffer;
     use crate::logs::testing::make_message;
     use assert_matches::assert_matches;
+    use diagnostics_assertions::assert_data_tree;
     use diagnostics_data::{InspectDataBuilder, Timestamp};
     use diagnostics_hierarchy::hierarchy;
     use fidl_fuchsia_diagnostics::{ArchiveAccessorMarker, BatchIteratorMarker};
@@ -2168,5 +2169,58 @@ mod tests {
         let (end, jobs_run) = run_with_jobs(&mut executor, &jobs, &mut inspect_iter.get_next());
         assert!(end.expect("inspect fidl end").expect("end").is_empty());
         assert_eq!(jobs_run, 0);
+    }
+
+    #[fuchsia::test]
+    fn dropped_batch_iterator_destroys_reader_stats_while_serialize_job_is_queued() {
+        let mut executor = fasync::TestExecutor::new();
+        let (worker, jobs) = InspectOffloadWorker::manual();
+        let inspector = Inspector::default();
+        let stats = AccessorStats::new(inspector.root().create_child("accessor"));
+        let data = InspectDataBuilder::new(
+            ExtendedMoniker::parse_str("./canceled").unwrap(),
+            "fuchsia-pkg://test",
+            Timestamp::from_nanos(1),
+        )
+        .with_hierarchy(hierarchy! { root: { key: "value" } })
+        .build();
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<BatchIteratorMarker>();
+        let iterator = BatchIterator::new(
+            futures::stream::iter([data]),
+            stream.peekable(),
+            StreamMode::Snapshot,
+            Arc::new(stats.new_inspect_batch_iterator()),
+            ftrace::Id::new(),
+            BatchIteratorConfig {
+                format: Format::Json,
+                per_component_byte_limit: None,
+                offload_worker: Some(worker),
+            },
+        )
+        .expect("create batch iterator");
+        let mut server_fut = iterator.run().boxed();
+
+        // The request makes the server queue a job that serializes the item. The worker is a
+        // manual one and this test never runs the job.
+        let mut next_fut = proxy.get_next();
+        assert!(executor.run_until_stalled(&mut next_fut).is_pending());
+        assert!(executor.run_until_stalled(&mut server_fut).is_pending());
+
+        // The client goes away, and the server ends while the job is queued.
+        drop(next_fut);
+        drop(proxy);
+        assert_matches!(executor.run_until_stalled(&mut server_fut), Poll::Ready(Ok(())));
+        drop(server_fut);
+
+        // The queued job does not hold the stats of the connection, so they are gone already.
+        assert_data_tree!(@executor executor, inspector, root: contains {
+            accessor: contains {
+                inspect: contains {
+                    batch_iterator_connections: {},
+                    reader_servers_destroyed: 1u64,
+                }
+            }
+        });
+        assert!(jobs.try_recv().is_ok(), "the job was queued and has not run");
     }
 }

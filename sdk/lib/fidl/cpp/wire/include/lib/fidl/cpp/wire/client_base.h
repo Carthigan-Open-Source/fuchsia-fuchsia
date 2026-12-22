@@ -6,6 +6,7 @@
 #define LIB_FIDL_CPP_WIRE_CLIENT_BASE_H_
 
 #include <lib/async/dispatcher.h>
+#include <lib/async/task.h>
 #include <lib/async/time.h>
 #include <lib/fidl/cpp/wire/async_binding.h>
 #include <lib/fidl/cpp/wire/extract_resource_on_destruction.h>
@@ -16,10 +17,12 @@
 #include <lib/fidl/cpp/wire/wire_messaging.h>
 #include <lib/fit/traits.h>
 #include <lib/zx/channel.h>
+#include <zircon/assert.h>
 #include <zircon/fidl.h>
 #include <zircon/listnode.h>
 #include <zircon/types.h>
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -41,28 +44,60 @@ class ClientBase;
 template <typename Derived>
 class ResponseContextAsyncErrorTask : private async_task_t {
  public:
+  ResponseContextAsyncErrorTask(const ResponseContextAsyncErrorTask&) = delete;
+  ResponseContextAsyncErrorTask& operator=(const ResponseContextAsyncErrorTask&) = delete;
+  ResponseContextAsyncErrorTask(ResponseContextAsyncErrorTask&&) = delete;
+  ResponseContextAsyncErrorTask& operator=(ResponseContextAsyncErrorTask&&) = delete;
+
   // Try to schedule an |ResponseContext::OnError| as a task on |dispatcher|.
   //
   // If successful, ownership of the context is passed to the |dispatcher| until
-  // the task is executed.
+  // the task is executed or canceled.
   zx_status_t TryAsyncDeliverError(::fidl::Status error, async_dispatcher_t* dispatcher) {
+    ZX_DEBUG_ASSERT(dispatcher != nullptr);
+    ZX_DEBUG_ASSERT(dispatcher_.load(std::memory_order_relaxed) == nullptr);
     error_ = error;
     async_task_t* task = this;
     *task = async_task_t{{ASYNC_STATE_INIT},
                          &ResponseContextAsyncErrorTask::AsyncErrorDelivery,
                          async_now(dispatcher)};
-    return async_post_task(dispatcher, task);
+    dispatcher_.store(dispatcher, std::memory_order_release);
+    zx_status_t status = async_post_task(dispatcher, task);
+    if (status != ZX_OK) {
+      dispatcher_.store(nullptr, std::memory_order_relaxed);
+    }
+    return status;
   }
 
  private:
+  friend Derived;
+
+  ResponseContextAsyncErrorTask() : async_task_t{{ASYNC_STATE_INIT}, nullptr, 0} {}
+  ~ResponseContextAsyncErrorTask() {
+    if (async_dispatcher_t* dispatcher = dispatcher_.exchange(nullptr, std::memory_order_acq_rel);
+        dispatcher != nullptr) {
+      // Cancel the pending error delivery task so the dispatcher does not
+      // invoke |AsyncErrorDelivery| after this context is destroyed.
+      (void)async_cancel_task(dispatcher, this);
+    }
+  }
+
   static void AsyncErrorDelivery(async_dispatcher_t* /*unused*/, async_task_t* task,
                                  zx_status_t status) {
-    auto* context = static_cast<Derived*>(task);
     auto* self = static_cast<ResponseContextAsyncErrorTask*>(task);
-    context->OnError(self->error_);
+    auto* context = static_cast<Derived*>(self);
+    // Synchronize with |TryAsyncDeliverError| and clear |dispatcher_| before
+    // invoking |OnError|, because |OnError| may destroy |context| (e.g.
+    // self-deleting response contexts) or reuse it, and the task is no longer
+    // pending in the dispatcher (including when |status| is |ZX_ERR_CANCELED|
+    // during dispatcher shutdown).
+    (void)self->dispatcher_.exchange(nullptr, std::memory_order_acq_rel);
+    const ::fidl::Status error = self->error_;
+    context->OnError(error);
   }
 
   ::fidl::Status error_;
+  std::atomic<async_dispatcher_t*> dispatcher_{nullptr};
 };
 
 // |ResponseContext| contains information about an outstanding asynchronous

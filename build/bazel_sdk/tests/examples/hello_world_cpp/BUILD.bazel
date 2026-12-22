@@ -18,7 +18,7 @@ fuchsia_cc_binary(
         "main.cc",
     ],
     deps = [
-        "@fuchsia_sdk//fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp_driver",
+        "@fuchsia_sdk//fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
         "@fuchsia_sdk//fidl/fuchsia.mem:fuchsia.mem_hlcpp",
         "@fuchsia_sdk//pkg/fdio",
     ],

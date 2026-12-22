@@ -567,6 +567,20 @@ void CoordinatorProxy::NotifyExpectedPresent(const DisplayId& display_id,
   }
 }
 
+void CoordinatorProxy::SetVsyncEnabled(const DisplayId& display_id, bool enabled) {
+  TRACE_DURATION("gfx", "display::CoordinatorProxy::SetVsyncEnabled", "display_id",
+                 display_id.value(), "enabled", enabled);
+  CP_VERBOSE_LOG << "CoordinatorProxy::SetVsyncEnabled(display_id=" << display_id.value()
+                 << " enabled=" << enabled << ")";
+  FX_CHECK(display_id != kInvalidDisplayId);
+  const fidl::OneWayStatus status = coordinator_->SetVsyncEnabled(display_id.ToFidl(), enabled);
+  if (!status.ok() && !IsLocalTeardown(status)) {
+    FX_LOGS(WARNING) << "SetVsyncEnabled(display_id=" << display_id.value()
+                     << ", enabled=" << enabled
+                     << ") transport error: " << status.FormatDescription();
+  }
+}
+
 zx::result<> CoordinatorProxy::ValidateDraftLayout() {
   CP_VERBOSE_LOG << "CoordinatorProxy::ValidateDraftLayout()";
   // `cache_hit` is attached at the end of the slice because it is known only after the lookup. It
@@ -883,6 +897,11 @@ WireConfigResult CoordinatorProxy::FidlCheckConfig() {
   FX_DCHECK(status.ok()) << "Failed to call FIDL CheckConfig method: " << status.status_string();
 
   return status->res;
+}
+
+void CoordinatorProxy::ClearCheckConfigCacheForTesting() {
+  check_config_cache_.Clear();
+  inspect_check_config_cache_size_.Set(0);
 }
 
 void CoordinatorProxy::CacheCheckConfigResult(bool success) {

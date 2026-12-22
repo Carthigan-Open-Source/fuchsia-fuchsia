@@ -41,6 +41,13 @@ impl HashAlgorithm {
             HashAlgorithm::Sha512 => "sha512",
         }
     }
+
+    pub const fn digest_len(&self) -> usize {
+        match self {
+            HashAlgorithm::Sha256 => 32,
+            HashAlgorithm::Sha512 => 64,
+        }
+    }
 }
 
 /// Optional construction parameters for a dm-verity target.
@@ -84,10 +91,10 @@ pub struct DmVerityTargetParams {
     pub hash_start_block: u64,
     /// The cryptographic hash algorithm used (e.g., SHA256 or SHA512).
     pub hash_algorithm: HashAlgorithm,
-    /// The hexadecimal encoded root digest of the Merkle tree. This hash should be trusted.
-    pub root_digest: String,
-    /// The hexadecimal encoded salt used when hashing blocks.
-    pub salt: String,
+    /// The raw root digest bytes of the Merkle tree. This hash should be trusted.
+    pub root_digest: Vec<u8>,
+    /// The raw salt bytes used when hashing blocks.
+    pub salt: Vec<u8>,
     /// Optional target parameters.
     pub optional_params: DmVerityTargetOptionalParams,
 }
@@ -98,25 +105,20 @@ pub fn create_verifier(
     params: &DmVerityTargetParams,
     leaf_hashes: Box<[u8]>,
 ) -> Result<MerkleVerifier, DmVerityError> {
-    let salt_bytes = hex::decode(&params.salt).map_err(|_| DmVerityError::InvalidVerifierArgs)?;
-
-    let options = FsVerityHasherOptions::new_dmverity(salt_bytes, params.hash_block_size as usize);
+    let options =
+        FsVerityHasherOptions::new_dmverity(params.salt.clone(), params.hash_block_size as usize);
 
     let hasher = match params.hash_algorithm {
         HashAlgorithm::Sha256 => FsVerityHasher::Sha256(options),
         HashAlgorithm::Sha512 => FsVerityHasher::Sha512(options),
     };
 
-    let expected_root_bytes =
-        hex::decode(&params.root_digest).map_err(|_| DmVerityError::InvalidVerifierArgs)?;
-
-    let verifier =
-        MerkleVerifier::new(&expected_root_bytes, leaf_hashes, hasher).map_err(|status| {
-            match status {
-                Status::IO_DATA_INTEGRITY => DmVerityError::RootHashMismatch,
-                _ => DmVerityError::InvalidVerifierArgs,
-            }
-        })?;
+    let verifier = MerkleVerifier::new(&params.root_digest, leaf_hashes, hasher).map_err(
+        |status| match status {
+            Status::IO_DATA_INTEGRITY => DmVerityError::RootHashMismatch,
+            _ => DmVerityError::InvalidVerifierArgs,
+        },
+    )?;
 
     Ok(verifier)
 }
@@ -150,23 +152,21 @@ mod tests {
     fn build_test_verifier(
         data: &[u8],
         hash_algorithm: HashAlgorithm,
-        salt: &str,
-    ) -> (MerkleVerifier, DmVerityTargetParams) {
-        let salt_bytes = hex::decode(salt).expect("Failed to decode salt");
-        let hasher = match hash_algorithm {
-            HashAlgorithm::Sha256 => FsVerityHasher::Sha256(FsVerityHasherOptions::new_dmverity(
-                salt_bytes.clone(),
-                TEST_BLOCK_SIZE as usize,
-            )),
-            HashAlgorithm::Sha512 => FsVerityHasher::Sha512(FsVerityHasherOptions::new_dmverity(
-                salt_bytes.clone(),
-                TEST_BLOCK_SIZE as usize,
-            )),
-        };
+        salt: &[u8],
+    ) -> (MerkleVerifier, DmVerityTargetParams, Vec<u8>) {
+        let hasher =
+            match hash_algorithm {
+                HashAlgorithm::Sha256 => FsVerityHasher::Sha256(
+                    FsVerityHasherOptions::new_dmverity(salt.to_vec(), TEST_BLOCK_SIZE as usize),
+                ),
+                HashAlgorithm::Sha512 => FsVerityHasher::Sha512(
+                    FsVerityHasherOptions::new_dmverity(salt.to_vec(), TEST_BLOCK_SIZE as usize),
+                ),
+            };
 
         let tree = MerkleTree::from_data(data, hasher);
-        let root_digest = hex::encode(tree.root());
-        let leaf_hashes = tree.leaf_hashes();
+        let root_digest = tree.root().to_vec();
+        let leaf_hashes = tree.leaf_hashes().to_vec();
 
         let params = DmVerityTargetParams {
             version: "1".to_string(),
@@ -178,20 +178,20 @@ mod tests {
             hash_start_block: 0,
             hash_algorithm,
             root_digest,
-            salt: salt.to_string(),
+            salt: salt.to_vec(),
             optional_params: DmVerityTargetOptionalParams::default(),
         };
 
         let verifier =
             create_verifier_test(&params, &leaf_hashes).expect("Failed to create verifier");
-        (verifier, params)
+        (verifier, params, leaf_hashes)
     }
 
     #[test_case(HashAlgorithm::Sha256; "sha256")]
     #[test_case(HashAlgorithm::Sha512; "sha512")]
     fn test_verify_read_success(hash_algorithm: HashAlgorithm) {
         let data = create_data(512);
-        let (verifier, _) = build_test_verifier(&data, hash_algorithm, "aabbcc");
+        let (verifier, _, _) = build_test_verifier(&data, hash_algorithm, &[0xaa, 0xbb, 0xcc]);
 
         verifier.verify(0, &data).expect("Failed to verify read");
     }
@@ -200,7 +200,7 @@ mod tests {
     #[test_case(HashAlgorithm::Sha512; "sha512")]
     fn test_verify_read_corrupted_data(hash_algorithm: HashAlgorithm) {
         let mut data = create_data(512);
-        let (verifier, _) = build_test_verifier(&data, hash_algorithm, "aabbcc");
+        let (verifier, _, _) = build_test_verifier(&data, hash_algorithm, &[0xaa, 0xbb, 0xcc]);
 
         // Corrupt the first byte of data
         data[0] ^= 0xFF;
@@ -214,41 +214,9 @@ mod tests {
     #[test_case(HashAlgorithm::Sha512; "sha512")]
     fn test_verify_root_mismatch(hash_algorithm: HashAlgorithm) {
         let data = create_data(512);
-        let salt = "aabbcc";
-        let salt_bytes = hex::decode(salt).expect("Failed to decode salt");
-        let hasher = match hash_algorithm {
-            HashAlgorithm::Sha256 => FsVerityHasher::Sha256(FsVerityHasherOptions::new_dmverity(
-                salt_bytes.clone(),
-                TEST_BLOCK_SIZE as usize,
-            )),
-            HashAlgorithm::Sha512 => FsVerityHasher::Sha512(FsVerityHasherOptions::new_dmverity(
-                salt_bytes.clone(),
-                TEST_BLOCK_SIZE as usize,
-            )),
-        };
-
-        let tree = MerkleTree::from_data(&data, hasher);
-        let leaf_hashes = tree.leaf_hashes();
-
-        let digest_size = match hash_algorithm {
-            HashAlgorithm::Sha256 => 32,
-            HashAlgorithm::Sha512 => 64,
-        };
-        let wrong_root_digest = "00".repeat(digest_size);
-
-        let params = DmVerityTargetParams {
-            version: "1".to_string(),
-            block_device_path: "mock".to_string(),
-            hash_device_path: "mock".to_string(),
-            data_block_size: TEST_BLOCK_SIZE,
-            hash_block_size: TEST_BLOCK_SIZE,
-            num_data_blocks: (data.len() as u64).div_ceil(TEST_BLOCK_SIZE),
-            hash_start_block: 0,
-            hash_algorithm,
-            root_digest: wrong_root_digest,
-            salt: salt.to_string(),
-            optional_params: DmVerityTargetOptionalParams::default(),
-        };
+        let (_, mut params, leaf_hashes) =
+            build_test_verifier(&data, hash_algorithm, &[0xaa, 0xbb, 0xcc]);
+        params.root_digest = vec![0u8; hash_algorithm.digest_len()];
 
         assert_eq!(
             create_verifier_test(&params, &leaf_hashes)
@@ -261,7 +229,7 @@ mod tests {
     #[test_case(HashAlgorithm::Sha512; "sha512")]
     fn test_verify_read_non_zero_offset(hash_algorithm: HashAlgorithm) {
         let data = create_data(1024);
-        let (verifier, _) = build_test_verifier(&data, hash_algorithm, "aabbcc");
+        let (verifier, _, _) = build_test_verifier(&data, hash_algorithm, &[0xaa, 0xbb, 0xcc]);
 
         let block_index = 2;
         let offset = block_index * TEST_BLOCK_SIZE as usize;
@@ -274,7 +242,7 @@ mod tests {
     #[test_case(HashAlgorithm::Sha512; "sha512")]
     fn test_verify_read_non_zero_offset_corrupted(hash_algorithm: HashAlgorithm) {
         let data = create_data(1024);
-        let (verifier, _) = build_test_verifier(&data, hash_algorithm, "aabbcc");
+        let (verifier, _, _) = build_test_verifier(&data, hash_algorithm, &[0xaa, 0xbb, 0xcc]);
 
         let block_index = 2;
         let offset = block_index * TEST_BLOCK_SIZE as usize;
@@ -287,74 +255,69 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_invalid_root_digest() {
+    #[test_case(HashAlgorithm::Sha256; "sha256")]
+    #[test_case(HashAlgorithm::Sha512; "sha512")]
+    fn test_invalid_root_digest(hash_algorithm: HashAlgorithm) {
         let data = create_data(512);
-        let (_, mut params) = build_test_verifier(&data, HashAlgorithm::Sha256, "aabbcc");
-        let leaf_hashes = vec![0u8; 32];
+        let (_, mut params, _) = build_test_verifier(&data, hash_algorithm, &[0xaa, 0xbb, 0xcc]);
+        let digest_len = hash_algorithm.digest_len();
+        let leaf_hashes = vec![0u8; digest_len];
 
-        // Non-hex characters
-        params.root_digest = "invalid_hex".to_string();
+        // Empty root digest
+        params.root_digest = Vec::new();
         assert_eq!(
             create_verifier_test(&params, &leaf_hashes)
-                .expect_err("create_verifier passed unexpectedly with invalid root digest"),
+                .expect_err("create_verifier passed unexpectedly with empty root digest"),
             DmVerityError::InvalidVerifierArgs
         );
 
-        // Odd length
-        params.root_digest = "a".to_string();
+        // Wrong size: too short
+        params.root_digest = vec![0u8; digest_len - 1];
         assert_eq!(
             create_verifier_test(&params, &leaf_hashes)
-                .expect_err("create_verifier passed unexpectedly with odd-length root digest"),
+                .expect_err("create_verifier passed unexpectedly with short root digest"),
             DmVerityError::InvalidVerifierArgs
         );
 
-        // Wrong size (expect 32 bytes for SHA-256)
-        params.root_digest = "00".repeat(31);
+        // Wrong size: too long
+        params.root_digest = vec![0u8; digest_len + 1];
         assert_eq!(
             create_verifier_test(&params, &leaf_hashes)
-                .expect_err("create_verifier passed unexpectedly with wrong-sized root digest"),
+                .expect_err("create_verifier passed unexpectedly with oversized root digest"),
             DmVerityError::InvalidVerifierArgs
         );
     }
 
     #[test]
-    fn test_invalid_salt() {
+    fn test_empty_salt() {
         let data = create_data(512);
-        let (_, mut params) = build_test_verifier(&data, HashAlgorithm::Sha256, "aabbcc");
-        let leaf_hashes = vec![0u8; 32];
+        let (verifier, mut params, leaf_hashes) =
+            build_test_verifier(&data, HashAlgorithm::Sha256, &[]);
+        verifier.verify(0, &data).expect("Failed to verify read with empty salt");
 
-        // Non-hex characters
-        params.salt = "invalid_hex".to_string();
+        params.salt = vec![0xaa, 0xbb, 0xcc];
         assert_eq!(
             create_verifier_test(&params, &leaf_hashes)
-                .expect_err("create_verifier passed unexpectedly with invalid salt"),
-            DmVerityError::InvalidVerifierArgs
-        );
-
-        // Odd length
-        params.salt = "a".to_string();
-        assert_eq!(
-            create_verifier_test(&params, &leaf_hashes)
-                .expect_err("create_verifier passed unexpectedly with odd-length salt"),
-            DmVerityError::InvalidVerifierArgs
+                .expect_err("create_verifier passed unexpectedly when salt changed"),
+            DmVerityError::RootHashMismatch
         );
     }
 
     #[test]
     fn test_invalid_leaf_hashes_length() {
         let data = create_data(512);
-        let (_, params) = build_test_verifier(&data, HashAlgorithm::Sha256, "aabbcc");
+        let (_, params, _) = build_test_verifier(&data, HashAlgorithm::Sha256, &[0xaa, 0xbb, 0xcc]);
+        let digest_len = HashAlgorithm::Sha256.digest_len();
 
-        // SHA-256 expects multiples of 32 bytes.
-        let bad_leaf_hashes = vec![0u8; 31];
+        // Leaf hashes must be a multiple of the algorithm digest length.
+        let bad_leaf_hashes = vec![0u8; digest_len - 1];
         assert_eq!(
             create_verifier_test(&params, &bad_leaf_hashes)
                 .expect_err("create_verifier passed unexpectedly with short leaf hashes"),
             DmVerityError::InvalidVerifierArgs
         );
 
-        let bad_leaf_hashes = vec![0u8; 33];
+        let bad_leaf_hashes = vec![0u8; digest_len + 1];
         assert_eq!(
             create_verifier_test(&params, &bad_leaf_hashes)
                 .expect_err("create_verifier passed unexpectedly with long leaf hashes"),
@@ -369,9 +332,17 @@ mod tests {
                 .expect_err("HashAlgorithm::from_str passed unexpectedly for md5"),
             DmVerityError::UnsupportedAlgorithm("md5".to_string())
         );
-        HashAlgorithm::from_str("sha256")
-            .expect("HashAlgorithm::from_str failed unexpectedly for sha256");
-        HashAlgorithm::from_str("sha512")
-            .expect("HashAlgorithm::from_str failed unexpectedly for sha512");
+        assert_eq!(
+            HashAlgorithm::from_str("sha256")
+                .expect("HashAlgorithm::from_str failed unexpectedly for sha256")
+                .digest_len(),
+            32
+        );
+        assert_eq!(
+            HashAlgorithm::from_str("sha512")
+                .expect("HashAlgorithm::from_str failed unexpectedly for sha512")
+                .digest_len(),
+            64
+        );
     }
 }

@@ -45,7 +45,7 @@ fidl_library(
     visibility = [
         "//src/connectivity/wlan/tests/wlanix:__subpackages__",
         "//src/connectivity/wlan/wlanix/testing:__pkg__",
-        "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/modules/generic_netlink:__pkg__",
         "//vendor/google:__subpackages__",
     ],
     deps = [

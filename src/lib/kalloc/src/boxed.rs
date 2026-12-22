@@ -136,7 +136,9 @@ pub struct Box<T: ?Sized, A: Allocator = DefaultAllocator> {
     ///
     /// This pointer may originate from:
     /// 1. An allocation from `allocator`.
-    /// 2. A sentinel value for empty slices (obtained via `NonNull::from_ref(&[])`).
+    /// 2. A dangling slice pointer for slices of zero byte size: empty slices, and slices of
+    ///    any length of ZST elements
+    ///    (`NonNull::slice_from_raw_parts(NonNull::dangling(), len)`).
     /// 3. A dangling pointer for Zero-Sized Types (ZSTs) (obtained via `NonNull::dangling()`).
     ///
     /// The implementation must ensure that pointers not originating from `allocator`
@@ -153,13 +155,9 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
     ///
     /// # Safety
     ///
-    /// - For non-zero-sized types, the pointer must be valid and have been allocated
-    ///   by the same allocator.
-    /// - For zero-sized types (ZSTs), the pointer must be non-null and properly aligned.
-    ///   Consider using `NonNull::dangling()` to obtain such a pointer.
-    pub const unsafe fn from_raw_in(ptr: *mut T, allocator: A) -> Self {
-        // SAFETY: The caller must guarantee `ptr` is valid for its type, which implies
-        // non-null for non-zero-sized types, and properly aligned for zero-sized types.
+    /// - `ptr` must be non-null and satisfy all requirements of [`Box::from_non_null_in`].
+    pub unsafe fn from_raw_in(ptr: *mut T, allocator: A) -> Self {
+        // SAFETY: The caller guarantees `ptr` is non-null and satisfies `from_non_null_in`.
         unsafe { Self::from_non_null_in(NonNull::new_unchecked(ptr), allocator) }
     }
 
@@ -167,11 +165,21 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
     ///
     /// # Safety
     ///
-    /// - For non-zero-sized types, the pointer must be valid and have been allocated
-    ///   by the same allocator.
-    /// - For zero-sized types (ZSTs), the pointer must be non-null and properly aligned.
-    ///   Consider using `NonNull::dangling()` to obtain such a pointer.
-    pub const unsafe fn from_non_null_in(ptr: NonNull<T>, allocator: A) -> Self {
+    /// - `ptr` must be properly aligned for `T` and point to an initialized, valid value of `T`
+    ///   (so `Deref`, `DerefMut`, and `Drop` are sound).
+    /// - Exclusive ownership of the pointee is transferred to the returned `Box`; no other
+    ///   pointers or references may access or deallocate it after this call. The exception is
+    ///   `T: !Unpin`, which `Box` does not retag as unique: other valid pointers that do not
+    ///   conflict with the `Box`'s accesses may stay in use until it is dropped.
+    /// - The metadata of `ptr` must be valid, and the total size of the value must not exceed
+    ///   `isize::MAX`, so that `core::alloc::Layout::for_value_raw(ptr.as_ptr())` is defined.
+    /// - If `core::mem::size_of_val_raw(ptr.as_ptr()) > 0`, the block at `ptr` must be currently
+    ///   allocated by `allocator` (or a clone of it that can free the same block), with that
+    ///   layout, and `ptr` must have read and write provenance over all of it.
+    /// - If `core::mem::size_of_val_raw(ptr.as_ptr()) == 0` (any ZST value, and any slice of
+    ///   zero byte size, whatever its length), no backing allocation is required;
+    ///   `NonNull::dangling()` (or a dangling slice pointer) may be used.
+    pub unsafe fn from_non_null_in(ptr: NonNull<T>, allocator: A) -> Self {
         Self { ptr, allocator }
     }
 
@@ -218,7 +226,7 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
     /// of a `Pin`.
     ///
     /// `A: PinSafeAllocator` so that leaking the `Pin` can't free the block under a pinned value.
-    pub const fn into_pin(this: Self) -> Pin<Self>
+    pub fn into_pin(this: Self) -> Pin<Self>
     where
         A: PinSafeAllocator,
     {
@@ -239,11 +247,9 @@ impl<T: ?Sized> Box<T, DefaultAllocator> {
     ///
     /// # Safety
     ///
-    /// - For non-zero-sized types, the pointer must be valid and have been allocated
-    ///   by the default allocator.
-    /// - For zero-sized types (ZSTs), the pointer must be non-null and properly aligned.
-    ///   Consider using `NonNull::dangling()` to obtain such a pointer.
-    pub const unsafe fn from_raw(ptr: *mut T) -> Self {
+    /// - `ptr` must satisfy the requirements of [`Box::from_raw_in`] with [`DefaultAllocator`].
+    pub unsafe fn from_raw(ptr: *mut T) -> Self {
+        // SAFETY: The caller guarantees the requirements of `from_raw_in`.
         unsafe { Self::from_raw_in(ptr, DefaultAllocator) }
     }
 
@@ -251,11 +257,10 @@ impl<T: ?Sized> Box<T, DefaultAllocator> {
     ///
     /// # Safety
     ///
-    /// - For non-zero-sized types, the pointer must be valid and have been allocated
-    ///   by the default allocator.
-    /// - For zero-sized types (ZSTs), the pointer must be non-null and properly aligned.
-    ///   Consider using `NonNull::dangling()` to obtain such a pointer.
-    pub const unsafe fn from_non_null(ptr: NonNull<T>) -> Self {
+    /// - `ptr` must satisfy the requirements of [`Box::from_non_null_in`] with
+    ///   [`DefaultAllocator`].
+    pub unsafe fn from_non_null(ptr: NonNull<T>) -> Self {
+        // SAFETY: The caller guarantees the requirements of `from_non_null_in`.
         unsafe { Self::from_non_null_in(ptr, DefaultAllocator) }
     }
 
@@ -290,10 +295,10 @@ impl<T, A: Allocator> Box<[T], A> {
     /// Creates an empty slice Box.
     ///
     /// Infallible because it doesn't allocate memory.
-    pub const fn empty_slice_in(allocator: A) -> Self {
-        // SAFETY: `NonNull::from_ref(&[])` creates a non-null pointer with the
-        // proper alignment.
-        unsafe { Self::from_non_null_in(NonNull::from_ref(&[]), allocator) }
+    fn empty_slice_in(allocator: A) -> Self {
+        let ptr = NonNull::slice_from_raw_parts(NonNull::<T>::dangling(), 0);
+        // SAFETY: `ptr` is non-null, aligned for `T`, and has zero byte size (`len == 0`).
+        unsafe { Self::from_non_null_in(ptr, allocator) }
     }
 
     /// Tries to allocate a new slice of the given length.
@@ -413,12 +418,6 @@ impl<T, A: Allocator> Box<[T], A> {
         let b =
             unsafe { Box::from_non_null_in(NonNull::slice_from_raw_parts(base, len), allocator) };
         Ok(Box::into_pin(b))
-    }
-}
-
-impl<T> Box<[T], DefaultAllocator> {
-    pub const fn empty_slice() -> Self {
-        Self::empty_slice_in(DefaultAllocator)
     }
 }
 
@@ -628,7 +627,7 @@ impl<T, A: Allocator> Box<MaybeUninit<T>, A> {
 
 impl<T> Default for Box<[T]> {
     fn default() -> Self {
-        Self::empty_slice()
+        Self::empty_slice_in(DefaultAllocator)
     }
 }
 
@@ -900,7 +899,7 @@ impl<T, A: Allocator> BoxInExt<T, A> for Box<T, A> {
 impl<T> BoxSliceExt<T> for Box<[T]> {
     #[inline]
     fn empty_slice() -> Self {
-        Box::empty_slice()
+        Box::empty_slice_in(DefaultAllocator)
     }
     #[inline]
     fn try_new_uninit_slice(len: usize) -> Result<Box<[MaybeUninit<T>]>, AllocError> {

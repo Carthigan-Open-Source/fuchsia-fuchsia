@@ -82,6 +82,8 @@ btf::add_fx_cli_deps() {
     "tools/devshell/fx_cli/metadata.py"
     "tools/devshell/fx_cli/metrics.py"
     "tools/devshell/fx_cli/registry.py"
+    "tools/devshell/fx_cli/set_prewarm.py"
+    "tools/devshell/fx_cli/set_rbe.py"
     "tools/devshell/fx_cli/suggestions.py"
     "tools/devshell/lib/agent_session_ids.txt"
     "tools/devshell/lib/agents.txt"

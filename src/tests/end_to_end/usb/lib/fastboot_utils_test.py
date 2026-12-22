@@ -4,6 +4,7 @@
 """Unit tests for usb_lib.fastboot_utils."""
 
 import asyncio
+import typing
 import unittest
 from unittest import mock
 
@@ -18,8 +19,11 @@ from usb_lib import fastboot_utils
 
 
 def _make_mock_dut() -> mock.MagicMock:
-    dut = mock.create_autospec(
-        fuchsia_device.FuchsiaDevice, instance=True, spec_set=True
+    dut = typing.cast(
+        mock.MagicMock,
+        mock.create_autospec(
+            fuchsia_device.FuchsiaDevice, instance=True, spec_set=True
+        ),
     )
     dut.fastboot = mock.create_autospec(
         fastboot_transport.Fastboot, instance=True, spec_set=True
@@ -31,8 +35,11 @@ def _make_mock_dut() -> mock.MagicMock:
 
 
 def _make_mock_power_hub() -> mock.MagicMock:
-    return mock.create_autospec(
-        usb_power_hub.UsbPowerHub, instance=True, spec_set=True
+    return typing.cast(
+        mock.MagicMock,
+        mock.create_autospec(
+            usb_power_hub.UsbPowerHub, instance=True, spec_set=True
+        ),
     )
 
 

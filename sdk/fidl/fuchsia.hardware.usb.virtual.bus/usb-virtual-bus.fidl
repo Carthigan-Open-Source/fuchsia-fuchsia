@@ -9,32 +9,43 @@ using zx;
 closed protocol Bus {
     /// Enables the virtual bus. This creates the virtual host and device child nodes.
     /// Returns ZX_OK if already enabled or successfully enabled.
+    /// Returns ZX_ERR_BAD_STATE if Disable is currently in progress.
     /// Returns ZX_ERR_INTERNAL if child node creation fails.
     strict Enable() -> (struct {
         status zx.Result;
     });
-    /// Disables the virtual bus. This disconnects the simulated cable and
-    /// destroys the child nodes.
+    /// Disables the virtual bus. This disconnects the simulated cable, waits for any
+    /// in-flight link transition to finish disconnecting, and destroys the child nodes.
+    /// Concurrent Disable calls coalesce onto the in-flight disable; any pending Connect
+    /// calls fail with ZX_ERR_BAD_STATE.
     /// Returns ZX_OK if successfully disabled or already disabled.
-    /// Returns ZX_ERR_BAD_STATE if a Connect or Disconnect operation is in progress.
     /// Returns ZX_ERR_INTERNAL if child node removal or underlying disconnection fails.
     strict Disable() -> (struct {
         status zx.Result;
     });
-    /// Simulates a USB connected event.
-    /// This initiates a 2-phase asynchronous connection via DCI and then HCI.
-    /// Returns ZX_OK if successfully connected or already in the connected state.
-    /// Returns ZX_ERR_BAD_STATE if an operation (Connect/Disconnect) is in progress,
-    /// or if the virtual bus or its interfaces are not initialized.
+    /// Simulates attaching the USB cable.
+    /// The virtual link connects asynchronously (DCI first, then HCI) once both the cable
+    /// is attached and the peripheral controller has started DCI.
+    /// Returns ZX_OK immediately if DCI is currently stopped (enumeration starts once the
+    /// peripheral starts DCI) or if already connected.
+    /// If DCI is started, waits for the link connection (or any in-flight peripheral
+    /// disconnect-and-reconnect bounce) to finish before returning ZX_OK; concurrent Connect
+    /// calls coalesce onto the in-flight connection.
+    /// Returns ZX_ERR_BAD_STATE if the virtual bus is not initialized, if DCI is started
+    /// without an initialized DCI interface, if Disable is in progress, or if a FIDL
+    /// Disconnect is currently in flight.
     /// Returns ZX_ERR_INTERNAL if the underlying DCI or HCI operations fail.
     strict Connect() -> (struct {
         status zx.Result;
     });
-    /// Simulates a USB disconnect event.
-    /// This initiates a 2-phase asynchronous disconnection via HCI and then DCI.
+    /// Simulates detaching the USB cable.
+    /// If the link is active or transitioning, initiates or waits for a 2-phase asynchronous
+    /// disconnection (HCI first, then DCI) to complete; concurrent Disconnect calls coalesce
+    /// onto the in-flight disconnection.
     /// Returns ZX_OK if successfully disconnected or already in the disconnected state.
-    /// Returns ZX_ERR_BAD_STATE if an operation (Connect/Disconnect) is in progress.
-    /// Returns ZX_ERR_INTERNAL if the underlying DCI or HCI operations fail.
+    /// Returns ZX_ERR_BAD_STATE if the virtual bus is not initialized, if Disable is in
+    /// progress, or if a FIDL Connect is currently in flight.
+    /// Returns ZX_ERR_INTERNAL if the underlying HCI or DCI operations fail.
     strict Disconnect() -> (struct {
         status zx.Result;
     });

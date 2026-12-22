@@ -2,7 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::error::ReadError;
+use crate::circular::advance_offset;
+use crate::error::{InternalWriteError, ReadError};
 use std::cmp::Ordering;
 use std::mem::{offset_of, size_of};
 use zerocopy::little_endian::U32;
@@ -111,17 +112,20 @@ impl RingBufferHeader {
         self.0.live_records.get()
     }
 
-    /// Returns the count of records evicted due to capacity (wrapping on `u32` overflow).
+    /// Returns the count of records evicted due to capacity (saturating at `u32::MAX`).
     #[inline]
     pub const fn dropped_records(&self) -> u32 {
         self.0.dropped_records.get()
     }
 
     /// Returns the number of times `write_head` has wrapped around the end of the payload
-    /// (wrapping on `u32` overflow).
+    /// (wrapping modulo `2^32`).
     ///
     /// Total bytes written since initialization (or the last clear) is
-    /// `write_head_wraparounds * capacity + write_head` (modulo `2^32 * capacity`).
+    /// `write_head_wraparounds * capacity + write_head` modulo `2^32 * capacity`. Because
+    /// `write_head_wraparounds` wraps rather than saturates, readers can track deltas across
+    /// overflow using `new_wraparounds.wrapping_sub(old_wraparounds)` as long as fewer than `2^32`
+    /// wraparounds occurred between snapshots.
     #[inline]
     pub const fn write_head_wraparounds(&self) -> u32 {
         self.0.write_head_wraparounds.get()
@@ -135,8 +139,6 @@ impl RingBufferHeader {
     }
 }
 
-// TODO(https://fxbug.dev/573704688): Remove once the reader and writer modules are added.
-#[allow(dead_code)]
 impl RingBufferHeader {
     /// Constructs a fresh, empty header for a ring buffer with `capacity` usable payload bytes.
     ///
@@ -162,8 +164,150 @@ impl RingBufferHeader {
         self.0.as_bytes()
     }
 
+    /// Validates header invariants required before mutating via [`Self::record_eviction`] or
+    /// [`Self::record_append`], returning `used_bytes`.
+    ///
+    /// Unlike [`Self::validate`], this permits the transient empty state (`live_records == 0`
+    /// with equal non-zero `read_head` and `write_head`) between draining eviction and the
+    /// subsequent append.
+    fn validate_transition_header(&self) -> Result<u32, InternalWriteError> {
+        if self.magic() != HEADER_MAGIC || (self.capacity() as usize) > MAX_CAPACITY {
+            return Err(InternalWriteError::CorruptedHeader);
+        }
+        let used_bytes = self.used_bytes().map_err(|_| InternalWriteError::CorruptedHeader)?;
+        if self.live_records() > used_bytes {
+            return Err(InternalWriteError::CorruptedHeader);
+        }
+        Ok(used_bytes)
+    }
+
+    /// Advances `read_head` past an evicted record of `evicted_bytes`, decrements `live_records`,
+    /// and increments `dropped_records` (saturating at `u32::MAX`).
+    ///
+    /// Returns `(remaining_used_bytes, remaining_free_bytes)` after the eviction. Does not reset
+    /// `read_head` and `write_head` to `0` when eviction transiently drains all live records, so
+    /// total-bytes-written accounting stays accurate when the subsequent append restores
+    /// `live_records == 1`. Leaves `self` unchanged on error.
+    ///
+    /// # Errors
+    ///
+    /// - [`InternalWriteError::CorruptedHeader`] if the header itself is invalid or evicting leaves
+    ///   more live records than remaining occupied bytes.
+    /// - [`InternalWriteError::AttemptedToEvictZeroBytes`] if `evicted_bytes == 0`.
+    /// - [`InternalWriteError::NoLiveRecords`] if the header has no live records to evict.
+    /// - [`InternalWriteError::EvictionExceedsUsedBytes`] if `evicted_bytes` exceeds occupied
+    ///   bytes.
+    /// - [`InternalWriteError::DroppingLastRecordLeftUsedBytes`] if evicting the last live record
+    ///   still leaves non-zero occupied bytes.
+    /// - [`InternalWriteError::ArithmeticOverflow`] if checked offset or length arithmetic
+    ///   overflows.
+    pub(crate) fn record_eviction(
+        &mut self,
+        evicted_bytes: u32,
+    ) -> Result<(u32, u32), InternalWriteError> {
+        let capacity = self.capacity();
+        let used_bytes = self.validate_transition_header()?;
+        if evicted_bytes == 0 {
+            return Err(InternalWriteError::AttemptedToEvictZeroBytes);
+        }
+        let next_live_records =
+            self.live_records().checked_sub(1).ok_or(InternalWriteError::NoLiveRecords)?;
+        if evicted_bytes > used_bytes {
+            return Err(InternalWriteError::EvictionExceedsUsedBytes { evicted_bytes, used_bytes });
+        }
+        let next_used_bytes =
+            used_bytes.checked_sub(evicted_bytes).ok_or(InternalWriteError::ArithmeticOverflow)?;
+        if next_live_records == 0 && next_used_bytes != 0 {
+            return Err(InternalWriteError::DroppingLastRecordLeftUsedBytes {
+                remaining_used_bytes: next_used_bytes,
+            });
+        }
+        if next_live_records > next_used_bytes {
+            return Err(InternalWriteError::CorruptedHeader);
+        }
+        let (next_read_head, _) = advance_offset(self.read_head(), evicted_bytes, capacity)
+            .ok_or(InternalWriteError::ArithmeticOverflow)?;
+        let next_free_bytes =
+            capacity.checked_sub(next_used_bytes).ok_or(InternalWriteError::ArithmeticOverflow)?;
+
+        self.0.read_head = U32::new(next_read_head);
+        self.0.live_records = U32::new(next_live_records);
+        self.0.dropped_records = U32::new(self.dropped_records().saturating_add(1));
+        Ok((next_used_bytes, next_free_bytes))
+    }
+
+    /// Advances `write_head` past an appended record frame of `written_bytes`, increments
+    /// `write_head_wraparounds` (wrapping modulo `2^32`) if `write_head` wrapped across `capacity`,
+    /// and increments `live_records`.
+    ///
+    /// Leaves `self` unchanged on error.
+    ///
+    /// # Errors
+    ///
+    /// - [`InternalWriteError::CorruptedHeader`] if the header itself is invalid.
+    /// - [`InternalWriteError::AttemptedToAppendZeroBytes`] if `written_bytes == 0`.
+    /// - [`InternalWriteError::LengthExceedsCapacity`] if `written_bytes` exceeds
+    ///   [`Self::capacity`].
+    /// - [`InternalWriteError::InsufficientSpace`] if `written_bytes` exceeds available free bytes.
+    /// - [`InternalWriteError::ArithmeticOverflow`] if checked offset, length, or record-count
+    ///   arithmetic overflows.
+    pub(crate) fn record_append(&mut self, written_bytes: u32) -> Result<(), InternalWriteError> {
+        let capacity = self.capacity();
+        let used_bytes = self.validate_transition_header()?;
+        if written_bytes == 0 {
+            return Err(InternalWriteError::AttemptedToAppendZeroBytes);
+        }
+        if written_bytes > capacity {
+            return Err(InternalWriteError::LengthExceedsCapacity {
+                length: written_bytes as usize,
+                capacity,
+            });
+        }
+        let free_bytes =
+            capacity.checked_sub(used_bytes).ok_or(InternalWriteError::ArithmeticOverflow)?;
+        if written_bytes > free_bytes {
+            return Err(InternalWriteError::InsufficientSpace {
+                needed: written_bytes,
+                available: free_bytes,
+            });
+        }
+        let (next_write_head, wrapped) = advance_offset(self.write_head(), written_bytes, capacity)
+            .ok_or(InternalWriteError::ArithmeticOverflow)?;
+        let next_live_records =
+            self.live_records().checked_add(1).ok_or(InternalWriteError::ArithmeticOverflow)?;
+
+        self.0.write_head = U32::new(next_write_head);
+        if wrapped {
+            self.0.write_head_wraparounds = U32::new(self.write_head_wraparounds().wrapping_add(1));
+        }
+        self.0.live_records = U32::new(next_live_records);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_read_head(&mut self, read_head: u32) {
+        self.0.read_head = U32::new(read_head);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_write_head(&mut self, write_head: u32) {
+        self.0.write_head = U32::new(write_head);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dropped_records(&mut self, dropped_records: u32) {
+        self.0.dropped_records = U32::new(dropped_records);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_write_head_wraparounds(&mut self, write_head_wraparounds: u32) {
+        self.0.write_head_wraparounds = U32::new(write_head_wraparounds);
+    }
+
     /// Parses and validates the header at the start of `bytes`, returning
     /// `(header, payload_slice, used_bytes)`.
+    // TODO(https://fxbug.dev/573704688): Remove once the reader module is added.
+    #[allow(dead_code)]
     pub(crate) fn parse_from_prefix(bytes: &[u8]) -> Result<(Self, &[u8], u32), ReadError> {
         let (raw, payload) = RawHeader::read_from_prefix(bytes)
             .map_err(|_| ReadError::BufferTooSmall { actual: bytes.len(), min: HEADER_SIZE })?;
@@ -701,5 +845,366 @@ mod tests {
             ..RingBufferHeader::new(u32::MAX).0
         });
         assert_eq!(full_max.used_bytes(), Ok(u32::MAX));
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_advances_read_head_and_increments_dropped_records() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(2),
+            write_head: U32::new(10),
+            live_records: U32::new(3),
+            ..RingBufferHeader::new(16).0
+        });
+        assert_eq!(header.record_eviction(3), Ok((5, 11)));
+        assert_eq!(header.read_head(), 5);
+        assert_eq!(header.write_head(), 10);
+        assert_eq!(header.live_records(), 2);
+        assert_eq!(header.dropped_records(), 1);
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_wraps_read_head_across_capacity() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(14),
+            write_head: U32::new(4),
+            live_records: U32::new(2),
+            ..RingBufferHeader::new(16).0
+        });
+        assert_eq!(header.record_eviction(4), Ok((2, 14)));
+        assert_eq!(header.read_head(), 2);
+        assert_eq!(header.live_records(), 1);
+        assert_eq!(header.dropped_records(), 1);
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_draining_last_record_preserves_nonzero_heads() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(3),
+            write_head: U32::new(7),
+            live_records: U32::new(1),
+            ..RingBufferHeader::new(16).0
+        });
+        assert_eq!(header.record_eviction(4), Ok((0, 16)));
+        assert_eq!(header.read_head(), 7);
+        assert_eq!(header.write_head(), 7);
+        assert_eq!(header.live_records(), 0);
+        assert_eq!(header.dropped_records(), 1);
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_from_full_buffer_at_nonzero_equal_heads() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(6),
+            write_head: U32::new(6),
+            live_records: U32::new(2),
+            ..RingBufferHeader::new(10).0
+        });
+        assert_eq!(header.record_eviction(5), Ok((5, 5)));
+        assert_eq!(header.read_head(), 1);
+        assert_eq!(header.write_head(), 6);
+        assert_eq!(header.live_records(), 1);
+        assert_eq!(header.dropped_records(), 1);
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_single_full_record_at_nonzero_equal_heads() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(6),
+            write_head: U32::new(6),
+            live_records: U32::new(1),
+            ..RingBufferHeader::new(10).0
+        });
+        assert_eq!(header.record_eviction(10), Ok((0, 10)));
+        assert_eq!(header.read_head(), 6);
+        assert_eq!(header.write_head(), 6);
+        assert_eq!(header.live_records(), 0);
+        assert_eq!(header.dropped_records(), 1);
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_rejects_transient_empty_nonzero_equal_heads() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(6),
+            write_head: U32::new(6),
+            live_records: U32::new(0),
+            ..RingBufferHeader::new(10).0
+        });
+        let original = header;
+        assert_eq!(header.record_eviction(1), Err(InternalWriteError::NoLiveRecords));
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_saturates_dropped_records_at_u32_max() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(0),
+            write_head: U32::new(4),
+            live_records: U32::new(1),
+            dropped_records: U32::new(u32::MAX),
+            ..RingBufferHeader::new(8).0
+        });
+        assert_eq!(header.record_eviction(4), Ok((0, 8)));
+        assert_eq!(header.dropped_records(), u32::MAX);
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_rejects_empty_header() {
+        let mut header = RingBufferHeader::new(8);
+        let original = header;
+        assert_eq!(header.record_eviction(1), Err(InternalWriteError::NoLiveRecords));
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_rejects_zero_evicted_bytes() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(0),
+            write_head: U32::new(4),
+            live_records: U32::new(2),
+            ..RingBufferHeader::new(8).0
+        });
+        let original = header;
+        assert_eq!(header.record_eviction(0), Err(InternalWriteError::AttemptedToEvictZeroBytes));
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_rejects_evicted_bytes_exceeding_used_bytes() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(0),
+            write_head: U32::new(4),
+            live_records: U32::new(1),
+            ..RingBufferHeader::new(8).0
+        });
+        let original = header;
+        assert_eq!(
+            header.record_eviction(5),
+            Err(InternalWriteError::EvictionExceedsUsedBytes { evicted_bytes: 5, used_bytes: 4 })
+        );
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_rejects_draining_last_record_with_remaining_used_bytes() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(0),
+            write_head: U32::new(4),
+            live_records: U32::new(1),
+            ..RingBufferHeader::new(8).0
+        });
+        let original = header;
+        assert_eq!(
+            header.record_eviction(3),
+            Err(InternalWriteError::DroppingLastRecordLeftUsedBytes { remaining_used_bytes: 1 })
+        );
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_rejects_remaining_live_records_exceeding_used_bytes() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(0),
+            write_head: U32::new(4),
+            live_records: U32::new(3),
+            ..RingBufferHeader::new(8).0
+        });
+        let original = header;
+        assert_eq!(header.record_eviction(3), Err(InternalWriteError::CorruptedHeader));
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_rejects_invalid_header() {
+        let mut header = RingBufferHeader::new(0);
+        let original = header;
+        assert_eq!(header.record_eviction(1), Err(InternalWriteError::CorruptedHeader));
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_append_advances_write_head_without_wraparound() {
+        let mut header = RingBufferHeader::new(16);
+        assert_eq!(header.record_append(5), Ok(()));
+        assert_eq!(header.read_head(), 0);
+        assert_eq!(header.write_head(), 5);
+        assert_eq!(header.live_records(), 1);
+        assert_eq!(header.write_head_wraparounds(), 0);
+    }
+
+    #[fuchsia::test]
+    fn record_append_wraps_write_head_and_increments_wraparounds() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(10),
+            write_head: U32::new(14),
+            live_records: U32::new(1),
+            ..RingBufferHeader::new(16).0
+        });
+        assert_eq!(header.record_append(5), Ok(()));
+        assert_eq!(header.write_head(), 3);
+        assert_eq!(header.live_records(), 2);
+        assert_eq!(header.write_head_wraparounds(), 1);
+    }
+
+    #[fuchsia::test]
+    fn record_append_exact_end_increments_wraparounds() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(0),
+            write_head: U32::new(4),
+            live_records: U32::new(1),
+            ..RingBufferHeader::new(8).0
+        });
+        assert_eq!(header.record_append(4), Ok(()));
+        assert_eq!(header.write_head(), 0);
+        assert_eq!(header.live_records(), 2);
+        assert_eq!(header.write_head_wraparounds(), 1);
+    }
+
+    #[fuchsia::test]
+    fn record_append_after_transient_empty_nonzero_heads() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(6),
+            write_head: U32::new(6),
+            live_records: U32::new(0),
+            ..RingBufferHeader::new(10).0
+        });
+        assert_eq!(header.record_append(10), Ok(()));
+        assert_eq!(header.read_head(), 6);
+        assert_eq!(header.write_head(), 6);
+        assert_eq!(header.live_records(), 1);
+        assert_eq!(header.write_head_wraparounds(), 1);
+    }
+
+    #[fuchsia::test]
+    fn record_append_non_wrapping_after_transient_empty_nonzero_heads() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(6),
+            write_head: U32::new(6),
+            live_records: U32::new(0),
+            ..RingBufferHeader::new(10).0
+        });
+        assert_eq!(header.record_append(3), Ok(()));
+        assert_eq!(header.read_head(), 6);
+        assert_eq!(header.write_head(), 9);
+        assert_eq!(header.live_records(), 1);
+        assert_eq!(header.write_head_wraparounds(), 0);
+    }
+
+    #[fuchsia::test]
+    fn record_append_rejects_full_buffer_at_nonzero_equal_heads() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(6),
+            write_head: U32::new(6),
+            live_records: U32::new(2),
+            ..RingBufferHeader::new(10).0
+        });
+        let original = header;
+        assert_eq!(
+            header.record_append(1),
+            Err(InternalWriteError::InsufficientSpace { needed: 1, available: 0 })
+        );
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_append_wraps_write_head_wraparounds_at_u32_max() {
+        let mut header = RingBufferHeader(RawHeader {
+            write_head_wraparounds: U32::new(u32::MAX),
+            ..RingBufferHeader::new(4).0
+        });
+        assert_eq!(header.record_append(4), Ok(()));
+        assert_eq!(header.write_head(), 0);
+        assert_eq!(header.write_head_wraparounds(), 0);
+        assert_eq!(header.live_records(), 1);
+    }
+
+    #[fuchsia::test]
+    fn record_append_rejects_zero_written_bytes() {
+        let mut header = RingBufferHeader::new(8);
+        let original = header;
+        assert_eq!(header.record_append(0), Err(InternalWriteError::AttemptedToAppendZeroBytes));
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_append_rejects_written_bytes_exceeding_capacity() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(0),
+            write_head: U32::new(5),
+            live_records: U32::new(1),
+            ..RingBufferHeader::new(8).0
+        });
+        let original = header;
+        assert_eq!(
+            header.record_append(9),
+            Err(InternalWriteError::LengthExceedsCapacity { length: 9, capacity: 8 })
+        );
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_append_rejects_written_bytes_exceeding_free_bytes() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(0),
+            write_head: U32::new(5),
+            live_records: U32::new(1),
+            ..RingBufferHeader::new(8).0
+        });
+        let original = header;
+        assert_eq!(
+            header.record_append(4),
+            Err(InternalWriteError::InsufficientSpace { needed: 4, available: 3 })
+        );
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_append_rejects_invalid_header() {
+        let mut header = RingBufferHeader::new(0);
+        let original = header;
+        assert_eq!(header.record_append(1), Err(InternalWriteError::CorruptedHeader));
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_append_rejects_live_records_exceeding_used_bytes() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(0),
+            write_head: U32::new(2),
+            live_records: U32::new(5),
+            ..RingBufferHeader::new(8).0
+        });
+        let original = header;
+        assert_eq!(header.record_append(1), Err(InternalWriteError::CorruptedHeader));
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_eviction_rejects_live_records_exceeding_used_bytes() {
+        let mut header = RingBufferHeader(RawHeader {
+            read_head: U32::new(0),
+            write_head: U32::new(2),
+            live_records: U32::new(5),
+            ..RingBufferHeader::new(8).0
+        });
+        let original = header;
+        assert_eq!(header.record_eviction(0), Err(InternalWriteError::CorruptedHeader));
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_append_rejects_invalid_magic() {
+        let mut header =
+            RingBufferHeader(RawHeader { magic: *b"NOPE", ..RingBufferHeader::new(8).0 });
+        let original = header;
+        assert_eq!(header.record_append(1), Err(InternalWriteError::CorruptedHeader));
+        assert_eq!(header, original);
+    }
+
+    #[fuchsia::test]
+    fn record_append_rejects_capacity_exceeding_max() {
+        let mut header = RingBufferHeader::new((MAX_CAPACITY + 1) as u32);
+        let original = header;
+        assert_eq!(header.record_append(1), Err(InternalWriteError::CorruptedHeader));
+        assert_eq!(header, original);
     }
 }

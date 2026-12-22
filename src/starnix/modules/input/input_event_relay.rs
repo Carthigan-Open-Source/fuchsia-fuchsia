@@ -80,6 +80,7 @@ use futures::channel::oneshot::Sender;
 use futures::executor::block_on;
 use futures::{FutureExt as _, StreamExt as _};
 use sorted_vec_map::SortedVecMap;
+use starnix_core::device::DeviceMode;
 use starnix_core::device::kobject::Device;
 use starnix_core::power::{ContainerWakingStream, create_proxy_for_wake_events_counter};
 use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
@@ -96,8 +97,9 @@ use starnix_sync::{
     LockDepMutex,
 };
 use starnix_types::time::{duration_from_timeval, timeval_from_time};
+use starnix_uapi::device_id::{DeviceId as StarnixDeviceId, INPUT_MAJOR};
 use starnix_uapi::errors::Errno;
-use starnix_uapi::{error, uapi};
+use starnix_uapi::{errno, error, uapi};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -585,6 +587,7 @@ impl InputEventsRelay {
     }
 
     fn remove_device(&mut self, current_task: &CurrentTask, device_id: DeviceId) {
+        self.lid_gates.remove(&device_id);
         if let Some(mut device_state) = self.devices.remove(&device_id) {
             if let Some(starnix_device) = device_state.starnix_device.take() {
                 InputDevice::unregister(current_task, starnix_device);
@@ -1539,7 +1542,6 @@ impl InputEventsRelay {
                             return;
                         };
                         self.device_infos.lock().remove(&device_id);
-                        self.lid_gates.remove(&device_id);
                         self.remove_device(current_task, device_id);
                     }
                     action => {
@@ -2210,6 +2212,30 @@ fn parse_phys(info: Option<&fuiinput::DeviceInformation>) -> Option<String> {
     info.and_then(|info| info.physical_location.as_ref()).filter(|s| !s.is_empty()).cloned()
 }
 
+/// Inserts `info` into `device_infos` for `device_id`, merging any metadata inserted concurrently
+/// (for example via `update_uinput_device`) into `info` so the registered `InputDevice` and map
+/// entry share the same `InputDeviceInfoHandle`.
+fn commit_new_device_info(
+    device_infos: &LockDepMutex<
+        SortedVecMap<DeviceId, InputDeviceInfoHandle>,
+        InputRelayDeviceInfosLock,
+    >,
+    device_id: DeviceId,
+    info: InputDeviceInfoHandle,
+) {
+    let mut device_infos = device_infos.lock();
+    if let Some(concurrent_info) = device_infos.get(&device_id) {
+        let updated = concurrent_info.lock().clone();
+        let mut target = info.lock();
+        target.input_id = updated.input_id;
+        target.name = updated.name;
+        if updated.phys.is_some() {
+            target.phys = updated.phys;
+        }
+    }
+    device_infos.insert(device_id, info);
+}
+
 fn register_and_add_device(
     current_task: &CurrentTask,
     devices_relay: &mut InputEventsRelay,
@@ -2269,15 +2295,13 @@ fn register_and_add_device(
     } else {
         return error!(ENOTSUP);
     };
-    let info = {
-        let mut device_infos = devices_relay.device_infos.lock();
+    let (info, has_existing_info) = {
+        let device_infos = devices_relay.device_infos.lock();
         if let Some(info) = device_infos.get(&device_id) {
-            info.clone()
+            (info.clone(), true)
         } else {
             let phys = parse_phys(descriptor.device_information.as_ref());
-            let info = InputDeviceInfo::new_with_phys(default_input_id, default_name, phys);
-            device_infos.insert(device_id, info.clone());
-            info
+            (InputDeviceInfo::new_with_phys(default_input_id, default_name, phys), false)
         }
     };
 
@@ -2285,23 +2309,49 @@ fn register_and_add_device(
         InputDeviceType::Touch(_) => InputDevice::new_touch(
             display_width,
             display_height,
-            info,
+            info.clone(),
             &format!("touch_device_{}", device_id),
             &kernel.inspect_node,
         ),
         InputDeviceType::Keyboard => InputDevice::new_keyboard(
-            info,
+            info.clone(),
             &format!("keyboard_device_{}", device_id),
             &kernel.inspect_node,
         ),
         InputDeviceType::Mouse(_) => InputDevice::new_mouse(
-            info,
+            info.clone(),
             &format!("mouse_device_{}", device_id),
             &kernel.inspect_node,
         ),
     };
 
     devices_relay.remove_device(current_task, device_id);
+
+    // Collect minors already occupied in the relay range before mutating `SharedSourceDevices`
+    // (`set_display_size`, `acquire_for_relay`, or `set_device_inspect_status`), so normal
+    // capacity exhaustion returns `ENOSPC` without resetting an active direct-input lease's
+    // buffered events.
+    // Note: `DeviceRegistry` does not provide dynamic minor allocation or recycling for
+    // `INPUT_MAJOR`, so minors are tracked and recycled locally here while skipping any
+    // externally occupied char minors or `inputN`/`eventN` sysfs names.
+    let used_minors: HashSet<u32> = devices_relay
+        .devices
+        .values()
+        .map(|s| s.minor)
+        .chain(
+            kernel
+                .device_registry
+                .list_minor_devices(
+                    DeviceMode::Char,
+                    StarnixDeviceId::new_range(INPUT_MAJOR, crate::RELAY_MINOR_RANGE),
+                )
+                .into_iter()
+                .map(|(devt, _)| devt.minor()),
+        )
+        .collect();
+    if crate::RELAY_MINOR_RANGE.clone().all(|m| used_minors.contains(&m)) {
+        return error!(ENOSPC);
+    }
 
     if display_width > 0 && display_height > 0 {
         if let Some(shared) = &devices_relay.shared_source_devices {
@@ -2316,15 +2366,26 @@ fn register_and_add_device(
     });
     input_device.open_files.lock().set_device_inspect_status(input_device.inspect_status.clone());
 
-    // Allocate the lowest available minor number for this device within the relay range.
-    // Note: `DeviceRegistry` does not provide dynamic minor allocation or recycling for
-    // `INPUT_MAJOR`, so minors are tracked and recycled locally here.
-    let minor = crate::RELAY_MINOR_RANGE
-        .clone()
-        .find(|&m| !devices_relay.devices.values().any(|s| s.minor == m))
-        .expect("failed to allocate minor number");
+    let mut registered = None;
+    for candidate_minor in crate::RELAY_MINOR_RANGE {
+        if used_minors.contains(&candidate_minor) {
+            continue;
+        }
+        match input_device.clone().register(kernel, candidate_minor) {
+            Ok(dev) => {
+                registered = Some((dev, candidate_minor));
+                break;
+            }
+            Err(e) if e == errno!(EEXIST) || e == errno!(EBUSY) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (starnix_device, minor) = registered.ok_or_else(|| errno!(ENOSPC))?;
 
-    let starnix_device = input_device.clone().register(kernel, minor)?;
+    if !has_existing_info {
+        commit_new_device_info(&devices_relay.device_infos, device_id, info);
+    }
+
     let device_state = DeviceState {
         device_type,
         open_files: input_device.open_files,
@@ -2340,13 +2401,8 @@ fn register_and_add_device(
     };
     devices_relay.devices.insert(device_id, device_state);
     devices_relay.update_num_devices();
-    match lid_gate {
-        Some(lid_gate) => {
-            devices_relay.lid_gates.insert(device_id, lid_gate);
-        }
-        None => {
-            devices_relay.lid_gates.remove(&device_id);
-        }
+    if let Some(lid_gate) = lid_gate {
+        devices_relay.lid_gates.insert(device_id, lid_gate);
     }
     Ok(())
 }
@@ -6145,20 +6201,24 @@ mod test {
             let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
             let shared = direct_input.shared_source_devices();
 
-            let (mut relay, _relay_handle) = new_input_relay();
+            let (mut relay, relay_handle) = new_input_relay();
             relay.shared_source_devices = Some(shared.clone());
 
-            // Pre-occupy RELAY_MINOR_RANGE.start in kernel.device_registry so `register()` fails.
-            let occupying_device = crate::InputDevice::new_keyboard(
-                crate::InputDeviceInfo::new(KEYBOARD_INPUT_ID, "occupied".to_string()),
-                "occupied",
-                &kernel.inspect_node,
-            );
-            let _occupied_dev = occupying_device
-                .register(&kernel, crate::RELAY_MINOR_RANGE.start)
-                .expect("occupy minor");
+            // Pre-occupy all minors in RELAY_MINOR_RANGE in kernel.device_registry so the upfront
+            // `used_minors` check fails with ENOSPC before mutating `SharedSourceDevices`.
+            let mut occupied_devs: Vec<_> = crate::RELAY_MINOR_RANGE
+                .map(|minor| {
+                    let occupying_device = crate::InputDevice::new_keyboard(
+                        crate::InputDeviceInfo::new(KEYBOARD_INPUT_ID, format!("occupied_{minor}")),
+                        &format!("occupied_{minor}"),
+                        &kernel.inspect_node,
+                    );
+                    occupying_device.register(&kernel, minor).expect("occupy minor")
+                })
+                .collect();
 
-            // Case 1: No active direct lease -> `shared` entry is completely evicted on error.
+            // Case 1: No active direct lease -> `shared` entry is not created and `device_infos` is
+            // not leaked.
             const SOURCE_ID_1: u32 = 95;
             let err = register_and_add_device(
                 &current_task,
@@ -6171,12 +6231,31 @@ mod test {
                 1080,
                 2400,
             );
-            assert!(err.is_err());
+            assert_eq!(err, Err(errno!(ENOSPC)));
             assert!(!shared.contains(SOURCE_ID_1));
+            assert!(relay_handle.device_infos.lock().get(&SOURCE_ID_1).is_none());
 
-            // Case 2: Active direct lease -> `shared` keeps the entry, with `relay_active == false`.
+            // Case 2: Active direct lease with pre-open buffered events -> normal capacity
+            // exhaustion returns ENOSPC without calling `reset_for_relay_removal()`, clearing
+            // `buffered_events`, attaching a discarded inspect status, or leaking `device_infos`.
             const SOURCE_ID_2: u32 = 96;
-            let _direct_lease = shared.acquire_for_direct(SOURCE_ID_2);
+            let direct_lease = shared.acquire_for_direct(SOURCE_ID_2);
+            let reset_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reset_called_clone = reset_called.clone();
+            let sample_event = uapi::input_event {
+                time: timeval_from_time(zx::MonotonicInstant::from_nanos(10_000_000)),
+                type_: uapi::EV_SYN as u16,
+                code: uapi::SYN_REPORT as u16,
+                value: 0,
+            };
+            {
+                let mut open_files = direct_lease.open_files().lock();
+                open_files.set_on_reset_hook(move || {
+                    reset_called_clone.store(true, Ordering::Relaxed);
+                });
+                assert!(open_files.dispatch_events(&[sample_event]));
+                assert_eq!(open_files.buffered_events.len(), 1);
+            }
             let err2 = register_and_add_device(
                 &current_task,
                 &mut relay,
@@ -6188,10 +6267,104 @@ mod test {
                 1080,
                 2400,
             );
-            assert!(err2.is_err());
+            assert_eq!(err2, Err(errno!(ENOSPC)));
             assert!(shared.contains(SOURCE_ID_2));
             assert!(!shared.relay_active(SOURCE_ID_2));
             assert_eq!(shared.direct_count(SOURCE_ID_2), 1);
+            assert!(relay_handle.device_infos.lock().get(&SOURCE_ID_2).is_none());
+            assert!(!reset_called.load(Ordering::Relaxed));
+            {
+                let open_files = direct_lease.open_files().lock();
+                assert_eq!(open_files.buffered_events.len(), 1);
+                assert!(open_files.device_inspect_status().is_none());
+            }
+
+            // Case 3: Pre-existing `device_infos` entry (e.g. from uinput) is preserved on error.
+            const SOURCE_ID_3: u32 = 97;
+            let pre_existing_info = crate::InputDeviceInfo::new(
+                TOUCH_INPUT_ID,
+                "pre_existing_uinput_device".to_string(),
+            );
+            relay_handle.device_infos.lock().insert(SOURCE_ID_3, pre_existing_info.clone());
+            let err3 = register_and_add_device(
+                &current_task,
+                &mut relay,
+                SOURCE_ID_3,
+                fidl_fuchsia_ui_input::DeviceDescriptor {
+                    touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                    ..Default::default()
+                },
+                1080,
+                2400,
+            );
+            assert_eq!(err3, Err(errno!(ENOSPC)));
+            assert!(!shared.contains(SOURCE_ID_3));
+            let preserved = relay_handle
+                .device_infos
+                .lock()
+                .get(&SOURCE_ID_3)
+                .expect("pre-existing device_infos entry must be preserved")
+                .clone();
+            assert!(Arc::ptr_eq(&preserved, &pre_existing_info));
+
+            // Replace the last occupied char minor with a numberless `inputN` sysfs collision so
+            // `used_minors` leaves one candidate, `acquire_for_relay` runs, and `register()` fails
+            // with EEXIST across all remaining candidates -> `shared_lease` drop must still release
+            // `shared_source_devices`.
+            let last_minor = crate::RELAY_MINOR_RANGE.end - 1;
+            crate::InputDevice::unregister(
+                &current_task,
+                occupied_devs.pop().expect("last occupied device"),
+            );
+            let input_class = kernel.device_registry.objects.input_class();
+            let _occupied_sysfs = kernel
+                .device_registry
+                .add_numberless_device(
+                    format!("input{last_minor}").as_str().into(),
+                    None,
+                    input_class,
+                    starnix_core::fs::sysfs::build_device_directory,
+                )
+                .expect("occupy last input sysfs name");
+
+            // Case 4: Late `register()` failure with no direct lease -> `shared_lease` drop evicts
+            // the `shared` entry and does not leak `device_infos`.
+            const SOURCE_ID_4: u32 = 98;
+            let err4 = register_and_add_device(
+                &current_task,
+                &mut relay,
+                SOURCE_ID_4,
+                fidl_fuchsia_ui_input::DeviceDescriptor {
+                    touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                    ..Default::default()
+                },
+                1080,
+                2400,
+            );
+            assert_eq!(err4, Err(errno!(ENOSPC)));
+            assert!(!shared.contains(SOURCE_ID_4));
+            assert!(relay_handle.device_infos.lock().get(&SOURCE_ID_4).is_none());
+
+            // Case 5: Late `register()` failure with an active direct lease -> `shared_lease` drop
+            // keeps the entry with `relay_active == false` and does not leak `device_infos`.
+            const SOURCE_ID_5: u32 = 99;
+            let _direct_lease_5 = shared.acquire_for_direct(SOURCE_ID_5);
+            let err5 = register_and_add_device(
+                &current_task,
+                &mut relay,
+                SOURCE_ID_5,
+                fidl_fuchsia_ui_input::DeviceDescriptor {
+                    touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                    ..Default::default()
+                },
+                1080,
+                2400,
+            );
+            assert_eq!(err5, Err(errno!(ENOSPC)));
+            assert!(shared.contains(SOURCE_ID_5));
+            assert!(!shared.relay_active(SOURCE_ID_5));
+            assert_eq!(shared.direct_count(SOURCE_ID_5), 1);
+            assert!(relay_handle.device_infos.lock().get(&SOURCE_ID_5).is_none());
         })
         .await;
     }
@@ -8076,6 +8249,554 @@ mod test {
                 !post_reset_events.iter().any(|e| {
                     e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_RIGHT as u16
                 })
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_register_and_add_device_skips_conflicting_minors() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let (mut relay, relay_handle) = new_input_relay();
+            let first_minor = crate::RELAY_MINOR_RANGE.start;
+            let input_class = kernel.device_registry.objects.input_class();
+
+            // 1. Occupy `first_minor` as a char device (visible in `list_minor_devices`).
+            let occupying_device = crate::InputDevice::new_keyboard(
+                crate::InputDeviceInfo::new(KEYBOARD_INPUT_ID, "occupied_char".to_string()),
+                "occupied_char",
+                &kernel.inspect_node,
+            );
+            let _occupied_char =
+                occupying_device.register(&kernel, first_minor).expect("occupy char minor");
+
+            // 2. Occupy `input{first_minor + 1}` in sysfs without registering a char minor so
+            // `list_minor_devices` does not report it and `register()` must retry past `EEXIST`.
+            let _occupied_input_sysfs = kernel
+                .device_registry
+                .add_numberless_device(
+                    format!("input{}", first_minor + 1).as_str().into(),
+                    None,
+                    input_class.clone(),
+                    starnix_core::fs::sysfs::build_device_directory,
+                )
+                .expect("occupy input sysfs name");
+
+            // 3. Occupy `event{first_minor + 2}` in sysfs without registering a char minor so
+            // `input{first_minor + 2}` succeeds, `event{first_minor + 2}` fails with `EEXIST` and
+            // rolls back `input{first_minor + 2}`, and registration retries on `first_minor + 3`.
+            let _occupied_event_sysfs = kernel
+                .device_registry
+                .add_numberless_device(
+                    format!("event{}", first_minor + 2).as_str().into(),
+                    None,
+                    input_class.clone(),
+                    starnix_core::fs::sysfs::build_device_directory,
+                )
+                .expect("occupy event sysfs name");
+
+            const DEVICE_ID: u32 = 10;
+            register_and_add_device(
+                &current_task,
+                &mut relay,
+                DEVICE_ID,
+                fidl_fuchsia_ui_input::DeviceDescriptor {
+                    keyboard: Some(fidl_fuchsia_ui_input::KeyboardDescriptor::default()),
+                    ..Default::default()
+                },
+                700,
+                1200,
+            )
+            .expect("register_and_add_device should skip conflicting minors");
+
+            assert_eq!(
+                relay.devices.get(&DEVICE_ID).expect("device registered").minor,
+                first_minor + 3
+            );
+            assert_eq!(relay_handle.num_devices(), 1);
+            let _opened = open_input_event_device(&current_task, first_minor + 3);
+
+            // Verify that the transient `input{first_minor + 2}` parent created before
+            // `event{first_minor + 2}` collided was rolled back from the device registry.
+            let sysfs_root = &kernel.device_registry.objects.root;
+            assert!(
+                sysfs_root
+                    .lookup(
+                        format!("devices/virtual/input/input{}", first_minor + 2).as_str().into()
+                    )
+                    .is_none()
+            );
+            assert!(
+                sysfs_root
+                    .lookup(format!("class/input/input{}", first_minor + 2).as_str().into())
+                    .is_none()
+            );
+
+            // Occupy every remaining minor in RELAY_MINOR_RANGE with numberless `inputN` sysfs
+            // devices (invisible to `list_minor_devices`) and verify retrying past all `EEXIST`
+            // collisions exhausts the range with ENOSPC and does not leak `device_infos`.
+            let _occupied_rest: Vec<_> = ((first_minor + 4)..crate::RELAY_MINOR_RANGE.end)
+                .map(|minor| {
+                    kernel
+                        .device_registry
+                        .add_numberless_device(
+                            format!("input{minor}").as_str().into(),
+                            None,
+                            input_class.clone(),
+                            starnix_core::fs::sysfs::build_device_directory,
+                        )
+                        .expect("occupy remaining input sysfs name")
+                })
+                .collect();
+
+            const OVERFLOW_ID: u32 = 11;
+            let err = register_and_add_device(
+                &current_task,
+                &mut relay,
+                OVERFLOW_ID,
+                fidl_fuchsia_ui_input::DeviceDescriptor {
+                    keyboard: Some(fidl_fuchsia_ui_input::KeyboardDescriptor::default()),
+                    ..Default::default()
+                },
+                700,
+                1200,
+            );
+            assert_eq!(err, Err(errno!(ENOSPC)));
+            assert_eq!(relay.devices.len(), 1);
+            assert!(relay_handle.device_infos.lock().get(&OVERFLOW_ID).is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_register_and_add_device_exhausts_and_recycles_relay_minors() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            let shared = direct_input.shared_source_devices();
+
+            let (mut relay, relay_handle) = new_input_relay();
+            relay = relay.with_direct_input_manager(direct_input);
+            relay.lid_gate_config = Arc::new(LidTouchGateConfig {
+                disable_when_closed: vec!["gated_touch".to_string()],
+                disable_when_open: Vec::new(),
+            });
+
+            let relay_capacity = crate::RELAY_MINOR_RANGE.len() as u32;
+            for id in 1..=relay_capacity {
+                register_and_add_device(
+                    &current_task,
+                    &mut relay,
+                    id,
+                    fidl_fuchsia_ui_input::DeviceDescriptor {
+                        keyboard: Some(fidl_fuchsia_ui_input::KeyboardDescriptor::default()),
+                        ..Default::default()
+                    },
+                    700,
+                    1200,
+                )
+                .expect("register relay device within capacity");
+            }
+
+            assert_eq!(relay.devices.len(), relay_capacity as usize);
+            assert_eq!(relay_handle.num_devices(), u64::from(relay_capacity));
+            assert_eq!(
+                list_all_input_char_minors(&kernel),
+                crate::RELAY_MINOR_RANGE.collect::<Vec<_>>()
+            );
+
+            // Attempting to register a 65th device must fail cleanly with ENOSPC without panicking
+            // or leaking device_infos, shared_source_devices, or lid_gates.
+            let overflow_id = relay_capacity + 1;
+            let gated_touch_descriptor = || fidl_fuchsia_ui_input::DeviceDescriptor {
+                touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                device_information: Some(fidl_fuchsia_ui_input::DeviceInformation {
+                    product_name: Some("gated_touch".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let err = register_and_add_device(
+                &current_task,
+                &mut relay,
+                overflow_id,
+                gated_touch_descriptor(),
+                700,
+                1200,
+            );
+            assert_eq!(err, Err(errno!(ENOSPC)));
+            assert_eq!(relay.devices.len(), relay_capacity as usize);
+            assert_eq!(relay_handle.num_devices(), u64::from(relay_capacity));
+            assert!(relay_handle.device_infos.lock().get(&overflow_id).is_none());
+            assert!(!shared.contains(overflow_id));
+            assert!(relay.lid_gates.get(&overflow_id).is_none());
+            let _existing_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+
+            // Replacing an already-registered device succeeds even at full capacity because its
+            // previous minor is freed before allocating for the replacement.
+            const REPLACE_ID: u32 = 10;
+            let expected_minor = relay.devices.get(&REPLACE_ID).expect("existing device").minor;
+            register_and_add_device(
+                &current_task,
+                &mut relay,
+                REPLACE_ID,
+                fidl_fuchsia_ui_input::DeviceDescriptor {
+                    mouse: Some(fidl_fuchsia_ui_input::MouseDescriptor::default()),
+                    ..Default::default()
+                },
+                700,
+                1200,
+            )
+            .expect("replacing existing device should succeed at full capacity");
+            assert_eq!(relay.devices.len(), relay_capacity as usize);
+            assert_eq!(
+                relay.devices.get(&REPLACE_ID).expect("replaced device").minor,
+                expected_minor
+            );
+
+            // Removing one device recycles its minor so a new registration succeeds.
+            relay.device_infos.lock().remove(&REPLACE_ID);
+            relay.remove_device(&current_task, REPLACE_ID);
+            assert_eq!(relay.devices.len(), (relay_capacity - 1) as usize);
+            assert_eq!(relay_handle.num_devices(), u64::from(relay_capacity - 1));
+
+            register_and_add_device(
+                &current_task,
+                &mut relay,
+                overflow_id,
+                gated_touch_descriptor(),
+                700,
+                1200,
+            )
+            .expect("registering after removal should recycle freed minor");
+            assert_eq!(relay.devices.len(), relay_capacity as usize);
+            assert_eq!(relay_handle.num_devices(), u64::from(relay_capacity));
+            assert_eq!(
+                relay.devices.get(&overflow_id).expect("newly registered device").minor,
+                expected_minor
+            );
+            assert!(relay_handle.device_infos.lock().get(&overflow_id).is_some());
+            assert!(shared.contains(overflow_id));
+            assert!(shared.relay_active(overflow_id));
+            assert!(relay.lid_gates.get(&overflow_id).is_some());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_device_listener_handles_more_than_64_devices_without_panicking() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let relay_env = start_test_relay_with_device_listener(&kernel, None, 700, 1200).await;
+
+            let relay_capacity = crate::RELAY_MINOR_RANGE.len() as u32;
+            for id in 1..=relay_capacity {
+                relay_env
+                    .device_listener_proxy
+                    .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                        device_id: Some(id),
+                        action: Some(fidl_fuchsia_ui_input::Action::Added),
+                        descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                            keyboard: Some(fidl_fuchsia_ui_input::KeyboardDescriptor::default()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .expect("send OnDeviceChanged(Added)");
+            }
+
+            while relay_env.relay_handle.num_devices() != u64::from(relay_capacity) {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            assert_eq!(
+                list_all_input_char_minors(&kernel),
+                crate::RELAY_MINOR_RANGE.collect::<Vec<_>>()
+            );
+
+            // Overflow RELAY_MINOR_RANGE via DeviceListener, then remove device 1. Because
+            // OnDeviceChanged events are processed in FIFO order, observing `num_devices() == 63`
+            // proves the overflow additions were handled without panicking the relay task.
+            let overflow_id_1 = relay_capacity + 1;
+            let overflow_id_2 = relay_capacity + 2;
+            for overflow_id in [overflow_id_1, overflow_id_2] {
+                relay_env
+                    .device_listener_proxy
+                    .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                        device_id: Some(overflow_id),
+                        action: Some(fidl_fuchsia_ui_input::Action::Added),
+                        descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                            keyboard: Some(fidl_fuchsia_ui_input::KeyboardDescriptor::default()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .expect("send overflow OnDeviceChanged(Added)");
+            }
+
+            const REMOVED_ID: u32 = 1;
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(REMOVED_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Removed),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Removed)");
+
+            while relay_env.relay_handle.num_devices() != u64::from(relay_capacity - 1) {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            assert!(relay_env.relay_handle.device_infos.lock().get(&overflow_id_1).is_none());
+            assert!(relay_env.relay_handle.device_infos.lock().get(&overflow_id_2).is_none());
+            assert!(relay_env.relay_handle.device_infos.lock().get(&REMOVED_ID).is_none());
+            assert_eq!(
+                list_all_input_char_minors(&kernel),
+                ((crate::RELAY_MINOR_RANGE.start + 1)..crate::RELAY_MINOR_RANGE.end)
+                    .collect::<Vec<_>>()
+            );
+
+            // A subsequent addition recycles the freed minor and exposes a working event device.
+            let recycled_id = relay_capacity + 3;
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(recycled_id),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        keyboard: Some(fidl_fuchsia_ui_input::KeyboardDescriptor::default()),
+                        device_information: Some(fidl_fuchsia_ui_input::DeviceInformation {
+                            vendor_id: Some(0x1234),
+                            product_id: Some(0x5678),
+                            version: Some(2),
+                            bus_type: Some(fidl_fuchsia_input::BusType::Virtual),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send post-removal OnDeviceChanged(Added)");
+
+            while relay_env.relay_handle.num_devices() != u64::from(relay_capacity) {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            assert_eq!(
+                list_all_input_char_minors(&kernel),
+                crate::RELAY_MINOR_RANGE.collect::<Vec<_>>()
+            );
+            let kbd_file = open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+            let user_addr = starnix_core::testing::map_memory(
+                &current_task,
+                starnix_uapi::user_address::UserAddress::default(),
+                4096,
+            );
+            assert_eq!(
+                kbd_file.ioctl(&current_task, uapi::EVIOCGID, user_addr.into()),
+                Ok(starnix_syscalls::SUCCESS)
+            );
+            let got_input_id: uapi::input_id = current_task
+                .read_object(starnix_uapi::user_address::UserRef::new(user_addr))
+                .expect("read input_id");
+            assert_eq!(
+                got_input_id,
+                uapi::input_id {
+                    bustype: uapi::BUS_VIRTUAL as u16,
+                    vendor: 0x1234,
+                    product: 0x5678,
+                    version: 2,
+                }
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_commit_new_device_info_merges_concurrent_uinput_update() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let (_relay, relay_handle) = new_input_relay();
+            let sysfs_root = &kernel.device_registry.objects.root;
+            let read_attr = |path: &str| -> String {
+                let node =
+                    sysfs_root.lookup(path.into()).unwrap_or_else(|| panic!("missing {path}"));
+                let file_ops =
+                    node.create_file_ops(&current_task, OpenFlags::RDONLY).expect("open attr");
+                let file = starnix_core::testing::anon_test_file(
+                    &current_task,
+                    file_ops,
+                    OpenFlags::RDONLY,
+                );
+                let mut buf = VecOutputBuffer::new(64);
+                let bytes_read = file.read(&current_task, &mut buf).expect("read attr");
+                String::from_utf8(Vec::from(&buf.data()[..bytes_read])).expect("utf8 attr")
+            };
+            let user_addr = starnix_core::testing::map_memory(
+                &current_task,
+                starnix_uapi::user_address::UserAddress::default(),
+                4096,
+            );
+            let read_eviocgid = |minor: u32| -> uapi::input_id {
+                let file = open_input_event_device(&current_task, minor);
+                assert_eq!(
+                    file.ioctl(&current_task, uapi::EVIOCGID, user_addr.into()),
+                    Ok(starnix_syscalls::SUCCESS)
+                );
+                current_task
+                    .read_object(starnix_uapi::user_address::UserRef::new(user_addr))
+                    .expect("read input_id")
+            };
+
+            let first_minor = crate::RELAY_MINOR_RANGE.start;
+            let verify_concurrent_merge =
+                |device_id: u32,
+                 minor: u32,
+                 uinput_id: uapi::input_id,
+                 name: &str,
+                 concurrent_phys: Option<&str>,
+                 expected_phys: &str| {
+                    let info = crate::InputDeviceInfo::new_with_phys(
+                        KEYBOARD_INPUT_ID,
+                        format!("initial_name_{device_id}"),
+                        Some(format!("initial/phys_{device_id}")),
+                    );
+                    let registered_dev = crate::InputDevice::new_keyboard(
+                        info.clone(),
+                        &format!("kbd_{device_id}"),
+                        &kernel.inspect_node,
+                    )
+                    .register(&kernel, minor)
+                    .expect("register keyboard");
+
+                    relay_handle.update_uinput_device(
+                        device_id,
+                        uinput_id,
+                        name.to_string(),
+                        concurrent_phys.map(str::to_string),
+                    );
+                    let pre_commit_handle = relay_handle
+                        .device_infos
+                        .lock()
+                        .get(&device_id)
+                        .expect("concurrent entry")
+                        .clone();
+                    assert!(!Arc::ptr_eq(&pre_commit_handle, &info));
+
+                    commit_new_device_info(&relay_handle.device_infos, device_id, info.clone());
+
+                    let post_commit_handle = relay_handle
+                        .device_infos
+                        .lock()
+                        .get(&device_id)
+                        .expect("committed entry")
+                        .clone();
+                    assert!(Arc::ptr_eq(&post_commit_handle, &info));
+                    assert_eq!(read_eviocgid(minor), uinput_id);
+                    assert_eq!(
+                        read_attr(&format!("devices/virtual/input/input{minor}/name")),
+                        format!("{name}\n")
+                    );
+                    assert_eq!(
+                        read_attr(&format!("devices/virtual/input/input{minor}/phys")),
+                        format!("{expected_phys}\n")
+                    );
+                    assert_eq!(info.lock().effective_phys(), expected_phys);
+                    registered_dev
+                };
+
+            let cases = [
+                // Case 1: Concurrent `update_uinput_device` with `phys = None` preserves initial
+                // `phys`.
+                (
+                    301,
+                    first_minor,
+                    uapi::input_id {
+                        bustype: uapi::BUS_USB as u16,
+                        vendor: 0x18d1,
+                        product: 0x0101,
+                        version: 3,
+                    },
+                    "uinput_name_1",
+                    None,
+                    "initial/phys_301",
+                ),
+                // Case 2: Concurrent `update_uinput_device` with empty `phys` preserves initial
+                // `phys`.
+                (
+                    302,
+                    first_minor + 1,
+                    uapi::input_id {
+                        bustype: uapi::BUS_VIRTUAL as u16,
+                        vendor: 0x18d1,
+                        product: 0x0201,
+                        version: 5,
+                    },
+                    "uinput_name_2",
+                    Some(""),
+                    "initial/phys_302",
+                ),
+                // Case 3: Concurrent `update_uinput_device` with non-empty `phys` updates `phys`.
+                (
+                    303,
+                    first_minor + 2,
+                    uapi::input_id {
+                        bustype: uapi::BUS_USB as u16,
+                        vendor: 0x18d1,
+                        product: 0x0301,
+                        version: 6,
+                    },
+                    "uinput_name_3",
+                    Some("uinput/custom_phys_3"),
+                    "uinput/custom_phys_3",
+                ),
+            ];
+            let _registered_devs: Vec<_> = cases
+                .into_iter()
+                .map(|(device_id, minor, uinput_id, name, concurrent_phys, expected_phys)| {
+                    verify_concurrent_merge(
+                        device_id,
+                        minor,
+                        uinput_id,
+                        name,
+                        concurrent_phys,
+                        expected_phys,
+                    )
+                })
+                .collect();
+
+            // Verify subsequent `update_uinput_device` calls mutate the registered device's handle.
+            let followup_id = uapi::input_id {
+                bustype: uapi::BUS_VIRTUAL as u16,
+                vendor: 0x18d1,
+                product: 0x0102,
+                version: 4,
+            };
+            relay_handle.update_uinput_device(
+                301,
+                followup_id,
+                "uinput_name_1_followup".to_string(),
+                Some("followup/phys_1".to_string()),
+            );
+            assert_eq!(read_eviocgid(first_minor), followup_id);
+            assert_eq!(
+                read_attr(&format!("devices/virtual/input/input{first_minor}/name")),
+                "uinput_name_1_followup\n"
+            );
+            assert_eq!(
+                read_attr(&format!("devices/virtual/input/input{first_minor}/phys")),
+                "followup/phys_1\n"
             );
         })
         .await;

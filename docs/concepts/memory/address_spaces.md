@@ -197,7 +197,7 @@ To resolve the page fault, the kernel would do the following:
     Say the physical address of this page is 0xf000.
 1.  Add the translation from virtual address 0x4000 to physical address 0xf000
     to the hardware page tables through the
-    [`ArchVmAspace`](https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/vm/include/vm/arch_vm_aspace.h),
+    [`ArchVmAspace`](/zircon/kernel/vm/arch_vm_aspace.rs),
     which represents the architecture specific page tables
     that track the virtual to physical address mappings used by the
     [MMU](https://en.wikipedia.org/wiki/Memory_management_unit).

@@ -3,6 +3,14 @@
 # found in the LICENSE file.
 
 load("@fuchsia_rules_common//packages:resources.bzl", "resource")
+load(
+    "//build/bazel/rules/packages:fx_bootfs_files_package.bzl",
+    "fx_bootfs_files_package",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -39,9 +47,6 @@ rustc_library(
 rustc_test(
     name = "lib_test",
     crate = ":lib",
-    # Unique crate_name matching the library crate name `lspci` to avoid a GN
-    # output_name collision for the generic `lib_test` target name.
-    crate_name = "lspci_lib_test",
 )
 
 rustc_binary(
@@ -49,7 +54,6 @@ rustc_binary(
     srcs = ["src/main.rs"],
     build_flags = ["//build/config/rust:bootfs"],
     edition = "2024",
-    visibility = ["//src/devices/pci/bin:__pkg__"],
     deps = [
         ":lib",
         "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
@@ -62,9 +66,6 @@ rustc_binary(
     ],
 )
 
-# bazel2gn does not support resource() targets; kept in BUILD.gn above the
-# sentinel. TODO(https://fxbug.dev/570694755)
-# @bazel2gn:skip
 resource(
     name = "database",
     # third_party/pciids has no BUILD.bazel file, so //:pci_ids wraps pci.ids in
@@ -77,4 +78,20 @@ fx_unittest_package(
     name = "lspci-tests",
     resources = [":database"],
     unit_tests = [":lib_test"],
+)
+
+fx_packaged_binary(
+    name = "lspci_packaged",
+    binary = ":lspci",
+    binary_name = "lspci",
+)
+
+fx_bootfs_files_package(
+    name = "bootfs",
+    package_name = "lspci.bootfs_files_package",
+    resources = [
+        ":database",
+        ":lspci_packaged",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

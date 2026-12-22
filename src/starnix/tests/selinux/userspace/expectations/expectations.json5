@@ -25,10 +25,6 @@
                 // policy is loaded.
                 "MountTests/MountOptionValidationTest.RejectedBeforePolicyLoad/*",
 
-                // TODO: https://fxbug.dev/501038871 - Make (SE)Starnix match the (SE)Linux behavior
-                // regarding perf_event_open with invalid tracepoint ID.
-                "PerfEventTest.InvalidTracepointIdAndNoPermission",
-
                 // TODO: https://fxbug.dev/561468765 - Return EPERM when ptrace access check
                 // fails in sys_pidfd_getfd.
                 "PidFdTest/PidFdGetFdTest.PidFdGetFd/DeniedWithoutPtrace",

@@ -24,6 +24,7 @@ class GnLicenseMetadata:
     target_label: GnLabel
     public_package_name: str
     license_files: tuple[GnLabel, ...]
+    bazel_licenses_collection_file: GnLabel | None = None
 
     @staticmethod
     def is_license_metadata_dict(dict: AnyDict) -> bool:
@@ -49,11 +50,20 @@ class GnLicenseMetadata:
             )
             for s in dict["license_files"]
         ]
+        bazel_licenses_collection_file: GnLabel | None = None
+        if "bazel_licenses_collection_file" in dict:
+            bazel_licenses_collection_file = target_label.create_child_from_str(
+                _rebase_absolute_path(
+                    dict["bazel_licenses_collection_file"],
+                    absolute_fuchsia_source_path,
+                )
+            )
 
         return GnLicenseMetadata(
             target_label=target_label,
             public_package_name=public_package_name,
             license_files=tuple(license_files),
+            bazel_licenses_collection_file=bazel_licenses_collection_file,
         )
 
 

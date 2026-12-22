@@ -62,7 +62,7 @@ REVIEW_SCHEMA = {
                         "type": "string",
                         "description": (
                             "Originating step ID (e.g. '1', '2', '3a', '3b', "
-                            "'4a', '4b', '5', '6', '7', '8a', '8b', '9')."
+                            "'4a', '4b', '5', '6', '7', '8')."
                         ),
                     },
                     "file": {"type": "string"},
@@ -81,15 +81,18 @@ REVIEW_SCHEMA = {
                 "required": ["step", "file", "symbol", "severity", "summary"],
             },
             "description": (
-                "Structured key per actionable finding for repeat and "
-                "cross-step oscillation detection."
+                "Structured key per surviving actionable finding for repeat "
+                "and cross-step oscillation detection (exclude items from the "
+                "trailing Step 9 chain-filter audit section)."
             ),
         },
         "findings_markdown": {
             "type": "string",
             "description": (
-                "Deduplicated actionable findings tagged [INVASIVE] / [LOCAL] "
-                "with file paths, line numbers, and concrete remediation steps."
+                "Deduplicated surviving actionable findings tagged [INVASIVE] "
+                "/ [LOCAL] with file paths, line numbers, and concrete "
+                "remediation steps (exclude items from the trailing Step 9 "
+                "chain-filter audit section)."
             ),
         },
         "gate_json_path": {
@@ -460,7 +463,10 @@ async def _run_workflow(wf_args):
             "(verdict, stopped_after_tier, steps_run, "
             "steps_skipped_short_circuit, invasive_count, local_count, "
             "finding_keys, findings_markdown, gate_json_path, and the concrete "
-            "absolute chain_index_path if written)."
+            "absolute chain_index_path if written). Populate `finding_keys` "
+            "and `findings_markdown` strictly from surviving actionable "
+            "findings (never include items from the trailing Step 9 "
+            "chain-filter audit section)."
         )
         review = await agent(
             review_prompt,

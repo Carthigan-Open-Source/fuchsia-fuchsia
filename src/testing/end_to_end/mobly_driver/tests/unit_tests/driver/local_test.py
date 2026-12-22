@@ -7,7 +7,7 @@ import ipaddress
 import unittest
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from mobly_driver.api import api_ffx
 from mobly_driver.driver import common, local
@@ -651,8 +651,12 @@ class LocalDriverTest(unittest.TestCase):
         autospec=True,
         return_value=_target_list(),
     )
+    @patch.object(local, "time", autospec=True)
     def test_config_generation_no_devices_raises_exception(
-        self, mock_check_output: Any, *unused_args: Any
+        self,
+        mock_time: Any,
+        mock_target_list: Any,
+        *unused_args: Any,
     ) -> None:
         """Test case for exception being raised when no devices are found"""
         driver = local.LocalDriver(
@@ -661,6 +665,8 @@ class LocalDriverTest(unittest.TestCase):
         )
         with self.assertRaises(common.DriverException):
             driver.generate_test_config()
+        self.assertEqual(mock_target_list.call_count, 10)
+        self.assertEqual(mock_time.sleep.call_args_list, [call(2)] * 10)
 
     @patch("builtins.print")
     @patch(
@@ -668,8 +674,12 @@ class LocalDriverTest(unittest.TestCase):
         side_effect=api_ffx.CommandException(),
         autospec=True,
     )
+    @patch.object(local, "time", autospec=True)
     def test_generate_test_config_from_env_discovery_failure_raises_exception(
-        self, mock_check_output: Any, *unused_args: Any
+        self,
+        mock_time: Any,
+        mock_target_list: Any,
+        *unused_args: Any,
     ) -> None:
         """Test case for exception being raised from discovery failure"""
         driver = local.LocalDriver(
@@ -678,6 +688,8 @@ class LocalDriverTest(unittest.TestCase):
         )
         with self.assertRaises(common.DriverException):
             driver.generate_test_config()
+        self.assertEqual(mock_target_list.call_count, 10)
+        self.assertEqual(mock_time.sleep.call_args_list, [call(2)] * 10)
 
     @parameterized.expand(
         [
@@ -688,10 +700,12 @@ class LocalDriverTest(unittest.TestCase):
     )
     @patch("builtins.print")
     @patch("subprocess.check_output", autospec=True)
+    @patch.object(local, "time", autospec=True)
     def test_generate_test_config_from_env_discovery_output_raises_exception(
         self,
         unused_name: str,
         discovery_output: bytes,
+        mock_time: Any,
         mock_check_output: Any,
         unused_print: Any,
     ) -> None:
@@ -703,6 +717,8 @@ class LocalDriverTest(unittest.TestCase):
         )
         with self.assertRaises(common.DriverException):
             driver.generate_test_config()
+        self.assertEqual(mock_check_output.call_count, 10)
+        self.assertEqual(mock_time.sleep.call_args_list, [call(2)] * 10)
 
     @patch("builtins.print")
     @patch("yaml.dump", return_value="yaml_str")

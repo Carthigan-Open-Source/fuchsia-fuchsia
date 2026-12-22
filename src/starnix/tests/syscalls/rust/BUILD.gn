@@ -110,8 +110,10 @@ rust_syscall_tests = [
     ]
     deps = [
       "//src/starnix/lib/linux_uapi",
+      "//third_party/rust_crates:hex",
       "//third_party/rust_crates:libc",
       "//third_party/rust_crates:serial_test",
+      "//third_party/rust_crates:sha2",
       "//third_party/rust_crates:test-case",
       "//third_party/rust_crates:zerocopy",
     ]

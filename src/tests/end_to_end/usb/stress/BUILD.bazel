@@ -1,0 +1,110 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+python_mobly_test(
+    name = "adb_fastboot_stress_test",
+    environments = ["//build/testing/environments:iris_env"],
+    honeydew_config = {
+        "transports": {
+            "adb": {
+                "attempts": 1,
+            },
+        },
+    },
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "test_adb_fastboot_stress.py",
+    params = {
+        "num_iterations": 10,
+    },
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (bad-override-mutable-attribute on AdbFastbootStressTest.dut) and remove
+    # "no-pyrefly".
+    tags = ["no-pyrefly"],
+    timeout_secs = 1200,
+)
+
+python_mobly_test(
+    name = "adb_random_stress_test",
+    environments = ["//build/testing/environments:iris_env"],
+    honeydew_config = {
+        "transports": {
+            "adb": {
+                "attempts": 1,
+            },
+        },
+    },
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "test_adb_random_stress.py",
+    params = {
+        "num_iterations": 20,
+    },
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (bad-override-mutable-attribute on AdbRandomStressTest.dut) and remove
+    # "no-pyrefly".
+    tags = ["no-pyrefly"],
+    timeout_secs = 840,
+)
+
+python_mobly_test(
+    name = "adb_server_restart_stress_test",
+    environments = ["//build/testing/environments:iris_env"],
+    honeydew_config = {
+        "transports": {
+            "adb": {
+                "attempts": 1,
+            },
+        },
+    },
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "test_adb_server_restart_stress.py",
+    params = {
+        "num_iterations": 10,
+        "recovery_timeout_sec": 90,
+        "max_acceptable_recovery_sec": 60,
+    },
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (bad-override-mutable-attribute on AdbServerRestartStressTest.dut) and
+    # remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    timeout_secs = 1200,
+)
+
+python_mobly_test(
+    name = "adbd_restart_stress_test",
+    environments = ["//build/testing/environments:iris_env"],
+    honeydew_config = {
+        "transports": {
+            "adb": {
+                "attempts": 1,
+            },
+        },
+    },
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "test_adbd_restart_stress.py",
+    params = {
+        "num_iterations": 10,
+        "respawn_timeout_sec": 60,
+    },
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (bad-override-mutable-attribute on AdbdRestartStressTest.dut) and remove
+    # "no-pyrefly".
+    tags = ["no-pyrefly"],
+    timeout_secs = 700,
+)

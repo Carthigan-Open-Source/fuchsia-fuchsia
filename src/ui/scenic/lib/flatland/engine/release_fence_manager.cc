@@ -47,6 +47,33 @@ void ReleaseFenceManager::OnGpuCompositedFrame(
   StashFrameRecord(frame_number, std::move(record));
 }
 
+void ReleaseFenceManager::OnReusedGpuFrame(
+    uint64_t frame_number, std::vector<zx::event> release_fences,
+    std::vector<zx::counter> release_counters, std::vector<zx::counter> present_fences,
+    scheduling::FramePresentedCallback frame_presented_callback) {
+  TRACE_DURATION("gfx", "ReleaseFenceManager::OnReusedGpuFrame", "frame number", frame_number);
+  TRACE_FLOW_END("gfx", "scenic_frame", frame_number);
+  FLATLAND_VERBOSE_LOG << "ReleaseFenceManager::OnReusedGpuFrame() frame_number=" << frame_number;
+  FX_DCHECK(!HasInFlightGpuRender());
+
+  auto record = std::make_unique<FrameRecord>();
+  record->frame_type = FrameType::kGpuComposition;
+  record->frame_presented_callback = std::move(frame_presented_callback);
+  record->render_finished = true;
+  record->timestamps.render_done_time = async::Now(dispatcher_);
+  record->present_fences = std::move(present_fences);
+  SignalOrScheduleSignalForReleaseFences(frame_number, *record, std::move(release_fences),
+                                         std::move(release_counters));
+  direct_scanout_on_screen_ = false;
+  StashFrameRecord(frame_number, std::move(record));
+}
+
+bool ReleaseFenceManager::HasInFlightGpuRender() const {
+  return std::any_of(frame_records_.begin(), frame_records_.end(), [](const auto& entry) {
+    return entry.second->frame_type == FrameType::kGpuComposition && !entry.second->render_finished;
+  });
+}
+
 void ReleaseFenceManager::OnDirectScanoutFrame(
     uint64_t frame_number, std::vector<zx::event> release_fences,
     std::vector<zx::counter> release_counters, std::vector<zx::counter> present_fences,
@@ -91,9 +118,10 @@ void ReleaseFenceManager::OnSkippedFrame(
   }
 }
 
-void ReleaseFenceManager::OnVsync(uint64_t frame_number, zx::time_monotonic timestamp) {
-  FLATLAND_VERBOSE_LOG << "ReleaseFenceManager::OnVsync() frame_number=" << frame_number
-                       << "  timestamp=" << timestamp.get();
+void ReleaseFenceManager::OnDisplayConfigLatched(uint64_t frame_number,
+                                                 zx::time_monotonic timestamp) {
+  FLATLAND_VERBOSE_LOG << "ReleaseFenceManager::OnDisplayConfigLatched() frame_number="
+                       << frame_number << "  timestamp=" << timestamp.get();
 #ifndef NDEBUG
   FX_DCHECK(frame_number >= last_vsync_frame_number_);
   last_vsync_frame_number_ = frame_number;
@@ -160,7 +188,7 @@ void ReleaseFenceManager::MarkAllFramesPresented(zx::time_monotonic timestamp) {
   if (frame_records_.empty()) {
     return;
   }
-  OnVsync(frame_records_.rbegin()->first, timestamp);
+  OnDisplayConfigLatched(frame_records_.rbegin()->first, timestamp);
 }
 
 void ReleaseFenceManager::ClearDirectScanoutOnScreen(zx::time_monotonic timestamp) {

@@ -54,8 +54,8 @@ class HealthInspector {
  private:
   void InitializeInspectObjects(inspect::Node& parent_node);
 
-  // Scenic expects to be receiving vsyncs when the display is powered on.  Otherwise there is
-  // probably a bug in the display driver.
+  // Scenic expects to be receiving VSync ticks when the display is powered on and VSync ticks are
+  // requested. Otherwise there is probably a bug in the display driver.
   bool CheckReceivingVsyncsWhenDisplayIsOn(inspect::Node& node, zx::time_monotonic now,
                                            inspect::Inspector& inspector);
 

@@ -128,6 +128,33 @@ async fn io2_link() {
 }
 
 #[fuchsia::test]
+async fn link_with_invalid_name_fails() {
+    let harness = TestHarness::new().await;
+    if !harness.config.supports_modify_directory || !harness.config.supports_get_token {
+        return;
+    }
+
+    let dir = harness.get_directory(vec![file(TEST_FILE, vec![])], harness.dir_rights.all_flags());
+    for bad_src in ["", "..", "/", "/a", "a/b"] {
+        let status = dir.link(bad_src, get_token(&dir).await, "dest").await.expect("link failed");
+        assert_eq!(zx::Status::ok(status), Err(zx::Status::INVALID_ARGS), "src={bad_src:?}");
+    }
+    // TODO(https://fxbug.dev/598600665): Reconcile C++ VFS (`UNAVAILABLE`) with Rust VFS
+    // (`INVALID_ARGS`) and `fuchsia.io/Name` so `src = "."` consistently returns `INVALID_ARGS`.
+    let dot_status =
+        zx::Status::ok(dir.link(".", get_token(&dir).await, "dest").await.expect("link failed"));
+    assert!(
+        matches!(dot_status, Err(zx::Status::INVALID_ARGS | zx::Status::UNAVAILABLE)),
+        "src=\".\" returned {dot_status:?}"
+    );
+    for bad_dst in ["", ".", "..", "/", "/a", "a/b"] {
+        let status =
+            dir.link(TEST_FILE, get_token(&dir).await, bad_dst).await.expect("link failed");
+        assert_eq!(zx::Status::ok(status), Err(zx::Status::INVALID_ARGS), "dst={bad_dst:?}");
+    }
+}
+
+#[fuchsia::test]
 async fn link_with_embedded_nul_fails() {
     let harness = TestHarness::new().await;
     if !harness.config.supports_modify_directory || !harness.config.supports_get_token {

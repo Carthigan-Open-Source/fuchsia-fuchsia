@@ -69,6 +69,7 @@ rustc_library(
         "//src/starnix/lib/third_party/rust_netlink/netlink_packet_core",
         "//src/starnix/lib/third_party/rust_netlink/netlink_packet_generic",
         "//src/starnix/lib/third_party/rust_netlink/netlink_packet_utils",
+        "//src/starnix/modules/generic_netlink",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",
     ],

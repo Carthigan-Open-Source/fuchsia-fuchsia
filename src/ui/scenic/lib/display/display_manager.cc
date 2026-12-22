@@ -10,6 +10,7 @@
 #include <lib/async/default.h>
 #include <lib/fit/function.h>
 #include <lib/syslog/cpp/macros.h>
+#include <lib/trace/event.h>
 
 #include "src/ui/scenic/lib/utils/logging.h"
 
@@ -75,8 +76,10 @@ void DisplayManager::BindDefaultDisplayCoordinator(
 
   display_coordinator_listener_ = std::make_shared<display::DisplayCoordinatorListener>(
       std::move(coordinator_listener), fit::bind_member<&DisplayManager::OnDisplaysChanged>(this),
-      fit::bind_member<&DisplayManager::OnVsync>(this),
-      fit::bind_member<&DisplayManager::OnClientOwnershipChange>(this));
+      fit::bind_member<&DisplayManager::OnLegacyVsync>(this),
+      fit::bind_member<&DisplayManager::OnClientOwnershipChange>(this),
+      fit::bind_member<&DisplayManager::OnVsync2>(this),
+      fit::bind_member<&DisplayManager::OnConfigLatched>(this));
 
   inspect_lazy_metrics_ = inspect_node_.CreateLazyValues("Vsync Metrics", [this, dispatcher]() {
     inspect::Inspector inspector;
@@ -84,6 +87,10 @@ void DisplayManager::BindDefaultDisplayCoordinator(
     const zx::time_monotonic now(async_now(dispatcher));
     const zx::duration duration = now - last_vsync_timestamp_;
     inspector.GetRoot().RecordInt("time_since_last_vsync_ms", duration.to_msecs());
+    const zx::duration latch_duration = now - last_config_latched_timestamp_;
+    inspector.GetRoot().RecordInt("time_since_last_config_latched_ms", latch_duration.to_msecs());
+    inspector.GetRoot().RecordBool("vsync_ticks_requested",
+                                   default_display_ && default_display_->vsync_ticks_requested());
 
     return fpromise::make_ok_promise(std::move(inspector));
   });
@@ -162,6 +169,11 @@ void DisplayManager::OnDisplaysChanged(fidl::VectorView<WireDisplayInfo> added,
     displays_.emplace(display_id, display);
     UpdateDisplayOwnershipEvent();
 
+    // Opt into split-event mode before anything else can `CommitConfig()` on this channel.
+    // Coordinator processes requests in FIFO order, so no Scenic config stamp can ever be
+    // reported via legacy `OnVsync`.
+    ConnectVsyncEnabledRequester(*display);
+
     if (display_available_cb_) {
       display_available_cb_();
       display_available_cb_ = nullptr;
@@ -231,31 +243,65 @@ void DisplayManager::UpdateDisplayOwnershipEvent() {
   }
 }
 
-void DisplayManager::OnVsync(WireDisplayId display_id, zx::time_monotonic timestamp,
-                             WireConfigStamp displayed_config_stamp, WireVsyncAckCookie cookie) {
-  if (cookie.value != fuchsia_hardware_display_types::kInvalidDispId) {
-    FLATLAND_VERBOSE_LOG << "DisplayManager::OnVsync(): acknowledging vsync display_id="
-                         << display_id.value << "  timestamp=" << timestamp.get()
-                         << "  displayed_config_stamp=" << displayed_config_stamp.value
-                         << "  cookie=" << cookie.value;
-    [[maybe_unused]] fidl::OneWayStatus acknowledge_vsync_result =
-        coordinator_proxy_->raw()->AcknowledgeVsync(cookie.value);
-  } else {
-    FLATLAND_VERBOSE_LOG << "DisplayManager::OnVsync(): received vsync display_id="
-                         << display_id.value << "  timestamp=" << timestamp.get()
-                         << "  displayed_config_stamp=" << displayed_config_stamp.value
-                         << "  with no cookie.";
-  }
+void DisplayManager::ConnectVsyncEnabledRequester(Display& display) {
+  FX_DCHECK(coordinator_proxy_);
+  // `Display` is shared (`FrameScheduler`, `App`, ...) and may outlive `DisplayManager`, so do not
+  // capture `this`.
+  display.SetVsyncEnabledRequester(
+      [weak_proxy = std::weak_ptr<CoordinatorProxy>(coordinator_proxy_),
+       display_id = display.display_id()](bool enabled) {
+        if (auto proxy = weak_proxy.lock()) {
+          proxy->SetVsyncEnabled(display_id, enabled);
+        }
+      });
+}
 
+void DisplayManager::AcknowledgeVsyncIfNeeded(WireDisplayId display_id, WireVsyncAckCookie cookie) {
+  if (cookie.value == fuchsia_hardware_display_types::kInvalidDispId) {
+    return;
+  }
+  FLATLAND_VERBOSE_LOG << "DisplayManager::AcknowledgeVsyncIfNeeded(): display_id="
+                       << display_id.value << "  cookie=" << cookie.value;
+  [[maybe_unused]] fidl::OneWayStatus acknowledge_vsync_result =
+      coordinator_proxy_->raw()->AcknowledgeVsync(cookie.value);
+}
+
+void DisplayManager::OnLegacyVsync(WireDisplayId display_id, zx::time_monotonic timestamp,
+                                   WireConfigStamp displayed_config_stamp,
+                                   WireVsyncAckCookie cookie) {
+  // Legacy `OnVsync` can arrive only before the connection's first `SetVsyncEnabled` takes effect,
+  // including when no display is ever attached (for example when `i_can_haz_display_id` filters
+  // out every display). Neither can carry a Scenic stamp. Ignore it, but still ack so the
+  // connection is never throttled.
+  AcknowledgeVsyncIfNeeded(display_id, cookie);
+  TRACE_INSTANT("gfx", "DisplayManager::OnVsync[legacy-ignored]", TRACE_SCOPE_PROCESS, "display_id",
+                display_id.value, "stamp", displayed_config_stamp.value);
+}
+
+void DisplayManager::OnVsync2(WireDisplayId display_id, zx::time_monotonic timestamp,
+                              WireVsyncAckCookie cookie) {
+  AcknowledgeVsyncIfNeeded(display_id, cookie);
   auto it = displays_.find(DisplayId(display_id));
   if (it == displays_.end()) {
-    FLATLAND_VERBOSE_LOG << "DisplayManager::OnVsync(): ignoring vsync for unknown display_id="
+    FLATLAND_VERBOSE_LOG << "DisplayManager::OnVsync2(): ignoring vsync for unknown display_id="
                          << display_id.value;
     return;
   }
-  it->second->OnVsync(timestamp, displayed_config_stamp);
-
   last_vsync_timestamp_ = timestamp;
+  it->second->OnVsync(timestamp);
+}
+
+void DisplayManager::OnConfigLatched(WireDisplayId display_id, zx::time_monotonic timestamp,
+                                     WireConfigStamp latched_config_stamp) {
+  auto it = displays_.find(DisplayId(display_id));
+  if (it == displays_.end()) {
+    FLATLAND_VERBOSE_LOG
+        << "DisplayManager::OnConfigLatched(): ignoring latch for unknown display_id="
+        << display_id.value;
+    return;
+  }
+  last_config_latched_timestamp_ = timestamp;
+  it->second->OnConfigLatched(timestamp, latched_config_stamp);
 }
 
 }  // namespace display

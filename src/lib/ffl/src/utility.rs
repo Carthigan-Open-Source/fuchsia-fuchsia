@@ -43,15 +43,17 @@ where
         return value;
     }
     let bits = core::mem::size_of::<I>() * 8;
+    // Halve the limits below with a shift, not a division. The results are the same, because
+    // `max_value()` is non-negative and `min_value()` is even, and a 128-bit division needs a
+    // runtime helper that the kernel does not link.
     if place >= bits {
         let zero = I::zero();
         let one = I::one();
-        let two = one + one;
         if I::min_value() < zero {
             // Signed
-            if value > I::max_value() / two {
+            if value > I::max_value() >> 1 {
                 return I::max_value();
-            } else if value < I::min_value() / two {
+            } else if value < I::min_value() >> 1 {
                 return I::min_value();
             } else {
                 return zero;
@@ -69,10 +71,9 @@ where
     if place == bits - 1 {
         let zero = I::zero();
         let one = I::one();
-        let two = one + one;
         if I::min_value() < zero {
             // Signed
-            let limit = I::min_value() / two;
+            let limit = I::min_value() >> 1;
             if value < limit {
                 return I::min_value();
             }

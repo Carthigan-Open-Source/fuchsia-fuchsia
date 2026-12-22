@@ -262,6 +262,14 @@ class CoordinatorProxy {
   void NotifyExpectedPresent(const DisplayId& display_id, zx::time_monotonic expected_present_time,
                              zx::duration frame_interval);
 
+  // Corresponds to `fuchsia.hardware.display.Coordinator/SetVsyncEnabled`.
+  // One-way FIDL call sent immediately without touching draft/applied state, `CheckConfig()`
+  // caching, or API-call counters. Does not call `GetOrCreateDisplay()` or look up or create a
+  // tracked `DisplayState` entry in `displays_`, so it may be called with any valid `display_id`
+  // (`display_id` must not be `kInvalidDisplayId`, enforced by `FX_CHECK`). Safe to call while a
+  // layout is validated.
+  void SetVsyncEnabled(const DisplayId& display_id, bool enabled);
+
   // Validates the draft layout without requiring or sending layer images (DESIGN.md#frame), so
   // callers can check whether direct-to-display is viable before waiting for display image imports.
   // Repeating `ValidateDraftLayout()` while already validated is a safe no-op. A cached
@@ -274,13 +282,14 @@ class CoordinatorProxy {
   // `SetLayerPrimaryConfig()`, `SetLayerPrimaryPosition()`, `SetLayerPrimaryAlpha()`,
   // `SetLayerColorConfig()`) is a fatal `FX_CHECK` error; resource calls (`ImportImage()`,
   // `ImportBufferCollection()`, `SetBufferCollectionConstraints()`, `ReleaseBufferCollection()`,
-  // `ImportEvent()`, `ReleaseEvent()`, `CreateLayer()`), `NotifyExpectedPresent()`, destroying an
-  // undisplayed layer (`DestroyLayer()`, where the layer must be absent from both the committed
-  // and the draft display lists, so a layer just removed from the draft list cannot be destroyed
-  // until after `CommitValidatedConfig()`), and `SetLayerImage()` (with
-  // `image_id != kInvalidImageId` naming an image whose `ImportImage()` has already succeeded) are
-  // allowed, and calling `ReleaseImage()` on an image bound to a displayed layer must be followed
-  // by a replacement `SetLayerImage()` for that layer before `CommitValidatedConfig()`.
+  // `ImportEvent()`, `ReleaseEvent()`, `CreateLayer()`), `NotifyExpectedPresent()`,
+  // `SetVsyncEnabled()`, destroying an undisplayed layer (`DestroyLayer()`, where the layer must
+  // be absent from both the committed and the draft display lists, so a layer just removed from
+  // the draft list cannot be destroyed until after `CommitValidatedConfig()`), and
+  // `SetLayerImage()` (with `image_id != kInvalidImageId` naming an image whose `ImportImage()`
+  // has already succeeded) are allowed, and calling `ReleaseImage()` on an image bound to a
+  // displayed layer must be followed by a replacement `SetLayerImage()` for that layer before
+  // `CommitValidatedConfig()`.
   zx::result<> ValidateDraftLayout();
 
   // Discards layout diffs sent by a successful `ValidateDraftLayout()` and resets draft state when
@@ -317,6 +326,10 @@ class CoordinatorProxy {
 
   // Used for testing and precondition documentation.
   bool has_validated_layout() const { return has_validated_layout_; }
+
+  // Clears cached `CheckConfig()` results so tests can re-validate an equivalent layout after a
+  // mocked failure.
+  void ClearCheckConfigCacheForTesting();
 
   // TODO(https://fxbug.dev/447416966): Fix call sites to remove the need for this escape hatch, at
   // least in production; maybe some test-only use cases will remain.

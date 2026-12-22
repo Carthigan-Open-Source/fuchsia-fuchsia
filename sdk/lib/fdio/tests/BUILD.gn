@@ -179,7 +179,6 @@ cc_test_executable("fdio-gtest") {
     sources += [ "fdio_socketpair.cc" ]
   }
   configs += [ "//build/config:all_source" ]
-  configs += [ "//build/config:Wno-vla-cxx-extension" ]
   deps = []
   deps += [
     "//src/lib/fxl/test:gtest_main",

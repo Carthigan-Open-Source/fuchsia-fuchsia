@@ -6,7 +6,6 @@ mod circular_slice;
 mod circular_slice_mut;
 
 pub use circular_slice::CircularSlice;
-#[cfg(test)]
 pub(crate) use circular_slice_mut::CircularSliceMut;
 
 /// Advances `offset` by `step` bytes modulo `capacity` using checked arithmetic.
@@ -14,7 +13,7 @@ pub(crate) use circular_slice_mut::CircularSliceMut;
 /// Returns `(new_offset, wrapped)`, where `wrapped` is `true` if and only if
 /// `offset + step >= capacity` (including landing directly on `0` or advancing by `capacity`).
 /// This preserves `wraparounds * capacity + offset == total_bytes_written` (modulo
-/// `2^32 * capacity`) for every `0 <= step <= capacity`.
+/// `2^32 * capacity` when `wraparounds` wraps at `u32::MAX`) for every `0 <= step <= capacity`.
 ///
 /// Returns `None` if `offset >= capacity` (which also covers `capacity == 0`), `step > capacity`,
 /// or checked arithmetic overflows.

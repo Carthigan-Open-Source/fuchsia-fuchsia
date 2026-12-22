@@ -86,9 +86,9 @@ rustc_binary(
 
 fx_packaged_binary(
     name = "lsusb_packaged",
-    testonly = True,
     binary = ":lsusb",
     binary_name = "lsusb",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fx_cc_test_binary(

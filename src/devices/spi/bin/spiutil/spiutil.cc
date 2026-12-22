@@ -13,6 +13,7 @@
 #include <zircon/status.h>
 
 #include <string>
+#include <vector>
 
 void usage(char* prog) {
   fprintf(stderr, "usage:\n");
@@ -82,19 +83,19 @@ int main(int argc, char** argv) {
   switch (argv[2][0]) {
     case 'r': {
       uint32_t length = static_cast<uint32_t>(std::stoul(argv[3], nullptr, 0));
-      uint8_t buffer[length];
-      if (zx_status_t status = spilib_receive(device, buffer, length); status != ZX_OK) {
+      std::vector<uint8_t> buffer(length);
+      if (zx_status_t status = spilib_receive(device, buffer.data(), length); status != ZX_OK) {
         fprintf(stderr, "error: spilib_receive failed: %s\n", zx_status_get_string(status));
         return -1;
       }
-      print_buffer(buffer, length);
+      print_buffer(buffer.data(), length);
       break;
     }
     case 'w': {
       size_t length = argc - 3;
-      uint8_t buffer[length];
-      convert_args(&argv[3], length, buffer);
-      if (zx_status_t status = spilib_transmit(device, buffer, length); status != ZX_OK) {
+      std::vector<uint8_t> buffer(length);
+      convert_args(&argv[3], length, buffer.data());
+      if (zx_status_t status = spilib_transmit(device, buffer.data(), length); status != ZX_OK) {
         fprintf(stderr, "error: spilib_transmit failed: %s\n", zx_status_get_string(status));
         return -1;
       }
@@ -102,14 +103,15 @@ int main(int argc, char** argv) {
     }
     case 'x': {
       size_t length = argc - 3;
-      uint8_t send[length];
-      uint8_t recv[length];
-      convert_args(&argv[3], length, send);
-      if (zx_status_t status = spilib_exchange(device, send, recv, length); status != ZX_OK) {
+      std::vector<uint8_t> send(length);
+      std::vector<uint8_t> recv(length);
+      convert_args(&argv[3], length, send.data());
+      if (zx_status_t status = spilib_exchange(device, send.data(), recv.data(), length);
+          status != ZX_OK) {
         fprintf(stderr, "error: spilib_exchange failed: %s\n", zx_status_get_string(status));
         return -1;
       }
-      print_buffer(recv, length);
+      print_buffer(recv.data(), length);
       break;
     }
     default:

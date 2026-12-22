@@ -322,10 +322,12 @@ class UsbHealthChecksTest(unittest.IsolatedAsyncioTestCase):
         ctx = _Ctx(self.dut, iteration=3)
         async with checks.around_restart(ctx):
             self.take_irq_storm_snapshot.assert_called_once_with(self.dut)
+
         # Checked before the echo adds load.
-        self.assert_no_irq_storm.side_effect = (
-            lambda *args, **kwargs: self.ssh.assert_not_called()
-        )
+        def _assert_ssh_not_called(*_args: object, **_kwargs: object):
+            self.ssh.assert_not_called()
+
+        self.assert_no_irq_storm.side_effect = _assert_ssh_not_called
         await checks.after_restart(ctx)
 
         self.assert_no_irq_storm.assert_called_once_with(
@@ -429,12 +431,12 @@ class UsbHealthChecksTest(unittest.IsolatedAsyncioTestCase):
             # dispatcher counts are read.
             self.collect_dwc3_irq_metrics.assert_called_once()
             self.take_irq_storm_snapshot.assert_called_once()
+
         # The after snapshot is taken before the transfer adds load.
-        self.check_cdc_traffic.side_effect = (
-            lambda *args, **kwargs: self.assertEqual(
-                self.take_irq_storm_snapshot.await_count, 2
-            )
-        )
+        def _assert_two_snapshots(*_args: object, **_kwargs: object):
+            self.assertEqual(self.take_irq_storm_snapshot.await_count, 2)
+
+        self.check_cdc_traffic.side_effect = _assert_two_snapshots
         await checks.after_restart(ctx)
 
         # One snapshot before the restart and one right after it, which both

@@ -2899,7 +2899,7 @@ impl FuseKernelMessage {
         nodeid: u64,
         operation: FuseOperation,
     ) -> Result<Self, Errno> {
-        let current_creds = current_task.current_creds();
+        let fscred = current_task.current_fscred();
         Ok(Self {
             header: uapi::fuse_in_header {
                 len: u32::try_from(std::mem::size_of::<uapi::fuse_in_header>() + operation.len())
@@ -2907,8 +2907,8 @@ impl FuseKernelMessage {
                 opcode: operation.opcode(),
                 unique,
                 nodeid,
-                uid: current_creds.uid,
-                gid: current_creds.gid,
+                uid: fscred.uid,
+                gid: fscred.gid,
                 pid: current_task.get_tid() as u32,
                 __bindgen_anon_1: Default::default(),
             },

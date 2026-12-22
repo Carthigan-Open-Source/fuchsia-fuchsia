@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <assert.h>
+#include <errno.h>
 #include <fidl/fuchsia.hardware.skipblock/cpp/wire.h>
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
 #include <lib/fdio/directory.h>
@@ -22,9 +23,12 @@
 #include <zircon/threads.h>
 #include <zircon/types.h>
 
+#include <algorithm>
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include <fbl/auto_lock.h>
 #include <fbl/macros.h>
@@ -59,40 +63,71 @@ uint32_t block_count = 0;
 // Constant after init.
 uint64_t base_seed;
 
+// The expected number of random pages we need to hit all of them is
+// approx n*log(n) (the coupon collector problem).
+uint64_t BlocksPerThread(uint32_t blocks) {
+  if (blocks <= 1) {
+    return 0;
+  }
+  return static_cast<uint64_t>(static_cast<double>(blocks) * log(static_cast<double>(blocks)));
+}
+
 // Not thread safe.
 class ProgressBar {
  public:
-  explicit ProgressBar() : total_work_(0) {}
-  explicit ProgressBar(uint32_t block_count, size_t num_threads)
-      : total_work_(
-            static_cast<uint32_t>(static_cast<int>(block_count * log(block_count)) * num_threads)) {
+  explicit ProgressBar() = default;
+  explicit ProgressBar(uint32_t block_count, size_t num_threads) {
+    uint64_t per_thread = BlocksPerThread(block_count);
+    if (per_thread > 0 && num_threads > std::numeric_limits<uint64_t>::max() / per_thread) {
+      total_work_ = std::numeric_limits<uint64_t>::max();
+    } else {
+      total_work_ = per_thread * num_threads;
+    }
   }
 
   ProgressBar(const ProgressBar& other) = default;
   ProgressBar& operator=(const ProgressBar& other) = default;
 
   void Update(uint32_t was_read) {
-    int old_progress = static_cast<int>(100 * blocks_read_ / total_work_);
-    blocks_read_ += was_read;
-    int progress = static_cast<int>(100 * blocks_read_ / total_work_);
+    if (total_work_ == 0) {
+      return;
+    }
+
+    int old_progress = ProgressPercent();
+    if (was_read > total_work_ - blocks_read_) {
+      blocks_read_ = total_work_;
+    } else {
+      blocks_read_ += was_read;
+    }
+    int progress = ProgressPercent();
 
     if (old_progress != progress) {
-      int ticks = 40;
-      char str[ticks + 1];
-      memset(str, ' ', ticks);
-      memset(str, '=', ticks * progress / 100);
-      str[ticks] = '\0';
+      constexpr int kTicks = 40;
+      char str[kTicks + 1];
+      memset(str, ' ', kTicks);
+      memset(str, '=', static_cast<size_t>(std::clamp(kTicks * progress / 100, 0, kTicks)));
+      str[kTicks] = '\0';
       printf("\r[%s] %02d%%", str, progress);
       fflush(stdout);
-    }
-    if (progress == 100) {
-      printf("\n");
+      if (progress == 100) {
+        printf("\n");
+      }
     }
   }
 
  private:
-  uint32_t total_work_;
-  uint32_t blocks_read_ = 0;
+  int ProgressPercent() const {
+    if (blocks_read_ >= total_work_) {
+      return 100;
+    }
+    uint64_t percent = blocks_read_ <= std::numeric_limits<uint64_t>::max() / 100
+                           ? (100 * blocks_read_) / total_work_
+                           : blocks_read_ / (total_work_ / 100);
+    return static_cast<int>(std::min<uint64_t>(percent, 100));
+  }
+
+  uint64_t total_work_ = 0;
+  uint64_t blocks_read_ = 0;
 };
 
 // Context for thread workers.
@@ -449,30 +484,29 @@ int DoWork(void* arg) {
   for (int i = 0; i < 20; i++) {
   }
   rand32_t work_gen = RAND32SEED(rand32(&seed_gen));
-  // The expected number of random pages we need to hit all of them is
-  // approx n*log(n) (the coupon collector problem)
-  uint32_t blocks_left = static_cast<uint32_t>(block_count * log(block_count));
+  uint64_t blocks_left = BlocksPerThread(block_count);
 
   while (blocks_left > 0 && !ctx->iochk_failure) {
-    uint32_t to_read = (rand32(&work_gen) % blocks_left) + 1;
+    uint64_t to_read = (rand32(&work_gen) % blocks_left) + 1;
     uint32_t work_offset = rand32(&work_gen) % block_count;
     if (work_offset + to_read > block_count) {
       to_read = block_count - work_offset;
     }
 
+    const uint32_t count = static_cast<uint32_t>(to_read);
     zx_status_t status;
     if (rand32(&work_gen) % 2) {
-      status = checker->Check(start_block + work_offset, to_read);
+      status = checker->Check(start_block + work_offset, count);
     } else {
-      status = checker->Fill(start_block + work_offset, to_read);
+      status = checker->Fill(start_block + work_offset, count);
     }
 
     fbl::AutoLock al(&ctx->lock);
     if (status != ZX_OK) {
       ctx->iochk_failure = true;
     } else if (!ctx->iochk_failure) {
-      ctx->progress.Update(to_read);
-      blocks_left -= to_read;
+      ctx->progress.Update(count);
+      blocks_left -= count;
     }
   }
 
@@ -530,7 +564,18 @@ int iochk(int argc, char** argv) {
   argv++;
   while (argv < end) {
     if (strcmp(*argv, "-t") == 0) {
-      num_threads = atoi(argv[1]);
+      if (argv + 1 >= end) {
+        printf("Missing argument for -t\n");
+        return Usage();
+      }
+      errno = 0;
+      char* endptr = nullptr;
+      int64_t parsed = strtoll(argv[1], &endptr, 10);
+      if (errno != 0 || endptr == argv[1] || *endptr != '\0' || parsed <= 0) {
+        printf("Invalid thread count %s\n", argv[1]);
+        return Usage();
+      }
+      num_threads = static_cast<size_t>(parsed);
       argv += 2;
     } else if (strcmp(*argv, "-c") == 0) {
       block_count = atoi(argv[1]);
@@ -699,6 +744,11 @@ int iochk(int argc, char** argv) {
     BlockChecker::ResetAtomic();
   }
 
+  if (num_threads > MAX_TXN_GROUP_COUNT) {
+    printf("number of threads capped at %u\n", MAX_TXN_GROUP_COUNT);
+    num_threads = MAX_TXN_GROUP_COUNT;
+  }
+
   ctx.progress = ProgressBar(block_count, num_threads);
 
   if (InitializeDevice(ctx)) {
@@ -712,12 +762,7 @@ int iochk(int argc, char** argv) {
   }
 
   printf("starting worker threads...\n");
-  thrd_t threads[num_threads];
-
-  if (num_threads > MAX_TXN_GROUP_COUNT) {
-    printf("number of threads capped at %u\n", MAX_TXN_GROUP_COUNT);
-    num_threads = MAX_TXN_GROUP_COUNT;
-  }
+  std::vector<thrd_t> threads(num_threads);
 
   for (auto& thread : threads) {
     if (thrd_create(&thread, DoWork, &ctx) != thrd_success) {

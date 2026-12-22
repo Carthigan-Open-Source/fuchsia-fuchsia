@@ -53,6 +53,12 @@ impl UserMemoryCursor {
     pub fn bytes_read(&self) -> usize {
         self.bytes_read
     }
+
+    /// Whether the cursor has consumed the entire buffer.
+    #[inline]
+    pub fn is_at_end(&self) -> bool {
+        self.bytes_read == self.buffer.len()
+    }
 }
 
 #[cfg(test)]
@@ -74,9 +80,11 @@ mod tests {
                     .expect("create cursor");
             assert!(!cursor.buffer.spilled());
             assert_eq!(cursor.bytes_read(), 0);
+            assert!(!cursor.is_at_end());
 
             assert_eq!(cursor.read_object::<u32>().expect("read first u32"), 0x11223344);
             assert_eq!(cursor.bytes_read(), 4);
+            assert!(!cursor.is_at_end());
 
             cursor.advance(8).expect("advance 8 bytes");
             assert_eq!(cursor.bytes_read(), 12);
@@ -93,6 +101,7 @@ mod tests {
             // Reading the final u32 succeeds and reaches the end of the cursor.
             assert_eq!(cursor.read_object::<u32>().expect("read last u32"), 0xddeeff00);
             assert_eq!(cursor.bytes_read(), 16);
+            assert!(cursor.is_at_end());
 
             // At the end of the cursor, zero-length advance succeeds while further reads/advances fail.
             cursor.advance(0).expect("advance 0 bytes at end");

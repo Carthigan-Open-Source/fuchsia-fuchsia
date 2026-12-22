@@ -96,7 +96,7 @@ class DisplayConfig : public IdMappable<std::unique_ptr<DisplayConfig>, display:
   bool needs_submit_ = false;
 
   // Whether `CoordinatorListener.OnVsync2` delivery is enabled for this
-  // display. Only used when `Client::uses_split_vsync_events()` is true.
+  // display.
   bool vsync_enabled_ = false;
 
   friend Client;

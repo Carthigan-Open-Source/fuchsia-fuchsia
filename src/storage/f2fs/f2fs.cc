@@ -13,6 +13,8 @@
 #include <zircon/assert.h>
 #include <zircon/errors.h>
 
+#include <limits>
+
 #include <safemath/checked_math.h>
 
 #include "src/storage/f2fs/bcache.h"
@@ -33,7 +35,7 @@
 
 namespace f2fs {
 
-static zx_status_t CheckBlockSize(const Superblock& sb) {
+static zx_status_t CheckBlockSize(const Superblock& sb, uint64_t max_blk, uint64_t max_volume_blk) {
   if (kF2fsSuperMagic != sb.magic) {
     return ZX_ERR_INVALID_ARGS;
   }
@@ -109,6 +111,29 @@ static zx_status_t CheckBlockSize(const Superblock& sb) {
     }
   }
 
+  const uint64_t blocks_per_seg = uint64_t{1} << sb.log_blocks_per_seg;
+  const uint64_t sit_blocks = (uint64_t{segment_count_sit} / 2) * blocks_per_seg;
+  if (uint64_t{segment_count_main} > sit_blocks * kSitEntryPerBlock) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  auto check_area_bounds = [blocks_per_seg](block_t start, uint32_t segs, uint64_t limit) {
+    // |blocks_per_seg| is 512 and |start|/|segs| are 32-bit, so uint64_t arithmetic cannot wrap.
+    const uint64_t end = uint64_t{start} + uint64_t{segs} * blocks_per_seg;
+    return end <= std::numeric_limits<block_t>::max() && end <= limit;
+  };
+
+  if (!check_area_bounds(sb.cp_blkaddr.get(), segment_count_ckpt, max_blk) ||
+      !check_area_bounds(sb.sit_blkaddr.get(), segment_count_sit, max_blk) ||
+      !check_area_bounds(sb.nat_blkaddr.get(), segment_count_nat, max_blk) ||
+      !check_area_bounds(sb.ssa_blkaddr.get(), segment_count_ssa, max_blk) ||
+      // On FVM thin-provisioned volumes, check main area against the non-shrinking volume ceiling
+      // (MaxVolumeBlocks()) rather than Maxblk(), which shrinks when sibling FVM volumes allocate
+      // slices.
+      !check_area_bounds(sb.main_blkaddr.get(), segment_count_main, max_volume_blk)) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
   return ZX_OK;
 }
 
@@ -123,7 +148,7 @@ zx::result<std::unique_ptr<Superblock>> LoadSuperblock(BcacheMapper& bc) {
     auto superblock = std::make_unique<Superblock>();
     std::memcpy(superblock.get(), block.bytes().subspan<kSuperOffset, sizeof(Superblock)>().data(),
                 sizeof(Superblock));
-    if (status = CheckBlockSize(*superblock); status != ZX_OK) {
+    if (status = CheckBlockSize(*superblock, bc.Maxblk(), bc.MaxVolumeBlocks()); status != ZX_OK) {
       continue;
     }
     return zx::ok(std::move(superblock));

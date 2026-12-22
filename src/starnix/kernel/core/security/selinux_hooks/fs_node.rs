@@ -155,7 +155,7 @@ pub(in crate::security) fn fs_node_init_with_dentry(
                         log_warn!(
                             "Unlabeled node {dir_entry:?} in {}:{:?} ({fs_use_type:?}-labeled) filesystem",
                             fs.name(),
-                            fs.options.source,
+                            fs.source,
                         );
                         default_sid
                     })

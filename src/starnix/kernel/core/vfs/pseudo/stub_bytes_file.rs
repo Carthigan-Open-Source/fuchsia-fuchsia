@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::mm::PAGE_SIZE;
 use crate::task::CurrentTask;
 use crate::vfs::buffers::{InputBuffer, OutputBuffer};
 use crate::vfs::pseudo::simple_file::SimpleFileNode;
@@ -103,6 +104,9 @@ impl FileOps for StubBytesFile {
         match &self.0.data {
             StubBytesData::ReadOnly(_) => error!(EINVAL),
             StubBytesData::Writable(buf) => {
+                if data.available() > *PAGE_SIZE as usize {
+                    return error!(EINVAL);
+                }
                 let bytes = data.read_all()?;
                 let len = bytes.len();
                 *buf.lock() = bytes;
@@ -115,15 +119,17 @@ impl FileOps for StubBytesFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::spawn_kernel_and_run;
+    use crate::mm::MemoryAccessor as _;
+    use crate::testing::{map_memory, spawn_kernel_and_run};
     use crate::vfs::anon_node::anon_fs;
-    use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
+    use crate::vfs::buffers::{UserBuffersInputBuffer, VecInputBuffer, VecOutputBuffer};
     use crate::vfs::{FsNodeInfo, NamespaceNode, SeekTarget};
     use starnix_logging::bug_ref;
     use starnix_uapi::auth::FsCred;
     use starnix_uapi::errno;
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::user_address::UserAddress;
 
     #[::fuchsia::test]
     async fn stub_bytes_file_writable_and_read_only() {
@@ -188,6 +194,49 @@ mod tests {
             let mut input = VecInputBuffer::new(b"updated\n");
             assert_eq!(empty_file.write(current_task, &mut input), Err(errno!(EINVAL)));
             assert_eq!(input.bytes_read(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn stub_bytes_file_write_enforces_page_size_limit() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let fs = anon_fs(current_task.kernel());
+            let node = fs.create_node_and_allocate_node_id(
+                StubBytesFile::new_node_with_data(
+                    bug_ref!("https://fxbug.dev/452096300"),
+                    b"initial",
+                ),
+                FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
+            );
+            let file = NamespaceNode::new_anonymous_unrooted(current_task, node)
+                .open(current_task, OpenFlags::RDWR)
+                .expect("open");
+
+            let exact_payload = vec![b'z'; page_size];
+            let mut exact = VecInputBuffer::new(&exact_payload);
+            assert_eq!(file.write(current_task, &mut exact), Ok(page_size));
+
+            // `PAGE_SIZE + 1` spanning an unmapped guard page fails with `EINVAL` before reading.
+            let addr = map_memory(current_task, UserAddress::default(), 2 * *PAGE_SIZE);
+            let guard = (addr + page_size).expect("guard address");
+            current_task.mm().unwrap().unmap(guard, page_size).expect("unmap guard page");
+            current_task.write_memory(addr, b"hello").expect("write page 0");
+
+            let mut oversized =
+                UserBuffersInputBuffer::unified_new_at(current_task, addr, page_size + 1)
+                    .expect("UserBuffersInputBuffer");
+            assert_eq!(file.write(current_task, &mut oversized), Err(errno!(EINVAL)));
+            assert_eq!(oversized.bytes_read(), 0);
+
+            assert_eq!(file.seek(current_task, SeekTarget::Set(0)), Ok(0));
+            let mut out = VecOutputBuffer::new(page_size + 1);
+            assert_eq!(file.read(current_task, &mut out), Ok(page_size));
+            assert_eq!(out.data(), exact_payload.as_slice());
+
+            let mut empty = VecInputBuffer::new(b"");
+            assert_eq!(file.write(current_task, &mut empty), Ok(0));
         })
         .await;
     }

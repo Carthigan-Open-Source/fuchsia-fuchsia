@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_build_action.gni")
+import("//build/licenses/generated_licenses_spdx.gni")
+import("//build/licenses/license.gni")
 
 # Wraps a `fuchsia_package()` in a `BUILD.bazel` file.
 # Use this template to make a `fuchsia_package()` target in a `BUILD.bazel`
@@ -41,6 +43,12 @@ import("//build/bazel/bazel_build_action.gni")
 #     The `package_name` of the wrapped `fuchsia_test_package`.
 #     Default: target_name
 #
+#   generate_licenses_spdx: (optional)
+#     Whether to collect Bazel licenses for this package into a nested SPDX
+#     document and expose it via `applicable_licenses`. Defaults to
+#     `!generate_licenses_spdx_stubs`.
+#     Type: boolean
+#
 #   deps:
 #   testonly:
 #   visibility:
@@ -48,88 +56,148 @@ import("//build/bazel/bazel_build_action.gni")
 template("bazel_fuchsia_package") {
   assert(defined(invoker.bazel_config), "bazel_config must be defined")
 
-  if (defined(invoker.bazel_target)) {
-    bazel_target = invoker.bazel_target
-  } else {
-    bazel_target = ":$target_name"
-  }
-
-  if (defined(invoker.package_name)) {
-    package_name = invoker.package_name
-  } else {
-    package_name = target_name
-  }
-
-  # The Bazel action extracts the package archive into this directory, which
-  # is where other GN templates expect to find the package's
-  # package_manifest.json, i.e. $target_out_dir/$target_name.
-  package_out_dir = "$target_out_dir/$target_name"
-  rebased_package_out_dir = rebase_path(package_out_dir, target_out_dir)
-
-  bazel_build_action(target_name) {
-    forward_variables_from(invoker,
-                           [
-                             "bazel_config",
-                             "deps",
-                             "testonly",
-                             "visibility",
-                             "inputs",
-                           ])
-
-    bazel_target = bazel_target
-    if (defined(invoker.bazel_inputs)) {
-      if (!defined(deps)) {
-        deps = []
-      }
-      deps += invoker.bazel_inputs
+  # Bazel package actions only run in the default toolchain, matching
+  # `bazel_action()`.
+  if (current_toolchain == default_toolchain) {
+    if (defined(invoker.bazel_target)) {
+      bazel_target = invoker.bazel_target
+    } else {
+      bazel_target = ":$target_name"
     }
 
-    package_outputs = [
-      {
-        package_label = bazel_target
-        archive = "$rebased_package_out_dir/$package_name.far"
-
-        # Derived from `package_out_dir` above so that the extraction
-        # directory and the package metadata always agree.
-        package_out_dir = rebased_package_out_dir
-        copy_debug_symbols = true
-      },
-    ]
-
-    metadata = {
-      if (defined(invoker.metadata)) {
-        forward_variables_from(invoker.metadata, "*")
-      }
-
-      # Match fuchsia_package() metadata barriers so package and distribution
-      # walks do not traverse into bazel_action() dependencies.
-      if (!defined(package_barrier)) {
-        package_barrier = []
-      }
-      if (!defined(distribution_entries_barrier)) {
-        distribution_entries_barrier = []
-      }
-      if (!defined(component_id_index_barrier)) {
-        component_id_index_barrier = []
-      }
-      if (!defined(test_component_manifest_barrier)) {
-        test_component_manifest_barrier = []
-      }
-      if (!defined(test_components_barrier)) {
-        test_components_barrier = []
-      }
-      if (!defined(test_component_manifest_program_barrier)) {
-        test_component_manifest_program_barrier = []
-      }
-
-      # Package metadata, see define_package_metadata().
-      package_names = [ package_name ]
-      snapshot_entries =
-          [ "$package_name/0=" +
-            rebase_path("$package_out_dir/blobs.json", root_build_dir) ]
-      blob_manifests =
-          [ rebase_path("$package_out_dir/blobs.manifest", root_build_dir) ]
-      package_output_manifests = [ "$package_out_dir/package_manifest.json" ]
+    if (defined(invoker.package_name)) {
+      package_name = invoker.package_name
+    } else {
+      package_name = target_name
     }
+
+    _generate_licenses_spdx = !generate_licenses_spdx_stubs
+    if (defined(invoker.generate_licenses_spdx)) {
+      _generate_licenses_spdx = invoker.generate_licenses_spdx
+    }
+
+    package_target = target_name
+    bazel_build_target = "$target_name.bazel_build"
+    if (_generate_licenses_spdx) {
+      license_target = "$target_name.license"
+    }
+
+    # The Bazel action extracts the package archive into this directory, which
+    # is where other GN templates expect to find the package's
+    # package_manifest.json, i.e. $target_out_dir/$target_name.
+    package_out_dir = "$target_out_dir/$target_name"
+    rebased_package_out_dir = rebase_path(package_out_dir, target_out_dir)
+
+    bazel_build_action(bazel_build_target) {
+      forward_variables_from(invoker,
+                             [
+                               "bazel_config",
+                               "deps",
+                               "testonly",
+                               "inputs",
+                             ])
+
+      visibility = [ ":$package_target" ]
+      if (_generate_licenses_spdx) {
+        visibility += [ ":$license_target" ]
+      }
+
+      bazel_target = bazel_target
+      if (defined(invoker.bazel_inputs)) {
+        if (!defined(deps)) {
+          deps = []
+        }
+        deps += invoker.bazel_inputs
+      }
+
+      package_outputs = [
+        {
+          package_label = bazel_target
+          archive = "$rebased_package_out_dir/$package_name.far"
+
+          # Derived from `package_out_dir` above so that the extraction
+          # directory and the package metadata always agree.
+          package_out_dir = rebased_package_out_dir
+          copy_debug_symbols = true
+          copy_licenses = _generate_licenses_spdx
+        },
+      ]
+
+      if (_generate_licenses_spdx) {
+        # The Bazel package's complete license closure (including any
+        # `@gn_targets` inputs) is captured by `:$license_target` below.
+        # Suppress license lookup on this action and stop GN license metadata
+        # walks here so build-infra dependencies (such as
+        # `sysroot_for_fuchsia_platform` or `bazel_in_tree_idk`) are not leaked
+        # into downstream SPDX documents.
+        applicable_licenses = [ "//build/licenses:no_license" ]
+        metadata = {
+          applicable_licenses_host_barrier = []
+        }
+      }
+    }
+
+    if (_generate_licenses_spdx) {
+      license(license_target) {
+        forward_variables_from(invoker, [ "testonly" ])
+        visibility = [ ":$package_target" ]
+        public_package_name = package_name
+        license_files = [ "$package_out_dir/licenses.spdx.json" ]
+        bazel_licenses_collection_file =
+            "$package_out_dir/licenses_collection.json"
+        deps = [ ":$bazel_build_target" ]
+      }
+    }
+
+    group(package_target) {
+      forward_variables_from(invoker,
+                             [
+                               "testonly",
+                               "visibility",
+                             ])
+      public_deps = [ ":$bazel_build_target" ]
+      if (_generate_licenses_spdx) {
+        applicable_licenses = [ ":$license_target" ]
+      }
+
+      metadata = {
+        if (defined(invoker.metadata)) {
+          forward_variables_from(invoker.metadata, "*")
+        }
+
+        # Match fuchsia_package() metadata barriers so package and distribution
+        # walks do not traverse into bazel_action() dependencies.
+        if (!defined(package_barrier)) {
+          package_barrier = []
+        }
+        if (!defined(distribution_entries_barrier)) {
+          distribution_entries_barrier = []
+        }
+        if (!defined(component_id_index_barrier)) {
+          component_id_index_barrier = []
+        }
+        if (!defined(test_component_manifest_barrier)) {
+          test_component_manifest_barrier = []
+        }
+        if (!defined(test_components_barrier)) {
+          test_components_barrier = []
+        }
+        if (!defined(test_component_manifest_program_barrier)) {
+          test_component_manifest_program_barrier = []
+        }
+
+        # Package metadata, see define_package_metadata().
+        package_names = [ package_name ]
+        snapshot_entries =
+            [ "$package_name/0=" +
+              rebase_path("$package_out_dir/blobs.json", root_build_dir) ]
+        blob_manifests =
+            [ rebase_path("$package_out_dir/blobs.manifest", root_build_dir) ]
+        package_output_manifests = [ "$package_out_dir/package_manifest.json" ]
+      }
+    }
+  } else {
+    not_needed(invoker, "*")
+    not_needed([ "target_name" ])
   }
 }

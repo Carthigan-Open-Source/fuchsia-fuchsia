@@ -1,8 +1,8 @@
 // Copyright 2025 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-use crate::superblock::{BLOCK_SIZE, BLOCKS_PER_SEGMENT, SEGMENT_SIZE};
-use anyhow::{Error, ensure};
+use crate::superblock::{BLOCK_SIZE, BLOCKS_PER_SEGMENT};
+use anyhow::{Error, anyhow, ensure};
 use std::collections::HashMap;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
@@ -34,8 +34,10 @@ pub const NAT_ENTRY_PER_BLOCK: usize = BLOCK_SIZE / std::mem::size_of::<RawNatEn
 /// It boils down to an A/B segment and a bitmap (from the checkpoint) to select which to use.
 /// The `nat_journal` is an additional small mapping of NAT updates that haven't yet been flushed.
 pub struct Nat {
-    /// Byte offset of NAT from start of device.
-    device_offset: usize,
+    /// Start block address of NAT on the device.
+    nat_blkaddr: u32,
+    /// Total number of blocks in the NAT region (`segment_count_nat * BLOCKS_PER_SEGMENT`).
+    nat_block_count: u32,
     /// There are two possible NAT locations for a given entry.
     /// These are in segment 2*n and 2*n+1.
     /// The bitmap tells us which one is valid.
@@ -48,36 +50,45 @@ pub struct Nat {
 impl Nat {
     pub fn new(
         nat_blkaddr: u32,
+        segment_count_nat: u32,
         nat_bitmap: Vec<u8>,
         nat_journal: HashMap<u32, RawNatEntry>,
     ) -> Self {
-        let device_offset = nat_blkaddr as usize * BLOCK_SIZE;
-        Self { device_offset, nat_bitmap, nat_journal }
+        let nat_block_count = segment_count_nat.saturating_mul(BLOCKS_PER_SEGMENT as u32);
+        Self { nat_blkaddr, nat_block_count, nat_bitmap, nat_journal }
     }
 
-    /// Returns the offset of the block containing 'nid'
+    /// Returns the block address containing `nid`.
     pub fn get_nat_block_for_entry(&self, nid: u32) -> Result<u32, Error> {
         // 9 bytes per entry so 455 entries per 4kB block.
         let nat_block_ix = nid as usize / NAT_ENTRY_PER_BLOCK;
-        // Alternating pairs of segments are use to hold NAT entries based on nat_bitmap.
-        let segment_offset = nat_block_ix / BLOCKS_PER_SEGMENT * SEGMENT_SIZE * 2;
         // If bitmap bit is true, we read from odd segment, otherwise even.
         ensure!(
             nat_block_ix / 8 < self.nat_bitmap.len(),
             "Got request for nid {nid} which is beyond the bitmap size of {}",
             self.nat_bitmap.len()
         );
-        let bitmap_offset =
-            if (self.nat_bitmap[nat_block_ix / 8] << (nat_block_ix % 8)) & 0x80 == 0x80 {
-                SEGMENT_SIZE
-            } else {
-                0
-            };
-        let byte_offset = self.device_offset
-            + segment_offset
-            + (nat_block_ix % BLOCKS_PER_SEGMENT) * BLOCK_SIZE
-            + bitmap_offset;
-        Ok((byte_offset / BLOCK_SIZE) as u32)
+        let pair_index = nat_block_ix / BLOCKS_PER_SEGMENT;
+        let block_in_seg = nat_block_ix % BLOCKS_PER_SEGMENT;
+        let use_odd_segment =
+            (self.nat_bitmap[nat_block_ix / 8] << (nat_block_ix % 8)) & 0x80 == 0x80;
+        let seg_offset = pair_index
+            .checked_mul(2)
+            .and_then(|s| s.checked_add(usize::from(use_odd_segment)))
+            .ok_or_else(|| anyhow!("NAT segment offset overflow for nid {nid}"))?;
+        let rel_block: u32 = seg_offset
+            .checked_mul(BLOCKS_PER_SEGMENT)
+            .and_then(|b| b.checked_add(block_in_seg))
+            .and_then(|b| u32::try_from(b).ok())
+            .ok_or_else(|| anyhow!("NAT block offset overflow for nid {nid}"))?;
+        ensure!(
+            rel_block < self.nat_block_count,
+            "NAT block offset {rel_block} for nid {nid} exceeds NAT region ({} blocks)",
+            self.nat_block_count
+        );
+        self.nat_blkaddr
+            .checked_add(rel_block)
+            .ok_or_else(|| anyhow!("NAT block address overflow for nid {nid}"))
     }
 
     /// Returns the offset within the block containing 'nid'.
@@ -128,4 +139,30 @@ pub struct SummaryBlock {
     pub n_nats: u16,
     pub nat_journal: NatJournal,
     pub footer: SummaryFooter,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[fuchsia::test]
+    fn test_nat_block_for_entry_valid_and_bounds() {
+        let mut bitmap = vec![0u8; 64];
+        // Set bit 0 (odd segment for nat_block_ix == 0).
+        bitmap[0] = 0x80;
+        let nat = Nat::new(2560, 2, bitmap, HashMap::new());
+        assert_eq!(nat.get_nat_block_for_entry(3).unwrap(), 2560 + BLOCKS_PER_SEGMENT as u32);
+        assert_eq!(nat.get_nat_block_for_entry(NAT_ENTRY_PER_BLOCK as u32).unwrap(), 2561);
+
+        // Bitmap larger than segment_count_nat must still be bounded by nat_block_count.
+        let oversized_bitmap = vec![0u8; 128];
+        let nat = Nat::new(2560, 2, oversized_bitmap, HashMap::new());
+        assert!(
+            nat.get_nat_block_for_entry((BLOCKS_PER_SEGMENT * NAT_ENTRY_PER_BLOCK) as u32).is_err()
+        );
+
+        // Address wraparound near u32::MAX must fail rather than wrapping to block 0.
+        let wrapping_nat = Nat::new(0xFFFF_FF00, 2, vec![0u8; 64], HashMap::new());
+        assert!(wrapping_nat.get_nat_block_for_entry((256 * NAT_ENTRY_PER_BLOCK) as u32).is_err());
+    }
 }

@@ -231,10 +231,13 @@ class BuildEventStream:
         group_name: str,
         label_predicate: T.Callable[[str], bool] | None = None,
         execroot: Path | None = None,
+        require_success: bool = False,
     ) -> list[tuple[str, str]]:
         """Return (label, file_path) pairs for completed targets matching the predicate."""
         result: list[tuple[str, str]] = []
         for tc in self.targets_completed:
+            if require_success and (tc.aborted or not tc.success):
+                continue
             if label_predicate is not None and not label_predicate(tc.label):
                 continue
             for og in tc.output_groups:

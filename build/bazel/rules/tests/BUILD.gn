@@ -5,6 +5,7 @@
 import("//build/bazel/bazel_build_action.gni")
 import("//build/bazel/bazel_fuchsia_package.gni")
 import("//build/bazel/bazel_tool_paths.gni")
+import("//build/licenses/generated_licenses_spdx.gni")
 
 visibility = [ ":*" ]
 
@@ -17,6 +18,7 @@ group("all") {
     ":test_shared_name_package_a",
     ":test_shared_name_package_b",
     ":tests",
+    ":verify_bazel_package_licenses_spdx_test",
     "//build/bazel/rules/python/tests:py_zipapp_binary_test($host_toolchain)",
   ]
   visibility += [
@@ -48,6 +50,42 @@ bazel_fuchsia_package("test_shared_name_package_b") {
   bazel_target =
       "//build/bazel/rules/packages/tests:example_shared_name_package_b"
   package_name = "example_shared_package_name"
+}
+
+# Exercises `bazel_fuchsia_package(..., generate_licenses_spdx = true)` and
+# GN `generated_licenses_spdx(..., generate_stub = false)` end-to-end in default
+# presubmit builds (where `generate_licenses_spdx_stubs = true`).
+bazel_fuchsia_package("test_licensed_package") {
+  testonly = true
+  bazel_config = "fuchsia_platform"
+  bazel_target = "//build/bazel/rules/packages/tests:example_licensed_package"
+  generate_licenses_spdx = true
+}
+
+generated_licenses_spdx("test_licensed_package_spdx") {
+  testonly = true
+  target = ":test_licensed_package"
+  spdx_root_package_name = "test_licensed_package"
+  output = "${target_out_dir}/${target_name}.spdx.json"
+  generate_stub = false
+}
+
+action("verify_bazel_package_licenses_spdx_test") {
+  testonly = true
+  script = "//build/scripts/run_and_stamp.sh"
+  deps = [ ":test_licensed_package_spdx" ]
+  inputs = [ "${target_out_dir}/test_licensed_package_spdx.spdx.json" ]
+  outputs = [ "$target_gen_dir/${target_name}.stamp" ]
+  args = [
+    rebase_path(outputs[0], root_build_dir),
+    "sh",
+    "-c",
+    "grep -qF \"\$1\" \"\$3\" && grep -qF \"\$2\" \"\$3\"",
+    "--",
+    "Example Bazel Package License",
+    "https://cs.opensource.google/fuchsia/fuchsia/+/main:build/bazel/rules/packages/tests/example_license.txt",
+    rebase_path(inputs[0], root_build_dir),
+  ]
 }
 
 bazel_build_action("tests") {

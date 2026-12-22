@@ -1,0 +1,115 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "generic_netlink",
+    srcs = [
+        "lib.rs",
+        "messages.rs",
+        "nl80211.rs",
+        "socket.rs",
+        "taskstats.rs",
+    ],
+    crate_name = "starnix_modules_generic_netlink",
+    crate_root = "lib.rs",
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    visibility = ["//src/starnix/modules:__subpackages__"],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/connectivity/network/netlink",
+        "//src/connectivity/wlan/wlanix:fuchsia.wlan.wlanix_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/starnix/kernel/core",
+        "//src/starnix/lib/linux_uapi",
+        "//src/starnix/lib/starnix_logging",
+        "//src/starnix/lib/starnix_sync",
+        "//src/starnix/lib/starnix_uapi",
+        "//src/starnix/lib/third_party/rust_netlink/netlink_packet_core",
+        "//src/starnix/lib/third_party/rust_netlink/netlink_packet_generic",
+        "//src/starnix/lib/third_party/rust_netlink/netlink_packet_utils",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+rustc_test(
+    name = "generic_netlink_test",
+    crate = ":generic_netlink",
+    crate_name = "starnix_modules_generic_netlink_lib_test",
+    edition = "2024",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+fx_packaged_binary(
+    name = "generic_netlink_test_packaged_bin",
+    testonly = True,
+    binary = ":generic_netlink_test",
+    binary_name = "starnix_modules_generic_netlink_lib_test",
+)
+
+fx_component_manifest(
+    name = "starnix-generic-netlink-tests-manifest",
+    testonly = True,
+    component_name = "starnix-generic-netlink-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/starnix:unit_test.shard.cml",
+    ],
+    manifest = "meta/starnix_generic_netlink_tests.cml",
+)
+
+fx_test_component(
+    name = "starnix-generic-netlink-tests-component",
+    compiled_manifest = ":starnix-generic-netlink-tests-manifest",
+    test_type = "starnix",
+    deps = [
+        ":generic_netlink_test_packaged_bin",
+        # In GN, //src/starnix/kernel/vdso is a resource() propagated through
+        # //src/starnix/kernel/core's deps.
+        "//src/starnix/kernel/vdso",
+    ],
+)
+
+fx_package(
+    name = "starnix-generic-netlink-tests-package",
+    package_name = "starnix-generic-netlink-tests",
+    test_components = [":starnix-generic-netlink-tests-component"],
+)
+
+fx_test(
+    name = "starnix-generic-netlink-tests",
+    max_log_severity = "ERROR",
+    package = ":starnix-generic-netlink-tests-package",
+)

@@ -139,6 +139,9 @@ class BufferFactoryImpl : public BufferFactory {
   zx_status_t CreateContiguous(const zx::bti& bti, size_t size, uint32_t alignment_log2,
                                CacheOptions cache_options,
                                std::unique_ptr<ContiguousBuffer>* out) const override {
+    if (!bti.is_valid()) {
+      return ZX_ERR_BAD_HANDLE;
+    }
     zx::vmo vmo;
     zx_status_t status;
     status = zx::vmo::create_contiguous(bti, size, alignment_log2, &vmo);
@@ -171,6 +174,9 @@ class BufferFactoryImpl : public BufferFactory {
   }
   zx_status_t CreatePaged(const zx::bti& bti, size_t size, CacheOptions cache_options,
                           std::unique_ptr<PagedBuffer>* out) const override {
+    if (!bti.is_valid()) {
+      return ZX_ERR_BAD_HANDLE;
+    }
     zx::vmo vmo;
     zx_status_t status;
     status = zx::vmo::create(size, 0, &vmo);
