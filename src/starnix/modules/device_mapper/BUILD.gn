@@ -54,6 +54,7 @@ rustc_library("device_mapper") {
     "//src/storage/lib/dm_verity",
     "//third_party/rust_crates:bitflags",
     "//third_party/rust_crates:hex",
+    "//third_party/rust_crates:zerocopy",
   ]
 }
 
@@ -73,6 +74,7 @@ rustc_test("device_mapper_test") {
            "//src/storage/lib/dm_verity",
            "//third_party/rust_crates:bitflags",
            "//third_party/rust_crates:hex",
+           "//third_party/rust_crates:zerocopy",
          ] +
          [
            "//sdk/fidl/fuchsia.io:fuchsia.io_rust",

@@ -38,6 +38,7 @@ rustc_library(
         "//src/storage/lib/dm_verity",
         "//third_party/rust_crates/vendor:bitflags",
         "//third_party/rust_crates/vendor:hex",
+        "//third_party/rust_crates/vendor:zerocopy",
     ],
 )
 

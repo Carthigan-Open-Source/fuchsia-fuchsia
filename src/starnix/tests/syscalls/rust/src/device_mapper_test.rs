@@ -9,12 +9,14 @@ mod device_mapper_test {
         DM_DEV_SUSPEND, DM_INACTIVE_PRESENT_FLAG, DM_LIST_DEVICES, DM_LIST_VERSIONS,
         DM_MAX_TYPE_NAME, DM_NAME_LEN, DM_READONLY_FLAG, DM_STATUS_TABLE_FLAG, DM_SUSPEND_FLAG,
         DM_TABLE_LOAD, DM_TABLE_STATUS, DM_UEVENT_GENERATED_FLAG, DM_UUID_LEN, DM_VERSION_MAJOR,
-        DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL, LOOP_CONFIGURE, LOOP_CTL_GET_FREE, dm_ioctl,
+        DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL, LOOP_CLR_FD, LOOP_CONFIGURE, LOOP_CTL_GET_FREE,
+        dm_ioctl,
     };
     use serial_test::serial;
+    use sha2::{Digest, Sha256};
     use std::collections::HashSet;
     use std::fs::OpenOptions;
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::fd::AsRawFd;
     use test_case::test_case;
     use zerocopy::{FromBytes, IntoBytes};
@@ -1958,5 +1960,777 @@ mod device_mapper_test {
             String::from("verity"),
             Some(param_str),
         )));
+    }
+
+    fn make_c_name(name: &str) -> Vec<std::ffi::c_char> {
+        std::ffi::CString::new(name)
+            .unwrap()
+            .as_bytes_with_nul()
+            .iter()
+            .map(|&b| b as std::ffi::c_char)
+            .collect()
+    }
+
+    fn create_dm_device_with_name<'a>(
+        dm_control: &'a std::fs::File,
+        name: &str,
+    ) -> (Vec<std::ffi::c_char>, DmDeviceGuard<'a>) {
+        let name_slice = make_c_name(name);
+        let mut io = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut io, name_slice.clone());
+        // SAFETY: `dm_control` is a valid open file descriptor and `io` is an initialized
+        // `dm_ioctl` struct.
+        let ret = unsafe {
+            libc::ioctl(dm_control.as_raw_fd(), DM_DEV_CREATE.try_into().unwrap(), &mut io)
+        };
+        assert_eq!(
+            ret,
+            0,
+            "DM_DEV_CREATE failed for {name}: {:?}",
+            std::io::Error::last_os_error()
+        );
+        let guard = DmDeviceGuard::new(dm_control, name_slice.clone());
+        (name_slice, guard)
+    }
+
+    fn build_target_payload(
+        sector_start: u64,
+        length: u64,
+        target_type: &str,
+        params: &str,
+        next_override: Option<u32>,
+    ) -> Vec<u8> {
+        let param_bytes = std::ffi::CString::new(params).unwrap().into_bytes_with_nul();
+        let spec_size = std::mem::size_of::<linux_uapi::dm_target_spec>();
+        let aligned_len = (spec_size + param_bytes.len()).next_multiple_of(8);
+
+        let mut target_spec = linux_uapi::dm_target_spec {
+            sector_start,
+            length,
+            status: 0,
+            next: next_override.unwrap_or(aligned_len as u32),
+            ..Default::default()
+        };
+        for (dst, &src) in target_spec.target_type.iter_mut().zip(target_type.as_bytes().iter()) {
+            *dst = src as std::ffi::c_char;
+        }
+
+        let mut payload = target_spec.as_bytes().to_vec();
+        payload.extend_from_slice(&param_bytes);
+        payload.resize(aligned_len, 0);
+        payload
+    }
+
+    struct ConfiguredLoopDevice {
+        file: std::fs::File,
+        _backing_file: std::fs::File,
+        minor: i32,
+    }
+
+    impl ConfiguredLoopDevice {
+        fn with_file(backing_file: std::fs::File) -> Self {
+            let loop_control_device =
+                OpenOptions::new().read(true).write(true).open("/dev/loop-control").unwrap();
+            // SAFETY: `loop_control_device` is a valid open `/dev/loop-control` file descriptor.
+            let minor = unsafe {
+                libc::ioctl(loop_control_device.as_raw_fd(), LOOP_CTL_GET_FREE.try_into().unwrap())
+            };
+            assert!(
+                minor >= 0,
+                "loop ctl get free ioctl failed: {:?}",
+                std::io::Error::last_os_error()
+            );
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&format!("/dev/loop{minor}"))
+                .unwrap();
+            let config = linux_uapi::loop_config {
+                fd: backing_file.as_raw_fd() as u32,
+                block_size: 4096,
+                ..Default::default()
+            };
+            // SAFETY: `file` is a valid loop device file descriptor and `config` is initialized.
+            let ret = unsafe {
+                libc::ioctl(file.as_raw_fd(), LOOP_CONFIGURE.try_into().unwrap(), &config)
+            };
+            assert_eq!(
+                ret,
+                0,
+                "loop configure ioctl failed: {:?}",
+                std::io::Error::last_os_error()
+            );
+            Self { file, _backing_file: backing_file, minor }
+        }
+
+        fn with_image(image_path: &str) -> Self {
+            let backing_file = OpenOptions::new().read(true).open(image_path).unwrap();
+            Self::with_file(backing_file)
+        }
+
+        fn with_bytes(bytes: &[u8]) -> Self {
+            static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "dm_verity_test_{}_{}.img",
+                std::process::id(),
+                id
+            ));
+            let mut backing_file =
+                OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            backing_file.write_all(bytes).unwrap();
+            backing_file.seek(SeekFrom::Start(0)).unwrap();
+            Self::with_file(backing_file)
+        }
+
+        fn dev_str(&self) -> String {
+            format!("{LOOP_MAJOR}:{}", self.minor)
+        }
+    }
+
+    fn build_sha256_merkle_tree(data: &[u8], block_size: usize, salt: &[u8]) -> (Vec<u8>, String) {
+        assert!(data.len() > block_size && data.len().is_multiple_of(block_size));
+        let hash_block = |block: &[u8]| -> [u8; 32] {
+            let mut hasher = Sha256::new();
+            hasher.update(salt);
+            hasher.update(block);
+            hasher.finalize().into()
+        };
+        let hash_level = |input: &[u8]| -> Vec<u8> {
+            let mut level = Vec::new();
+            for chunk in input.chunks(block_size) {
+                level.extend_from_slice(&hash_block(chunk));
+            }
+            let padded_len = level.len().next_multiple_of(block_size);
+            level.resize(padded_len, 0);
+            level
+        };
+
+        let mut levels = vec![hash_level(data)];
+        while levels.last().unwrap().len() > block_size {
+            levels.push(hash_level(levels.last().unwrap()));
+        }
+
+        let root_hash = hash_block(levels.last().unwrap());
+        let mut tree = Vec::new();
+        for level in levels.iter().rev() {
+            tree.extend_from_slice(level);
+        }
+        (tree, hex::encode(root_hash))
+    }
+
+    impl Drop for ConfiguredLoopDevice {
+        fn drop(&mut self) {
+            // SAFETY: `self.file` is a valid open loop device file descriptor.
+            unsafe {
+                libc::ioctl(self.file.as_raw_fd(), LOOP_CLR_FD.try_into().unwrap());
+            }
+        }
+    }
+
+    fn build_table_load_buf(
+        name: &[std::ffi::c_char],
+        flags: u32,
+        target_count: u32,
+        data_start: u32,
+        data_size_override: Option<u32>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let ioctl_size = std::mem::size_of::<linux_uapi::dm_ioctl>();
+        let payload_offset = std::cmp::max(data_start as usize, ioctl_size);
+        let default_data_size = payload_offset + payload.len();
+
+        let mut io = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut io, name.to_vec());
+        io.flags = flags;
+        io.target_count = target_count;
+        io.data_start = data_start;
+        io.data_size = data_size_override.unwrap_or(default_data_size as u32);
+
+        let mut buf = vec![0u8; default_data_size];
+        buf[..ioctl_size].copy_from_slice(io.as_bytes());
+        if !payload.is_empty() {
+            buf[payload_offset..payload_offset + payload.len()].copy_from_slice(payload);
+        }
+        buf
+    }
+
+    fn dm_table_load(dm_control: &std::fs::File, buf: &mut [u8]) -> Result<(), i32> {
+        // SAFETY: `dm_control` is a valid open file descriptor and `buf` holds at least one
+        // `dm_ioctl` struct plus any declared inline payload.
+        let ret = unsafe {
+            libc::ioctl(dm_control.as_raw_fd(), DM_TABLE_LOAD.try_into().unwrap(), buf.as_mut_ptr())
+        };
+        if ret == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().raw_os_error().unwrap()) }
+    }
+
+    fn dm_dev_status_by_name(dm_control: &std::fs::File, name: &[std::ffi::c_char]) -> dm_ioctl {
+        let mut io = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut io, name.to_vec());
+        // SAFETY: `dm_control` is a valid open file descriptor and `io` is an initialized
+        // `dm_ioctl` struct.
+        let ret = unsafe {
+            libc::ioctl(dm_control.as_raw_fd(), DM_DEV_STATUS.try_into().unwrap(), &mut io)
+        };
+        assert_eq!(ret, 0, "DM_DEV_STATUS failed: {:?}", std::io::Error::last_os_error());
+        io
+    }
+
+    fn read_root_hash_sha256() -> String {
+        let mut root_hash_file =
+            OpenOptions::new().read(true).open("data/root_hash_sha256.txt").unwrap();
+        let mut root_hash = String::new();
+        root_hash_file.read_to_string(&mut root_hash).expect("failed to read the root_hash");
+        root_hash.trim().to_string()
+    }
+
+    #[test]
+    #[serial]
+    fn dm_table_load_empty_and_error_targets() {
+        let dm_control = open_dm_control();
+        let (name, _guard) = create_dm_device_with_name(&dm_control, "dm-test-empty-and-error");
+        let ioctl_size = std::mem::size_of::<linux_uapi::dm_ioctl>() as u32;
+
+        // Loading an empty table (target_count == 0) is rejected with EINVAL (with non-empty
+        // payload so header size bounds do not short-circuit before the zero-target check).
+        let empty_table_payload = build_target_payload(0, 8, "error", "", None);
+        let mut empty_buf =
+            build_table_load_buf(&name, 0, 0, ioctl_size, None, &empty_table_payload);
+        assert_eq!(dm_table_load(&dm_control, &mut empty_buf), Err(libc::EINVAL));
+
+        // Loading a single "error" target succeeds with flags = 0 or DM_READONLY_FLAG, aligned
+        // next, an aligned data_start larger than the header, target.next == 0, arbitrary
+        // target.next values (ignored on the final target), and sector lengths up to u64::MAX.
+        let max_valid_sectors = (i64::MAX as u64) / SECTOR_SIZE;
+        for (label, length, flags, next_override, data_start) in [
+            ("aligned_next_rw", 8u64, 0u32, None, ioctl_size),
+            ("aligned_next", 8u64, DM_READONLY_FLAG, None, ioctl_size),
+            ("aligned_offset_data_start", 8u64, DM_READONLY_FLAG, None, ioctl_size + 8),
+            ("zero_next", 8u64, DM_READONLY_FLAG, Some(0), ioctl_size),
+            ("small_unaligned_next", 8u64, DM_READONLY_FLAG, Some(1), ioctl_size),
+            ("small_aligned_next", 8u64, DM_READONLY_FLAG, Some(8), ioctl_size),
+            ("oversized_next", 8u64, DM_READONLY_FLAG, Some(4096), ioctl_size),
+            ("max_valid_sector_length", max_valid_sectors, DM_READONLY_FLAG, None, ioctl_size),
+            ("above_max_valid_sectors", max_valid_sectors + 1, DM_READONLY_FLAG, None, ioctl_size),
+            ("u64_max", u64::MAX, DM_READONLY_FLAG, None, ioctl_size),
+        ] {
+            let payload = build_target_payload(0, length, "error", "", next_override);
+            let mut buf = build_table_load_buf(&name, flags, 1, data_start, None, &payload);
+            assert_eq!(dm_table_load(&dm_control, &mut buf), Ok(()), "failed for {label}");
+            let loaded_io =
+                linux_uapi::dm_ioctl::read_from_bytes(&buf[..ioctl_size as usize]).unwrap();
+            assert_eq!(loaded_io.flags, DM_INACTIVE_PRESENT_FLAG, "failed for {label}");
+            assert_eq!(loaded_io.target_count, 0, "failed for {label}");
+        }
+
+        // Resuming a read-write (`flags = 0`) and read-only (`DM_READONLY_FLAG`) error target
+        // must expose active `target_count == 1`, `DM_ACTIVE_PRESENT_FLAG`, and matching
+        // `DM_READONLY_FLAG` state on both Linux and Starnix.
+        for expected_ro_flag in [0u32, DM_READONLY_FLAG] {
+            let payload = build_target_payload(0, 8, "error", "", None);
+            let mut load_buf =
+                build_table_load_buf(&name, expected_ro_flag, 1, ioctl_size, None, &payload);
+            assert_eq!(dm_table_load(&dm_control, &mut load_buf), Ok(()));
+
+            let mut resume_io = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut resume_io, name.clone());
+            // SAFETY: `dm_control` is a valid open file descriptor and `resume_io` is an
+            // initialized `dm_ioctl` struct.
+            let ret = unsafe {
+                libc::ioctl(
+                    dm_control.as_raw_fd(),
+                    DM_DEV_SUSPEND.try_into().unwrap(),
+                    &mut resume_io,
+                )
+            };
+            assert_eq!(ret, 0, "DM_DEV_SUSPEND failed: {:?}", std::io::Error::last_os_error());
+            assert_eq!(
+                resume_io.flags,
+                DM_ACTIVE_PRESENT_FLAG | DM_UEVENT_GENERATED_FLAG | expected_ro_flag
+            );
+            assert_eq!(resume_io.target_count, 1);
+
+            let status = dm_dev_status_by_name(&dm_control, &name);
+            assert_eq!(status.flags, DM_ACTIVE_PRESENT_FLAG | expected_ro_flag);
+            assert_eq!(status.target_count, 1);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn dm_table_load_malformed_bounds_and_specs() {
+        let dm_control = open_dm_control();
+        let (name, _guard) = create_dm_device_with_name(&dm_control, "dm-test-bounds");
+        let ioctl_size = std::mem::size_of::<linux_uapi::dm_ioctl>() as u32;
+        let spec_size = std::mem::size_of::<linux_uapi::dm_target_spec>();
+        let error_payload = build_target_payload(0, 8, "error", "", None);
+
+        let error_data_size = ioctl_size + error_payload.len() as u32;
+        let truncated_spec = vec![0u8; spec_size - 4];
+
+        // Malformed header bounds (including data_size < sizeof(dm_ioctl) on a missing device,
+        // which fails before device lookup) and truncated target specs must fail with EINVAL.
+        let missing_name = make_c_name("dm-test-nonexistent-bounds");
+        for (label, target_name, data_start, data_size_override, payload) in [
+            ("data_size_lt_dm_ioctl", &name, ioctl_size, Some(ioctl_size - 8), &[][..]),
+            (
+                "missing_device_data_size_lt_dm_ioctl",
+                &missing_name,
+                ioctl_size,
+                Some(ioctl_size - 8),
+                &[][..],
+            ),
+            ("data_start_eq_data_size", &name, ioctl_size, Some(ioctl_size), &[][..]),
+            ("data_start_lt_dm_ioctl", &name, 0, None, error_payload.as_slice()),
+            ("unaligned_data_start", &name, ioctl_size + 1, None, error_payload.as_slice()),
+            (
+                "data_start_gt_data_size",
+                &name,
+                error_data_size + 8,
+                Some(error_data_size),
+                error_payload.as_slice(),
+            ),
+            ("truncated_target_spec", &name, ioctl_size, None, truncated_spec.as_slice()),
+        ] {
+            let mut buf = build_table_load_buf(
+                target_name,
+                DM_READONLY_FLAG,
+                1,
+                data_start,
+                data_size_override,
+                payload,
+            );
+            assert_eq!(
+                dm_table_load(&dm_control, &mut buf),
+                Err(libc::EINVAL),
+                "expected EINVAL for {label}"
+            );
+        }
+
+        // Non-zero sector_start and zero length on "error" target.
+        for (label, sector_start, length) in [("nonzero_start", 1u64, 8u64), ("zero_len", 0, 0)] {
+            let payload = build_target_payload(sector_start, length, "error", "", None);
+            let mut buf =
+                build_table_load_buf(&name, DM_READONLY_FLAG, 1, ioctl_size, None, &payload);
+            assert_eq!(
+                dm_table_load(&dm_control, &mut buf),
+                Err(libc::EINVAL),
+                "expected EINVAL for {label}"
+            );
+        }
+
+        // Failed table loads must leave device status clean without setting DM_READONLY_FLAG or
+        // DM_INACTIVE_PRESENT_FLAG.
+        let status = dm_dev_status_by_name(&dm_control, &name);
+        assert_eq!(status.flags, 0);
+        assert_eq!(status.target_count, 0);
+    }
+
+    #[test]
+    #[serial]
+    fn dm_table_load_malformed_verity_bounds() {
+        let loop_dev =
+            ConfiguredLoopDevice::with_image("data/valid_image_with_hashtree_sha256.txt");
+        let dev = loop_dev.dev_str();
+        let dm_control = open_dm_control();
+        let (name, _guard) = create_dm_device_with_name(&dm_control, "dm-test-verity-bounds");
+        let ioctl_size = std::mem::size_of::<linux_uapi::dm_ioctl>() as u32;
+        let root_hash = read_root_hash_sha256();
+        let baseline_sectors = 68u64 * (DATA_BLOCK_SIZE as u64 / SECTOR_SIZE);
+        let verity_params =
+            format!("1 {dev} {dev} 4096 4096 68 68 sha256 {root_hash} ffffffffffffffff");
+
+        // Verity targets without DM_READONLY_FLAG must fail with EINVAL.
+        {
+            let payload = build_target_payload(0, baseline_sectors, "verity", &verity_params, None);
+            let mut buf = build_table_load_buf(&name, 0, 1, ioctl_size, None, &payload);
+            assert_eq!(dm_table_load(&dm_control, &mut buf), Err(libc::EINVAL));
+        }
+
+        // Unaligned target length, target length exceeding verity data size (68 blocks = 544
+        // sectors), or overflowing `(i64::MAX as u64) / SECTOR_SIZE` on "verity" targets.
+        for (label, length) in [
+            ("verity_unaligned_length", baseline_sectors - 1),
+            ("verity_exceeds_data_blocks", baseline_sectors + 8),
+            ("verity_above_max_sectors", (i64::MAX as u64) / SECTOR_SIZE + 1),
+            ("verity_u64_max", u64::MAX),
+        ] {
+            let payload = build_target_payload(0, length, "verity", &verity_params, None);
+            let mut buf =
+                build_table_load_buf(&name, DM_READONLY_FLAG, 1, ioctl_size, None, &payload);
+            assert_eq!(
+                dm_table_load(&dm_control, &mut buf),
+                Err(libc::EINVAL),
+                "expected EINVAL for {label}"
+            );
+        }
+
+        // Failed table loads must leave device status clean without setting DM_READONLY_FLAG or
+        // DM_INACTIVE_PRESENT_FLAG.
+        let status = dm_dev_status_by_name(&dm_control, &name);
+        assert_eq!(status.flags, 0);
+        assert_eq!(status.target_count, 0);
+
+        // Verify the unmodified baseline loads cleanly so RootHashMismatch never masks the
+        // read-only or target-length checks above.
+        let baseline_payload =
+            build_target_payload(0, baseline_sectors, "verity", &verity_params, None);
+        let mut baseline_buf =
+            build_table_load_buf(&name, DM_READONLY_FLAG, 1, ioctl_size, None, &baseline_payload);
+        assert_eq!(dm_table_load(&dm_control, &mut baseline_buf), Ok(()));
+    }
+
+    #[test]
+    #[serial]
+    fn dm_verity_empty_salt_and_table_status_round_trip() {
+        // Use 2 distinct data blocks so Merkle tree verification hashes multiple leaves with the
+        // empty salt rather than bypassing salt via a 0-level single-block tree.
+        let mut data = vec![0x11u8; DATA_BLOCK_SIZE];
+        data.extend_from_slice(&[0x22u8; DATA_BLOCK_SIZE]);
+        let (tree, root_hex) = build_sha256_merkle_tree(&data, DATA_BLOCK_SIZE, b"");
+
+        let data_loop = ConfiguredLoopDevice::with_bytes(&data);
+        let hash_loop = ConfiguredLoopDevice::with_bytes(&tree);
+        let data_dev = data_loop.dev_str();
+        let hash_dev = hash_loop.dev_str();
+
+        let dm_control = open_dm_control();
+        let (name, _guard) = create_dm_device_with_name(&dm_control, "dm-test-empty-salt");
+        let ioctl_size = std::mem::size_of::<linux_uapi::dm_ioctl>() as u32;
+        let num_blocks = (data.len() / DATA_BLOCK_SIZE) as u64;
+        let sectors = num_blocks * (DATA_BLOCK_SIZE as u64 / SECTOR_SIZE);
+
+        // Supplying a non-empty salt against the empty-salt Merkle tree must fail verification.
+        let wrong_salt_params = format!(
+            "1 {data_dev} {hash_dev} {DATA_BLOCK_SIZE} {HASH_BLOCK_SIZE} {num_blocks} 0 sha256 {root_hex} aaff"
+        );
+        let wrong_payload = build_target_payload(0, sectors, "verity", &wrong_salt_params, None);
+        let mut wrong_buf =
+            build_table_load_buf(&name, DM_READONLY_FLAG, 1, ioctl_size, None, &wrong_payload);
+        assert_eq!(dm_table_load(&dm_control, &mut wrong_buf), Err(libc::EINVAL));
+
+        // Load with an uppercase root digest and "-" empty salt, then resume.
+        let load_params = format!(
+            "1 {data_dev} {hash_dev} {DATA_BLOCK_SIZE} {HASH_BLOCK_SIZE} {num_blocks} 0 sha256 {} -",
+            root_hex.to_ascii_uppercase()
+        );
+        let payload = build_target_payload(0, sectors, "verity", &load_params, None);
+        let mut load_buf =
+            build_table_load_buf(&name, DM_READONLY_FLAG, 1, ioctl_size, None, &payload);
+        assert_eq!(dm_table_load(&dm_control, &mut load_buf), Ok(()));
+
+        let mut resume_io = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut resume_io, name.clone());
+        // SAFETY: `dm_control` is a valid open file descriptor and `resume_io` is an initialized
+        // `dm_ioctl` struct.
+        let ret = unsafe {
+            libc::ioctl(dm_control.as_raw_fd(), DM_DEV_SUSPEND.try_into().unwrap(), &mut resume_io)
+        };
+        assert_eq!(ret, 0, "DM_DEV_SUSPEND failed: {:?}", std::io::Error::last_os_error());
+        let dm_minor = ((resume_io.dev >> 12 & 0xffffff00) | (resume_io.dev & 0xff)) as u32;
+
+        // Read both verified blocks through `/dev/dm-{minor}` and close the handle before drop.
+        {
+            let mut dm_file =
+                OpenOptions::new().read(true).open(format!("/dev/dm-{dm_minor}")).unwrap();
+            let mut read_back = vec![0u8; data.len()];
+            dm_file.read_exact(&mut read_back).expect("verified read of empty-salt dm-verity");
+            assert_eq!(read_back, data);
+        }
+
+        let query_table_status = |flags: u32| -> (linux_uapi::dm_target_spec, String) {
+            let buf_size = ioctl_size as usize + 4096;
+            let mut io = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut io, name.clone());
+            io.flags = flags;
+            io.data_start = ioctl_size;
+            io.data_size = buf_size as u32;
+
+            let mut buf = vec![0u8; buf_size];
+            buf[..ioctl_size as usize].copy_from_slice(io.as_bytes());
+            // SAFETY: `dm_control` is a valid open file descriptor and `buf` holds a `dm_ioctl`
+            // header followed by 4096 bytes of inline response space.
+            let ret = unsafe {
+                libc::ioctl(
+                    dm_control.as_raw_fd(),
+                    DM_TABLE_STATUS.try_into().unwrap(),
+                    buf.as_mut_ptr(),
+                )
+            };
+            assert_eq!(ret, 0, "DM_TABLE_STATUS failed: {:?}", std::io::Error::last_os_error());
+
+            let out_io =
+                linux_uapi::dm_ioctl::read_from_bytes(&buf[..ioctl_size as usize]).unwrap();
+            assert_eq!(out_io.flags & DM_BUFFER_FULL_FLAG, 0);
+
+            let start = out_io.data_start as usize;
+            let end = out_io.data_size as usize;
+            let spec_size = std::mem::size_of::<linux_uapi::dm_target_spec>();
+            assert!(end > start + spec_size);
+            let spec = linux_uapi::dm_target_spec::read_from_bytes(&buf[start..start + spec_size])
+                .unwrap();
+            let status_bytes = std::ffi::CStr::from_bytes_until_nul(&buf[start + spec_size..end])
+                .unwrap()
+                .to_bytes();
+            let status_str = String::from_utf8(status_bytes.to_vec()).unwrap();
+            (spec, status_str)
+        };
+
+        // `DM_TABLE_STATUS` with `DM_STATUS_TABLE_FLAG` round-trips the normalized lowercase root
+        // digest and "-" empty salt.
+        let (table_spec, table_str) = query_table_status(DM_STATUS_TABLE_FLAG);
+        assert_eq!(table_spec.sector_start, 0);
+        assert_eq!(table_spec.length, sectors);
+        let target_type = std::ffi::CStr::from_bytes_until_nul(table_spec.target_type.as_bytes())
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(target_type, "verity");
+        assert_eq!(
+            table_str,
+            format!(
+                "1 {data_dev} {hash_dev} {DATA_BLOCK_SIZE} {HASH_BLOCK_SIZE} {num_blocks} 0 sha256 {root_hex} -"
+            )
+        );
+
+        // Non-table status reports valid ("V").
+        let (_status_spec, status_str) = query_table_status(0);
+        assert_eq!(status_str, "V");
+    }
+
+    #[test]
+    #[serial]
+    fn dm_table_load_malformed_verity_parameters() {
+        let loop_dev =
+            ConfiguredLoopDevice::with_image("data/valid_image_with_hashtree_sha256.txt");
+        let dev = loop_dev.dev_str();
+        let dm_control = open_dm_control();
+        let (name, _guard) = create_dm_device_with_name(&dm_control, "dm-test-verity-params");
+        let ioctl_size = std::mem::size_of::<linux_uapi::dm_ioctl>() as u32;
+        let sha256_root = read_root_hash_sha256();
+        let sha512_root = "0".repeat(128);
+        let baseline_sectors = 68u64 * (DATA_BLOCK_SIZE as u64 / SECTOR_SIZE);
+        let baseline_params =
+            format!("1 {dev} {dev} 4096 4096 68 68 sha256 {sha256_root} ffffffffffffffff");
+
+        let einval_cases = [
+            ("empty_params", String::new()),
+            ("single_token", "1".to_string()),
+            ("nine_tokens", format!("1 {dev} {dev} 4096 4096 68 68 sha256 {sha256_root}")),
+            (
+                "nine_tokens_trailing_whitespace",
+                format!("1 {dev} {dev} 4096 4096 68 68 sha256 {sha256_root}   "),
+            ),
+            (
+                "invalid_version",
+                format!("2 {dev} {dev} 4096 4096 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "non_numeric_data_block_size",
+                format!("1 {dev} {dev} bad 4096 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "non_numeric_hash_block_size",
+                format!("1 {dev} {dev} 4096 bad 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "non_numeric_num_data_blocks",
+                format!("1 {dev} {dev} 4096 4096 bad 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "non_numeric_hash_start_block",
+                format!("1 {dev} {dev} 4096 4096 68 bad sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "zero_data_block_size",
+                format!("1 {dev} {dev} 0 4096 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "zero_hash_block_size",
+                format!("1 {dev} {dev} 4096 0 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "tiny_hash_block_size",
+                format!("1 {dev} {dev} 4096 1 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "hash_block_size_equals_sha256_digest",
+                format!("1 {dev} {dev} 4096 32 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "hash_block_size_equals_sha512_digest",
+                format!("1 {dev} {dev} 4096 64 68 68 sha512 {sha512_root} ffffffffffffffff"),
+            ),
+            (
+                "non_power_of_two_data_block_size",
+                format!("1 {dev} {dev} 4097 4096 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "non_power_of_two_hash_block_size",
+                format!("1 {dev} {dev} 4096 513 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "oversized_hash_block_size",
+                format!("1 {dev} {dev} 4096 131072 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "invalid_root_digest_dash",
+                format!("1 {dev} {dev} 4096 4096 68 68 sha256 - ffffffffffffffff"),
+            ),
+            (
+                "invalid_root_digest_short",
+                format!("1 {dev} {dev} 4096 4096 68 68 sha256 00 ffffffffffffffff"),
+            ),
+            (
+                "invalid_root_digest_sha256_31_bytes",
+                format!(
+                    "1 {dev} {dev} 4096 4096 68 68 sha256 {} ffffffffffffffff",
+                    "01".repeat(31)
+                ),
+            ),
+            (
+                "invalid_root_digest_sha256_33_bytes",
+                format!(
+                    "1 {dev} {dev} 4096 4096 68 68 sha256 {} ffffffffffffffff",
+                    "01".repeat(33)
+                ),
+            ),
+            (
+                "invalid_root_digest_sha512_32_bytes",
+                format!("1 {dev} {dev} 4096 4096 68 68 sha512 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "invalid_root_digest_sha512_65_bytes",
+                format!(
+                    "1 {dev} {dev} 4096 4096 68 68 sha512 {} ffffffffffffffff",
+                    "02".repeat(65)
+                ),
+            ),
+            (
+                "invalid_salt_odd_length",
+                format!("1 {dev} {dev} 4096 4096 68 68 sha256 {sha256_root} abc"),
+            ),
+            (
+                "invalid_salt_non_hex",
+                format!("1 {dev} {dev} 4096 4096 68 68 sha256 {sha256_root} zzzz"),
+            ),
+            (
+                "zero_num_data_blocks",
+                format!("1 {dev} {dev} 4096 4096 0 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "huge_num_data_blocks_u64_max",
+                format!(
+                    "1 {dev} {dev} 4096 4096 18446744073709551615 68 sha256 {sha256_root} ffffffffffffffff"
+                ),
+            ),
+            (
+                "huge_hash_start_block",
+                format!(
+                    "1 {dev} {dev} 4096 4096 68 18446744073709551615 sha256 {sha256_root} ffffffffffffffff"
+                ),
+            ),
+            (
+                "missing_optional_arg",
+                format!("1 {dev} {dev} 4096 4096 68 68 sha256 {sha256_root} ffffffffffffffff 1"),
+            ),
+            (
+                "short_optional_args",
+                format!(
+                    "1 {dev} {dev} 4096 4096 68 68 sha256 {sha256_root} ffffffffffffffff 2 ignore_zero_blocks"
+                ),
+            ),
+            (
+                "trailing_token_after_zero_opt_args",
+                format!(
+                    "1 {dev} {dev} 4096 4096 68 68 sha256 {sha256_root} ffffffffffffffff 0 extra"
+                ),
+            ),
+            (
+                "non_numeric_opt_arg_count",
+                format!(
+                    "1 {dev} {dev} 4096 4096 68 68 sha256 {sha256_root} ffffffffffffffff bad ignore_zero_blocks"
+                ),
+            ),
+        ];
+
+        for (label, params) in &einval_cases {
+            let payload = build_target_payload(0, baseline_sectors, "verity", params, None);
+            let mut buf =
+                build_table_load_buf(&name, DM_READONLY_FLAG, 1, ioctl_size, None, &payload);
+            assert_eq!(
+                dm_table_load(&dm_control, &mut buf),
+                Err(libc::EINVAL),
+                "expected EINVAL for {label}"
+            );
+        }
+
+        // Non-block, missing, or malformed device identifiers must fail cleanly without panicking.
+        let path_error_cases = [
+            (
+                "invalid_major_minor_non_numeric",
+                format!("1 7:bad {dev} 4096 4096 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "invalid_major_minor_extra_colon",
+                format!("1 7:0:1 {dev} 4096 4096 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "invalid_major_minor_missing_major",
+                format!("1 :0 {dev} 4096 4096 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "invalid_major_minor_missing_minor",
+                format!("1 7: {dev} 4096 4096 68 68 sha256 {sha256_root} ffffffffffffffff"),
+            ),
+            (
+                "dev_null",
+                format!(
+                    "1 /dev/null /dev/null 4096 4096 68 68 sha256 {sha256_root} ffffffffffffffff"
+                ),
+            ),
+            (
+                "dev_loop_no_minor",
+                format!(
+                    "1 /dev/loop /dev/loop 4096 4096 68 68 sha256 {sha256_root} ffffffffffffffff"
+                ),
+            ),
+            (
+                "dev_loop_bad_minor",
+                format!(
+                    "1 /dev/loopbad /dev/loopbad 4096 4096 68 68 sha256 {sha256_root} ffffffffffffffff"
+                ),
+            ),
+        ];
+
+        for (label, params) in &path_error_cases {
+            let payload = build_target_payload(0, baseline_sectors, "verity", params, None);
+            let mut buf =
+                build_table_load_buf(&name, DM_READONLY_FLAG, 1, ioctl_size, None, &payload);
+            let err = match dm_table_load(&dm_control, &mut buf) {
+                Ok(()) => panic!("expected failure for {label}"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(
+                    err,
+                    libc::EINVAL | libc::ENOENT | libc::ENOTBLK | libc::ENXIO | libc::ENODEV
+                ),
+                "unexpected errno {err} for {label}"
+            );
+        }
+
+        let status = dm_dev_status_by_name(&dm_control, &name);
+        assert_eq!(status.flags, 0);
+        assert_eq!(status.target_count, 0);
+
+        // Verify the unmodified baseline loads cleanly so RootHashMismatch never masks parameter
+        // or optional-argument checks above.
+        let baseline_payload =
+            build_target_payload(0, baseline_sectors, "verity", &baseline_params, None);
+        let mut baseline_buf =
+            build_table_load_buf(&name, DM_READONLY_FLAG, 1, ioctl_size, None, &baseline_payload);
+        assert_eq!(dm_table_load(&dm_control, &mut baseline_buf), Ok(()));
     }
 }

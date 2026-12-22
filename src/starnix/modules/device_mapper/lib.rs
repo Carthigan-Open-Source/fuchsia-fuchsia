@@ -36,7 +36,7 @@ use starnix_uapi::device_id::{DEVICE_MAPPER_MAJOR, DeviceId, LOOP_MAJOR};
 use starnix_uapi::errors::{ENOTSUP, Errno};
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::user_address::{UserCString, UserRef};
+use starnix_uapi::user_address::UserRef;
 use starnix_uapi::vfs::ResolveFlags;
 use starnix_uapi::{
     DM_ACTIVE_PRESENT_FLAG, DM_BUFFER_FULL_FLAG, DM_DEV_ARM_POLL, DM_DEV_CREATE, DM_DEV_REMOVE,
@@ -52,6 +52,7 @@ use std::cell::RefCell;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::ops::Sub;
 use std::sync::{Arc, Weak};
+use zerocopy::FromBytes;
 
 const MAX_DM_DELEGATION_DEPTH: usize = 8;
 
@@ -123,6 +124,8 @@ const SECTOR_SIZE: u64 = 512;
 // supports block sizes up to 64 KiB.
 const MIN_DM_VERITY_BLOCK_SIZE: u64 = SECTOR_SIZE;
 const MAX_DM_VERITY_BLOCK_SIZE: u64 = 64 * 1024;
+// Upper bound on `dm_ioctl.data_size` accepted by `DM_TABLE_LOAD` to prevent unbounded allocations.
+const MAX_DM_IOCTL_DATA_SIZE: usize = 1024 * 1024;
 // Upper bound on the leaf hash layer loaded into kernel memory for dm-verity verification
 // (64 MiB covers up to 8 GiB of 4 KiB SHA-256 blocks or 4 GiB of 4 KiB SHA-512 blocks).
 const MAX_VERITY_LEAF_NODES_SIZE: usize = 64 * 1024 * 1024;
@@ -454,12 +457,6 @@ impl FileOps for DmDeviceFile {
             return Ok(0);
         }
         if let Some(active_table) = &mut state.active_table {
-            let mut bytes_read = 0;
-            let to_read = std::cmp::min(
-                data.available(),
-                active_table.size().checked_sub(offset).ok_or_else(|| errno!(EINVAL))?,
-            );
-            let mut buffer = VecOutputBuffer::new(to_read);
             if active_table.targets.is_empty() {
                 return error!(EINVAL);
             }
@@ -470,13 +467,29 @@ impl FileOps for DmDeviceFile {
                 );
                 return error!(ENOTSUP);
             }
+            let table_size = active_table.size();
             let target = &mut active_table.targets[0];
-            let start = (target.sector_start * SECTOR_SIZE) as usize;
-            debug_assert!(start == 0);
-            let size = (target.length * SECTOR_SIZE) as usize;
-            if offset >= start && offset < start + size {
-                match &mut target.target_type {
-                    TargetType::Verity(verity_target) => {
+            match &mut target.target_type {
+                TargetType::Error => {
+                    let start = u128::from(target.sector_start) * u128::from(SECTOR_SIZE);
+                    let end = start + u128::from(target.length) * u128::from(SECTOR_SIZE);
+                    let offset_u128 = offset as u128;
+                    if offset_u128 < start || offset_u128 >= end || data.available() == 0 {
+                        return Ok(0);
+                    }
+                    error!(EIO)
+                }
+                TargetType::Verity(verity_target) => {
+                    let mut bytes_read = 0;
+                    let to_read = std::cmp::min(
+                        data.available(),
+                        table_size.checked_sub(offset).ok_or_else(|| errno!(EINVAL))?,
+                    );
+                    let mut buffer = VecOutputBuffer::new(to_read);
+                    let start = (target.sector_start * SECTOR_SIZE) as usize;
+                    debug_assert!(start == 0);
+                    let size = (target.length * SECTOR_SIZE) as usize;
+                    if offset >= start && offset < start + size {
                         if to_read % verity_target.params.hash_block_size as usize != 0 {
                             return error!(EINVAL);
                         }
@@ -493,14 +506,11 @@ impl FileOps for DmDeviceFile {
                             return error!(EINVAL);
                         }
                     }
-                    TargetType::Error => {
-                        return error!(EIO);
-                    }
+                    let read = data.write_all(buffer.data())?;
+                    debug_assert!(read == bytes_read);
+                    Ok(bytes_read)
                 }
             }
-            let read = data.write_all(buffer.data())?;
-            debug_assert!(read == bytes_read);
-            Ok(bytes_read)
         } else {
             Ok(0)
         }
@@ -568,13 +578,11 @@ impl FileOps for DmDeviceFile {
 #[derive(Debug)]
 struct DmDeviceState {
     version: [u32; 3],
-    target_count: u32,
     open_count: u64,
     name: [std::ffi::c_char; 128],
     uuid: [std::ffi::c_char; 129],
     active_table: Option<DmDeviceTable>,
     inactive_table: Option<DmDeviceTable>,
-    flags: DeviceMapperFlags,
     suspended: bool,
     k_device: Option<Device>,
 }
@@ -585,11 +593,9 @@ impl Default for DmDeviceState {
             version: [0; 3],
             name: [0 as std::ffi::c_char; 128],
             uuid: [0 as std::ffi::c_char; 129],
-            target_count: 0,
             open_count: 0,
             active_table: None,
             inactive_table: None,
-            flags: DeviceMapperFlags::empty(),
             suspended: false,
             k_device: None,
         }
@@ -632,16 +638,8 @@ impl DmDeviceState {
         self.inactive_table = Some(inactive_table);
     }
 
-    fn set_target_count(&mut self, target_count: u32) {
-        self.target_count = target_count;
-    }
-
     fn get_target_count(&self) -> u32 {
-        if let Some(_) = self.active_table { self.target_count } else { 0 }
-    }
-
-    fn add_flags(&mut self, flags: DeviceMapperFlags) {
-        self.flags |= flags;
+        self.active_table.as_ref().map(|table| table.targets.len() as u32).unwrap_or(0)
     }
 
     fn get_flags(&self) -> DeviceMapperFlags {
@@ -665,6 +663,15 @@ impl DmDeviceState {
         self.k_device = Some(k_device);
     }
 }
+
+fn copy_cstr_to_char_array<const N: usize>(cstr: &std::ffi::CStr) -> [std::ffi::c_char; N] {
+    debug_assert!(cstr.to_bytes_with_nul().len() <= N);
+    let mut out = [0 as std::ffi::c_char; N];
+    for (dst, &byte) in out.iter_mut().zip(cstr.to_bytes_with_nul()) {
+        *dst = byte as std::ffi::c_char;
+    }
+    out
+}
 #[derive(Debug, Clone)]
 struct DmDeviceTarget {
     sector_start: u64,
@@ -682,9 +689,11 @@ pub struct DmDeviceTable {
 
 impl DmDeviceTable {
     fn size(&self) -> usize {
-        let mut size = 0;
+        let mut size: usize = 0;
         for target in &self.targets {
-            size += (SECTOR_SIZE * target.length) as usize;
+            let target_bytes = (target.length as u128).saturating_mul(SECTOR_SIZE as u128);
+            let target_size = usize::try_from(target_bytes).unwrap_or(usize::MAX);
+            size = size.saturating_add(target_size);
         }
         size
     }
@@ -1024,11 +1033,29 @@ fn parse_parameter_string(
     dm_device: &Arc<DmDevice>,
     target_type: &str,
     parameter_str: &str,
+    target_sectors: u64,
+    flags: DeviceMapperFlags,
 ) -> Result<TargetType, Errno> {
     match target_type {
         "verity" => {
+            if !flags.contains(DeviceMapperFlags::READONLY) {
+                return error!(EINVAL);
+            }
+            let target_bytes_u64 =
+                target_sectors.checked_mul(SECTOR_SIZE).ok_or_else(|| errno!(EINVAL))?;
+            isize::try_from(target_bytes_u64).map_err(|_| errno!(EINVAL))?;
+
             let mut params = parse_verity_params(parameter_str)?;
             let hash_size = params.hash_algorithm.digest_len() as u64;
+
+            let verity_data_size = params
+                .num_data_blocks
+                .checked_mul(params.data_block_size)
+                .ok_or_else(|| errno!(EINVAL))?;
+            if target_bytes_u64 > verity_data_size || target_bytes_u64 % params.data_block_size != 0
+            {
+                return error!(EINVAL);
+            }
 
             // When num_data_blocks == 1, dm-verity uses a 0-level tree with root_digest directly
             // and never reads hash_device (still validating both block device paths below).
@@ -1152,69 +1179,69 @@ impl FileOps for DeviceMapper {
                 Ok(SUCCESS)
             }
             DM_TABLE_LOAD => {
-                let mut start_addr = (info_addr + info.data_start)?;
-                let mut num_targets = 0;
+                let dm_ioctl_size = std::mem::size_of::<uapi::dm_ioctl>();
+                let data_size = info.data_size as usize;
+                let data_start = info.data_start as usize;
+                if data_size < dm_ioctl_size || data_size > MAX_DM_IOCTL_DATA_SIZE {
+                    return error!(EINVAL);
+                }
                 let dm_device = self.registry.get(&info)?;
+                if data_start < dm_ioctl_size || data_start % 8 != 0 || data_start >= data_size {
+                    return error!(EINVAL);
+                }
+                if info.target_count == 0 {
+                    return error!(EINVAL);
+                }
                 if info.target_count > 1 {
                     track_stub!(TODO("https://fxbug.dev/339701082"), "Support multiple targets.");
                     return error!(ENOTSUP);
                 }
-                let mut table = DmDeviceTable {
-                    readonly: flags.contains(DeviceMapperFlags::READONLY),
-                    ..Default::default()
-                };
-                track_stub!(
-                    TODO("https://fxbug.dev/338245544"),
-                    "Make sure targets are contiguous and non-overlapping"
-                );
-                while num_targets < info.target_count {
-                    let target_ref = UserRef::<uapi::dm_target_spec>::new(start_addr);
-                    let target = current_task.read_object(target_ref)?;
-                    let parameter_cstring = UserCString::new(target_ref.next()?.addr());
-                    let parameters = current_task.read_c_string_to_vec(
-                        parameter_cstring,
-                        target.next as usize - std::mem::size_of::<uapi::dm_target_spec>(),
-                    )?;
-                    let target_type_addr = start_addr
-                        .checked_add(
-                            2 * std::mem::size_of::<u64>()
-                                + std::mem::size_of::<u32>()
-                                + std::mem::size_of::<i32>(),
-                        )
-                        .ok_or_else(|| errno!(EINVAL))?;
-                    let target_type_cstring = UserCString::new(target_type_addr);
-                    let target_type = current_task
-                        .read_c_string_to_vec(target_type_cstring, DM_MAX_TYPE_NAME as usize)?;
 
-                    let parsed_target_type = parse_parameter_string(
-                        current_task,
-                        &dm_device,
-                        &target_type.to_string(),
-                        &parameters.to_string(),
-                    )?;
-                    let device_target = DmDeviceTarget {
+                let payload_addr = (info_addr + data_start)?;
+                let payload_len = data_size - data_start;
+                let payload = current_task.read_memory_to_vec(payload_addr, payload_len)?;
+
+                let (target, param_slice) =
+                    uapi::dm_target_spec::read_from_prefix(&payload).map_err(|_| errno!(EINVAL))?;
+
+                if target.sector_start != 0 || target.length == 0 {
+                    return error!(EINVAL);
+                }
+
+                let target_type_bytes: [u8; DM_MAX_TYPE_NAME as usize] =
+                    target.target_type.map(|c| c as u8);
+                let target_type_cstr = std::ffi::CStr::from_bytes_until_nul(&target_type_bytes)
+                    .map_err(|_| errno!(EINVAL))?;
+                let target_type_str = target_type_cstr.to_str().map_err(|_| errno!(EINVAL))?;
+
+                let param_cstr = std::ffi::CStr::from_bytes_until_nul(param_slice)
+                    .map_err(|_| errno!(EINVAL))?;
+                let parameters_str = param_cstr.to_str().map_err(|_| errno!(EINVAL))?;
+
+                let parsed_target_type = parse_parameter_string(
+                    current_task,
+                    &dm_device,
+                    target_type_str,
+                    parameters_str,
+                    target.length,
+                    flags,
+                )?;
+
+                let table = DmDeviceTable {
+                    targets: vec![DmDeviceTarget {
                         sector_start: target.sector_start,
                         length: target.length,
                         status: target.status,
-                        name: target.target_type,
+                        name: copy_cstr_to_char_array(target_type_cstr),
                         target_type: parsed_target_type,
-                    };
-                    table.targets.push(device_target);
-                    num_targets += 1;
-                    debug_assert!(target.next % 8 == 0);
-                    start_addr = start_addr
-                        .checked_add(target.next as usize)
-                        .ok_or_else(|| errno!(EINVAL))?;
-                }
+                    }],
+                    readonly: flags.contains(DeviceMapperFlags::READONLY),
+                };
 
-                // Update the metadata of the dm device
+                // Update the metadata of the dm device only after the target validates.
                 let i = {
                     let mut state = dm_device.state.lock();
-                    if table.readonly {
-                        state.add_flags(DeviceMapperFlags::READONLY);
-                    }
                     state.set_inactive_table(table);
-                    state.set_target_count(num_targets);
                     uapi::dm_ioctl {
                         name: state.name,
                         version: state.version,
@@ -1577,7 +1604,7 @@ mod tests {
     use starnix_core::mm::syscalls::do_mmap;
     use starnix_core::mm::{PAGE_SIZE, ProcSmapsFile, VMEX_RESOURCE};
     use starnix_core::task::TaskContainer;
-    use starnix_core::testing::{anon_test_file, spawn_kernel_and_run};
+    use starnix_core::testing::{anon_test_file, map_memory_anywhere, spawn_kernel_and_run};
     use starnix_core::vfs::{
         Anon, DirectoryMode, FdFlags, FdNumber, FileMapping, FileWriteGuardMode, Namespace,
         UnlinkKind, WeakFileHandle, WhatToMount,
@@ -1587,7 +1614,9 @@ mod tests {
     use starnix_uapi::personality::PersonalityFlags;
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::user_address::UserAddress;
-    use starnix_uapi::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
+    use starnix_uapi::{MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zerocopy::IntoBytes;
 
     struct OverPermissiveBackingOps {
         memory: Arc<MemoryObject>,
@@ -2698,6 +2727,7 @@ mod tests {
 
     struct InMemoryBlockOps {
         data: Arc<Vec<u8>>,
+        corrupt_first_byte: Arc<AtomicBool>,
         max_read_len: Option<usize>,
     }
 
@@ -2718,6 +2748,11 @@ mod tests {
             let mut available = std::cmp::min(data.available(), self.data.len() - offset);
             if let Some(cap) = self.max_read_len {
                 available = std::cmp::min(available, cap);
+            }
+            if offset == 0 && available > 0 && self.corrupt_first_byte.load(Ordering::Relaxed) {
+                let mut mutated = self.data[..available].to_vec();
+                mutated[0] ^= 0xff;
+                return data.write_all(&mutated);
             }
             data.write_all(&self.data[offset..offset + available])
         }
@@ -2766,19 +2801,30 @@ mod tests {
     }
 
     fn install_test_block_devices(current_task: &CurrentTask, loop_devices: Vec<(u32, Vec<u8>)>) {
+        let _ = install_test_block_devices_with_corrupt_flags(current_task, loop_devices);
+    }
+
+    fn install_test_block_devices_with_corrupt_flags(
+        current_task: &CurrentTask,
+        loop_devices: Vec<(u32, Vec<u8>)>,
+    ) -> BTreeMap<u32, Arc<AtomicBool>> {
         install_test_block_devices_with_caps(
             current_task,
             loop_devices.into_iter().map(|(minor, bytes)| (minor, bytes, None)).collect(),
-        );
+        )
     }
 
     fn install_test_block_devices_with_caps(
         current_task: &CurrentTask,
         loop_devices: Vec<(u32, Vec<u8>, Option<usize>)>,
-    ) {
-        let mut devices_map: BTreeMap<u32, (Arc<Vec<u8>>, Option<usize>)> = BTreeMap::new();
+    ) -> BTreeMap<u32, Arc<AtomicBool>> {
+        let mut devices_map: BTreeMap<u32, (Arc<Vec<u8>>, Arc<AtomicBool>, Option<usize>)> =
+            BTreeMap::new();
+        let mut corrupt_flags = BTreeMap::new();
         for (minor, bytes, max_read_len) in loop_devices {
-            devices_map.insert(minor, (Arc::new(bytes), max_read_len));
+            let flag = Arc::new(AtomicBool::new(false));
+            devices_map.insert(minor, (Arc::new(bytes), Arc::clone(&flag), max_read_len));
+            corrupt_flags.insert(minor, flag);
         }
 
         let registry_map = Arc::new(devices_map);
@@ -2795,11 +2841,14 @@ mod tests {
                       _node: &NamespaceNode,
                       _flags: OpenFlags|
                       -> Result<Box<dyn FileOps>, Errno> {
-                    let Some((data, max_read_len)) = registry_map_clone.get(&id.minor()) else {
+                    let Some((data, corrupt_first_byte, max_read_len)) =
+                        registry_map_clone.get(&id.minor())
+                    else {
                         return error!(ENODEV);
                     };
                     Ok(Box::new(InMemoryBlockOps {
                         data: Arc::clone(data),
+                        corrupt_first_byte: Arc::clone(corrupt_first_byte),
                         max_read_len: *max_read_len,
                     }))
                 },
@@ -2836,6 +2885,7 @@ mod tests {
                 .create_node(current_task, name.as_str().into(), mode!(IFBLK, 0o600), dev_id)
                 .expect("create /dev/block/loopN");
         }
+        corrupt_flags
     }
 
     #[::fuchsia::test]
@@ -2914,10 +2964,15 @@ mod tests {
 
             let empty_salt_param =
                 format!("1 /dev/loop0 /dev/loop1 4096 4096 2 0 sha256 {empty_salt_root_hex} -");
-            let TargetType::Verity(empty_salt_target) =
-                parse_parameter_string(current_task, &dm_device, "verity", &empty_salt_param)
-                    .expect("parse multi-block verity target with '-' empty salt")
-            else {
+            let TargetType::Verity(empty_salt_target) = parse_parameter_string(
+                current_task,
+                &dm_device,
+                "verity",
+                &empty_salt_param,
+                2 * 8,
+                DeviceMapperFlags::READONLY,
+            )
+            .expect("parse multi-block verity target with '-' empty salt") else {
                 panic!("expected verity target");
             };
             assert_eq!(
@@ -2943,8 +2998,15 @@ mod tests {
             let wrong_salt_param =
                 format!("1 /dev/loop0 /dev/loop1 4096 4096 2 0 sha256 {empty_salt_root_hex} aaff");
             assert_eq!(
-                parse_parameter_string(current_task, &dm_device, "verity", &wrong_salt_param)
-                    .unwrap_err(),
+                parse_parameter_string(
+                    current_task,
+                    &dm_device,
+                    "verity",
+                    &wrong_salt_param,
+                    2 * 8,
+                    DeviceMapperFlags::READONLY,
+                )
+                .unwrap_err(),
                 errno!(EINVAL)
             );
 
@@ -2954,10 +3016,15 @@ mod tests {
                 "1 /dev/loop0 /dev/loop2 4096 4096 2 0 sha256 {} AAFF",
                 salted_root_hex.to_ascii_uppercase()
             );
-            let TargetType::Verity(upper_salted_target) =
-                parse_parameter_string(current_task, &dm_device, "verity", &upper_salted_param)
-                    .expect("parse multi-block verity target with uppercase hex digest and salt")
-            else {
+            let TargetType::Verity(upper_salted_target) = parse_parameter_string(
+                current_task,
+                &dm_device,
+                "verity",
+                &upper_salted_param,
+                2 * 8,
+                DeviceMapperFlags::READONLY,
+            )
+            .expect("parse multi-block verity target with uppercase hex digest and salt") else {
                 panic!("expected verity target");
             };
             assert_eq!(
@@ -3371,47 +3438,19 @@ mod tests {
                 ],
             );
             device_mapper_init(current_task.kernel()).expect("device_mapper_init");
-            let registry = current_task.kernel().expando.get::<DeviceMapperRegistry>();
-            let dm_control = anon_test_file(
-                current_task,
-                Box::new(DeviceMapper::new(registry.clone())),
-                OpenFlags::RDWR,
-            );
-            let page_addr = do_mmap(
-                current_task,
-                UserAddress::default(),
-                *PAGE_SIZE as usize,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                FdNumber::from_raw(-1),
-                0,
-            )
-            .expect("mmap scratch page");
-            let mut create_io = uapi::dm_ioctl {
-                version: [DM_VERSION_MAJOR, DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL],
-                data_size: std::mem::size_of::<uapi::dm_ioctl>() as u32,
-                ..Default::default()
-            };
-            for (dst, &b) in create_io.name.iter_mut().zip(b"dm-self-hash\0") {
-                *dst = b as std::ffi::c_char;
-            }
-            current_task
-                .write_object(UserRef::<uapi::dm_ioctl>::new(page_addr), &create_io)
-                .expect("write DM_DEV_CREATE ioctl");
-            dm_control
-                .ops()
-                .ioctl(&dm_control, current_task, DM_DEV_CREATE, page_addr.into())
-                .expect("DM_DEV_CREATE dm-self-hash");
-            let dm_device = registry.get(&create_io).expect("get dm-self-hash");
             let dev_dir = current_task.lookup_path_from_root("/dev".into()).expect("/dev");
             dev_dir
                 .create_node(
                     current_task,
                     "dm-0".into(),
                     mode!(IFBLK, 0o600),
-                    dm_device.number,
+                    DeviceId::new(DEVICE_MAPPER_MAJOR, 0),
                 )
                 .expect("create /dev/dm-0");
+            let registry = current_task.kernel().expando.get::<DeviceMapperRegistry>();
+            let dm_device =
+                registry.get_or_create_by_minor(current_task, 0).expect("dm-0");
+            let valid_sectors = (block_size as u64 * 2) / SECTOR_SIZE;
 
             // Invalid block sizes (0, <= hash_size, non-power-of-two, out of range).
             for (dbs, hbs, algo, digest) in [
@@ -3429,7 +3468,15 @@ mod tests {
             ] {
                 let param = format!("1 7:0 7:1 {dbs} {hbs} 2 0 {algo} {digest} aabb");
                 assert_eq!(
-                    parse_parameter_string(current_task, &dm_device, "verity", &param).unwrap_err(),
+                    parse_parameter_string(
+                        current_task,
+                        &dm_device,
+                        "verity",
+                        &param,
+                        valid_sectors,
+                        DeviceMapperFlags::READONLY,
+                    )
+                    .unwrap_err(),
                     errno!(EINVAL),
                     "expected EINVAL for dbs={dbs}, hbs={hbs}, algo={algo}"
                 );
@@ -3439,7 +3486,15 @@ mod tests {
             for (dbs, hbs) in [("4096", "512"), ("512", "4096")] {
                 let param = format!("1 7:0 7:1 {dbs} {hbs} 2 0 sha256 {root_hex} aabb");
                 assert_eq!(
-                    parse_parameter_string(current_task, &dm_device, "verity", &param).unwrap_err(),
+                    parse_parameter_string(
+                        current_task,
+                        &dm_device,
+                        "verity",
+                        &param,
+                        valid_sectors,
+                        DeviceMapperFlags::READONLY,
+                    )
+                    .unwrap_err(),
                     errno!(ENOTSUP),
                     "expected ENOTSUP for dbs={dbs}, hbs={hbs}"
                 );
@@ -3452,7 +3507,15 @@ mod tests {
                     "1 /nonexistent/data /nonexistent/hash 4096 4096 2 0 sha256 {digest} {salt_str}"
                 );
                 assert_eq!(
-                    parse_parameter_string(current_task, &dm_device, "verity", &param).unwrap_err(),
+                    parse_parameter_string(
+                        current_task,
+                        &dm_device,
+                        "verity",
+                        &param,
+                        valid_sectors,
+                        DeviceMapperFlags::READONLY,
+                    )
+                    .unwrap_err(),
                     errno!(EINVAL),
                     "expected fast-fail EINVAL for digest={digest}, salt={salt_str}"
                 );
@@ -3465,8 +3528,15 @@ mod tests {
                 "1 /nonexistent/data /nonexistent/hash 4096 4096 2 {max_offset_hash_start} sha256 {root_hex} aabb"
             );
             assert_eq!(
-                parse_parameter_string(current_task, &dm_device, "verity", &overflow_end_param)
-                    .unwrap_err(),
+                parse_parameter_string(
+                    current_task,
+                    &dm_device,
+                    "verity",
+                    &overflow_end_param,
+                    valid_sectors,
+                    DeviceMapperFlags::READONLY,
+                )
+                .unwrap_err(),
                 errno!(EINVAL)
             );
 
@@ -3477,10 +3547,51 @@ mod tests {
                     &dm_device,
                     "verity",
                     &format!("1 7:0 7:1 4096 4096 0 0 sha256 {root_hex} aabb"),
+                    valid_sectors,
+                    DeviceMapperFlags::READONLY,
                 )
                 .unwrap_err(),
                 errno!(EINVAL)
             );
+
+            // Verity target without DM_READONLY_FLAG and target sector length checks (exceeding
+            // verity data size, misaligned to data_block_size, or overflowing max sectors / byte
+            // conversion) must fail with EINVAL before opening devices.
+            let nonexistent_param = format!(
+                "1 /nonexistent/data /nonexistent/hash 4096 4096 2 0 sha256 {root_hex} aabb"
+            );
+            assert_eq!(
+                parse_parameter_string(
+                    current_task,
+                    &dm_device,
+                    "verity",
+                    &nonexistent_param,
+                    valid_sectors,
+                    DeviceMapperFlags::empty(),
+                )
+                .unwrap_err(),
+                errno!(EINVAL)
+            );
+            for bad_sectors in [
+                valid_sectors + 8,
+                valid_sectors - 1,
+                (i64::MAX as u64) / SECTOR_SIZE + 1,
+                u64::MAX,
+            ] {
+                assert_eq!(
+                    parse_parameter_string(
+                        current_task,
+                        &dm_device,
+                        "verity",
+                        &nonexistent_param,
+                        bad_sectors,
+                        DeviceMapperFlags::READONLY,
+                    )
+                    .unwrap_err(),
+                    errno!(EINVAL),
+                    "expected EINVAL for bad_sectors={bad_sectors}"
+                );
+            }
 
             // Overflowing num_data_blocks, overflowing hash_start_block, and leaf_nodes_size cap.
             for (num_blocks, hash_start) in [
@@ -3493,75 +3604,31 @@ mod tests {
                 let param =
                     format!("1 7:0 7:1 4096 4096 {num_blocks} {hash_start} sha256 {root_hex} aabb");
                 assert_eq!(
-                    parse_parameter_string(current_task, &dm_device, "verity", &param).unwrap_err(),
+                    parse_parameter_string(
+                        current_task,
+                        &dm_device,
+                        "verity",
+                        &param,
+                        valid_sectors,
+                        DeviceMapperFlags::READONLY,
+                    )
+                    .unwrap_err(),
                     errno!(EINVAL),
                     "expected EINVAL for num_blocks={num_blocks}, hash_start={hash_start}"
                 );
             }
 
-            // Self-referential dm device in hash_device_path (254:0) must fail with ELOOP inside
-            // both parse_parameter_string and DM_TABLE_LOAD without deadlocking or tripping
-            // LockDep.
-            let self_hash_param = format!("1 7:0 254:0 4096 4096 2 0 sha256 {root_hex} aabb");
-            assert_eq!(
-                parse_parameter_string(current_task, &dm_device, "verity", &self_hash_param)
-                    .unwrap_err(),
-                errno!(ELOOP)
-            );
-            let mut param_bytes = self_hash_param.into_bytes();
-            param_bytes.push(0);
-            let ioctl_size = std::mem::size_of::<uapi::dm_ioctl>();
-            let spec_size = std::mem::size_of::<uapi::dm_target_spec>();
-            let target_next = (spec_size + param_bytes.len()).next_multiple_of(8);
-            let mut spec = uapi::dm_target_spec {
-                sector_start: 0,
-                length: (data.len() as u64) / SECTOR_SIZE,
-                next: target_next as u32,
-                ..Default::default()
-            };
-            for (dst, &b) in spec.target_type.iter_mut().zip(b"verity\0") {
-                *dst = b as std::ffi::c_char;
-            }
-            let load_io = uapi::dm_ioctl {
-                version: [DM_VERSION_MAJOR, DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL],
-                name: create_io.name,
-                flags: DM_READONLY_FLAG,
-                target_count: 1,
-                data_start: ioctl_size as u32,
-                data_size: (ioctl_size + target_next) as u32,
-                ..Default::default()
-            };
-            let spec_addr = (page_addr + ioctl_size).expect("spec_addr");
-            let params_addr = (spec_addr + spec_size).expect("params_addr");
-            current_task
-                .write_object(UserRef::<uapi::dm_ioctl>::new(page_addr), &load_io)
-                .expect("write DM_TABLE_LOAD ioctl");
-            current_task
-                .write_object(UserRef::<uapi::dm_target_spec>::new(spec_addr), &spec)
-                .expect("write dm_target_spec");
-            current_task.write_memory(params_addr, &param_bytes).expect("write params");
-            assert_eq!(
-                dm_control
-                    .ops()
-                    .ioctl(&dm_control, current_task, DM_TABLE_LOAD, page_addr.into())
-                    .unwrap_err(),
-                errno!(ELOOP)
-            );
-            {
-                let state = dm_device.state.lock();
-                assert!(state.inactive_table.is_none());
-                assert!(!state.flags.contains(DeviceMapperFlags::READONLY));
-                assert_eq!(state.get_flags(), DeviceMapperFlags::empty());
-            }
-
             // Short hash device read (only 2048 bytes available when 4096 required) and offset past
             // EOF must return EINVAL without hitting debug_assert!.
+            let short_hash_param = format!("1 7:0 7:2 4096 4096 2 0 sha256 {root_hex} aabb");
             assert_eq!(
                 parse_parameter_string(
                     current_task,
                     &dm_device,
                     "verity",
-                    &format!("1 7:0 7:2 4096 4096 2 0 sha256 {root_hex} aabb"),
+                    &short_hash_param,
+                    valid_sectors,
+                    DeviceMapperFlags::READONLY,
                 )
                 .unwrap_err(),
                 errno!(EINVAL)
@@ -3572,19 +3639,53 @@ mod tests {
                     &dm_device,
                     "verity",
                     &format!("1 7:0 7:1 4096 4096 2 100 sha256 {root_hex} aabb"),
+                    valid_sectors,
+                    DeviceMapperFlags::READONLY,
                 )
                 .unwrap_err(),
                 errno!(EINVAL)
             );
 
+            // Self-referential dm backing device must fail with ELOOP before reading hashes (even
+            // when the hash device is short and would otherwise fail with EINVAL).
+            assert_eq!(
+                parse_parameter_string(
+                    current_task,
+                    &dm_device,
+                    "verity",
+                    &format!("1 254:0 7:2 4096 4096 2 0 sha256 {root_hex} aabb"),
+                    valid_sectors,
+                    DeviceMapperFlags::READONLY,
+                )
+                .unwrap_err(),
+                errno!(ELOOP)
+            );
+            // Self-referential dm hash device must also fail with ELOOP before reading hashes.
+            assert_eq!(
+                parse_parameter_string(
+                    current_task,
+                    &dm_device,
+                    "verity",
+                    &format!("1 7:0 254:0 4096 4096 2 0 sha256 {root_hex} aabb"),
+                    valid_sectors,
+                    DeviceMapperFlags::READONLY,
+                )
+                .unwrap_err(),
+                errno!(ELOOP)
+            );
             // Valid verity parameters parse and format optional flags cleanly.
             let valid_param = format!(
                 "1 /dev/block/loop0 /dev/loop1 4096 4096 2 0 sha256 {root_hex} aabb 2 ignore_zero_blocks restart_on_corruption"
             );
-            let TargetType::Verity(target) =
-                parse_parameter_string(current_task, &dm_device, "verity", &valid_param)
-                    .expect("valid verity target")
-            else {
+            let TargetType::Verity(target) = parse_parameter_string(
+                current_task,
+                &dm_device,
+                "verity",
+                &valid_param,
+                valid_sectors,
+                DeviceMapperFlags::READONLY,
+            )
+            .expect("valid verity target") else {
                 panic!("expected verity target");
             };
             assert_eq!(
@@ -3598,9 +3699,15 @@ mod tests {
             // read the Merkle tree from `hash_start > 0`.
             let shared_param =
                 format!("1 /dev/loop4 /dev/loop4 4096 4096 2 2 sha256 {root_hex} aabb");
-            let TargetType::Verity(shared_target) =
-                parse_parameter_string(current_task, &dm_device, "verity", &shared_param)
-                    .expect("shared data/hash verity target")
+            let TargetType::Verity(shared_target) = parse_parameter_string(
+                current_task,
+                &dm_device,
+                "verity",
+                &shared_param,
+                (data.len() as u64) / SECTOR_SIZE,
+                DeviceMapperFlags::READONLY,
+            )
+            .expect("shared data/hash verity target")
             else {
                 panic!("expected verity target");
             };
@@ -3646,13 +3753,21 @@ mod tests {
                 vec![(0, data.clone()), (1, Vec::new()), (2, corrupted_data)],
             );
             let dm_device = new_dm_device(None, false);
+            let valid_sectors = (block_size as u64) / SECTOR_SIZE;
 
             // Device-path validation still applies to hash_device_path when num_data_blocks == 1.
             let bad_hash_param =
                 format!("1 7:0 /nonexistent/hash 4096 4096 1 0 sha256 {root_sha256} aabb");
             assert_eq!(
-                parse_parameter_string(current_task, &dm_device, "verity", &bad_hash_param)
-                    .unwrap_err(),
+                parse_parameter_string(
+                    current_task,
+                    &dm_device,
+                    "verity",
+                    &bad_hash_param,
+                    valid_sectors,
+                    DeviceMapperFlags::READONLY,
+                )
+                .unwrap_err(),
                 errno!(ENOENT)
             );
 
@@ -3660,7 +3775,7 @@ mod tests {
                 let table = DmDeviceTable {
                     targets: vec![DmDeviceTarget {
                         sector_start: 0,
-                        length: (block_size as u64) / SECTOR_SIZE,
+                        length: valid_sectors,
                         status: 0,
                         name: [0; DM_MAX_TYPE_NAME as usize],
                         target_type,
@@ -3680,9 +3795,15 @@ mod tests {
                 let param = format!(
                     "1 7:0 7:1 {block_size} {block_size} 1 {hash_start} {algo} {root_hex} aabb"
                 );
-                let target_type =
-                    parse_parameter_string(current_task, &dm_device, "verity", &param)
-                        .unwrap_or_else(|e| panic!("single-block {algo} failed: {e:?}"));
+                let target_type = parse_parameter_string(
+                    current_task,
+                    &dm_device,
+                    "verity",
+                    &param,
+                    valid_sectors,
+                    DeviceMapperFlags::READONLY,
+                )
+                .unwrap_or_else(|e| panic!("single-block {algo} failed: {e:?}"));
 
                 let dm_file = open_single_block_verity(target_type);
                 let mut out = VecOutputBuffer::new(block_size);
@@ -3693,9 +3814,15 @@ mod tests {
             // Corrupted data on block 0 must fail verification on read.
             let corrupt_param =
                 format!("1 7:2 7:1 {block_size} {block_size} 1 0 sha256 {root_sha256} aabb");
-            let corrupt_target_type =
-                parse_parameter_string(current_task, &dm_device, "verity", &corrupt_param)
-                    .expect("single-block corrupted data loads");
+            let corrupt_target_type = parse_parameter_string(
+                current_task,
+                &dm_device,
+                "verity",
+                &corrupt_param,
+                valid_sectors,
+                DeviceMapperFlags::READONLY,
+            )
+            .expect("single-block corrupted data loads");
             let corrupt_file = open_single_block_verity(corrupt_target_type);
             let mut corrupt_out = VecOutputBuffer::new(block_size);
             assert_eq!(
@@ -3707,9 +3834,15 @@ mod tests {
             let bad_root = "00".repeat(32);
             let mismatch_param =
                 format!("1 7:0 7:1 {block_size} {block_size} 1 0 sha256 {bad_root} aabb");
-            let mismatch_target_type =
-                parse_parameter_string(current_task, &dm_device, "verity", &mismatch_param)
-                    .expect("single-block mismatch loads");
+            let mismatch_target_type = parse_parameter_string(
+                current_task,
+                &dm_device,
+                "verity",
+                &mismatch_param,
+                valid_sectors,
+                DeviceMapperFlags::READONLY,
+            )
+            .expect("single-block mismatch loads");
             let mismatch_file = open_single_block_verity(mismatch_target_type);
             let mut mismatch_out = VecOutputBuffer::new(block_size);
             assert_eq!(
@@ -3730,6 +3863,7 @@ mod tests {
             let block_size = 512usize;
             let num_blocks = 2049usize;
             let data: Vec<u8> = (0..(block_size * num_blocks)).map(|i| (i % 251) as u8).collect();
+            let valid_sectors = (data.len() as u64) / SECTOR_SIZE;
             let salt = b"\xaa\xbb";
             let (tree, root_hex) = build_sha256_merkle_tree(&data, block_size, salt);
             let leaf_nodes_size = 129 * block_size;
@@ -3749,26 +3883,23 @@ mod tests {
                 current_task,
                 vec![(0, data.clone(), None), (1, tree.clone(), None), (2, tree, Some(10_000))],
             );
-            device_mapper_init(current_task.kernel()).expect("device_mapper_init");
-            let dm_device = current_task
-                .kernel()
-                .expando
-                .get::<DeviceMapperRegistry>()
-                .get_or_create_by_minor(current_task, 0)
-                .expect("dm-0");
+            let dm_device = new_dm_device(None, false);
 
             for hash_minor in [1u32, 2u32] {
                 let param = format!(
                     "1 7:0 7:{hash_minor} {block_size} {block_size} {num_blocks} 0 sha256 {root_hex} aabb"
                 );
-                let TargetType::Verity(target) =
-                    parse_parameter_string(current_task, &dm_device, "verity", &param)
-                        .unwrap_or_else(|e| {
-                            panic!(
-                                "multilevel parse failed for hash_minor={hash_minor}: {e:?}"
-                            )
-                        })
-                else {
+                let TargetType::Verity(target) = parse_parameter_string(
+                    current_task,
+                    &dm_device,
+                    "verity",
+                    &param,
+                    valid_sectors,
+                    DeviceMapperFlags::READONLY,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("multilevel parse failed for hash_minor={hash_minor}: {e:?}")
+                }) else {
                     panic!("expected verity target");
                 };
                 target.verifier.verify(0, &data[..block_size]).expect("verify first block");
@@ -3778,6 +3909,713 @@ mod tests {
                     .verify(last_offset, &data[last_offset..])
                     .expect("verify last block");
             }
+        })
+        .await;
+    }
+
+    fn init_dm_ioctl(name: &str) -> uapi::dm_ioctl {
+        let mut io = uapi::dm_ioctl {
+            version: [DM_VERSION_MAJOR, DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL],
+            data_size: std::mem::size_of::<uapi::dm_ioctl>() as u32,
+            data_start: 0,
+            ..Default::default()
+        };
+        for (dst, src) in io.name.iter_mut().zip(name.as_bytes().iter()) {
+            *dst = *src as std::ffi::c_char;
+        }
+        io
+    }
+
+    fn make_dm_target_spec(
+        sector_start: u64,
+        length: u64,
+        target_type: &[u8],
+        next: u32,
+    ) -> uapi::dm_target_spec {
+        let mut spec = uapi::dm_target_spec {
+            sector_start,
+            length,
+            status: 0,
+            next,
+            target_type: [0; DM_MAX_TYPE_NAME as usize],
+        };
+        for (dst, src) in spec.target_type.iter_mut().zip(target_type.iter()) {
+            *dst = *src as std::ffi::c_char;
+        }
+        spec
+    }
+
+    fn dm_ioctl_call(
+        current_task: &CurrentTask,
+        dm_control: &FileHandle,
+        request: u32,
+        buf: &mut [u8],
+    ) -> Result<(), Errno> {
+        let map_len = (buf.len().max(1) as u64).next_multiple_of(*PAGE_SIZE);
+        let addr = map_memory_anywhere(current_task, map_len);
+        current_task.write_memory(addr, buf).expect("write ioctl buffer");
+        let res = dm_control.ops().ioctl(dm_control, current_task, request, addr.into());
+        if res.is_ok() {
+            current_task.read_memory_to_slice(addr, buf).expect("read ioctl buffer");
+        }
+        current_task.mm().expect("mm").unmap(addr, map_len as usize).expect("unmap ioctl buffer");
+        res.map(|_| ())
+    }
+
+    fn build_table_load_buf(
+        name: &str,
+        flags: u32,
+        target_count: u32,
+        data_start: u32,
+        data_size_override: Option<u32>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let ioctl_size = std::mem::size_of::<uapi::dm_ioctl>();
+        let payload_offset = std::cmp::max(data_start as usize, ioctl_size);
+        let default_data_size = payload_offset + payload.len();
+
+        let mut io = init_dm_ioctl(name);
+        io.flags = flags;
+        io.target_count = target_count;
+        io.data_start = data_start;
+        io.data_size = data_size_override.unwrap_or(default_data_size as u32);
+        let mut buf = vec![0u8; default_data_size];
+        buf[..ioctl_size].copy_from_slice(io.as_bytes());
+        if !payload.is_empty() {
+            buf[payload_offset..payload_offset + payload.len()].copy_from_slice(payload);
+        }
+        buf
+    }
+
+    fn build_single_target_payload(
+        sector_start: u64,
+        length: u64,
+        target_type: &[u8],
+        params: &[u8],
+        next_override: Option<u32>,
+    ) -> Vec<u8> {
+        let mut param_bytes = params.to_vec();
+        param_bytes.push(0);
+        let spec_size = std::mem::size_of::<uapi::dm_target_spec>();
+        let raw_len = spec_size + param_bytes.len();
+        let aligned_len = raw_len.next_multiple_of(8);
+        let spec = make_dm_target_spec(
+            sector_start,
+            length,
+            target_type,
+            next_override.unwrap_or(aligned_len as u32),
+        );
+        let mut payload = spec.as_bytes().to_vec();
+        payload.extend_from_slice(&param_bytes);
+        payload.resize(aligned_len, 0);
+        payload
+    }
+
+    struct TestVeritySetup {
+        registry: Arc<DeviceMapperRegistry>,
+        dm_control: FileHandle,
+        created_io: uapi::dm_ioctl,
+        data: Vec<u8>,
+        root_hex: String,
+        corrupt_flags: BTreeMap<u32, Arc<AtomicBool>>,
+    }
+
+    fn setup_test_verity_dm_device(current_task: &CurrentTask, dev_name: &str) -> TestVeritySetup {
+        let block_size = 4096usize;
+        let data: Vec<u8> = (0..(block_size * 2)).map(|i| (i % 251) as u8).collect();
+        let salt = b"\xaa\xbb";
+        let (tree, root_hex) = build_sha256_merkle_tree(&data, block_size, salt);
+        let corrupt_flags = install_test_block_devices_with_corrupt_flags(
+            current_task,
+            vec![(0, data.clone()), (1, tree)],
+        );
+        device_mapper_init(current_task.kernel()).expect("device_mapper_init");
+
+        let registry = current_task.kernel().expando.get::<DeviceMapperRegistry>();
+        let dm_control = anon_test_file(
+            current_task,
+            Box::new(DeviceMapper::new(registry.clone())),
+            OpenFlags::RDWR,
+        );
+
+        let mut create_buf = init_dm_ioctl(dev_name).as_bytes().to_vec();
+        dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, &mut create_buf)
+            .expect("DM_DEV_CREATE");
+        let created_io = uapi::dm_ioctl::read_from_bytes(&create_buf).expect("parse ioctl");
+        TestVeritySetup { registry, dm_control, created_io, data, root_hex, corrupt_flags }
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_table_load_validation() {
+        spawn_kernel_and_run(async |current_task| {
+            let dev_name = "dm-test-validation";
+            let TestVeritySetup { registry, dm_control, created_io, data, root_hex, .. } =
+                setup_test_verity_dm_device(current_task, dev_name);
+            let dm_minor = DeviceId::from_bits(created_io.dev).minor();
+
+            let ioctl_size = std::mem::size_of::<uapi::dm_ioctl>() as u32;
+            let spec_size = std::mem::size_of::<uapi::dm_target_spec>() as u32;
+            let sectors = (data.len() as u64) / SECTOR_SIZE;
+            let valid_params = format!("1 7:0 7:1 4096 4096 2 0 sha256 {root_hex} aabb");
+            let valid_payload = build_single_target_payload(
+                0,
+                sectors,
+                b"verity",
+                valid_params.as_bytes(),
+                None,
+            );
+            let total_size = ioctl_size + valid_payload.len() as u32;
+            let truncated_payload = vec![0u8; (spec_size as usize) - 4];
+
+            // Header-bounds, empty-table, and truncated-payload checks must return EINVAL.
+            for (label, flags, target_count, data_start, data_size_override, payload) in [
+                (
+                    "data_size < sizeof(dm_ioctl)",
+                    DM_READONLY_FLAG,
+                    1,
+                    ioctl_size,
+                    Some(ioctl_size - 8),
+                    valid_payload.as_slice(),
+                ),
+                (
+                    "data_size > MAX_DM_IOCTL_DATA_SIZE",
+                    DM_READONLY_FLAG,
+                    1,
+                    ioctl_size,
+                    Some((MAX_DM_IOCTL_DATA_SIZE + 8) as u32),
+                    valid_payload.as_slice(),
+                ),
+                (
+                    "data_start < sizeof(dm_ioctl)",
+                    DM_READONLY_FLAG,
+                    1,
+                    0,
+                    None,
+                    valid_payload.as_slice(),
+                ),
+                (
+                    "unaligned data_start",
+                    DM_READONLY_FLAG,
+                    1,
+                    ioctl_size + 1,
+                    None,
+                    valid_payload.as_slice(),
+                ),
+                (
+                    "data_start > data_size",
+                    DM_READONLY_FLAG,
+                    1,
+                    total_size + 8,
+                    Some(total_size),
+                    valid_payload.as_slice(),
+                ),
+                (
+                    "data_start == data_size (empty payload with target_count == 1)",
+                    DM_READONLY_FLAG,
+                    1,
+                    ioctl_size,
+                    Some(ioctl_size),
+                    &[],
+                ),
+                ("target_count == 0", 0, 0, ioctl_size, None, valid_payload.as_slice()),
+                (
+                    "payload shorter than dm_target_spec",
+                    DM_READONLY_FLAG,
+                    1,
+                    ioctl_size,
+                    None,
+                    truncated_payload.as_slice(),
+                ),
+            ] {
+                let mut bad_buf = build_table_load_buf(
+                    dev_name,
+                    flags,
+                    target_count,
+                    data_start,
+                    data_size_override,
+                    payload,
+                );
+                assert_eq!(
+                    dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut bad_buf),
+                    error!(EINVAL),
+                    "expected EINVAL for {label}"
+                );
+            }
+
+            // Malformed `data_size` on a missing device must fail with EINVAL before device lookup,
+            // while a well-sized header on a missing device fails lookup (`ENODEV`).
+            for (label, data_size_override, expected_err) in [
+                ("missing device data_size < sizeof(dm_ioctl)", Some(ioctl_size - 8), errno!(EINVAL)),
+                (
+                    "missing device data_size > MAX_DM_IOCTL_DATA_SIZE",
+                    Some((MAX_DM_IOCTL_DATA_SIZE + 8) as u32),
+                    errno!(EINVAL),
+                ),
+                ("missing device valid data_size", None, errno!(ENODEV)),
+            ] {
+                let mut missing_buf = build_table_load_buf(
+                    "dm-nonexistent",
+                    DM_READONLY_FLAG,
+                    1,
+                    ioctl_size,
+                    data_size_override,
+                    &valid_payload,
+                );
+                assert_eq!(
+                    dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut missing_buf),
+                    Err(expected_err),
+                    "unexpected result for {label}"
+                );
+            }
+
+            // target_count > 1 is unsupported (ENOTSUP).
+            {
+                let mut multi_target_buf = build_table_load_buf(
+                    dev_name,
+                    DM_READONLY_FLAG,
+                    2,
+                    ioctl_size,
+                    None,
+                    &valid_payload,
+                );
+                assert_eq!(
+                    dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut multi_target_buf),
+                    error!(ENOTSUP)
+                );
+            }
+
+            // Unmapped ioctl struct pointer and truncated/unmapped payload buffer return EFAULT.
+            {
+                assert_eq!(
+                    dm_control.ops().ioctl(
+                        &dm_control,
+                        current_task,
+                        DM_TABLE_LOAD,
+                        UserAddress::from(0x1000).into(),
+                    ),
+                    error!(EFAULT)
+                );
+
+                let page_size = *PAGE_SIZE;
+                let addr = map_memory_anywhere(current_task, 2 * page_size);
+                current_task
+                    .mm()
+                    .expect("mm")
+                    .unmap((addr + page_size).expect("guard addr"), page_size as usize)
+                    .expect("unmap guard page");
+                let mut io = init_dm_ioctl(dev_name);
+                io.flags = DM_READONLY_FLAG;
+                io.target_count = 1;
+                io.data_start = ioctl_size;
+                io.data_size = (page_size as u32) + 64;
+                current_task.write_memory(addr, io.as_bytes()).expect("write ioctl header");
+                assert_eq!(
+                    dm_control.ops().ioctl(&dm_control, current_task, DM_TABLE_LOAD, addr.into()),
+                    error!(EFAULT)
+                );
+                current_task
+                    .mm()
+                    .expect("mm")
+                    .unmap(addr, page_size as usize)
+                    .expect("unmap first page");
+            }
+
+            // Malformed target specs & parameter payloads (must all return EINVAL).
+            for (label, payload) in [
+                (
+                    "non-NUL-terminated target_type",
+                    build_single_target_payload(
+                        0,
+                        sectors,
+                        &[b'a'; DM_MAX_TYPE_NAME as usize],
+                        valid_params.as_bytes(),
+                        None,
+                    ),
+                ),
+                (
+                    "invalid UTF-8 target_type",
+                    build_single_target_payload(
+                        0,
+                        sectors,
+                        &[0xff, 0xfe, 0],
+                        valid_params.as_bytes(),
+                        None,
+                    ),
+                ),
+                ("non-NUL-terminated parameters", {
+                    let spec = make_dm_target_spec(0, 8, b"error", spec_size + 8);
+                    let mut p = spec.as_bytes().to_vec();
+                    p.extend_from_slice(b"12345678");
+                    p
+                }),
+                (
+                    "invalid UTF-8 parameters",
+                    build_single_target_payload(0, 8, b"error", &[0xff, 0xfe, 0xfd], None),
+                ),
+                (
+                    "non-zero sector_start",
+                    build_single_target_payload(1, sectors, b"verity", valid_params.as_bytes(), None),
+                ),
+                (
+                    "zero length",
+                    build_single_target_payload(0, 0, b"verity", valid_params.as_bytes(), None),
+                ),
+                (
+                    "verity target length above max valid sector count",
+                    build_single_target_payload(
+                        0,
+                        (i64::MAX as u64) / SECTOR_SIZE + 1,
+                        b"verity",
+                        valid_params.as_bytes(),
+                        None,
+                    ),
+                ),
+                (
+                    "overflowing verity target length",
+                    build_single_target_payload(
+                        0,
+                        u64::MAX,
+                        b"verity",
+                        valid_params.as_bytes(),
+                        None,
+                    ),
+                ),
+                (
+                    "verity target length exceeding verity data size",
+                    build_single_target_payload(
+                        0,
+                        sectors + 8,
+                        b"verity",
+                        valid_params.as_bytes(),
+                        None,
+                    ),
+                ),
+                (
+                    "verity target length not aligned to data_block_size",
+                    build_single_target_payload(
+                        0,
+                        sectors - 1,
+                        b"verity",
+                        valid_params.as_bytes(),
+                        None,
+                    ),
+                ),
+            ] {
+                let mut buf =
+                    build_table_load_buf(dev_name, DM_READONLY_FLAG, 1, ioctl_size, None, &payload);
+                assert_eq!(
+                    dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut buf),
+                    error!(EINVAL),
+                    "expected EINVAL for {label}"
+                );
+            }
+
+            // Loading a valid "verity" target without DM_READONLY_FLAG must return EINVAL.
+            {
+                let mut rw_buf =
+                    build_table_load_buf(dev_name, 0, 1, ioctl_size, None, &valid_payload);
+                assert_eq!(
+                    dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut rw_buf),
+                    error!(EINVAL)
+                );
+            }
+
+            // End-to-end DM_TABLE_LOAD with a self-referential dm backing device (data or hash)
+            // must reject with ELOOP without deadlocking or tripping LockDep.
+            {
+                let dev_dir = current_task.lookup_path_from_root("/dev".into()).expect("/dev");
+                dev_dir
+                    .create_node(
+                        current_task,
+                        format!("dm-{dm_minor}").as_str().into(),
+                        mode!(IFBLK, 0o600),
+                        DeviceId::from_bits(created_io.dev),
+                    )
+                    .expect("create /dev/dm-<minor>");
+                for (label, self_params) in [
+                    (
+                        "self-referential data device",
+                        format!("1 {DEVICE_MAPPER_MAJOR}:{dm_minor} 7:1 4096 4096 2 0 sha256 {root_hex} aabb"),
+                    ),
+                    (
+                        "self-referential hash device",
+                        format!("1 7:0 {DEVICE_MAPPER_MAJOR}:{dm_minor} 4096 4096 2 0 sha256 {root_hex} aabb"),
+                    ),
+                ] {
+                    let self_payload = build_single_target_payload(
+                        0,
+                        sectors,
+                        b"verity",
+                        self_params.as_bytes(),
+                        None,
+                    );
+                    let mut self_buf = build_table_load_buf(
+                        dev_name,
+                        DM_READONLY_FLAG,
+                        1,
+                        ioctl_size,
+                        None,
+                        &self_payload,
+                    );
+                    assert_eq!(
+                        dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut self_buf),
+                        error!(ELOOP),
+                        "expected ELOOP for {label}"
+                    );
+                }
+            }
+
+            // Failed DM_TABLE_LOAD must not mutate device flags or tables.
+            let dm_device = registry.devices.lock().get(&dm_minor).expect("dm device").clone();
+            {
+                let state = dm_device.state.lock();
+                assert!(state.inactive_table.is_none());
+                assert_eq!(state.get_flags(), DeviceMapperFlags::empty());
+            }
+            let mut status_buf = init_dm_ioctl(dev_name).as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_STATUS, &mut status_buf)
+                .expect("DM_DEV_STATUS after failed loads");
+            let status_io = uapi::dm_ioctl::read_from_bytes(&status_buf).expect("parse status");
+            assert_eq!(status_io.flags, 0);
+            assert_eq!(status_io.target_count, 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_table_load_error_target_bounds_and_reads() {
+        spawn_kernel_and_run(async |current_task| {
+            device_mapper_init(current_task.kernel()).expect("device_mapper_init");
+            let registry = current_task.kernel().expando.get::<DeviceMapperRegistry>();
+            let dm_control = anon_test_file(
+                current_task,
+                Box::new(DeviceMapper::new(registry.clone())),
+                OpenFlags::RDWR,
+            );
+
+            let dev_name = "dm-test-error";
+            let mut create_buf = init_dm_ioctl(dev_name).as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, &mut create_buf)
+                .expect("DM_DEV_CREATE");
+            let created_io = uapi::dm_ioctl::read_from_bytes(&create_buf).expect("parse ioctl");
+            let dm_minor = DeviceId::from_bits(created_io.dev).minor();
+            let dm_device = registry.devices.lock().get(&dm_minor).expect("dm device").clone();
+            let ioctl_size = std::mem::size_of::<uapi::dm_ioctl>() as u32;
+
+            // Single/last "error" target ignores target.next (matching Linux) and permits
+            // sector_start = 0 up to u64::MAX.
+            for next_override in [Some(0), Some(1), Some(4096)] {
+                let err_payload = build_single_target_payload(0, 8, b"error", b"", next_override);
+                let mut err_buf = build_table_load_buf(
+                    dev_name,
+                    DM_READONLY_FLAG,
+                    1,
+                    ioctl_size,
+                    None,
+                    &err_payload,
+                );
+                dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut err_buf)
+                    .unwrap_or_else(|e| panic!("error target next={next_override:?}: {e:?}"));
+            }
+
+            // Resuming the 8-sector "error" target and testing non-zero read offsets against
+            // target end (`8 * SECTOR_SIZE`).
+            {
+                let mut resume_small_buf = init_dm_ioctl(dev_name).as_bytes().to_vec();
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_SUSPEND, &mut resume_small_buf)
+                    .expect("DM_DEV_SUSPEND small error target");
+                let dm_file = open_dm_device_file(current_task, &dm_device, OpenFlags::RDONLY);
+                let mut out = VecOutputBuffer::new(4096);
+                let end_offset = (8 * SECTOR_SIZE) as usize;
+                assert_eq!(
+                    dm_file.ops().read(&dm_file, current_task, end_offset - 1, &mut out),
+                    error!(EIO)
+                );
+                assert_eq!(dm_file.ops().read(&dm_file, current_task, end_offset, &mut out), Ok(0));
+                assert_eq!(
+                    dm_file.ops().read(&dm_file, current_task, end_offset + 1, &mut out),
+                    Ok(0)
+                );
+            }
+
+            // Resuming and querying/reading large and max-sector "error" targets must not overflow
+            // or panic.
+            let max_valid_sectors = (i64::MAX as u64) / SECTOR_SIZE;
+            for length in [max_valid_sectors, max_valid_sectors + 1, u64::MAX] {
+                let err_payload = build_single_target_payload(0, length, b"error", b"", None);
+                let mut err_buf = build_table_load_buf(
+                    dev_name,
+                    DM_READONLY_FLAG,
+                    1,
+                    ioctl_size,
+                    None,
+                    &err_payload,
+                );
+                dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut err_buf)
+                    .unwrap_or_else(|e| panic!("error target length={length}: {e:?}"));
+                let mut resume_err_buf = init_dm_ioctl(dev_name).as_bytes().to_vec();
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_SUSPEND, &mut resume_err_buf)
+                    .expect("DM_DEV_SUSPEND error target");
+                let expected_size = usize::try_from(u128::from(length) * u128::from(SECTOR_SIZE))
+                    .unwrap_or(usize::MAX);
+                assert_eq!(dm_device.size(), Ok(expected_size));
+                let dm_file = open_dm_device_file(current_task, &dm_device, OpenFlags::RDONLY);
+                let mut out = VecOutputBuffer::new(4096);
+                assert_eq!(dm_file.ops().read(&dm_file, current_task, 0, &mut out), error!(EIO));
+                if length == u64::MAX {
+                    assert_eq!(
+                        dm_file.ops().read(&dm_file, current_task, usize::MAX, &mut out),
+                        error!(EIO)
+                    );
+                } else {
+                    assert_eq!(
+                        dm_file.ops().read(&dm_file, current_task, expected_size - 1, &mut out),
+                        error!(EIO)
+                    );
+                    assert_eq!(
+                        dm_file.ops().read(&dm_file, current_task, expected_size, &mut out),
+                        Ok(0)
+                    );
+                }
+                let mut empty_out = VecOutputBuffer::new(0);
+                assert_eq!(dm_file.ops().read(&dm_file, current_task, 0, &mut empty_out), Ok(0));
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_table_load_verity_valid_lifecycle() {
+        spawn_kernel_and_run(async |current_task| {
+            let dev_name = "dm-test-valid";
+            let TestVeritySetup {
+                registry,
+                dm_control,
+                created_io,
+                data,
+                root_hex,
+                corrupt_flags,
+            } = setup_test_verity_dm_device(current_task, dev_name);
+            let dm_minor = DeviceId::from_bits(created_io.dev).minor();
+            let dm_device = registry.devices.lock().get(&dm_minor).expect("dm device").clone();
+
+            let ioctl_size = std::mem::size_of::<uapi::dm_ioctl>() as u32;
+            let spec_size = std::mem::size_of::<uapi::dm_target_spec>() as u32;
+            let sectors = (data.len() as u64) / SECTOR_SIZE;
+            let valid_params = format!("1 7:0 7:1 4096 4096 2 0 sha256 {root_hex} aabb");
+
+            // Load valid verity target (including trailing garbage after NUL in target_type to
+            // confirm DM_TABLE_STATUS echoes zero-padded bytes only), resume, read, verify
+            // DM_TABLE_STATUS, corrupt, re-verify.
+            let trailing_type_payload = build_single_target_payload(
+                0,
+                sectors,
+                b"verity\0GARBAGE",
+                valid_params.as_bytes(),
+                None,
+            );
+            let mut load_buf = build_table_load_buf(
+                dev_name,
+                DM_READONLY_FLAG,
+                1,
+                ioctl_size,
+                None,
+                &trailing_type_payload,
+            );
+            dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut load_buf)
+                .expect("valid DM_TABLE_LOAD");
+            let loaded_io = uapi::dm_ioctl::read_from_bytes(&load_buf[..ioctl_size as usize])
+                .expect("parse load");
+            assert_eq!(loaded_io.flags, DM_INACTIVE_PRESENT_FLAG);
+            assert_eq!(loaded_io.target_count, 0);
+
+            let mut resume_buf = init_dm_ioctl(dev_name).as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_SUSPEND, &mut resume_buf)
+                .expect("DM_DEV_SUSPEND resume");
+            let resumed_io = uapi::dm_ioctl::read_from_bytes(&resume_buf).expect("parse resume");
+            assert_eq!(
+                resumed_io.flags,
+                DM_ACTIVE_PRESENT_FLAG | DM_READONLY_FLAG | DM_UEVENT_GENERATED_FLAG
+            );
+            assert_eq!(resumed_io.target_count, 1);
+
+            // A failing DM_TABLE_LOAD (e.g. without DM_READONLY_FLAG) must leave the existing
+            // active table, DM_READONLY_FLAG, and target_count intact.
+            {
+                let bad_verity_payload = build_single_target_payload(
+                    0,
+                    sectors,
+                    b"verity",
+                    b"1 7:0 7:1 4096 0 2 0 sha256 00 aabb",
+                    None,
+                );
+                let mut failing_load_buf =
+                    build_table_load_buf(dev_name, 0, 1, ioctl_size, None, &bad_verity_payload);
+                assert_eq!(
+                    dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut failing_load_buf),
+                    error!(EINVAL)
+                );
+
+                let mut status_buf = init_dm_ioctl(dev_name).as_bytes().to_vec();
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_STATUS, &mut status_buf)
+                    .expect("DM_DEV_STATUS after failed load on active table");
+                let status_io =
+                    uapi::dm_ioctl::read_from_bytes(&status_buf).expect("parse active status");
+                assert_eq!(status_io.flags, DM_ACTIVE_PRESENT_FLAG | DM_READONLY_FLAG);
+                assert_eq!(status_io.target_count, 1);
+            }
+
+            let dm_file = open_dm_device_file(current_task, &dm_device, OpenFlags::RDONLY);
+            let mut out = VecOutputBuffer::new(data.len());
+            let read =
+                dm_file.ops().read(&dm_file, current_task, 0, &mut out).expect("verified read");
+            assert_eq!(read, data.len());
+            assert_eq!(out.data(), data.as_slice());
+
+            // Query DM_TABLE_STATUS -> "V".
+            let mut table_status_io = init_dm_ioctl(dev_name);
+            table_status_io.data_start = ioctl_size;
+            table_status_io.data_size = ioctl_size + 256;
+            let mut table_status_buf = table_status_io.as_bytes().to_vec();
+            table_status_buf.resize(table_status_io.data_size as usize, 0);
+            dm_ioctl_call(current_task, &dm_control, DM_TABLE_STATUS, &mut table_status_buf)
+                .expect("DM_TABLE_STATUS valid");
+            let status_spec = uapi::dm_target_spec::read_from_bytes(
+                &table_status_buf[ioctl_size as usize..(ioctl_size + spec_size) as usize],
+            )
+            .expect("status spec");
+            let mut expected_target_type = [0 as std::ffi::c_char; DM_MAX_TYPE_NAME as usize];
+            for (dst, &b) in expected_target_type.iter_mut().zip(b"verity") {
+                *dst = b as std::ffi::c_char;
+            }
+            assert_eq!(status_spec.target_type, expected_target_type);
+            let status_str = std::ffi::CStr::from_bytes_until_nul(
+                &table_status_buf[(ioctl_size + spec_size) as usize..],
+            )
+            .expect("status cstr")
+            .to_str()
+            .expect("status utf8");
+            assert_eq!(status_str, "V");
+
+            // Corrupt backing data block 0 -> read fails with EINVAL and status becomes "C".
+            corrupt_flags.get(&0).expect("flag 0").store(true, Ordering::Relaxed);
+            let mut corrupt_out = VecOutputBuffer::new(4096);
+            assert_eq!(
+                dm_file.ops().read(&dm_file, current_task, 0, &mut corrupt_out),
+                error!(EINVAL)
+            );
+
+            let mut table_status_buf = table_status_io.as_bytes().to_vec();
+            table_status_buf.resize(table_status_io.data_size as usize, 0);
+            dm_ioctl_call(current_task, &dm_control, DM_TABLE_STATUS, &mut table_status_buf)
+                .expect("DM_TABLE_STATUS corrupt");
+            let status_str = std::ffi::CStr::from_bytes_until_nul(
+                &table_status_buf[(ioctl_size + spec_size) as usize..],
+            )
+            .expect("status cstr")
+            .to_str()
+            .expect("status utf8");
+            assert_eq!(status_str, "C");
         })
         .await;
     }
