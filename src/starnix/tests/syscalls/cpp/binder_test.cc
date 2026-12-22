@@ -63,14 +63,6 @@ constexpr auto BR_TRANSACTION_PENDING_FROZEN =
     static_cast<binder_driver_return_protocol>(_IO('r', 20));
 #endif
 
-struct BinderExtendedError {
-  __u32 id;
-  __u32 command;
-  __s32 param;
-};
-
-constexpr auto kBinderGetExtendedError = _IOWR('b', 17, BinderExtendedError);
-
 bool skip_binder_tests = false;
 
 class BinderTest : public ::testing::Test {
@@ -601,26 +593,6 @@ TEST_F(BinderTest, CrossProcessIoctlSucceeds) {
   ASSERT_TRUE(helper.WaitForChildren());
 }
 
-bool HasExtendedErrorFeature(const std::string& binder_dir) {
-  const bool has_extended_error =
-      access((binder_dir + "/features/extended_error").c_str(), F_OK) == 0;
-  if (test_helper::IsStarnix()) {
-    EXPECT_TRUE(has_extended_error);
-  }
-  return has_extended_error;
-}
-
-void ExpectExtendedError(const fbl::unique_fd& binder, bool has_extended_error,
-                         binder_driver_return_protocol expected_command, __s32 expected_param) {
-  if (!has_extended_error) {
-    return;
-  }
-  BinderExtendedError ee = {};
-  ASSERT_THAT(ioctl(binder.get(), kBinderGetExtendedError, &ee), SyscallSucceeds());
-  EXPECT_EQ(ee.command, static_cast<__u32>(expected_command));
-  EXPECT_EQ(ee.param, expected_param);
-}
-
 // A single write/read of a two-way transaction returns both its BR_TRANSACTION_COMPLETE and its
 // BR_REPLY. The BR_TRANSACTION_COMPLETE of the reply is returned on its own.
 TEST_F(BinderTest, TwoWayTransactionCompleteIsReadWithReply) {
@@ -828,11 +800,6 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
   auto allow_reply_2 = test_helper::MakeRendezvous();
   auto done = test_helper::MakeRendezvous();
 
-  struct __attribute__((packed)) FreeBufferCmd {
-    binder_driver_command_protocol free_cmd = BC_FREE_BUFFER;
-    binder_uintptr_t buffer;
-  };
-
   pid_t manager_pid =
       ForkContextManager(fork_helper, TestPath("binderfs"), [&](const fbl::unique_fd& binder) {
         oneway_received.holder = {};
@@ -850,21 +817,18 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
         oneway_received.poker.poke();
 
         allow_oneway_free.holder.hold();
-        FreeBufferCmd free_oneway1 = {.buffer = oneway1.transactions[0].data.ptr.buffer};
-        Write(binder, &free_oneway1, sizeof(free_oneway1));
+        FreeBinderBuffer(binder, oneway1.transactions[0].data.ptr.buffer);
 
         BinderReadResult oneway2 = ReadUntil(binder, BR_TRANSACTION);
         ASSERT_EQ(oneway2.transactions.size(), 1u);
-        FreeBufferCmd free_oneway2 = {.buffer = oneway2.transactions[0].data.ptr.buffer};
-        Write(binder, &free_oneway2, sizeof(free_oneway2));
+        FreeBinderBuffer(binder, oneway2.transactions[0].data.ptr.buffer);
 
         // Phase 2: Receive a two-way transaction, free its buffer first via a standalone
         // BC_FREE_BUFFER while keeping the transaction on the thread stack, then wait before
         // sending BC_REPLY in a separate WriteRead call.
         BinderReadResult txn1 = ReadUntil(binder, BR_TRANSACTION);
         ASSERT_EQ(txn1.transactions.size(), 1u);
-        FreeBufferCmd free_txn1 = {.buffer = txn1.transactions[0].data.ptr.buffer};
-        Write(binder, &free_txn1, sizeof(free_txn1));
+        FreeBinderBuffer(binder, txn1.transactions[0].data.ptr.buffer);
         txn1_buffer_freed.poker.poke();
 
         allow_reply_1.holder.hold();
@@ -874,8 +838,7 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
         // free its buffer first, and reply when signaled.
         BinderReadResult txn2 = ReadUntil(binder, BR_TRANSACTION);
         ASSERT_EQ(txn2.transactions.size(), 1u);
-        FreeBufferCmd free_txn2 = {.buffer = txn2.transactions[0].data.ptr.buffer};
-        Write(binder, &free_txn2, sizeof(free_txn2));
+        FreeBinderBuffer(binder, txn2.transactions[0].data.ptr.buffer);
         txn2_buffer_freed.poker.poke();
 
         allow_reply_2.holder.hold();
@@ -884,8 +847,7 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
         done.holder.hold();
         BinderReadResult oneway3 = ReadUntil(binder, BR_TRANSACTION);
         ASSERT_EQ(oneway3.transactions.size(), 1u);
-        FreeBufferCmd free_oneway3 = {.buffer = oneway3.transactions[0].data.ptr.buffer};
-        Write(binder, &free_oneway3, sizeof(free_oneway3));
+        FreeBinderBuffer(binder, oneway3.transactions[0].data.ptr.buffer);
       });
   oneway_received.poker = {};
   allow_oneway_free.holder = {};
@@ -1555,10 +1517,6 @@ TEST_F(BinderTest, TransactionAndReplyErrorsWithContextManager) {
 TEST_F(BinderTest, GetNodeInfoForRef) {
   using namespace starnix_binder;
 
-  struct __attribute__((packed)) FreeBufferCmd {
-    binder_driver_command_protocol command = BC_FREE_BUFFER;
-    binder_uintptr_t buffer;
-  };
   struct __attribute__((packed)) RefCmd {
     binder_driver_command_protocol command;
     uint32_t handle;
@@ -1629,10 +1587,8 @@ TEST_F(BinderTest, GetNodeInfoForRef) {
     uint32_t handle = 0;
     ASSERT_NO_FATAL_FAILURE(extract_handle(reg_tx, &handle));
 
-    const AcquireWriteBuffer acquire_cmd = {.command = BC_ACQUIRE, .handle = handle};
-    Write(cm_binder, &acquire_cmd, sizeof(acquire_cmd));
-    const FreeBufferCmd free_reg_buf = {.buffer = reg_tx.data.ptr.buffer};
-    Write(cm_binder, &free_reg_buf, sizeof(free_reg_buf));
+    AcquireBinderHandle(cm_binder, handle);
+    FreeBinderBuffer(cm_binder, reg_tx.data.ptr.buffer);
     EXPECT_THAT(SendEmptyReply(cm_binder).commands, testing::ElementsAre(BR_TRANSACTION_COMPLETE));
 
     // Wait for the provider to acknowledge BR_ACQUIRE (and BR_INCREFS on Linux) so node
@@ -1679,8 +1635,7 @@ TEST_F(BinderTest, GetNodeInfoForRef) {
 
     BinderReadResult get_req = ReadUntil(cm_binder, BR_TRANSACTION);
     ASSERT_EQ(get_req.transactions.size(), 1u);
-    const FreeBufferCmd free_get_buf = {.buffer = get_req.transactions[0].data.ptr.buffer};
-    Write(cm_binder, &free_get_buf, sizeof(free_get_buf));
+    FreeBinderBuffer(cm_binder, get_req.transactions[0].data.ptr.buffer);
 
     const flat_binder_object reply_obj = {
         .hdr = {.type = BINDER_TYPE_HANDLE},
@@ -1720,7 +1675,7 @@ TEST_F(BinderTest, GetNodeInfoForRef) {
 
     // Re-acquire the strong reference and drop the weak reference before letting the client
     // release its handle.
-    Write(cm_binder, &acquire_cmd, sizeof(acquire_cmd));
+    AcquireBinderHandle(cm_binder, handle);
     const RefCmd decrefs_cmd = {.command = BC_DECREFS, .handle = handle};
     Write(cm_binder, &decrefs_cmd, sizeof(decrefs_cmd));
     info = {.handle = handle};
@@ -1774,8 +1729,7 @@ TEST_F(BinderTest, GetNodeInfoForRef) {
   }
   ASSERT_TRUE(result.Contains(BR_ACQUIRE));
   if (!result.transactions.empty()) {
-    const FreeBufferCmd free_reply_buf = {.buffer = result.transactions[0].data.ptr.buffer};
-    Write(binder, &free_reply_buf, sizeof(free_reply_buf));
+    FreeBinderBuffer(binder, result.transactions[0].data.ptr.buffer);
   }
   if (result.Contains(BR_INCREFS)) {
     const RefDoneCmd increfs_done = {
@@ -1810,10 +1764,8 @@ TEST_F(BinderTest, GetNodeInfoForRef) {
     uint32_t c_handle = 0;
     ASSERT_NO_FATAL_FAILURE(extract_handle(reply_tx, &c_handle));
 
-    const AcquireWriteBuffer acquire_cmd = {.command = BC_ACQUIRE, .handle = c_handle};
-    Write(c_binder, &acquire_cmd, sizeof(acquire_cmd));
-    const FreeBufferCmd free_reply_buf = {.buffer = reply_tx.data.ptr.buffer};
-    Write(c_binder, &free_reply_buf, sizeof(free_reply_buf));
+    AcquireBinderHandle(c_binder, c_handle);
+    FreeBinderBuffer(c_binder, reply_tx.data.ptr.buffer);
 
     client_holds_handle.poker.poke();
     ASSERT_TRUE(cm_checked_two.holder.hold(std::chrono::seconds(10)));

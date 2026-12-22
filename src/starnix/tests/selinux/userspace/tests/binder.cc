@@ -11,6 +11,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
+
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 
@@ -128,12 +130,15 @@ class BinderTest : public ::testing::Test {
  protected:
   void SetUp() override {
     ASSERT_THAT(mount(nullptr, temp_dir_.path().c_str(), "binder", 0, nullptr), SyscallSucceeds());
+    has_extended_error_ = HasExtendedErrorFeature(temp_dir_.path());
   }
 
   void TearDown() override {
     // TODO: https://fxbug.dev/443944960 - `ASSERT_THAT` this `umount` `SyscallSucceeds()`.
     umount(temp_dir_.path().c_str());
   }
+
+  bool has_extended_error() const { return has_extended_error_; }
 
   test_helper::ScopedTempDir temp_dir_;
 
@@ -188,6 +193,9 @@ class BinderTest : public ::testing::Test {
       client_behavior(fd_and_mapping.fd_.get());
     }));
   }
+
+ private:
+  bool has_extended_error_ = false;
 };
 
 // Test opening binder from the default domain.
@@ -269,8 +277,10 @@ TEST_P(CallPermission, DoCall) {
     }
     if (expect_success) {
       ASSERT_THAT(returns, ::testing::ElementsAre(BR_TRANSACTION_COMPLETE, BR_REPLY));
+      ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_OK, 0);
     } else {
       ASSERT_THAT(returns, ::testing::ElementsAre(BR_FAILED_REPLY));
+      ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_FAILED_REPLY, -EPERM);
     }
   }));
 }
@@ -377,6 +387,8 @@ TEST_P(Impersonation, ImpersonateViaTransition) {
       }
     }
     ASSERT_TRUE(expect_success ? br_reply_observed : br_failed_reply_observed);
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(),
+                        expect_success ? BR_OK : BR_FAILED_REPLY, expect_success ? 0 : -EPERM);
   }));
 }
 

@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <unistd.h>
 
 #include <array>
 
@@ -42,15 +43,35 @@ ParsedMessage ParseMessage(const binder_uintptr_t start, const binder_size_t len
   return m;
 }
 
-void EnterLooper(const fbl::unique_fd& binder_fd) {
+void EnterLooper(int binder_fd) {
   EnterLooperWriteBuffer write_buffer;
   struct binder_write_read write_read = {
       .write_size = sizeof(write_buffer),
       .write_consumed = 0,
-      .write_buffer = (binder_uintptr_t)&write_buffer,
+      .write_buffer = reinterpret_cast<binder_uintptr_t>(&write_buffer),
   };
 
-  ASSERT_THAT(ioctl(binder_fd.get(), BINDER_WRITE_READ, &write_read), SyscallSucceeds());
+  ASSERT_THAT(ioctl(binder_fd, BINDER_WRITE_READ, &write_read), SyscallSucceeds());
+}
+
+bool HasExtendedErrorFeature(const std::string& binder_dir) {
+  const bool has_extended_error =
+      access((binder_dir + "/features/extended_error").c_str(), F_OK) == 0;
+  if (test_helper::IsStarnix()) {
+    EXPECT_TRUE(has_extended_error);
+  }
+  return has_extended_error;
+}
+
+void ExpectExtendedError(int binder_fd, bool has_extended_error,
+                         binder_driver_return_protocol expected_command, __s32 expected_param) {
+  if (!has_extended_error) {
+    return;
+  }
+  BinderExtendedError ee = {};
+  ASSERT_THAT(ioctl(binder_fd, kBinderGetExtendedError, &ee), SyscallSucceeds());
+  EXPECT_EQ(ee.command, static_cast<__u32>(expected_command));
+  EXPECT_EQ(ee.param, expected_param);
 }
 
 FdTransaction::FdTransaction(uint32_t target_handle, uint32_t code, int fd)
@@ -71,28 +92,27 @@ FdTransaction::FdTransaction(uint32_t target_handle, uint32_t code, int fd)
                                          .offsets = (binder_uintptr_t)&offset,
                                      }}}} {}
 
-void Write(const fbl::unique_fd& binder, const void* write_buffer, size_t write_size) {
+void Write(int binder_fd, const void* write_buffer, size_t write_size) {
   struct binder_write_read write_read = {
       .write_size = write_size,
       .write_consumed = 0,
-      .write_buffer = (binder_uintptr_t)write_buffer,
+      .write_buffer = reinterpret_cast<binder_uintptr_t>(write_buffer),
   };
-  EXPECT_THAT(ioctl(binder.get(), BINDER_WRITE_READ, &write_read), SyscallSucceeds());
+  EXPECT_THAT(ioctl(binder_fd, BINDER_WRITE_READ, &write_read), SyscallSucceeds());
   EXPECT_EQ(write_read.write_consumed, write_size);
 }
 
-BinderReadResult WriteRead(const fbl::unique_fd& binder, const void* write_buffer,
-                           size_t write_size) {
-  std::array<uint32_t, 32> read_buffer = {};
+BinderReadResult WriteRead(int binder_fd, const void* write_buffer, size_t write_size) {
+  std::array<uint32_t, 128> read_buffer = {};
   struct binder_write_read write_read = {
       .write_size = write_size,
       .write_consumed = 0,
-      .write_buffer = (binder_uintptr_t)write_buffer,
+      .write_buffer = reinterpret_cast<binder_uintptr_t>(write_buffer),
       .read_size = sizeof(read_buffer),
       .read_consumed = 0,
-      .read_buffer = (binder_uintptr_t)read_buffer.data(),
+      .read_buffer = reinterpret_cast<binder_uintptr_t>(read_buffer.data()),
   };
-  EXPECT_THAT(ioctl(binder.get(), BINDER_WRITE_READ, &write_read), SyscallSucceeds());
+  EXPECT_THAT(ioctl(binder_fd, BINDER_WRITE_READ, &write_read), SyscallSucceeds());
 
   BinderReadResult result;
   if (write_read.read_consumed > sizeof(read_buffer)) {
@@ -122,6 +142,11 @@ BinderReadResult WriteRead(const fbl::unique_fd& binder, const void* write_buffe
       binder_transaction_data transaction;
       memcpy(&transaction, data + offset, sizeof(transaction));
       result.transactions.push_back(transaction);
+    } else if (command == BR_TRANSACTION_SEC_CTX) {
+      static_assert(sizeof(binder_transaction_data_secctx) == _IOC_SIZE(BR_TRANSACTION_SEC_CTX));
+      binder_transaction_data_secctx secctx_transaction;
+      memcpy(&secctx_transaction, data + offset, sizeof(secctx_transaction));
+      result.secctx_transactions.push_back(secctx_transaction);
     }
     if (command != BR_NOOP) {
       result.commands.push_back(command);
@@ -133,21 +158,34 @@ BinderReadResult WriteRead(const fbl::unique_fd& binder, const void* write_buffe
   return result;
 }
 
-BinderReadResult ReadUntil(const fbl::unique_fd& binder, BinderReadResult result,
+BinderReadResult ReadUntil(int binder_fd, BinderReadResult result,
                            binder_driver_return_protocol command) {
   while (!result.Contains(command) && !result.Contains(BR_DEAD_REPLY) &&
          !result.Contains(BR_FAILED_REPLY) && !result.Contains(BR_ERROR) &&
          !testing::Test::HasFailure()) {
-    BinderReadResult next = WriteRead(binder, nullptr, 0);
+    BinderReadResult next = WriteRead(binder_fd, nullptr, 0);
     result.commands.insert(result.commands.end(), next.commands.begin(), next.commands.end());
     result.transactions.insert(result.transactions.end(), next.transactions.begin(),
                                next.transactions.end());
+    result.secctx_transactions.insert(result.secctx_transactions.end(),
+                                      next.secctx_transactions.begin(),
+                                      next.secctx_transactions.end());
   }
   return result;
 }
 
-BinderReadResult ReadUntil(const fbl::unique_fd& binder, binder_driver_return_protocol command) {
-  return ReadUntil(binder, BinderReadResult(), command);
+BinderReadResult ReadUntil(int binder_fd, binder_driver_return_protocol command) {
+  return ReadUntil(binder_fd, BinderReadResult(), command);
+}
+
+void FreeBinderBuffer(int binder_fd, binder_uintptr_t buffer) {
+  const FreeBufferWriteBuffer cmd = {.command = BC_FREE_BUFFER, .buffer = buffer};
+  Write(binder_fd, &cmd, sizeof(cmd));
+}
+
+void AcquireBinderHandle(int binder_fd, uint32_t handle) {
+  const AcquireWriteBuffer cmd = {.command = BC_ACQUIRE, .handle = handle};
+  Write(binder_fd, &cmd, sizeof(cmd));
 }
 
 BinderReadResult SendTwoWayTransaction(const fbl::unique_fd& binder, uint32_t handle) {
