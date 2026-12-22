@@ -56,7 +56,8 @@ pub fn is_globally_routable<I: FieldInterests>(
              assignment_state,
          }| {
             let assigned = match assignment_state {
-                fnet_interfaces::AddressAssignmentState::Assigned => true,
+                fnet_interfaces::AddressAssignmentState::Assigned
+                | fnet_interfaces::AddressAssignmentState::Optimistic => true,
                 fnet_interfaces::AddressAssignmentState::Tentative
                 | fnet_interfaces::AddressAssignmentState::Unavailable => false,
             };
@@ -280,6 +281,33 @@ mod tests {
         }));
         assert!(is_globally_routable::<AllInterest>(&Properties {
             addresses: vec![Address { addr: IPV6_GLOBAL, ..ASSIGNED_ADDR }],
+            has_default_ipv4_route: false,
+            has_default_ipv6_route: true,
+            ..valid_interface(ID).try_into()?
+        }));
+        assert!(is_globally_routable::<AllInterest>(&Properties {
+            addresses: vec![Address {
+                addr: IPV6_GLOBAL,
+                assignment_state: fnet_interfaces::AddressAssignmentState::Optimistic,
+                ..ASSIGNED_ADDR
+            }],
+            has_default_ipv4_route: false,
+            has_default_ipv6_route: true,
+            ..valid_interface(ID).try_into()?
+        }));
+        assert!(!is_globally_routable::<AllInterest>(&Properties {
+            addresses: vec![
+                Address {
+                    addr: IPV6_GLOBAL,
+                    assignment_state: fnet_interfaces::AddressAssignmentState::Tentative,
+                    ..ASSIGNED_ADDR
+                },
+                Address {
+                    addr: IPV6_GLOBAL,
+                    assignment_state: fnet_interfaces::AddressAssignmentState::Unavailable,
+                    ..ASSIGNED_ADDR
+                },
+            ],
             has_default_ipv4_route: false,
             has_default_ipv6_route: true,
             ..valid_interface(ID).try_into()?

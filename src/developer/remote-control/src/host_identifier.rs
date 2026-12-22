@@ -137,7 +137,8 @@ impl Identifier for HostIdentifier {
                 properties_and_state.properties.addresses.into_iter().filter_map(
                     |fnet_interfaces_ext::Address { addr, assignment_state, .. }| {
                         match assignment_state {
-                            fnet_interfaces::AddressAssignmentState::Assigned => Some(addr),
+                            fnet_interfaces::AddressAssignmentState::Assigned
+                            | fnet_interfaces::AddressAssignmentState::Optimistic => Some(addr),
                             fnet_interfaces::AddressAssignmentState::Tentative
                             | fnet_interfaces::AddressAssignmentState::Unavailable => None,
                         }

@@ -1577,6 +1577,12 @@ fn interface_properties_to_address_messages(
                 // mapping from Netstack properties to address flags.
                 let flags = AddressHeaderFlags::Permanent
                     | match assignment_state {
+                        fnet_interfaces::AddressAssignmentState::Optimistic => {
+                            // Linux sets both `IFA_F_OPTIMISTIC` and
+                            // `IFA_F_TENTATIVE` (not `IFA_F_DEPRECATED`) while
+                            // optimistic DAD is in progress.
+                            AddressHeaderFlags::Optimistic | AddressHeaderFlags::Tentative
+                        }
                         fnet_interfaces::AddressAssignmentState::Assigned => {
                             AddressHeaderFlags::empty()
                         }
@@ -1981,7 +1987,10 @@ mod tests {
     use futures::FutureExt as _;
     use futures::sink::SinkExt as _;
     use futures::stream::Stream;
-    use linux_uapi::{IFA_F_PERMANENT, IFA_F_TENTATIVE, rtnetlink_groups_RTNLGRP_IPV4_ROUTE};
+    use linux_uapi::{
+        IFA_F_DEPRECATED, IFA_F_OPTIMISTIC, IFA_F_PERMANENT, IFA_F_TENTATIVE,
+        rtnetlink_groups_RTNLGRP_IPV4_ROUTE,
+    };
     use net_declare::fidl_subnet;
     use netlink_packet_core::NetlinkPayload;
     use pretty_assertions::assert_eq;
@@ -2233,6 +2242,51 @@ mod tests {
                 other => panic!("unexpected payload: {other:?}"),
             }
         }
+    }
+
+    #[test_case(AddressAssignmentState::Assigned, IFA_F_PERMANENT; "assigned")]
+    #[test_case(
+        AddressAssignmentState::Optimistic,
+        IFA_F_PERMANENT | IFA_F_OPTIMISTIC | IFA_F_TENTATIVE;
+        "optimistic"
+    )]
+    #[test_case(AddressAssignmentState::Tentative, IFA_F_PERMANENT | IFA_F_TENTATIVE; "tentative")]
+    #[test_case(
+        AddressAssignmentState::Unavailable,
+        IFA_F_PERMANENT | IFA_F_TENTATIVE;
+        "unavailable"
+    )]
+    #[fuchsia::test(logging = false)]
+    fn test_address_assignment_state_flags(
+        assignment_state: AddressAssignmentState,
+        expected_flags: u32,
+    ) {
+        let interface_name: String = "test".into();
+        let interface_id = 1;
+        let interface = create_interface(
+            interface_id,
+            interface_name.clone(),
+            ETHERNET,
+            true,
+            vec![fnet_interfaces_ext::Address {
+                addr: TEST_V6_ADDR,
+                valid_until: fnet_interfaces_ext::NoInterest,
+                assignment_state,
+                preferred_lifetime_info: fnet_interfaces_ext::NoInterest,
+            }],
+        );
+        let actual = interface_properties_to_address_messages(&interface).unwrap();
+        let expected = BTreeMap::from_iter([(
+            TEST_V6_ADDR.addr,
+            create_address_message(
+                u32::try_from(interface_id).unwrap(),
+                TEST_V6_ADDR,
+                interface_name,
+                expected_flags,
+            ),
+        )]);
+        assert_eq!(actual, expected);
+        assert_eq!(actual[&TEST_V6_ADDR.addr].0.header.flags & (IFA_F_DEPRECATED as u8), 0);
     }
 
     #[test]

@@ -832,7 +832,14 @@ fn start_dhcpv6_client(
              preferred_lifetime_info: _,
              assignment_state,
          }| {
-            assert_eq!(assignment_state, fnet_interfaces::AddressAssignmentState::Assigned);
+            assert!(
+                matches!(
+                    assignment_state,
+                    fnet_interfaces::AddressAssignmentState::Assigned
+                        | fnet_interfaces::AddressAssignmentState::Optimistic
+                ),
+                "unexpected assignment state: {assignment_state:?}"
+            );
             match addr {
                 fnet::IpAddress::Ipv6(address) => {
                     if address.is_unicast_link_local() {
@@ -2341,9 +2348,13 @@ impl<'a> NetCfg<'a> {
                                      preferred_lifetime_info: _,
                                      assignment_state,
                                  }| {
-                                    assert_eq!(
-                                        assignment_state,
-                                        fnet_interfaces::AddressAssignmentState::Assigned
+                                    assert!(
+                                        matches!(
+                                            assignment_state,
+                                            fnet_interfaces::AddressAssignmentState::Assigned
+                                                | fnet_interfaces::AddressAssignmentState::Optimistic
+                                        ),
+                                        "unexpected assignment state: {assignment_state:?}"
                                     );
                                     addr == fnet::IpAddress::Ipv6(address)
                                 },

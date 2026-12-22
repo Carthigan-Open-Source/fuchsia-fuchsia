@@ -120,6 +120,15 @@ type AddressAssignmentState = strict enum {
     /// The address is unavailable, e.g. if the interface holding the address
     /// is offline.
     UNAVAILABLE = 3;
+
+    /// The address is optimistically assigned to the interface with DAD still
+    /// ongoing, as described in [RFC 4429]. This is an IPv6-only feature; IPv4
+    /// addresses are never assigned optimistically. Applications may use the
+    /// address for communication as soon as they observe this state, and will
+    /// observe [`ASSIGNED`] after DAD completes successfully.
+    ///
+    /// [RFC 4429]: https://datatracker.ietf.org/doc/html/rfc4429
+    OPTIMISTIC = 4;
 };
 
 /// Properties of a network interface.
@@ -132,8 +141,9 @@ type Properties = table {
     /// Addresses are sorted on [`Address.addr`], and no two addresses can have
     /// the same `Address.addr` value.
     ///
-    /// Only assigned addresses are included unless the watcher was created with
-    /// [`WatcherOptions.include_non_assigned_addresses`] set to `true`.
+    /// Only assigned or optimistic addresses are included unless the watcher
+    /// was created with [`WatcherOptions.include_non_assigned_addresses`] set
+    /// to `true`.
     2: addresses vector<@generated_name("Address") table {
         /// The address and prefix length.
         ///
@@ -257,8 +267,9 @@ closed protocol State {
                 PREFERRED_LIFETIME_INFO = 0x02;
             };
             /// Flag to determine if only assigned addresses are returned (where
-            /// the assignment state is [`AddressAssignmentState::Assigned`]) or
-            /// all addresses are returned.
+            /// the assignment state is [`AddressAssignmentState.ASSIGNED`] or
+            /// [`AddressAssignmentState.OPTIMISTIC`]) or all addresses are
+            /// returned.
             ///
             /// Optional; interpreted as false if not present.
             @available(added=HEAD)
