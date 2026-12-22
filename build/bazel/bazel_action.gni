@@ -610,8 +610,11 @@ template("bazel_action") {
     }
     _bazel_build_file = get_label_info(_bazel_target, "dir") + "/BUILD.bazel"
 
+    _main_target = target_name
+    _action_target = "${_main_target}.bazel_action"
+
     # A group to depend on all bazel_input_xxx() dependencies.
-    _bazel_inputs_group_target = "$target_name.bazel_inputs"
+    _bazel_inputs_group_target = "${_main_target}.bazel_inputs"
 
     group(_bazel_inputs_group_target) {
       forward_variables_from(invoker,
@@ -635,8 +638,8 @@ template("bazel_action") {
     # external repository with symlinks and filegroups().
     #
     _gn_targets_repository_manifest =
-        "$target_out_dir/${target_name}.gn_targets_manifest.json"
-    _gn_targets_repository_manifest_target = "${target_name}.gn_targets"
+        "$target_out_dir/${_main_target}.gn_targets_manifest.json"
+    _gn_targets_repository_manifest_target = "${_main_target}.gn_targets"
 
     generate_gn_targets_repository_manifest(
         _gn_targets_repository_manifest_target) {
@@ -651,9 +654,9 @@ template("bazel_action") {
     # be used in product-specific build rules instead of
     # @legacy_ninja_build_outputs//:all_bazel_inputs_licenses_spdx_json
 
-    _all_licenses_spdx_target = "${target_name}.all_licenses_spdx"
+    _all_licenses_spdx_target = "${_main_target}.all_licenses_spdx"
     _all_licenses_spdx_file =
-        "$target_out_dir/${target_name}.all_licenses.spdx.json"
+        "$target_out_dir/${_main_target}.all_licenses.spdx.json"
 
     generated_licenses_spdx(_all_licenses_spdx_target) {
       forward_variables_from(invoker, [ "testonly" ])
@@ -691,22 +694,19 @@ template("bazel_action") {
     _stamp_path = "${_out_dir}/${_bazel_label}.${_dedupe_suffix}.bazel_target_can_only_be_referenced_by_one_bazel_action"
 
     _debug_symbols_manifest =
-        "${target_out_dir}/${target_name}.debug_symbols.json"
+        "${target_out_dir}/${_main_target}.debug_symbols.json"
     _rebased_debug_symbols_manifest =
         rebase_path(_debug_symbols_manifest, root_build_dir)
 
-    action(target_name) {
+    action(_action_target) {
       forward_variables_from(invoker,
                              [
                                "applicable_licenses",
-                               "deps",
                                "check_for_output_dir_leaks",
                                "testonly",
-                               "visibility",
                              ])
-      if (!defined(deps)) {
-        deps = []
-      }
+      visibility = [ ":${_main_target}" ]
+      deps = [ ":${_bazel_inputs_group_target}" ]
 
       mnemonic = "BAZEL"
       script = "//build/bazel/scripts/bazel_ninja_delayed_actions.py"
@@ -772,7 +772,7 @@ template("bazel_action") {
         deps += bazel_action_package_tool_deps
       }
 
-      depfile = "${target_gen_dir}/${target_name}.d"
+      depfile = "${target_gen_dir}/${_action_target}.d"
 
       outputs = [ _stamp_path ]
 
@@ -794,7 +794,7 @@ template("bazel_action") {
         "--command",
         invoker.command,
         "--gn-target-label",
-        get_label_info(":$target_name", "label_no_toolchain"),
+        get_label_info(":${_action_target}", "label_no_toolchain"),
         "--bazel-platform-label",
         _bazel_platform_label,
         "--bazel-targets",
@@ -836,16 +836,6 @@ template("bazel_action") {
       }
 
       metadata = {
-        if (defined(invoker.metadata)) {
-          forward_variables_from(invoker.metadata, "*")
-        }
-        if (!defined(expect_includes_barrier)) {
-          expect_includes_barrier = []
-        }
-        if (!defined(link_output_barrier)) {
-          link_output_barrier = []
-        }
-
         # Hint to ninja that this action can take about a minute, so that it's
         # appropriately weighted in the calculation of the critical path for a
         # build.
@@ -926,7 +916,7 @@ template("bazel_action") {
           # Used by //:debug_symbols
           debug_symbol_manifests = [
             {
-              label = get_label_info(":$target_name", "label_no_toolchain")
+              label = get_label_info(":${_main_target}", "label_no_toolchain")
               manifest = _rebased_debug_symbols_manifest
             },
           ]
@@ -962,6 +952,31 @@ template("bazel_action") {
 
       # The build events log contains absolute paths written by Bazel!
       check_for_output_dir_leaks = false
+    }
+
+    # Wrap the internal action in a group so callers cannot use
+    # `get_target_outputs()` on a `bazel_action()` target (whose action outputs
+    # start with internal stamp and debug-symbol manifest files).
+    group(_main_target) {
+      forward_variables_from(invoker,
+                             [
+                               "applicable_licenses",
+                               "testonly",
+                               "visibility",
+                             ])
+      public_deps = [ ":${_action_target}" ]
+
+      metadata = {
+        if (defined(invoker.metadata)) {
+          forward_variables_from(invoker.metadata, "*")
+        }
+        if (!defined(expect_includes_barrier)) {
+          expect_includes_barrier = []
+        }
+        if (!defined(link_output_barrier)) {
+          link_output_barrier = []
+        }
+      }
     }
   } else {
     not_needed(invoker, "*")

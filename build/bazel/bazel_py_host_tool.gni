@@ -83,18 +83,29 @@ template("bazel_py_host_tool") {
     # GN consumers here expect the archive in this toolchain's
     # `target_out_dir`, so copy it there from the build machine's base host
     # toolchain, without building or installing it again.
-    _base_target = ":${target_name}(${_build_host_toolchain})"
+    _main_target = target_name
+    _copy_target = "${target_name}.copy"
+    _base_target = ":${_main_target}(${_build_host_toolchain})"
     _base_target_out_dir = get_label_info(_base_target, "target_out_dir")
 
-    copy(target_name) {
+    copy(_copy_target) {
+      forward_variables_from(invoker, [ "testonly" ])
+      visibility = [ ":${_main_target}" ]
+      sources = [ "${_base_target_out_dir}/${_main_target}.pyz" ]
+      outputs = [ "${target_out_dir}/${_main_target}.pyz" ]
+      deps = [ _base_target ]
+    }
+
+    # Wrap the copy in a group so `get_target_outputs()` is rejected uniformly
+    # across all host toolchains, matching the base host toolchain's
+    # `bazel_build_action()`.
+    group(_main_target) {
       forward_variables_from(invoker,
                              [
                                "testonly",
                                "visibility",
                              ])
-      sources = [ "${_base_target_out_dir}/${target_name}.pyz" ]
-      outputs = [ "${target_out_dir}/${target_name}.pyz" ]
-      deps = [ _base_target ]
+      public_deps = [ ":${_copy_target}" ]
     }
     not_needed(invoker, "*")
   } else {
