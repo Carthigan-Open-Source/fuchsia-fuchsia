@@ -6,23 +6,34 @@ package targets
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.fuchsia.dev/fuchsia/tools/build"
+	"go.fuchsia.dev/fuchsia/tools/lib/color"
+	"go.fuchsia.dev/fuchsia/tools/lib/logger"
+	"go.fuchsia.dev/fuchsia/tools/lib/productbundle"
 	"go.fuchsia.dev/fuchsia/tools/lib/retry"
 	"go.fuchsia.dev/fuchsia/tools/lib/serial"
 	serialconstants "go.fuchsia.dev/fuchsia/tools/lib/serial/constants"
@@ -2070,4 +2081,737 @@ func TestWrapContextErr(t *testing.T) {
 	if got := strings.Count(wrappedTwice.Error(), context.DeadlineExceeded.Error()); got != 1 {
 		t.Errorf("wrapContextErr(expiredCtx, wrappedOnce) = %q, got %d occurrences of %q, want 1 (idempotent)", wrappedTwice.Error(), got, context.DeadlineExceeded.Error())
 	}
+}
+
+type gceTestSyncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *gceTestSyncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *gceTestSyncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func writeTestProductBundle(
+	t *testing.T,
+	rootDir string,
+	pbName string,
+	pbSubdir string,
+	images map[string][]byte,
+	systemA []productbundle.SystemImage,
+) string {
+	t.Helper()
+	pbDir := filepath.Join(rootDir, pbSubdir)
+	if err := os.MkdirAll(pbDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s) failed: %v", pbDir, err)
+	}
+	for relPath, content := range images {
+		fullPath := filepath.Join(pbDir, relPath)
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s) failed: %v", filepath.Dir(fullPath), err)
+		}
+		if err := os.WriteFile(fullPath, content, 0o600); err != nil {
+			t.Fatalf("WriteFile(%s) failed: %v", fullPath, err)
+		}
+	}
+	pb := productbundle.ProductBundle{
+		Version:     "2",
+		ProductName: pbName,
+		SystemA:     systemA,
+	}
+	pbBytes, err := json.Marshal(pb)
+	if err != nil {
+		t.Fatalf("json.Marshal(pb) failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pbDir, "product_bundle.json"), pbBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile(product_bundle.json) failed: %v", err)
+	}
+	manifestPath := filepath.Join(rootDir, "product_bundles.json")
+	manifest := []build.ProductBundle{
+		{
+			Name: pbName,
+			Path: pbSubdir,
+		},
+	}
+	manifestBytes, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("json.Marshal(manifest) failed: %v", err)
+	}
+	if err := os.WriteFile(manifestPath, manifestBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile(product_bundles.json) failed: %v", err)
+	}
+	return manifestPath
+}
+
+func sha256HexBytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func makeTestSparsePayload(fill byte, bodyLen int) []byte {
+	payload := append([]byte(nil), androidSparseMagic...)
+	payload = append(payload, bytes.Repeat([]byte{fill}, bodyLen)...)
+	return payload
+}
+
+func TestGCEConfigStaticLoaderJSONAndUseProductBundles(t *testing.T) {
+	raw := `{"mediator_url":"m","cloud_project":"p","swarming_server":"s","machine_shape":"n4-standard-4","static_loader_image":"static-x64","boot_http_port":9091}`
+	var cfg GCEConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if cfg.StaticLoaderImage != "static-x64" {
+		t.Errorf("cfg.StaticLoaderImage = %q, want %q", cfg.StaticLoaderImage, "static-x64")
+	}
+	if cfg.BootHTTPPort != 9091 {
+		t.Errorf("cfg.BootHTTPPort = %d, want 9091", cfg.BootHTTPPort)
+	}
+	if got := (&GCE{config: cfg}).UseProductBundles(); !got {
+		t.Errorf("UseProductBundles() with StaticLoaderImage = %v, want true", got)
+	}
+	if got := (&GCE{config: GCEConfig{BuildID: "b1"}}).UseProductBundles(); got {
+		t.Errorf("UseProductBundles() for legacy BuildID = %v, want false", got)
+	}
+	if got := (&GCE{config: GCEConfig{StaticLoaderImage: "   "}}).UseProductBundles(); got {
+		t.Errorf("UseProductBundles() for whitespace StaticLoaderImage = %v, want false", got)
+	}
+
+	legacyMarshaled, err := json.Marshal(GCEConfig{BuildID: "b1"})
+	if err != nil {
+		t.Fatalf("json.Marshal(legacy) failed: %v", err)
+	}
+	if strings.Contains(string(legacyMarshaled), "static_loader_image") || strings.Contains(string(legacyMarshaled), "boot_http_port") {
+		t.Errorf("legacy marshaled GCEConfig unexpectedly included static loader fields: %s", legacyMarshaled)
+	}
+}
+
+func TestDiscoverLocalVPCIPv4Helpers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ip   net.IP
+		want bool
+	}{
+		{name: "10/8", ip: net.IPv4(10, 128, 0, 15), want: true},
+		{name: "172.16/12", ip: net.IPv4(172, 16, 4, 2), want: true},
+		{name: "172.31/12", ip: net.IPv4(172, 31, 255, 254), want: true},
+		{name: "192.168/16", ip: net.IPv4(192, 168, 10, 2), want: true},
+		{name: "loopback", ip: net.IPv4(127, 0, 0, 1), want: false},
+		{name: "link_local_metadata", ip: net.IPv4(169, 254, 169, 254), want: false},
+		{name: "link_local_other", ip: net.IPv4(169, 254, 1, 2), want: false},
+		{name: "cgnat", ip: net.IPv4(100, 64, 0, 1), want: false},
+		{name: "public", ip: net.IPv4(8, 8, 8, 8), want: false},
+		{name: "ipv6_ula", ip: net.ParseIP("fd00::1"), want: false},
+		{name: "nil", ip: nil, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ip4, got := isRFC1918IPv4(tc.ip)
+			if got != tc.want {
+				t.Errorf("isRFC1918IPv4(%v) = (%v, %v), want %v", tc.ip, ip4, got, tc.want)
+			}
+		})
+	}
+
+	got, err := selectRFC1918IPv4FromAddrs([]net.Addr{
+		&net.IPNet{IP: net.IPv4(127, 0, 0, 1), Mask: net.CIDRMask(8, 32)},
+		&net.IPNet{IP: net.IPv4(169, 254, 169, 254), Mask: net.CIDRMask(32, 32)},
+		&net.IPNet{IP: net.IPv4(8, 8, 8, 8), Mask: net.CIDRMask(24, 32)},
+		&net.IPNet{IP: net.ParseIP("fd00::1"), Mask: net.CIDRMask(64, 128)},
+		&net.IPAddr{IP: net.IPv4(10, 142, 0, 7)},
+	})
+	if err != nil {
+		t.Fatalf("selectRFC1918IPv4FromAddrs failed: %v", err)
+	}
+	if !got.Equal(net.IPv4(10, 142, 0, 7)) {
+		t.Errorf("selectRFC1918IPv4FromAddrs = %v, want 10.142.0.7", got)
+	}
+
+	if _, err := selectRFC1918IPv4FromAddrs([]net.Addr{
+		&net.IPNet{IP: net.IPv4(127, 0, 0, 1), Mask: net.CIDRMask(8, 32)},
+		&net.IPNet{IP: net.IPv4(169, 254, 1, 1), Mask: net.CIDRMask(16, 32)},
+	}); err == nil {
+		t.Fatal("selectRFC1918IPv4FromAddrs succeeded with no private IPv4, want error")
+	}
+}
+
+func TestGCEStaticLoaderValidationFailsFast(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		setup         func(t *testing.T) (GCEConfig, Options, func() (net.IP, error))
+		wantErrSubstr string
+	}{
+		{
+			name: "static_loader_image_with_non_empty_build_id",
+			setup: func(t *testing.T) (GCEConfig, Options, func() (net.IP, error)) {
+				return GCEConfig{
+					StaticLoaderImage: "static-x64",
+					BuildID:           "build-123",
+				}, Options{ProductBundles: "pb.json", ProductBundleName: "pb"}, nil
+			},
+			wantErrSubstr: "static_loader_image cannot be combined with non-empty build_id",
+		},
+		{
+			name: "missing_product_bundles",
+			setup: func(t *testing.T) (GCEConfig, Options, func() (net.IP, error)) {
+				return GCEConfig{
+					StaticLoaderImage: "static-x64",
+				}, Options{ProductBundleName: "pb"}, nil
+			},
+			wantErrSubstr: "-product-bundles is required",
+		},
+		{
+			name: "missing_product_bundle_name",
+			setup: func(t *testing.T) (GCEConfig, Options, func() (net.IP, error)) {
+				return GCEConfig{
+					StaticLoaderImage: "static-x64",
+				}, Options{ProductBundles: "pb.json"}, nil
+			},
+			wantErrSubstr: "-product-bundle-name is required",
+		},
+		{
+			name: "invalid_boot_http_port",
+			setup: func(t *testing.T) (GCEConfig, Options, func() (net.IP, error)) {
+				return GCEConfig{
+					StaticLoaderImage: "static-x64",
+					BootHTTPPort:      70000,
+				}, Options{ProductBundles: "pb.json", ProductBundleName: "pb"}, nil
+			},
+			wantErrSubstr: "invalid boot_http_port",
+		},
+		{
+			name: "missing_system_a_zbi",
+			setup: func(t *testing.T) (GCEConfig, Options, func() (net.IP, error)) {
+				dir := t.TempDir()
+				pbJSON := writeTestProductBundle(t, dir, "bringup.x64", "pb", map[string][]byte{
+					"fuchsia.vbmeta": []byte("vbmeta"),
+				}, []productbundle.SystemImage{
+					{Type: "vbmeta", Name: "zircon-a", Path: "fuchsia.vbmeta"},
+				})
+				return GCEConfig{StaticLoaderImage: "static-x64"}, Options{
+					ProductBundles:    pbJSON,
+					ProductBundleName: "bringup.x64",
+				}, nil
+			},
+			wantErrSubstr: "does not contain a system_a ZBI image",
+		},
+		{
+			name: "non_sparse_fxfs_blk_fallback_fails",
+			setup: func(t *testing.T) (GCEConfig, Options, func() (net.IP, error)) {
+				dir := t.TempDir()
+				pbJSON := writeTestProductBundle(t, dir, "core.x64", "pb", map[string][]byte{
+					"fuchsia.zbi": []byte("zbi-payload"),
+					"fxfs.blk":    []byte("RAW_NON_SPARSE_DISK_IMAGE_BYTES"),
+				}, []productbundle.SystemImage{
+					{Type: "zbi", Name: "zircon-a", Path: "fuchsia.zbi"},
+					{Type: "fxfs-blk", Name: "storage-full", Path: "fxfs.blk"},
+				})
+				return GCEConfig{StaticLoaderImage: "static-x64"}, Options{
+					ProductBundles:    pbJSON,
+					ProductBundleName: "core.x64",
+				}, nil
+			},
+			wantErrSubstr: "is not an Android sparse image",
+		},
+		{
+			name: "zero_size_zbi_fails",
+			setup: func(t *testing.T) (GCEConfig, Options, func() (net.IP, error)) {
+				dir := t.TempDir()
+				pbJSON := writeTestProductBundle(t, dir, "bringup.x64", "pb", map[string][]byte{
+					"fuchsia.zbi": nil,
+				}, []productbundle.SystemImage{
+					{Type: "zbi", Name: "zircon-a", Path: "fuchsia.zbi"},
+				})
+				return GCEConfig{StaticLoaderImage: "static-x64"}, Options{
+					ProductBundles:    pbJSON,
+					ProductBundleName: "bringup.x64",
+				}, nil
+			},
+			wantErrSubstr: "outside allowed range",
+		},
+		{
+			name: "oversize_zbi_fails",
+			setup: func(t *testing.T) (GCEConfig, Options, func() (net.IP, error)) {
+				dir := t.TempDir()
+				pbJSON := writeTestProductBundle(t, dir, "bringup.x64", "pb", map[string][]byte{
+					"fuchsia.zbi": []byte("x"),
+				}, []productbundle.SystemImage{
+					{Type: "zbi", Name: "zircon-a", Path: "fuchsia.zbi"},
+				})
+				zbiFile := filepath.Join(dir, "pb", "fuchsia.zbi")
+				if err := os.Truncate(zbiFile, maxStaticBootZBIBytes+1); err != nil {
+					t.Fatalf("Truncate(%s) failed: %v", zbiFile, err)
+				}
+				return GCEConfig{StaticLoaderImage: "static-x64"}, Options{
+					ProductBundles:    pbJSON,
+					ProductBundleName: "bringup.x64",
+				}, nil
+			},
+			wantErrSubstr: "outside allowed range",
+		},
+		{
+			name: "oversize_vbmeta_fails",
+			setup: func(t *testing.T) (GCEConfig, Options, func() (net.IP, error)) {
+				dir := t.TempDir()
+				pbJSON := writeTestProductBundle(t, dir, "bringup.x64", "pb", map[string][]byte{
+					"fuchsia.zbi":    []byte("zbi"),
+					"fuchsia.vbmeta": bytes.Repeat([]byte{0x11}, int(maxStaticBootVBMetaBytes)+1),
+				}, []productbundle.SystemImage{
+					{Type: "zbi", Name: "zircon-a", Path: "fuchsia.zbi"},
+					{Type: "vbmeta", Name: "zircon-a", Path: "fuchsia.vbmeta"},
+				})
+				return GCEConfig{StaticLoaderImage: "static-x64"}, Options{
+					ProductBundles:    pbJSON,
+					ProductBundleName: "bringup.x64",
+				}, nil
+			},
+			wantErrSubstr: "outside allowed range",
+		},
+		{
+			name: "non_rfc1918_local_ip_rejected",
+			setup: func(t *testing.T) (GCEConfig, Options, func() (net.IP, error)) {
+				dir := t.TempDir()
+				pbJSON := writeTestProductBundle(t, dir, "bringup.x64", "pb", map[string][]byte{
+					"fuchsia.zbi": []byte("zbi"),
+				}, []productbundle.SystemImage{
+					{Type: "zbi", Name: "zircon-a", Path: "fuchsia.zbi"},
+				})
+				return GCEConfig{StaticLoaderImage: "static-x64"}, Options{
+					ProductBundles:    pbJSON,
+					ProductBundleName: "bringup.x64",
+				}, func() (net.IP, error) {
+					return net.IPv4(169, 254, 169, 254), nil
+				}
+			},
+			wantErrSubstr: "not an RFC1918 private IPv4 address",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, opts, ipHook := tc.setup(t)
+			ctx := context.Background()
+			g := &GCE{
+				config:         cfg,
+				opts:           opts,
+				loggerCtx:      ctx,
+				localVPCIPv4Fn: ipHook,
+			}
+			artifacts, err := g.prepareStaticBootArtifacts()
+			if err == nil {
+				_, err = g.startBootHTTPServer(artifacts)
+			}
+			if err == nil {
+				_ = g.Stop()
+				t.Fatal("static boot preparation succeeded, want fatal validation error")
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErrSubstr)
+			}
+		})
+	}
+
+	t.Run("new_gce_rejects_invalid_static_loader_config_before_init_target", func(t *testing.T) {
+		_, err := NewGCE(
+			t.Context(),
+			GCEConfig{StaticLoaderImage: "static-x64", BuildID: "b1"},
+			Options{ProductBundles: "pb.json", ProductBundleName: "pb"},
+		)
+		if err == nil || !strings.Contains(err.Error(), "static_loader_image cannot be combined with non-empty build_id") {
+			t.Fatalf("NewGCE() err = %v, want static_loader_image/build_id conflict error", err)
+		}
+	})
+}
+
+func startStaticBootTestHTTPServer(t *testing.T, g *GCE) string {
+	t.Helper()
+	pbRoot := t.TempDir()
+	pbJSON := writeTestProductBundle(t, pbRoot, "test.pb", "pb", map[string][]byte{
+		"fuchsia.zbi": []byte("TEST_ZBI_DATA"),
+	}, []productbundle.SystemImage{
+		{Type: "zbi", Name: "zircon-a", Path: "fuchsia.zbi"},
+	})
+	g.opts.ProductBundles = pbJSON
+	g.opts.ProductBundleName = "test.pb"
+	g.localVPCIPv4Fn = func() (net.IP, error) {
+		return net.IPv4(10, 128, 0, 11), nil
+	}
+	artifacts, err := g.prepareStaticBootArtifacts()
+	if err != nil {
+		t.Fatalf("prepareStaticBootArtifacts() failed: %v", err)
+	}
+	manifestBytes, err := g.startBootHTTPServer(artifacts)
+	if err != nil {
+		t.Fatalf("startBootHTTPServer() failed: %v", err)
+	}
+	var m fuchsiaBootManifest
+	if err := json.Unmarshal(manifestBytes, &m); err != nil {
+		t.Fatalf("json.Unmarshal(manifest) failed: %v", err)
+	}
+	u, err := url.Parse(m.ZBI.URL)
+	if err != nil {
+		t.Fatalf("url.Parse(%q) failed: %v", m.ZBI.URL, err)
+	}
+	return fmt.Sprintf("http://127.0.0.1:%s%s", u.Port(), u.Path)
+}
+
+func TestGCEStaticLoaderArtifactPrepAndHTTPServer(t *testing.T) {
+	t.Run("bringup_manifest_http_serving_redaction_and_stop_cleanup", func(t *testing.T) {
+		pbRoot := t.TempDir()
+		zbiBytes := []byte("STAGE2_BRINGUP_ZBI_BYTES")
+		pbJSON := writeTestProductBundle(t, pbRoot, "bringup.x64", "pb", map[string][]byte{
+			"fuchsia.zbi": zbiBytes,
+		}, []productbundle.SystemImage{
+			{Type: "zbi", Name: "zircon-a", Path: "fuchsia.zbi"},
+		})
+
+		var logBuf gceTestSyncBuffer
+		logCtx := logger.WithLogger(
+			context.Background(),
+			logger.NewLogger(logger.DebugLevel, color.NewColor(color.ColorNever), &logBuf, &logBuf, ""),
+		)
+
+		g := &GCE{
+			config: GCEConfig{
+				StaticLoaderImage: "static-x64",
+			},
+			loggerCtx: logCtx,
+			opts: Options{
+				ProductBundles:    pbJSON,
+				ProductBundleName: "bringup.x64",
+			},
+			localVPCIPv4Fn: func() (net.IP, error) {
+				return net.IPv4(10, 128, 0, 9), nil
+			},
+		}
+
+		artifacts, err := g.prepareStaticBootArtifacts()
+		if err != nil {
+			t.Fatalf("prepareStaticBootArtifacts() failed: %v", err)
+		}
+		rawManifestBytes, err := g.startBootHTTPServer(artifacts)
+		if err != nil {
+			t.Fatalf("startBootHTTPServer() failed: %v", err)
+		}
+		defer func() {
+			_ = g.Stop()
+		}()
+
+		var rawMap map[string]any
+		if err := json.Unmarshal(rawManifestBytes, &rawMap); err != nil {
+			t.Fatalf("json.Unmarshal(rawMap) failed: %v", err)
+		}
+		for _, disallowed := range []string{"vbmeta", "storage", "extra_cmdline"} {
+			if _, exists := rawMap[disallowed]; exists {
+				t.Errorf("bringup fuchsia-boot JSON unexpectedly included %q: %s", disallowed, rawManifestBytes)
+			}
+		}
+		var manifest fuchsiaBootManifest
+		if err := json.Unmarshal(rawManifestBytes, &manifest); err != nil {
+			t.Fatalf("json.Unmarshal(manifest) failed: %v", err)
+		}
+		if manifest.Version != 1 {
+			t.Errorf("manifest.Version = %d, want 1", manifest.Version)
+		}
+		if manifest.Mode != "bringup" {
+			t.Errorf("manifest.Mode = %q, want bringup", manifest.Mode)
+		}
+		if len(manifest.BootNonce) != 16 {
+			t.Errorf("manifest.BootNonce = %q (len %d), want 16 hex chars", manifest.BootNonce, len(manifest.BootNonce))
+		}
+		if manifest.ZBI.SHA256 != sha256HexBytes(zbiBytes) {
+			t.Errorf("manifest.ZBI.SHA256 = %q, want %q", manifest.ZBI.SHA256, sha256HexBytes(zbiBytes))
+		}
+		if manifest.ZBI.Size != int64(len(zbiBytes)) {
+			t.Errorf("manifest.ZBI.Size = %d, want %d", manifest.ZBI.Size, len(zbiBytes))
+		}
+		parsedURL, err := url.Parse(manifest.ZBI.URL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q) failed: %v", manifest.ZBI.URL, err)
+		}
+		if parsedURL.Scheme != "http" || parsedURL.Hostname() != "10.128.0.9" {
+			t.Errorf("manifest.ZBI.URL = %q, want http://10.128.0.9:<port>/...", manifest.ZBI.URL)
+		}
+		pathParts := strings.Split(strings.TrimPrefix(parsedURL.Path, "/"), "/")
+		if len(pathParts) != 2 || len(pathParts[0]) != 64 || pathParts[1] != "zbi" {
+			t.Fatalf("manifest.ZBI.URL path = %q, want /<64-hex>/zbi", parsedURL.Path)
+		}
+		token := pathParts[0]
+
+		// Verify token and raw manifest are never logged.
+		logs := logBuf.String()
+		if strings.Contains(logs, token) {
+			t.Errorf("logs leaked secret boot HTTP path token")
+		}
+		if strings.Contains(logs, string(rawManifestBytes)) {
+			t.Errorf("logs leaked raw fuchsia-boot JSON")
+		}
+
+		// Exercise HTTP server over loopback against bound port.
+		localBase := fmt.Sprintf("http://127.0.0.1:%s", parsedURL.Port())
+		resp, err := http.Get(localBase + "/" + token + "/zbi")
+		if err != nil {
+			t.Fatalf("GET zbi failed: %v", err)
+		}
+		gotBody, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("ReadAll(GET zbi) failed: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK || !bytes.Equal(gotBody, zbiBytes) {
+			t.Errorf("GET zbi = (%d, %q), want (200, %q)", resp.StatusCode, gotBody, zbiBytes)
+		}
+
+		headResp, err := http.Head(localBase + "/" + token + "/zbi")
+		if err != nil {
+			t.Fatalf("HEAD zbi failed: %v", err)
+		}
+		headBody, _ := io.ReadAll(headResp.Body)
+		_ = headResp.Body.Close()
+		if headResp.StatusCode != http.StatusOK || headResp.ContentLength != int64(len(zbiBytes)) || len(headBody) != 0 {
+			t.Errorf("HEAD zbi = (status=%d, contentLen=%d, bodyLen=%d), want (200, %d, 0)", headResp.StatusCode, headResp.ContentLength, len(headBody), len(zbiBytes))
+		}
+
+		for _, missingPath := range []string{
+			"/",
+			"/" + token,
+			"/" + token + "/",
+			"/" + token + "/vbmeta",
+			"/" + token + "/storage",
+			"/" + token + "/../" + token + "/zbi",
+			"/" + token + "//zbi",
+			"/wrongtoken/zbi",
+		} {
+			noRedirectClient := &http.Client{
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+			r, err := noRedirectClient.Get(localBase + missingPath)
+			if err != nil {
+				t.Fatalf("GET %s failed: %v", missingPath, err)
+			}
+			_ = r.Body.Close()
+			if r.StatusCode != http.StatusNotFound {
+				t.Errorf("GET %s status = %d, want 404", missingPath, r.StatusCode)
+			}
+		}
+
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+			req, err := http.NewRequest(method, localBase+"/"+token+"/zbi", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("%s /zbi failed: %v", method, err)
+			}
+			_ = r.Body.Close()
+			if r.StatusCode != http.StatusMethodNotAllowed {
+				t.Errorf("%s /zbi status = %d, want 405", method, r.StatusCode)
+			}
+		}
+
+		if err := g.Stop(); err != nil {
+			t.Fatalf("g.Stop() failed: %v", err)
+		}
+		if g.bootHTTPServer != nil || g.bootHTTPListener != nil || g.bootHTTPPort != 0 {
+			t.Errorf("expected boot HTTP server/listener/port cleared after g.Stop()")
+		}
+		if r, err := http.Get(localBase + "/" + token + "/zbi"); err == nil {
+			_ = r.Body.Close()
+			t.Fatal("boot HTTP server still accepting connections after g.Stop()")
+		}
+	})
+
+	t.Run("core_prefers_fxfs_fastboot_with_vbmeta_and_caches_artifacts", func(t *testing.T) {
+		pbRoot := t.TempDir()
+		zbiBytes := []byte("CORE_ZBI_BYTES")
+		vbmetaBytes := []byte("CORE_VBMETA_BYTES")
+		sparseBytes := makeTestSparsePayload(0xab, 64)
+		rawFxfsBytes := []byte("RAW_NON_SPARSE_SHOULD_BE_IGNORED")
+
+		pbJSON := writeTestProductBundle(t, pbRoot, "core.x64", "pb", map[string][]byte{
+			"fuchsia.zbi":     zbiBytes,
+			"fuchsia.vbmeta":  vbmetaBytes,
+			"fxfs.sparse.blk": sparseBytes,
+			"fxfs.blk":        rawFxfsBytes,
+		}, []productbundle.SystemImage{
+			{Type: "zbi", Name: "zircon-a", Path: "fuchsia.zbi"},
+			{Type: "vbmeta", Name: "zircon-a", Path: "fuchsia.vbmeta"},
+			{Type: "fxfs-blk", Name: "storage-full", Path: "fxfs.blk"},
+			{Type: "blk", Name: "fxfs.fastboot", Path: "fxfs.sparse.blk"},
+		})
+
+		g := &GCE{
+			config: GCEConfig{
+				StaticLoaderImage: "static-x64",
+			},
+			loggerCtx: context.Background(),
+			opts: Options{
+				ProductBundles:    pbJSON,
+				ProductBundleName: "core.x64",
+			},
+			localVPCIPv4Fn: func() (net.IP, error) {
+				return net.IPv4(172, 16, 4, 8), nil
+			},
+		}
+
+		artifacts, err := g.prepareStaticBootArtifacts()
+		if err != nil {
+			t.Fatalf("prepareStaticBootArtifacts() failed: %v", err)
+		}
+		// Remove product_bundles.json and verify subsequent prepareStaticBootArtifacts() uses cache.
+		if err := os.Remove(pbJSON); err != nil {
+			t.Fatal(err)
+		}
+		cached, err := g.prepareStaticBootArtifacts()
+		if err != nil {
+			t.Fatalf("cached prepareStaticBootArtifacts() failed: %v", err)
+		}
+		if cached != artifacts {
+			t.Errorf("cached prepareStaticBootArtifacts() returned %p, want %p", cached, artifacts)
+		}
+
+		rawManifestBytes, err := g.startBootHTTPServer(artifacts)
+		if err != nil {
+			t.Fatalf("startBootHTTPServer() failed: %v", err)
+		}
+		defer g.closeBootHTTPServer()
+
+		var manifest fuchsiaBootManifest
+		if err := json.Unmarshal(rawManifestBytes, &manifest); err != nil {
+			t.Fatal(err)
+		}
+		if manifest.Mode != "core" {
+			t.Errorf("manifest.Mode = %q, want core", manifest.Mode)
+		}
+		if manifest.VBMeta == nil || manifest.VBMeta.SHA256 != sha256HexBytes(vbmetaBytes) || manifest.VBMeta.Size != int64(len(vbmetaBytes)) {
+			t.Errorf("manifest.VBMeta = %+v, want sha256=%s size=%d", manifest.VBMeta, sha256HexBytes(vbmetaBytes), len(vbmetaBytes))
+		}
+		if manifest.Storage == nil {
+			t.Fatal("manifest.Storage = nil, want non-nil in core mode")
+		}
+		if manifest.Storage.Partition != "fvm" || manifest.Storage.Format != "android_sparse" {
+			t.Errorf("manifest.Storage = %+v, want partition=fvm format=android_sparse", manifest.Storage)
+		}
+		if manifest.Storage.SHA256 != sha256HexBytes(sparseBytes) || manifest.Storage.Size != int64(len(sparseBytes)) {
+			t.Errorf("manifest.Storage digest/size = (%s, %d), want (%s, %d)", manifest.Storage.SHA256, manifest.Storage.Size, sha256HexBytes(sparseBytes), len(sparseBytes))
+		}
+
+		vbURL, _ := url.Parse(manifest.VBMeta.URL)
+		stURL, _ := url.Parse(manifest.Storage.URL)
+		for _, check := range []struct {
+			u    *url.URL
+			want []byte
+		}{
+			{u: vbURL, want: vbmetaBytes},
+			{u: stURL, want: sparseBytes},
+		} {
+			resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%s%s", check.u.Port(), check.u.Path))
+			if err != nil {
+				t.Fatalf("GET %s failed: %v", check.u.Path, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !bytes.Equal(body, check.want) {
+				t.Errorf("GET %s = (%d, %x), want (200, %x)", check.u.Path, resp.StatusCode, body, check.want)
+			}
+		}
+	})
+
+	t.Run("core_fallback_sparse_fxfs_blk", func(t *testing.T) {
+		pbRoot := t.TempDir()
+		zbiBytes := []byte("FALLBACK_ZBI")
+		sparseFxfs := makeTestSparsePayload(0xcd, 48)
+		pbJSON := writeTestProductBundle(t, pbRoot, "core.x64", "pb", map[string][]byte{
+			"fuchsia.zbi": zbiBytes,
+			"fxfs.blk":    sparseFxfs,
+		}, []productbundle.SystemImage{
+			{Type: "zbi", Name: "zircon-a", Path: "fuchsia.zbi"},
+			{Type: "fxfs-blk", Name: "storage-full", Path: "fxfs.blk"},
+		})
+
+		g := &GCE{
+			config: GCEConfig{
+				StaticLoaderImage: "static-x64",
+			},
+			loggerCtx: context.Background(),
+			opts: Options{
+				ProductBundles:    pbJSON,
+				ProductBundleName: "core.x64",
+			},
+			localVPCIPv4Fn: func() (net.IP, error) {
+				return net.IPv4(192, 168, 1, 20), nil
+			},
+		}
+
+		artifacts, err := g.prepareStaticBootArtifacts()
+		if err != nil {
+			t.Fatalf("prepareStaticBootArtifacts() failed: %v", err)
+		}
+		rawManifestBytes, err := g.startBootHTTPServer(artifacts)
+		if err != nil {
+			t.Fatalf("startBootHTTPServer() failed for sparse fxfs-blk fallback: %v", err)
+		}
+		defer g.closeBootHTTPServer()
+
+		var manifest fuchsiaBootManifest
+		if err := json.Unmarshal(rawManifestBytes, &manifest); err != nil {
+			t.Fatal(err)
+		}
+		if manifest.Mode != "core" || manifest.Storage == nil || manifest.Storage.SHA256 != sha256HexBytes(sparseFxfs) {
+			t.Errorf("fallback manifest = %+v, want core mode with sparse fxfs-blk", manifest)
+		}
+	})
+
+	t.Run("closes_unserved_boot_http_listener_immediately", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		g := &GCE{
+			loggerCtx:        t.Context(),
+			bootHTTPServer:   &http.Server{},
+			bootHTTPListener: ln,
+			bootHTTPPort:     port,
+		}
+		g.closeBootHTTPServer()
+		if g.bootHTTPServer != nil || g.bootHTTPListener != nil || g.bootHTTPPort != 0 {
+			t.Fatalf("expected server, listener, and port cleared; got srv=%v ln=%v port=%d", g.bootHTTPServer, g.bootHTTPListener, g.bootHTTPPort)
+		}
+		if _, err := ln.Accept(); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("ln.Accept() error = %v, want net.ErrClosed", err)
+		}
+	})
+
+	t.Run("stop_closes_running_boot_http_server", func(t *testing.T) {
+		g := &GCE{
+			config: GCEConfig{
+				StaticLoaderImage: "static-x64",
+			},
+			loggerCtx: t.Context(),
+		}
+		localZBIURL := startStaticBootTestHTTPServer(t, g)
+		resp, err := http.Get(localZBIURL)
+		if err != nil {
+			t.Fatalf("GET %s failed while server live: %v", localZBIURL, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", localZBIURL, resp.StatusCode)
+		}
+		if err := g.Stop(); err != nil {
+			t.Fatalf("g.Stop() failed: %v", err)
+		}
+		if r, err := http.Get(localZBIURL); err == nil {
+			_ = r.Body.Close()
+			t.Fatal("boot HTTP server remained open after g.Stop()")
+		}
+	})
 }

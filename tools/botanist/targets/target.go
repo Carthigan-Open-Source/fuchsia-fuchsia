@@ -885,6 +885,12 @@ type Options struct {
 	// for emulators that aren't configured as a serial device that we can read from/write to.
 	// Instead, we'll just copy the emulator output to a file in this dir within the Start() method.
 	SerialLogDir string
+
+	// ProductBundles is the path to product_bundles.json.
+	ProductBundles string
+
+	// ProductBundleName is the name of the product bundle to use.
+	ProductBundleName string
 }
 
 // FromJSON parses a Base target from JSON config.
