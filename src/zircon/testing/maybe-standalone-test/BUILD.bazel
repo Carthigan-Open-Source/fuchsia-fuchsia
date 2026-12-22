@@ -1,0 +1,33 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library_headers(
+    name = "headers",
+    testonly = True,
+    hdrs = ["include/lib/maybe-standalone-test/maybe-standalone.h"],
+    deps = [
+        "//src/zircon/testing/standalone-test:headers",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_library(
+    name = "maybe-standalone-test",
+    testonly = True,
+    srcs = [
+        "boot-options.cc",
+        "resource.cc",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/lib/elf-search/test:__pkg__",
+        "//zircon/system/utest/core:__subpackages__",
+    ],
+    deps = [":headers"],
+)
