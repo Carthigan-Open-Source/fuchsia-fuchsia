@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import types
 import unittest
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from unittest import mock
 
@@ -1352,6 +1352,509 @@ chmod 0555 "$target_dir"
         self.assertEqual(rc, 1)
         self.assertFalse(self.args_log.exists())
         self.assertIn("outside allowed prebuilt/CIPD roots", stderr.getvalue())
+
+    def _make_getxattr(
+        self,
+        attrs: Mapping[str, bytes] | None = None,
+        *,
+        by_path: Mapping[Path, Mapping[str, bytes]] | None = None,
+        expected_path: Path | None = None,
+    ) -> Callable[..., bytes]:
+        resolved_by_path = (
+            {p.resolve(): mapping for p, mapping in by_path.items()}
+            if by_path is not None
+            else None
+        )
+        resolved_expected = (
+            expected_path.resolve() if expected_path is not None else None
+        )
+
+        def _fake_getxattr(
+            path: str | os.PathLike[str],
+            attr: str,
+            *,
+            follow_symlinks: bool = True,
+        ) -> bytes:
+            self.assertFalse(follow_symlinks)
+            resolved = Path(path).resolve()
+            if resolved_expected is not None:
+                self.assertEqual(resolved, resolved_expected)
+            if resolved_by_path is not None:
+                entry_attrs = resolved_by_path.get(resolved, {})
+            else:
+                entry_attrs = attrs or {}
+            if attr in entry_attrs:
+                return entry_attrs[attr]
+            raise OSError(errno.ENODATA, "No data available")
+
+        return _fake_getxattr
+
+    def test_in_source_clean_casfs_stub_file_clones_without_copying(
+        self,
+    ) -> None:
+        in_source_file = self.fuchsia_dir / _prebuilt_rel("foo", "stub.bin")
+        in_source_file.parent.mkdir(parents=True, exist_ok=True)
+        in_source_file.write_bytes(b"stub-backing-bytes")
+        os.utime(
+            in_source_file,
+            ns=(1_700_000_000_000_000_000, 1_700_000_001_000_000_000),
+        )
+        in_source_file.chmod(0o444)
+        self._write_fake_jiri(exit_code=99)
+
+        digest_hex = "A" * 64
+        expected_ari = f"rbe:{'a' * 64}:4096:4096".encode("ascii")
+        setxattr_calls: list[tuple[int, str, bytes, int]] = []
+
+        def fake_setxattr(fd: int, attr: str, value: bytes) -> None:
+            # File must be writable while setting xattr so read-only (0o444)
+            # sources do not trigger EACCES on casfs.
+            self.assertIsInstance(fd, int)
+            fd_mode = stat.S_IMODE(os.fstat(fd).st_mode)
+            self.assertTrue(fd_mode & stat.S_IWUSR)
+            setxattr_calls.append((fd, attr, value, fd_mode))
+
+        out_file = self.root / "bazel-out" / "stub.bin"
+        with (
+            mock.patch.object(
+                fetch_cipd_prebuilt,
+                "_is_casfs_path",
+                autospec=True,
+                return_value=True,
+            ),
+            mock.patch.object(
+                fetch_cipd_prebuilt.os,
+                "getxattr",
+                side_effect=self._make_getxattr(
+                    {
+                        "casfs.dirty": b"0",
+                        "casfs.ari_size": f"rbe:{digest_hex}:4096:4096".encode(
+                            "ascii"
+                        ),
+                    },
+                    expected_path=in_source_file,
+                ),
+            ),
+            mock.patch.object(
+                fetch_cipd_prebuilt.os,
+                "setxattr",
+                side_effect=fake_setxattr,
+            ),
+            mock.patch.object(
+                fetch_cipd_prebuilt.shutil,
+                "copy2",
+                autospec=True,
+            ) as mock_copy2,
+        ):
+            rc = fetch_cipd_prebuilt.main(
+                [
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "--path",
+                    _prebuilt_arg("foo", "stub.bin"),
+                    "--output-file",
+                    str(out_file),
+                ],
+                {},
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.args_log.exists())
+        mock_copy2.assert_not_called()
+        self.assertEqual(len(setxattr_calls), 1)
+        self.assertEqual(setxattr_calls[0][1], "casfs.ari_size")
+        self.assertEqual(setxattr_calls[0][2], expected_ari)
+        self.assertTrue(out_file.is_file())
+        self.assertEqual(out_file.stat().st_size, 0)
+        self.assertNotEqual(
+            out_file.stat().st_ino, in_source_file.stat().st_ino
+        )
+        self.assertEqual(stat.S_IMODE(out_file.stat().st_mode), 0o444)
+        self.assertEqual(
+            out_file.stat().st_mtime_ns, in_source_file.stat().st_mtime_ns
+        )
+        out_file.chmod(0o755)
+        self.assertEqual(stat.S_IMODE(in_source_file.stat().st_mode), 0o444)
+
+    def test_in_source_casfs_directory_clones_clean_stubs_and_copies_others(
+        self,
+    ) -> None:
+        in_source_dir = self.fuchsia_dir / _prebuilt_rel("drivers", "casfs_pkg")
+        (in_source_dir / "sub").mkdir(parents=True, exist_ok=True)
+        (in_source_dir / ".jiri_cache_hash").write_text("stamp")
+        ari_stub = in_source_dir / "a_stub.far"
+        ari_stub.write_bytes(b"ari-stub-source")
+        ari_stub.chmod(0o444)
+        hash_only_file = in_source_dir / "sub" / "b_hash_only.bin"
+        hash_only_file.write_bytes(b"1234567")
+        hash_only_file.chmod(0o755)
+        dirty_file = in_source_dir / "sub" / "c_dirty.txt"
+        dirty_file.write_text("locally-modified")
+        (in_source_dir / "sub" / "link.bin").symlink_to("b_hash_only.bin")
+        self._write_fake_jiri(exit_code=99)
+
+        ari_digest = "1" * 64
+        hash_digest = "2" * 64
+        cloned_aris: list[bytes] = []
+
+        def fake_setxattr(fd: int, attr: str, value: bytes) -> None:
+            self.assertEqual(attr, "casfs.ari_size")
+            self.assertTrue(stat.S_IMODE(os.fstat(fd).st_mode) & stat.S_IWUSR)
+            cloned_aris.append(value)
+
+        out_dir = self.root / "bazel-out" / "casfs_pkg"
+        real_copy2 = shutil.copy2
+        copied_srcs: list[Path] = []
+
+        def spy_copy2(
+            src: str | os.PathLike[str], dst: str | os.PathLike[str]
+        ) -> str | os.PathLike[str]:
+            copied_srcs.append(Path(src).resolve())
+            return real_copy2(src, dst)
+
+        with (
+            mock.patch.object(
+                fetch_cipd_prebuilt,
+                "_is_casfs_path",
+                autospec=True,
+                return_value=True,
+            ),
+            mock.patch.object(
+                fetch_cipd_prebuilt.os,
+                "getxattr",
+                side_effect=self._make_getxattr(
+                    by_path={
+                        ari_stub: {
+                            "casfs.dirty": b"0",
+                            "casfs.ari_size": f"rbe:{ari_digest}:9999:9999".encode(
+                                "ascii"
+                            ),
+                        },
+                        # Clean files exposing only casfs.rbe_ari_hash (without
+                        # casfs.ari_size) must copy instead of emitting RBE stubs.
+                        hash_only_file: {
+                            "casfs.dirty": b"0",
+                            "casfs.rbe_ari_hash": hash_digest.encode("ascii"),
+                        },
+                        dirty_file: {
+                            "casfs.dirty": b"1",
+                        },
+                    }
+                ),
+            ),
+            mock.patch.object(
+                fetch_cipd_prebuilt.os,
+                "setxattr",
+                side_effect=fake_setxattr,
+            ),
+            mock.patch.object(
+                fetch_cipd_prebuilt.shutil,
+                "copy2",
+                side_effect=spy_copy2,
+            ),
+        ):
+            rc = fetch_cipd_prebuilt.main(
+                [
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "--path",
+                    _prebuilt_arg("drivers", "casfs_pkg"),
+                    "--output-dir",
+                    str(out_dir),
+                ],
+                {},
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.args_log.exists())
+        self.assertFalse((out_dir / ".jiri_cache_hash").exists())
+        self.assertSequenceEqual(
+            cloned_aris,
+            (f"rbe:{ari_digest}:9999:9999".encode("ascii"),),
+        )
+        self.assertCountEqual(
+            copied_srcs,
+            (hash_only_file.resolve(), dirty_file.resolve()),
+        )
+        self.assertEqual(
+            stat.S_IMODE((out_dir / "a_stub.far").stat().st_mode), 0o444
+        )
+        self.assertEqual(
+            stat.S_IMODE((out_dir / "sub" / "b_hash_only.bin").stat().st_mode),
+            0o755,
+        )
+        self.assertEqual(
+            (out_dir / "sub" / "b_hash_only.bin").read_bytes(), b"1234567"
+        )
+        self.assertEqual(
+            (out_dir / "sub" / "c_dirty.txt").read_text(), "locally-modified"
+        )
+        self.assertTrue((out_dir / "sub" / "link.bin").is_symlink())
+
+    def test_casfs_stub_clone_disables_after_eopnotsupp_and_warns_once(
+        self,
+    ) -> None:
+        in_source_dir = self.fuchsia_dir / _prebuilt_rel("foo", "unsupported")
+        in_source_dir.mkdir(parents=True, exist_ok=True)
+        (in_source_dir / "first.bin").write_text("first-data")
+        (in_source_dir / "second.bin").write_text("second-data")
+        self._write_fake_jiri(exit_code=99)
+
+        digest_hex = "b" * 64
+        out_dir = self.root / "bazel-out" / "unsupported"
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(
+                fetch_cipd_prebuilt,
+                "_is_casfs_path",
+                autospec=True,
+                return_value=True,
+            ),
+            mock.patch.object(
+                fetch_cipd_prebuilt.os,
+                "getxattr",
+                side_effect=self._make_getxattr(
+                    {
+                        "casfs.dirty": b"0",
+                        "casfs.ari_size": f"rbe:{digest_hex}:10:10".encode(
+                            "ascii"
+                        ),
+                    }
+                ),
+            ),
+            mock.patch.object(
+                fetch_cipd_prebuilt.os,
+                "setxattr",
+                side_effect=OSError(errno.EOPNOTSUPP, "Not supported"),
+            ) as mock_setxattr,
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = fetch_cipd_prebuilt.main(
+                [
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "--path",
+                    _prebuilt_arg("foo", "unsupported"),
+                    "--output-dir",
+                    str(out_dir),
+                ],
+                {},
+            )
+
+        self.assertEqual(rc, 0)
+        # EOPNOTSUPP on the first file disables further setxattr attempts.
+        self.assertEqual(mock_setxattr.call_count, 1)
+        self.assertEqual((out_dir / "first.bin").read_text(), "first-data")
+        self.assertEqual((out_dir / "second.bin").read_text(), "second-data")
+        warning_text = stderr.getvalue()
+        self.assertEqual(warning_text.count("WARNING:"), 1)
+        self.assertIn(f"errno={errno.EOPNOTSUPP}", warning_text)
+        self.assertIn(
+            "disabling casfs stub cloning for remaining files", warning_text
+        )
+
+    def test_casfs_stub_clone_per_file_error_warns_once_without_disabling_siblings(
+        self,
+    ) -> None:
+        in_source_dir = self.fuchsia_dir / _prebuilt_rel("foo", "partial_err")
+        in_source_dir.mkdir(parents=True, exist_ok=True)
+        (in_source_dir / "a.bin").write_text("alpha")
+        (in_source_dir / "b.bin").write_text("beta")
+        (in_source_dir / "c.bin").write_text("gamma")
+        self._write_fake_jiri(exit_code=99)
+
+        digest_hex = "c" * 64
+        attempts = 0
+
+        def fail_first_two(fd: int, attr: str, value: bytes) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 2:
+                raise OSError(errno.EACCES, "Permission denied")
+
+        out_dir = self.root / "bazel-out" / "partial_err"
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(
+                fetch_cipd_prebuilt,
+                "_is_casfs_path",
+                autospec=True,
+                return_value=True,
+            ),
+            mock.patch.object(
+                fetch_cipd_prebuilt.os,
+                "getxattr",
+                side_effect=self._make_getxattr(
+                    {
+                        "casfs.dirty": b"0",
+                        "casfs.ari_size": f"rbe:{digest_hex}:5:5".encode(
+                            "ascii"
+                        ),
+                    }
+                ),
+            ),
+            mock.patch.object(
+                fetch_cipd_prebuilt.os,
+                "setxattr",
+                side_effect=fail_first_two,
+            ),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = fetch_cipd_prebuilt.main(
+                [
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "--path",
+                    _prebuilt_arg("foo", "partial_err"),
+                    "--output-dir",
+                    str(out_dir),
+                ],
+                {},
+            )
+
+        self.assertEqual(rc, 0)
+        # Transient EACCES on the first two files falls back to copy2 while
+        # still attempting (and succeeding on) the third sibling, emitting at
+        # most one warning per invocation.
+        self.assertEqual(attempts, 3)
+        sizes = sorted(
+            (
+                (out_dir / "a.bin").stat().st_size,
+                (out_dir / "b.bin").stat().st_size,
+                (out_dir / "c.bin").stat().st_size,
+            )
+        )
+        self.assertEqual(sizes[0], 0)
+        self.assertGreater(sizes[1], 0)
+        self.assertGreater(sizes[2], 0)
+        warning_text = stderr.getvalue()
+        self.assertEqual(warning_text.count("WARNING:"), 1)
+        self.assertIn(f"errno={errno.EACCES}", warning_text)
+        self.assertIn("suppressing further warnings", warning_text)
+
+    def test_in_source_non_casfs_dest_skips_xattr_probes(self) -> None:
+        in_source_file = self.fuchsia_dir / _prebuilt_rel("foo", "plain.bin")
+        in_source_file.parent.mkdir(parents=True, exist_ok=True)
+        in_source_file.write_text("plain-content")
+        self._write_fake_jiri(exit_code=99)
+
+        out_file = self.root / "bazel-out" / "plain.bin"
+        with (
+            mock.patch.object(
+                fetch_cipd_prebuilt,
+                "_is_casfs_path",
+                autospec=True,
+                return_value=False,
+            ),
+            mock.patch.object(
+                fetch_cipd_prebuilt.os,
+                "getxattr",
+                side_effect=AssertionError("getxattr should not be called"),
+            ),
+            mock.patch.object(
+                fetch_cipd_prebuilt.os,
+                "setxattr",
+                side_effect=AssertionError("setxattr should not be called"),
+            ),
+        ):
+            rc = fetch_cipd_prebuilt.main(
+                [
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "--path",
+                    _prebuilt_arg("foo", "plain.bin"),
+                    "--output-file",
+                    str(out_file),
+                ],
+                {},
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(out_file.read_text(), "plain-content")
+
+    def test_read_clean_casfs_rbe_ari_rejects_malformed_xattrs(self) -> None:
+        sample = self.root / "sample.bin"
+        sample.write_bytes(b"hello")
+        st = os.lstat(sample)
+        valid_hex = b"a" * 64
+
+        for label, attrs in (
+            (
+                "non_rbe_scheme",
+                {
+                    "casfs.dirty": b"0",
+                    "casfs.ari_size": b"git:" + valid_hex + b":5:5",
+                },
+            ),
+            (
+                "non_hex_digest",
+                {"casfs.dirty": b"0", "casfs.ari_size": b"rbe:not-hex:5:5"},
+            ),
+            (
+                "three_segments",
+                {
+                    "casfs.dirty": b"0",
+                    "casfs.ari_size": b"rbe:" + valid_hex + b":5",
+                },
+            ),
+            (
+                "extra_segment",
+                {
+                    "casfs.dirty": b"0",
+                    "casfs.ari_size": b"rbe:" + valid_hex + b":5:5:extra",
+                },
+            ),
+            (
+                "mismatched_sizes",
+                {
+                    "casfs.dirty": b"0",
+                    "casfs.ari_size": b"rbe:" + valid_hex + b":5:6",
+                },
+            ),
+            (
+                "negative_size",
+                {
+                    "casfs.dirty": b"0",
+                    "casfs.ari_size": b"rbe:" + valid_hex + b":-1:-1",
+                },
+            ),
+            (
+                "plus_signed_size",
+                {
+                    "casfs.dirty": b"0",
+                    "casfs.ari_size": b"rbe:" + valid_hex + b":+5:+5",
+                },
+            ),
+            (
+                "leading_zero_size",
+                {
+                    "casfs.dirty": b"0",
+                    "casfs.ari_size": b"rbe:" + valid_hex + b":05:05",
+                },
+            ),
+            (
+                "non_ascii_bytes",
+                {
+                    "casfs.dirty": b"0",
+                    "casfs.ari_size": b"rbe:" + valid_hex + b":5:5\xff",
+                },
+            ),
+            (
+                "rbe_ari_hash_only",
+                {"casfs.dirty": b"0", "casfs.rbe_ari_hash": valid_hex},
+            ),
+        ):
+            with self.subTest(case=label):
+                with mock.patch.object(
+                    fetch_cipd_prebuilt.os,
+                    "getxattr",
+                    side_effect=self._make_getxattr(attrs),
+                ):
+                    self.assertIsNone(
+                        fetch_cipd_prebuilt._read_clean_casfs_rbe_ari(
+                            sample, st
+                        )
+                    )
 
 
 if __name__ == "__main__":
