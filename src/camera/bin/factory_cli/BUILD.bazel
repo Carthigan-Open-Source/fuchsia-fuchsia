@@ -14,8 +14,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_binary(
     name = "camera_factory_cli_bin",
     srcs = ["main.cc"],
-    # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
-    copts = ["-Wno-vla-cxx-extension"],
     deps = [
         "//sdk/fidl/fuchsia.images:fuchsia.images_hlcpp",
         "//sdk/lib/async-loop:async-loop-cpp",

@@ -24,26 +24,26 @@ namespace {
   (uint8_t)(a >> 2), (uint8_t)(b >> 2), (uint8_t)(c >> 2), (uint8_t)(d >> 2), \
       (uint8_t)RAW10_PACK_LSB(a, b, c, d)
 
-uint8_t kBlueHighBits = 0b10101010;
-uint16_t kBlueBits = 0b1010101000;
+constexpr uint8_t kBlueHighBits = 0b10101010;
+constexpr uint16_t kBlueBits = 0b1010101000;
 
-uint8_t kGreen0HighBits = 0b11001100;
-uint16_t kGreen0Bits = 0b1100110001;
+constexpr uint8_t kGreen0HighBits = 0b11001100;
+constexpr uint16_t kGreen0Bits = 0b1100110001;
 
-uint8_t kBlueGreen0LowBits = 0b01000100;
+constexpr uint8_t kBlueGreen0LowBits = 0b01000100;
 
-uint8_t kGreen1HighBits = 0b00110011;
-uint16_t kGreen1Bits = 0b0011001110;
+constexpr uint8_t kGreen1HighBits = 0b00110011;
+constexpr uint16_t kGreen1Bits = 0b0011001110;
 
-int8_t kRedHighBits = 0b01010101;
-uint16_t kRedBits = 0b0101010111;
+constexpr int8_t kRedHighBits = 0b01010101;
+constexpr uint16_t kRedBits = 0b0101010111;
 
-uint8_t kGreen1RedLowBits = 0b11101110;
+constexpr uint8_t kGreen1RedLowBits = 0b11101110;
 
-uint32_t kImageBGGRWidth = 8;
-uint32_t kImageBGGRHeight = 8;
-uint32_t kImageBGGRStride = 16;
-size_t kImageBGGRSize = kImageBGGRStride * kImageBGGRHeight;
+constexpr uint32_t kImageBGGRWidth = 8;
+constexpr uint32_t kImageBGGRHeight = 8;
+constexpr uint32_t kImageBGGRStride = 16;
+constexpr size_t kImageBGGRSize = kImageBGGRStride * kImageBGGRHeight;
 
 uint8_t kImageBGGR[] = {
     // clang-format off

@@ -12,6 +12,7 @@
 
 #include <filesystem>
 #include <iostream>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 
@@ -80,8 +81,8 @@ fpromise::result<Command, zx_status_t> StrToCommand(const std::string& str) {
   return fpromise::error(ZX_ERR_INVALID_ARGS);
 }
 
-// TODO(https://fxbug.dev/42135937): The varius std::stoi() calls can fail here and cause a crash, be sure to
-// sanitize input.
+// TODO(https://fxbug.dev/42135937): The various std::stoi() calls can fail here and cause a crash,
+// be sure to sanitize input.
 zx_status_t RunCommand(fuchsia::factory::camera::ControllerPtr& controller,
                        fuchsia::factory::camera::IspPtr& isp, const Command command,
                        const std::vector<std::string> args,
@@ -113,8 +114,8 @@ zx_status_t RunCommand(fuchsia::factory::camera::ControllerPtr& controller,
               failure_cb(get_otp_status, std::string{kCommand4});
               return;
             }
-            uint8_t buf[byte_count];
-            otp_data.read(buf, 0, byte_count);
+            std::vector<uint8_t> buf(byte_count);
+            otp_data.read(buf.data(), 0, byte_count);
             for (auto byte : buf) {
               std::cout << byte;
             }

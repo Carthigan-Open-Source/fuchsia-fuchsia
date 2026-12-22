@@ -118,7 +118,6 @@ cc_test_executable("raw_unittests_bin") {
     "raw_ipu3_unittest.cc",
     "raw_unittest.cc",
   ]
-  configs += [ "//build/config:Wno-vla-cxx-extension" ]
   configs -= [ "//build/config:language" ]
   deps = [
     ":base",
