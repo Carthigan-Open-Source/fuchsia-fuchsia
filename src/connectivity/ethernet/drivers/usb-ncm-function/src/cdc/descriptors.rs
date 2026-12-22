@@ -163,6 +163,9 @@ pub struct DescriptorBuilder {
 }
 
 impl DescriptorBuilder {
+    /// Number of USB interfaces in a CDC-NCM function (Communications + Data).
+    pub const INTERFACE_COUNT: u8 = 2;
+
     /// Builds the 85-byte USB CDC-NCM descriptor bundle with dynamically allocated resource IDs.
     ///
     /// # Panics
@@ -186,7 +189,7 @@ impl DescriptorBuilder {
         let bundle = NcmDescriptorBundle {
             iad: InterfaceAssocDescriptorBuilder {
                 first_interface: comm_intf,
-                interface_count: 2,
+                interface_count: Self::INTERFACE_COUNT,
                 function_class: fusb_descriptor::UsbClass::Comm,
                 function_subclass: fusb_descriptor::CdcSubclass::NetworkCtrl.into_primitive(),
                 function_protocol: USB_CDC_PROTOCOL_NONE,
@@ -402,7 +405,7 @@ mod tests {
         let bulk_in_ep = EndpointDescriptor::try_from(raw.bulk_in_ep).expect("valid bulk_in_ep");
 
         assert_eq!(iad.first_interface(), InterfaceNumber::new(2));
-        assert_eq!(iad.interface_count(), 2);
+        assert_eq!(iad.interface_count(), DescriptorBuilder::INTERFACE_COUNT);
         assert_eq!(iad.function_class(), fusb_descriptor::UsbClass::Comm);
         assert_eq!(
             iad.function_subclass(),
