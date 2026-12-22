@@ -5,6 +5,7 @@
 load("@io_bazel_rules_go//go:def.bzl", "go_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "go_binary_host_tool")
+load(":golden_tests.bzl", "fidlgen_python_golden_tests")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -38,5 +39,13 @@ go_binary_host_tool(
     deps = [
         ":codegen",
         "//tools/fidl/lib/fidlgen",
+    ],
+)
+
+fidlgen_python_golden_tests(
+    name = "fidlgen_python_golden_tests",
+    visibility = [
+        "//build/bazel/rules/tests:__pkg__",
+        "//tools/fidl:__subpackages__",
     ],
 )

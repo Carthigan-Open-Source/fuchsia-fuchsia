@@ -50,6 +50,7 @@ exports_files(
     visibility = [
         "//build/bazel/aspects:__pkg__",
         "//build/bazel/rules/fidl:__pkg__",
+        "//tools/fidl/fidlgen_python:__pkg__",
     ],
 )
 
