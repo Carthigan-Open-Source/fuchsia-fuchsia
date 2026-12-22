@@ -392,15 +392,7 @@ export_fuchsia_package_to_bazel("lspci.bootfs_files_package.bazel_input") {
 }
 
 group("spmi-ctl") {
-  deps = [ ":spmi-ctl.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("spmi-ctl.bootfs_files_package") {
-  deps = [ "//src/devices/spmi/bin/spmi-ctl:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel("spmi-ctl.bootfs_files_package.bazel_input") {
-  package = ":spmi-ctl.bootfs_files_package"
+  deps = []
 }
 
 group("batteryutil") {

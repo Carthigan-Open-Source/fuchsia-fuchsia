@@ -1057,7 +1057,7 @@ assembly_input_bundle(
         "utility::eng",
         "standard::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:spmi-ctl.bootfs_files_package",
+    bootfs_files_package = "//src/devices/spmi/bin/spmi-ctl:bootfs",
 )
 
 # batteryutil shell utility. Used in products with battery support on eng builds.
