@@ -490,6 +490,15 @@ type AttributeTarget = strict enum {
     NEW_EXTENDED_ATTRIBUTE = 2;
 };
 
+/// Mode for `RemoteVolume.Sync`.
+type SyncMode = strict enum {
+    /// Flushes cached dirty pager pages without syncing the filesystem journal or block device.
+    DATA_ONLY = 1;
+    /// Flushes cached dirty pager pages and syncs the filesystem journal (and flushes the
+    /// underlying block device when targeting a directory).
+    FULL = 2;
+};
+
 /// Stateless object-ID protocol for serving a mounted volume to a trusted co-located client
 /// (such as Starnix).
 ///
@@ -611,10 +620,20 @@ closed protocol RemoteVolume {
         mode fuchsia.io.AllocateMode;
     }) -> () error zx.Status;
 
-    /// Flushes any dirty pager pages for `object_id` (if cached) and syncs the filesystem
-    /// journal after draining pending FIFO entries referencing `object_id`.
+    /// Syncs `object_id`:
+    /// - On a regular file, drains pending FIFO entries referencing `object_id` and flushes any
+    ///   cached dirty pager pages; with `FULL`, also syncs the filesystem journal.
+    /// - On a symlink, drains pending FIFO entries referencing `object_id`; with `FULL`,
+    ///   also syncs the filesystem journal.
+    /// - On a directory (`syncfs`), drains all pending FIFO entries across the volume and makes a
+    ///   best-effort pass to flush all dirty cached files (per-file flush errors are logged rather
+    ///   than returned); with `FULL`, also syncs the journal and flushes the underlying block
+    ///   device.
+    /// - Succeeds as a no-op on read-only mounts after verifying `object_id` exists; fails with
+    ///   `ZX_ERR_NOT_FOUND` if `object_id` does not exist or is being purged.
     strict Sync(struct {
         object_id uint64;
+        mode SyncMode;
     }) -> () error zx.Status;
 
     /// Enables fs-verity on the primary data attribute of `object_id` after draining any pending

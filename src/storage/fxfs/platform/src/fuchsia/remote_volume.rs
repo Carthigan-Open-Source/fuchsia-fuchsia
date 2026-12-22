@@ -144,6 +144,12 @@ enum DrainMode {
     Close,
 }
 
+enum SyncTarget {
+    CachedFile(OpenedNode<RemoteVmo>),
+    Directory,
+    Other,
+}
+
 /// Server/client `EventPair` pair tracking client leases on an active persistent layer.
 ///
 /// Retains `client_lease` while the layer is active so repeated layer snapshots can hand out
@@ -1867,31 +1873,78 @@ impl FxRemoteVolume {
         res
     }
 
+    /// Best-effort flush of all cached non-verity files for directory `Sync` (`syncfs`), waiting
+    /// for any in-flight `EnableVerity` transitions and re-flushing those files afterward so dirty
+    /// pages are persisted before `Sync` returns even if `EnableVerity` is still flushing or aborts
+    /// with dirty pages remaining in memory.
+    #[trace]
+    async fn sync_all_cached_files(&self) {
+        let (nodes, transitioning) = self.node_cache.snapshot_cached_vmos();
+        for node in nodes {
+            if let Some(handle) = node.paged_handle()
+                && let Err(e) = handle.flush(FlushType::Sync).await
+            {
+                warn!(
+                    store_id = self.store.store_object_id(),
+                    oid = node.object_id(),
+                    error:? = e;
+                    "Failed to flush remote VMO",
+                );
+            }
+        }
+        for vmo in transitioning {
+            let oid = vmo.object_id();
+            self.wait_for_verity_transition(vmo).await;
+            loop {
+                match self.node_cache.get_if_cached(oid) {
+                    Ok(Some(TryOpenResult::Opened(node))) => {
+                        if let Some(handle) = node.paged_handle()
+                            && let Err(e) = handle.flush(FlushType::Sync).await
+                        {
+                            warn!(
+                                store_id = self.store.store_object_id(),
+                                oid,
+                                error:? = e;
+                                "Failed to flush remote VMO after verity transition",
+                            );
+                        }
+                        break;
+                    }
+                    Ok(Some(TryOpenResult::VerityTransition(next))) => {
+                        self.wait_for_verity_transition(next).await;
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
+
     #[trace("oid" => object_id)]
-    async fn handle_sync(&self, object_id: u64) -> Result<(), zx::Status> {
+    async fn handle_sync(&self, object_id: u64, mode: ffxfs::SyncMode) -> Result<(), zx::Status> {
         self.validate_remote_object_id(object_id)?;
         self.drain_all_pending().await?;
-        let _scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
-
-        let read_only = self.store.filesystem().options().read_only;
-        let cached_vmo = loop {
+        let scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
+        let target = loop {
             match self.node_cache.get_if_cached(object_id)? {
-                Some(TryOpenResult::Opened(opened)) => break Some(opened),
+                Some(TryOpenResult::Opened(vmo)) => break SyncTarget::CachedFile(vmo),
                 Some(TryOpenResult::VerityTransition(transitioning)) => {
                     self.wait_for_verity_transition(transitioning).await;
                 }
                 None => {
-                    if !matches!(
-                        self.store
-                            .tree()
-                            .find_value(&ObjectKey::object(object_id))
-                            .await
-                            .map_err(map_to_status)?,
-                        Some(ObjectValue::Object { .. })
-                    ) {
-                        return Err(zx::Status::NOT_FOUND);
-                    }
-                    break None;
+                    break self
+                        .store
+                        .tree()
+                        .find_map(&ObjectKey::object(object_id), |item| match item.value {
+                            ObjectValue::Object { kind: ObjectKind::Directory { .. }, .. } => {
+                                Some(SyncTarget::Directory)
+                            }
+                            ObjectValue::Object { .. } => Some(SyncTarget::Other),
+                            _ => None,
+                        })
+                        .await
+                        .map_err(map_to_status)?
+                        .flatten()
+                        .ok_or(zx::Status::NOT_FOUND)?;
                 }
             }
         };
@@ -1900,17 +1953,35 @@ impl FxRemoteVolume {
         // POSIX `fsync`/`syncfs`/`sync` and `FxFile::sync`. Read-only mounts have no dirty pages,
         // and `FxFilesystem` does not spawn a journal flush task when opened `read_only` (matching
         // `FxFilesystem::close`).
-        if read_only {
+        if self.store.filesystem().options().read_only {
             return Ok(());
         }
-        if let Some(vmo) = cached_vmo
-            && let Some(handle) = vmo.paged_handle()
-        {
-            handle.flush(FlushType::Sync).await.map_err(map_to_status)?;
+        let flush_device = match target {
+            SyncTarget::Directory => {
+                self.sync_all_cached_files().await;
+                true
+            }
+            SyncTarget::CachedFile(vmo) => {
+                if let Some(handle) = vmo.paged_handle() {
+                    handle.flush(FlushType::Sync).await.map_err(map_to_status)?;
+                }
+                false
+            }
+            SyncTarget::Other => false,
+        };
+        if mode == ffxfs::SyncMode::Full {
+            self.store
+                .filesystem()
+                .sync(SyncOptions {
+                    flush_device,
+                    defer_padding: !flush_device,
+                    ..Default::default()
+                })
+                .await
+                .map_err(map_to_status)?;
+            drop(scope_guard);
+            self.try_replenish_credits().await;
         }
-        self.store.filesystem().sync(SyncOptions::default()).await.map_err(map_to_status)?;
-        drop(_scope_guard);
-        self.try_replenish_credits().await;
         Ok(())
     }
 
@@ -2062,12 +2133,12 @@ impl FxRemoteVolume {
                         },
                     );
                 }
-                Ok(ffxfs::RemoteVolumeRequest::Sync { object_id, responder }) => {
+                Ok(ffxfs::RemoteVolumeRequest::Sync { object_id, mode, responder }) => {
                     self.spawn_rpc(
                         move |res| {
                             let _ = responder.send(res);
                         },
-                        move |this| async move { this.handle_sync(object_id).await },
+                        move |this| async move { this.handle_sync(object_id, mode).await },
                     );
                 }
                 Ok(ffxfs::RemoteVolumeRequest::EnableVerity { object_id, options, responder }) => {

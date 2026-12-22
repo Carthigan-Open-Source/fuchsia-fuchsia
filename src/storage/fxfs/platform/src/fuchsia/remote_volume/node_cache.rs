@@ -996,7 +996,9 @@ impl RemoteNodeCache {
         }
     }
 
-    pub(super) fn open_cached_vmos(&self) -> Vec<OpenedNode<RemoteVmo>> {
+    /// Snapshots cached non-purging, non-verity VMOs, partitioning them into immediately opened
+    /// nodes and VMOs currently undergoing a verity transition.
+    pub(super) fn snapshot_cached_vmos(&self) -> (Vec<OpenedNode<RemoteVmo>>, Vec<Arc<RemoteVmo>>) {
         // Collect live VMOs under `self.inner` and release the lock before filtering or attempting
         // to open them, since dropping an `Arc<RemoteVmo>` invokes `RemoteNodeCache::remove` which
         // acquires `self.inner`.
@@ -1012,13 +1014,22 @@ impl RemoteNodeCache {
                 })
                 .collect()
         };
-        vmos.into_iter()
-            .filter(|vmo| !vmo.is_verity())
-            .filter_map(|vmo| match OpenedNode::try_new(vmo) {
-                TryOpenResult::Opened(opened) => Some(opened),
-                TryOpenResult::VerityTransition(_) => None,
-            })
-            .collect()
+        let mut opened = Vec::with_capacity(vmos.len());
+        let mut transitioning = Vec::new();
+        for vmo in vmos {
+            if vmo.is_verity() {
+                continue;
+            }
+            match OpenedNode::try_new(vmo) {
+                TryOpenResult::Opened(node) => opened.push(node),
+                TryOpenResult::VerityTransition(vmo) => transitioning.push(vmo),
+            }
+        }
+        (opened, transitioning)
+    }
+
+    pub(super) fn open_cached_vmos(&self) -> Vec<OpenedNode<RemoteVmo>> {
+        self.snapshot_cached_vmos().0
     }
 
     #[trace]

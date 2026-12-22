@@ -382,14 +382,16 @@ updates `mtime` on completion, covering racing `mmap` writes; in-bounds `Allocat
 bit without an Fxfs RPC, callers committing an explicit `mtime` (e.g., `utimensat(2)`) must drain
 `TakeModified` beforehand so earlier `zx::Stream::write` or `mmap` writes cannot clobber it later.
 
-`RemoteVolume.Sync` supports two modes:
+`RemoteVolume.Sync` supports two modes (succeeding as a no-op on read-only mounts after
+verifying `object_id` exists):
 
-* `DATA_ONLY_SYNC`: flushes dirty pager pages without syncing the journal or block device, allowing
-  client-side `auto_da_alloc` to flush file data before queuing a FIFO rename or link under
-  write-behind `close(2)`.
-* `FULL_SYNC`: flushes dirty pages and syncs the journal; on a directory (`syncfs(2)`), drains the
-  entire FIFO, makes a best-effort pass to flush all dirty cached files, syncs the journal, and
-  flushes the block device.
+* `DATA_ONLY`: flushes dirty pager pages without syncing the journal or block device (on a
+  directory, drains the entire FIFO and makes a best-effort pass to flush all dirty cached files),
+  allowing client-side `auto_da_alloc` to flush file data before queuing a FIFO rename or link
+  under write-behind `close(2)`.
+* `FULL`: flushes dirty pages and syncs the journal (on a regular file, with `defer_padding`
+  enabled and `flush_device: false`); on a directory (`syncfs(2)`), drains the entire FIFO, makes a
+  best-effort pass to flush all dirty cached files, syncs the journal, and flushes the block device.
 
 ### Semantic Divergences
 
@@ -581,15 +583,15 @@ success (leaving in-bounds `Allocate` untouched), and callers setting an explici
 (`utimensat(2)`) drain `TakeModified` beforehand so earlier stream or `mmap` writes do not later
 clobber the explicit timestamp (matching in-process `PagedObjectHandle::update_attributes`).
 
-### `SyncMode` (`DATA_ONLY_SYNC` vs. `FULL_SYNC`)
+### `SyncMode` (`DATA_ONLY` vs. `FULL`)
 
 Under write-behind `close(2)`, in-process Fxfs preserves `auto_da_alloc` crash-safety (preventing
 zero-length files after a crash on write-then-rename/link) by flushing dirty file data inside
 `rename` and `link`. Because remote-volume `rename` and `link` travel over the transaction FIFO,
 Fxfs cannot intercept them server-side.
 
-`DATA_ONLY_SYNC` lets the client trigger that data flush before queuing the FIFO mutation without
-paying full journal and block-device sync latency, while `FULL_SYNC` serves `fsync(2)` and directory
+`DATA_ONLY` lets the client trigger that data flush before queuing the FIFO mutation without
+paying full journal and block-device sync latency, while `FULL` serves `fsync(2)` and directory
 `syncfs(2)`.
 
 ### Native synchronous `LockManager` locks (`Condvar`)
