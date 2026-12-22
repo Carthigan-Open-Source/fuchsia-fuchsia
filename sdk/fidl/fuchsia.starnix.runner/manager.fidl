@@ -7,6 +7,7 @@ library fuchsia.starnix.runner;
 using zx;
 
 const PROXY_NAME_LEN uint32 = 1024;
+const RESUME_REASON_LEN uint32 = 1024;
 
 @discoverable
 open protocol Manager {
@@ -28,7 +29,7 @@ open protocol Manager {
         1: suspend_time zx.Duration;
 
         /// The name of the event that woke the container.
-        2: resume_reason string:1024;
+        2: resume_reason string:RESUME_REASON_LEN;
     }) error SuspendError;
 
     /// Creates a pass-through proxy that forwards messages between the `container_channel` and the
