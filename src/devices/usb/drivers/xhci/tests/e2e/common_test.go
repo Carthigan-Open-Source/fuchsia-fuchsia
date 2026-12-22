@@ -47,10 +47,17 @@ const (
 var (
 	// Matches a device row from `lsusb`, e.g.:
 	//   3438366625  08E6:4433  FULL  QEMU QEMU USB CCID
-	lsusbLineRe  = regexp.MustCompile(`^([0-9A-Za-z_-]+)\s+([0-9A-F]{4}:[0-9A-F]{4})\s+(FULL|LOW|HIGH|SUPER)\b`)
-	mps0LineRe   = regexp.MustCompile(`^\s+bMaxPacketSize0\s+(\d+)\s*$`)
-	serialLineRe = regexp.MustCompile(`^\s+iSerialNumber\s+\d+\s+(.+?)\s*$`)
-	lsblkLineRe  = regexp.MustCompile(`^([0-9]+)\s+10M\s+.*\blun0\b`)
+	lsusbLineRe = regexp.MustCompile(`^([0-9A-Za-z_-]+)\s+([0-9A-F]{4}:[0-9A-F]{4})\s+(FULL|LOW|HIGH|SUPER)\b`)
+	// Matches the header line from `lsusb -t` for any max_depth >= 0, e.g.:
+	//   ID    VID:PID   SPEED  MANUFACTURER PRODUCT
+	//   ID        VID:PID   SPEED  MANUFACTURER PRODUCT
+	lsusbTreeHeaderRe = regexp.MustCompile(`^ID    (?:    )*VID:PID   SPEED  MANUFACTURER PRODUCT$`)
+	// Matches a device row from `lsusb -t`, capturing leading 4-space indentation, e.g.:
+	//       004  08E6:4433  FULL   QEMU QEMU USB CCID
+	lsusbTreeLineRe = regexp.MustCompile(`^( *)([0-9A-Za-z_-]+)\s+([0-9A-F]{4}:[0-9A-F]{4})\s+(FULL|LOW|HIGH|SUPER)\b`)
+	mps0LineRe      = regexp.MustCompile(`^\s+bMaxPacketSize0\s+(\d+)\s*$`)
+	serialLineRe    = regexp.MustCompile(`^\s+iSerialNumber\s+\d+\s+(.+?)\s*$`)
+	lsblkLineRe     = regexp.MustCompile(`^([0-9]+)\s+10M\s+.*\blun0\b`)
 
 	crashMarkers = []string{
 		"ZIRCON KERNEL PANIC",
@@ -68,6 +75,13 @@ var (
 type usbDeviceKey struct {
 	vidPID string
 	speed  string
+}
+
+type usbTreeNodeKey struct {
+	vidPID       string
+	speed        string
+	depth        int
+	parentVidPID string
 }
 
 type usbDescriptorKey struct {
@@ -262,43 +276,82 @@ func parseLsusbVerbose(lines []string) (map[usbDescriptorKey]int, bool) {
 	return counts, sawHeader
 }
 
-// waitForUsbDevices polls plain `lsusb` rather than `lsusb -t` because
-// `lsusb -t` only treats hub_id 0 as a root port and fails on xHCI's virtual
-// root-hub IDs (and collides when an external hub receives device_id 0).
-func (s *xhciSession) waitForUsbDevices(t *testing.T, want map[usbDeviceKey]int) {
+func parseLsusbTree(lines []string) (map[usbTreeNodeKey]int, bool) {
+	counts := make(map[usbTreeNodeKey]int)
+	sawHeader := false
+	var stack []string
+	for _, raw := range lines {
+		line := strings.TrimRight(raw, "\r\n")
+		if isLsusbErrorLine(line) {
+			return nil, false
+		}
+		if lsusbTreeHeaderRe.MatchString(line) {
+			sawHeader = true
+			stack = stack[:0]
+			continue
+		}
+		if !sawHeader {
+			continue
+		}
+		if m := lsusbTreeLineRe.FindStringSubmatch(line); m != nil {
+			indent := len(m[1])
+			if indent%4 != 0 {
+				return nil, false
+			}
+			depth := indent / 4
+			if depth > len(stack) {
+				return nil, false
+			}
+			parentVidPID := ""
+			if depth > 0 {
+				parentVidPID = stack[depth-1]
+			}
+			vidPID := m[3]
+			counts[usbTreeNodeKey{
+				vidPID:       vidPID,
+				speed:        m[4],
+				depth:        depth,
+				parentVidPID: parentVidPID,
+			}]++
+			stack = append(stack[:depth], vidPID)
+		}
+	}
+	return counts, sawHeader
+}
+
+func waitForLsusbMap[K comparable](t *testing.T, s *xhciSession, cmd, label string, parse func([]string) (map[K]int, bool), want map[K]int) {
 	t.Helper()
 	deadline := time.Now().Add(pollTimeout)
-	var last map[usbDeviceKey]int
+	var last map[K]int
 	var lastOK bool
 	for {
-		lines := s.runCommand(t, "lsusb")
-		last, lastOK = parseLsusb(lines)
+		lines := s.runCommand(t, cmd)
+		last, lastOK = parse(lines)
 		if lastOK && maps.Equal(last, want) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for lsusb devices (ok=%v):\n got: %v\nwant: %v\nlast output:\n%s", lastOK, last, want, formatLines(lines))
+			t.Fatalf("timed out waiting for %s (ok=%v):\n got: %v\nwant: %v\nlast output:\n%s", label, lastOK, last, want, formatLines(lines))
 		}
 		time.Sleep(pollInterval)
 	}
 }
 
+// waitForUsbDevices polls plain `lsusb` until the flat device inventory matches
+// want; callers verifying hub-to-child topology use waitForUsbTree.
+func (s *xhciSession) waitForUsbDevices(t *testing.T, want map[usbDeviceKey]int) {
+	t.Helper()
+	waitForLsusbMap(t, s, "lsusb", "lsusb devices", parseLsusb, want)
+}
+
+func (s *xhciSession) waitForUsbTree(t *testing.T, want map[usbTreeNodeKey]int) {
+	t.Helper()
+	waitForLsusbMap(t, s, "lsusb -t", "lsusb -t tree", parseLsusbTree, want)
+}
+
 func (s *xhciSession) waitForDescriptors(t *testing.T, vidPID string, want map[usbDescriptorKey]int) {
 	t.Helper()
-	deadline := time.Now().Add(pollTimeout)
-	var last map[usbDescriptorKey]int
-	var lastOK bool
-	for {
-		lines := s.runCommand(t, "lsusb -v -d "+vidPID)
-		last, lastOK = parseLsusbVerbose(lines)
-		if lastOK && maps.Equal(last, want) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for descriptors on %s (ok=%v):\n got: %v\nwant: %v\nlast output:\n%s", vidPID, lastOK, last, want, formatLines(lines))
-		}
-		time.Sleep(pollInterval)
-	}
+	waitForLsusbMap(t, s, "lsusb -v -d "+vidPID, "descriptors on "+vidPID, parseLsusbVerbose, want)
 }
 
 func (s *xhciSession) waitForUsbBlockDevice(t *testing.T) string {

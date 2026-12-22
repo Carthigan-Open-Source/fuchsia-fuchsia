@@ -10,14 +10,25 @@ use crate::descriptors::*;
 use anyhow::{Context, Result, format_err};
 use fidl_fuchsia_io as fio;
 use fuchsia_async::TimeoutExt;
-use fuchsia_sync::Mutex;
 use futures::TryStreamExt;
-use futures::future::{BoxFuture, FutureExt};
+use std::collections::HashMap;
 use zx_status as zx;
 
 // This isn't actually unused, but rustc can't seem to tell otherwise.
 #[allow(unused_imports)]
 use zerocopy::{IntoBytes, Ref};
+
+const USB_CLASS_HUB: u8 = 0x09;
+const DEVICE_DESC_SIZE: usize = fidl_fuchsia_hardware_usb_device::DEVICE_DESC_SIZE as usize;
+const FIDL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+async fn with_fidl_timeout<T>(
+    future: impl std::future::Future<Output = Result<T, fidl::Error>>,
+) -> Result<T, fidl::Error> {
+    future
+        .on_timeout(FIDL_TIMEOUT, || Err(fidl::Error::ClientRead(zx::Status::TIMED_OUT.into())))
+        .await
+}
 
 pub async fn lsusb(usb_device_dir: fio::DirectoryProxy, args: Args) -> Result<()> {
     if args.tree {
@@ -35,7 +46,7 @@ async fn list_devices(usb_device_dir: &fio::DirectoryProxy, args: &Args) -> Resu
     while let Some(filename) = stream
         .try_next()
         // This will wait forever, so if there are no more devices, lets stop waiting.
-        .on_timeout(std::time::Duration::from_millis(200), || Ok(None))
+        .on_timeout(FIDL_TIMEOUT, || Ok(None))
         .await
         .context("FIDL call to get next device returned an error")?
     {
@@ -67,13 +78,22 @@ async fn list_device(
 ) -> Result<()> {
     let devname = &format!("/dev/class/usb-device/{:03}", filename);
 
-    let device_desc_buf = device
-        .get_device_descriptor()
-        .on_timeout(std::time::Duration::from_millis(200), || {
-            Err(fidl::Error::ClientRead(zx::Status::TIMED_OUT.into()))
-        })
+    let device_desc_buf = with_fidl_timeout(device.get_device_descriptor())
         .await
         .context(format!("DeviceGetDeviceDescriptor failed for {}", devname))?;
+
+    list_device_with_descriptor(device, filename, &device_desc_buf, depth, max_depth, args).await
+}
+
+async fn list_device_with_descriptor(
+    device: &fidl_fuchsia_hardware_usb_device::DeviceProxy,
+    filename: &str,
+    device_desc_buf: &[u8; DEVICE_DESC_SIZE],
+    depth: usize,
+    max_depth: usize,
+    args: &Args,
+) -> Result<()> {
+    let devname = &format!("/dev/class/usb-device/{:03}", filename);
 
     let device_desc = Ref::<_, DeviceDescriptor>::from_bytes(device_desc_buf.as_ref()).unwrap();
 
@@ -87,21 +107,17 @@ async fn list_device(
         }
     }
 
-    let speed = device
-        .get_device_speed()
-        .on_timeout(std::time::Duration::from_millis(200), || {
-            Err(fidl::Error::ClientRead(zx::Status::TIMED_OUT.into()))
-        })
+    let speed = with_fidl_timeout(device.get_device_speed())
         .await
         .context(format!("DeviceGetDeviceSpeed failed for {}", devname))?;
 
     let string_manu_desc = get_string_descriptor(device, device_desc.i_manufacturer)
-        .on_timeout(std::time::Duration::from_millis(200), || Err(format_err!("Timeout")))
+        .on_timeout(FIDL_TIMEOUT, || Err(format_err!("Timeout")))
         .await
         .context(format!("DeviceGetStringDescriptor failed for {}", devname))?;
 
     let string_prod_desc = get_string_descriptor(device, device_desc.i_product)
-        .on_timeout(std::time::Duration::from_millis(200), || Err(format_err!("Timeout")))
+        .on_timeout(FIDL_TIMEOUT, || Err(format_err!("Timeout")))
         .await
         .context(format!("DeviceGetStringDescriptor failed for {}", devname))?;
 
@@ -142,7 +158,7 @@ async fn list_device(
         println!("  {:<33}{} {}", "iProduct", device_desc.i_product, string_prod_desc);
 
         let serial_number = get_string_descriptor(device, device_desc.i_serial_number)
-            .on_timeout(std::time::Duration::from_millis(200), || Err(format_err!("Timeout")))
+            .on_timeout(FIDL_TIMEOUT, || Err(format_err!("Timeout")))
             .await
             .context(format!("DeviceGetStringDescriptor failed for {}", devname))?;
 
@@ -152,23 +168,16 @@ async fn list_device(
         let mut config = args.configuration;
         if config.is_none() {
             config = Some(
-                device
-                    .get_configuration()
-                    .on_timeout(std::time::Duration::from_millis(200), || {
-                        Err(fidl::Error::ClientRead(zx::Status::TIMED_OUT.into()))
-                    })
+                with_fidl_timeout(device.get_configuration())
                     .await
                     .context(format!("DeviceGetConfiguration failed for {}", devname))?,
             );
         }
 
-        let (status, config_desc_data) = device
-            .get_configuration_descriptor(config.unwrap())
-            .on_timeout(std::time::Duration::from_millis(200), || {
-                Err(fidl::Error::ClientRead(zx::Status::TIMED_OUT.into()))
-            })
-            .await
-            .context(format!("DeviceGetConfigurationDescriptor failed for {}", devname))?;
+        let (status, config_desc_data) =
+            with_fidl_timeout(device.get_configuration_descriptor(config.unwrap()))
+                .await
+                .context(format!("DeviceGetConfigurationDescriptor failed for {}", devname))?;
 
         zx::Status::ok(status)
             .map_err(|e| return anyhow::anyhow!("Failed to get configuration descriptor: {}", e))?;
@@ -186,9 +195,7 @@ async fn list_device(
                         "", "bConfigurationValue", config_desc.b_configuration_value
                     );
                     let config_str = get_string_descriptor(device, config_desc.i_configuration)
-                        .on_timeout(std::time::Duration::from_millis(200), || {
-                            Err(format_err!("Timeout"))
-                        })
+                        .on_timeout(FIDL_TIMEOUT, || Err(format_err!("Timeout")))
                         .await
                         .context(format!("DeviceGetStringDescriptor failed for {}", devname))?;
                     println!(
@@ -210,9 +217,7 @@ async fn list_device(
                     println!("{:>6}{:<29}{}", "", "bInterfaceProtocol", info.b_interface_protocol);
 
                     let interface_str = get_string_descriptor(device, info.i_interface)
-                        .on_timeout(std::time::Duration::from_millis(200), || {
-                            Err(format_err!("Timeout"))
-                        })
+                        .on_timeout(FIDL_TIMEOUT, || Err(format_err!("Timeout")))
                         .await
                         .context(format!("DeviceGetStringDescriptor failed for {}", devname))?;
                     println!("{:>6}{:<29}{} {}", "", "iInterface", info.i_interface, interface_str);
@@ -287,31 +292,99 @@ async fn list_device(
     return Ok(());
 }
 
-struct DeviceNode {
-    pub device: fidl_fuchsia_hardware_usb_device::DeviceProxy,
-    pub filename: String,
-    pub device_id: u32,
-    pub hub_id: u32,
-    // Depth in tree, None if not computed yet.
-    // Mutex is used for interior mutability.
-    pub depth: Mutex<Option<usize>>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TopologyNode {
+    device_id: u32,
+    hub_id: u32,
+    is_hub: bool,
 }
 
-impl DeviceNode {
-    fn get_depth(&self, devices: &[DeviceNode]) -> Result<usize> {
-        if let Some(depth) = self.depth.lock().clone() {
-            return Ok(depth);
-        }
-        if self.hub_id == 0 {
-            return Ok(0);
-        }
-        for device in devices.iter() {
-            if self.hub_id == device.device_id {
-                return device.get_depth(devices).map(|depth| depth + 1);
+#[derive(Debug, PartialEq, Eq)]
+struct DeviceTree {
+    // Pre-order traversal of `(index_into_devices, depth)`.
+    entries: Vec<(usize, usize)>,
+    max_depth: usize,
+}
+
+impl DeviceTree {
+    fn build(nodes: &[TopologyNode]) -> Self {
+        // Map each device_id to its unique hub node index, or None if multiple
+        // hubs (e.g. across distinct host controllers) share the same device_id.
+        let mut hub_by_device_id: HashMap<u32, Option<usize>> = HashMap::new();
+        for (index, node) in nodes.iter().enumerate() {
+            if node.is_hub {
+                hub_by_device_id
+                    .entry(node.device_id)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(index));
             }
         }
-        Err(format_err!("Hub not found for device"))
+
+        // Resolve each node's parent index. A device is a root when:
+        // - it self-parents (hub_id == device_id, e.g. usb-virtual-bus),
+        // - no exposed hub has device_id == hub_id (e.g. xHCI virtual root-hub IDs,
+        //   legacy hub_id == 0 on 1-based HCIs, or a hub removed mid-enumeration), or
+        // - multiple hubs share hub_id across controllers (ambiguous parent).
+        let mut parent: Vec<Option<usize>> = nodes
+            .iter()
+            .map(|node| {
+                if node.hub_id == node.device_id {
+                    return None;
+                }
+                hub_by_device_id.get(&node.hub_id).copied().flatten()
+            })
+            .collect();
+
+        // Break any cycles (e.g. from overlapping 0-based IDs across multiple
+        // host controllers) symmetrically by turning every node on the cycle into
+        // a root while preserving non-cycle descendants.
+        let mut visited = vec![None; nodes.len()];
+        for start in 0..nodes.len() {
+            let mut current = start;
+            while visited[current].is_none() {
+                visited[current] = Some(start);
+                let Some(next) = parent[current] else { break };
+                if visited[next] == Some(start) {
+                    let mut cycle_node = next;
+                    while let Some(next_parent) = parent[cycle_node].take() {
+                        cycle_node = next_parent;
+                    }
+                    break;
+                }
+                current = next;
+            }
+        }
+
+        let mut roots = Vec::new();
+        let mut children = vec![Vec::new(); nodes.len()];
+        for (index, maybe_parent) in parent.iter().enumerate() {
+            match *maybe_parent {
+                Some(parent_index) => children[parent_index].push(index),
+                None => roots.push(index),
+            }
+        }
+
+        let mut entries = Vec::with_capacity(nodes.len());
+        let mut max_depth = 0;
+        let mut stack: Vec<(usize, usize)> =
+            roots.into_iter().rev().map(|index| (index, 0)).collect();
+        while let Some((index, depth)) = stack.pop() {
+            entries.push((index, depth));
+            max_depth = max_depth.max(depth);
+            for &child in children[index].iter().rev() {
+                stack.push((child, depth + 1));
+            }
+        }
+
+        Self { entries, max_depth }
     }
+}
+
+struct DeviceNode {
+    device: fidl_fuchsia_hardware_usb_device::DeviceProxy,
+    filename: String,
+    device_desc_buf: [u8; DEVICE_DESC_SIZE],
+    topology: TopologyNode,
 }
 
 async fn list_tree(usb_device_dir: &fio::DirectoryProxy, args: &Args) -> Result<()> {
@@ -321,7 +394,7 @@ async fn list_tree(usb_device_dir: &fio::DirectoryProxy, args: &Args) -> Result<
     while let Some(filename) = stream
         .try_next()
         // This will wait forever, so if there are no more devices, lets stop waiting.
-        .on_timeout(std::time::Duration::from_millis(200), || Ok(None))
+        .on_timeout(FIDL_TIMEOUT, || Ok(None))
         .await
         .context("FIDL call to get next device returned an error")?
     {
@@ -337,48 +410,42 @@ async fn list_tree(usb_device_dir: &fio::DirectoryProxy, args: &Args) -> Result<
             server_end.into_channel(),
         )?;
 
-        devices.push(get_device_info(device, filename).await?);
+        match get_device_info(device, filename).await {
+            Ok(node) => devices.push(node),
+            Err(e) => eprintln!("Error: {:?}", e),
+        }
     }
 
-    for device in devices.iter() {
-        let depth = device.get_depth(&devices)?;
-        *device.depth.lock() = Some(depth);
-    }
+    list_tree_nodes(&devices, args).await;
+    Ok(())
+}
 
-    let max_depth = devices
-        .iter()
-        .filter_map(|device| device.depth.lock().clone())
-        .fold(0, std::cmp::max::<usize>);
+async fn list_tree_nodes(devices: &[DeviceNode], args: &Args) {
+    let topology: Vec<TopologyNode> = devices.iter().map(|device| device.topology).collect();
+    let tree = DeviceTree::build(&topology);
 
     print!("ID   ");
-    for _ in 0..max_depth {
+    for _ in 0..tree.max_depth {
         print!("    ");
     }
     println!(" VID:PID   SPEED  MANUFACTURER PRODUCT");
 
-    do_list_tree(&devices, 0, max_depth, args).await
-}
-
-fn do_list_tree<'a>(
-    devices: &'a [DeviceNode],
-    hub_id: u32,
-    max_depth: usize,
-    args: &'a Args,
-) -> BoxFuture<'a, Result<()>> {
-    async move {
-        for device in devices.iter() {
-            if device.hub_id == hub_id {
-                let depth = device.depth.lock().unwrap().clone();
-                match list_device(&device.device, &device.filename, depth, max_depth, args).await {
-                    Ok(()) => {}
-                    Err(e) => eprintln!("Error: {:?}", e),
-                }
-                do_list_tree(devices, device.device_id, max_depth, args).await?;
-            }
+    for (index, depth) in tree.entries {
+        let device = &devices[index];
+        match list_device_with_descriptor(
+            &device.device,
+            &device.filename,
+            &device.device_desc_buf,
+            depth,
+            tree.max_depth,
+            args,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(e) => eprintln!("Error: {:?}", e),
         }
-        Ok(())
     }
-    .boxed()
 }
 
 async fn get_device_info(
@@ -387,14 +454,29 @@ async fn get_device_info(
 ) -> Result<DeviceNode> {
     let devname = &format!("/dev/class/usb-device/{:03}", filename);
 
-    let device_id =
-        device.get_device_id().await.context(format!("GetDeviceId failed for {}", devname))?;
+    let device_id = with_fidl_timeout(device.get_device_id())
+        .await
+        .context(format!("GetDeviceId failed for {}", devname))?;
 
-    let hub_id =
-        device.get_hub_device_id().await.context(format!("GeHubId failed for {}", devname))?;
+    let hub_id = with_fidl_timeout(device.get_hub_device_id())
+        .await
+        .context(format!("GetHubDeviceId failed for {}", devname))?;
+
+    let device_desc_buf = with_fidl_timeout(device.get_device_descriptor())
+        .await
+        .context(format!("DeviceGetDeviceDescriptor failed for {}", devname))?;
+
+    let is_hub = Ref::<_, DeviceDescriptor>::from_bytes(device_desc_buf.as_ref())
+        .map(|desc| desc.b_device_class == USB_CLASS_HUB)
+        .unwrap_or(false);
 
     let filename = filename.to_string();
-    Ok(DeviceNode { device, filename, device_id, hub_id, depth: Mutex::new(None) })
+    Ok(DeviceNode {
+        device,
+        filename,
+        device_desc_buf,
+        topology: TopologyNode { device_id, hub_id, is_hub },
+    })
 }
 
 async fn get_string_descriptor(
@@ -419,9 +501,102 @@ async fn get_string_descriptor(
 
 #[cfg(test)]
 mod test {
-
     use super::*;
+    use fidl::endpoints::create_proxy_and_stream;
+    use fidl_fuchsia_hardware_usb_device::{DeviceMarker, DeviceRequest, DeviceRequestStream};
+    use futures::channel::mpsc;
+    use futures::future::{try_join, try_join_all};
     use futures::prelude::*;
+    use std::collections::HashSet;
+
+    const XHCI_USB2_ROOT_HUB_ID: u32 = 64;
+    const XHCI_USB3_ROOT_HUB_ID: u32 = 65;
+    const USB_CLASS_PER_INTERFACE: u8 = 0x00;
+
+    impl TopologyNode {
+        fn hub(device_id: u32, hub_id: u32) -> Self {
+            Self { device_id, hub_id, is_hub: true }
+        }
+
+        fn device(device_id: u32, hub_id: u32) -> Self {
+            Self { device_id, hub_id, is_hub: false }
+        }
+    }
+
+    fn assert_every_node_visited_once(tree: &DeviceTree, expected_count: usize) {
+        assert_eq!(tree.entries.len(), expected_count);
+        let unique_indices: HashSet<usize> = tree.entries.iter().map(|&(index, _)| index).collect();
+        assert_eq!(unique_indices.len(), expected_count);
+        for index in 0..expected_count {
+            assert!(unique_indices.contains(&index), "missing node index {index}");
+        }
+    }
+
+    struct MockDeviceConfig {
+        device_id: u32,
+        hub_id: u32,
+        // `None` closes the channel when `GetDeviceDescriptor` is called.
+        device_class: Option<u8>,
+    }
+
+    async fn run_mock_device_server(
+        mut stream: DeviceRequestStream,
+        config: MockDeviceConfig,
+        listed_order: Option<mpsc::UnboundedSender<u32>>,
+    ) -> Result<()> {
+        while let Some(request) = stream.try_next().await.context("failed to read DeviceRequest")? {
+            match request {
+                DeviceRequest::GetDeviceId { responder } => {
+                    responder.send(config.device_id)?;
+                }
+                DeviceRequest::GetHubDeviceId { responder } => {
+                    responder.send(config.hub_id)?;
+                }
+                DeviceRequest::GetDeviceDescriptor { responder } => {
+                    let Some(device_class) = config.device_class else {
+                        return Ok(());
+                    };
+                    let descriptor = DeviceDescriptor {
+                        b_length: DEVICE_DESC_SIZE as u8,
+                        b_descriptor_type: DescriptorType::Device as u8,
+                        bcd_usb: 0x0200,
+                        b_device_class: device_class,
+                        b_device_sub_class: 0,
+                        b_device_protocol: 0,
+                        b_max_packet_size0: 64,
+                        id_vendor: 0x1234,
+                        id_product: 0x5678,
+                        bcd_device: 0x0100,
+                        i_manufacturer: 1,
+                        i_product: 2,
+                        i_serial_number: 0,
+                        b_num_configurations: 1,
+                    };
+                    let mut bytes = [0u8; DEVICE_DESC_SIZE];
+                    bytes.copy_from_slice(descriptor.as_bytes());
+                    responder.send(&bytes)?;
+                }
+                DeviceRequest::GetDeviceSpeed { responder } => {
+                    if let Some(sender) = &listed_order {
+                        sender.unbounded_send(config.device_id)?;
+                    }
+                    responder.send(1)?;
+                }
+                DeviceRequest::GetStringDescriptor { desc_id, lang_id: _, responder } => {
+                    let value = match desc_id {
+                        1 => "TestManufacturer",
+                        2 => "TestProduct",
+                        _ => "Unknown",
+                    };
+                    responder.send(zx::sys::ZX_OK, value, 0)?;
+                }
+                other => {
+                    return Err(anyhow::anyhow!("Unexpected DeviceRequest: {:?}", other));
+                }
+            }
+        }
+        Ok(())
+    }
 
     async fn run_usb_server(
         stream: fidl_fuchsia_hardware_usb_device::DeviceRequestStream,
@@ -540,5 +715,367 @@ mod test {
             },
             () = test_task => {},
         }
+    }
+
+    #[fuchsia::test]
+    fn device_tree_empty() {
+        let tree = DeviceTree::build(&[]);
+        assert_eq!(tree, DeviceTree { entries: vec![], max_depth: 0 });
+    }
+
+    #[fuchsia::test]
+    fn device_tree_xhci_virtual_root_hubs_only() {
+        let nodes = [
+            TopologyNode::device(0, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::device(1, XHCI_USB3_ROOT_HUB_ID),
+            TopologyNode::device(2, XHCI_USB2_ROOT_HUB_ID),
+        ];
+        let tree = DeviceTree::build(&nodes);
+        assert_eq!(tree, DeviceTree { entries: vec![(0, 0), (1, 0), (2, 0)], max_depth: 0 });
+    }
+
+    #[fuchsia::test]
+    fn device_tree_xhci_vim3_topology() {
+        let nodes = [
+            TopologyNode::hub(0, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::device(1, XHCI_USB3_ROOT_HUB_ID),
+            TopologyNode::device(2, 0),
+            TopologyNode::device(3, 0),
+        ];
+        let tree = DeviceTree::build(&nodes);
+        assert_eq!(
+            tree,
+            DeviceTree { entries: vec![(0, 0), (2, 1), (3, 1), (1, 0)], max_depth: 1 }
+        );
+    }
+
+    #[fuchsia::test]
+    fn device_tree_xhci_nested_hubs_out_of_order() {
+        let nodes = [
+            TopologyNode::device(4, 2),
+            TopologyNode::hub(2, 0),
+            TopologyNode::device(3, XHCI_USB3_ROOT_HUB_ID),
+            TopologyNode::hub(0, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::device(1, 0),
+        ];
+        let tree = DeviceTree::build(&nodes);
+        assert_eq!(
+            tree,
+            DeviceTree { entries: vec![(2, 0), (3, 0), (1, 1), (0, 2), (4, 1)], max_depth: 2 }
+        );
+    }
+
+    #[fuchsia::test]
+    fn device_tree_legacy_one_based_hci() {
+        let nodes = [
+            TopologyNode::device(1, 0),
+            TopologyNode::hub(2, 0),
+            TopologyNode::device(3, 2),
+            TopologyNode::hub(4, 2),
+            TopologyNode::device(5, 4),
+        ];
+        let tree = DeviceTree::build(&nodes);
+        assert_eq!(
+            tree,
+            DeviceTree { entries: vec![(0, 0), (1, 0), (2, 1), (3, 1), (4, 2)], max_depth: 2 }
+        );
+    }
+
+    #[fuchsia::test]
+    fn device_tree_self_parenting_standalone() {
+        let non_hub_nodes = [TopologyNode::device(0, 0)];
+        let non_hub_tree = DeviceTree::build(&non_hub_nodes);
+        assert_eq!(non_hub_tree, DeviceTree { entries: vec![(0, 0)], max_depth: 0 });
+
+        let hub_with_child_nodes = [TopologyNode::hub(0, 0), TopologyNode::device(1, 0)];
+        let hub_with_child_tree = DeviceTree::build(&hub_with_child_nodes);
+        assert_eq!(hub_with_child_tree, DeviceTree { entries: vec![(0, 0), (1, 1)], max_depth: 1 });
+    }
+
+    #[fuchsia::test]
+    fn device_tree_self_parenting_coexisting_with_xhci_hub() {
+        let hub_first = [
+            TopologyNode::hub(0, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::device(0, 0),
+            TopologyNode::device(2, 0),
+        ];
+        assert_eq!(
+            DeviceTree::build(&hub_first),
+            DeviceTree { entries: vec![(0, 0), (2, 1), (1, 0)], max_depth: 1 }
+        );
+
+        let virtual_first = [
+            TopologyNode::device(0, 0),
+            TopologyNode::hub(0, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::device(2, 0),
+        ];
+        assert_eq!(
+            DeviceTree::build(&virtual_first),
+            DeviceTree { entries: vec![(0, 0), (1, 0), (2, 1)], max_depth: 1 }
+        );
+    }
+
+    #[fuchsia::test]
+    fn device_tree_missing_parent_hub_promoted_to_root() {
+        let nodes =
+            [TopologyNode::device(5, 2), TopologyNode::hub(6, 9), TopologyNode::device(7, 6)];
+        let tree = DeviceTree::build(&nodes);
+        assert_eq!(tree, DeviceTree { entries: vec![(0, 0), (1, 0), (2, 1)], max_depth: 1 });
+    }
+
+    #[fuchsia::test]
+    fn device_tree_multi_controller_non_hub_collision() {
+        let non_hub_first = [
+            TopologyNode::device(0, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::hub(0, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::device(2, 0),
+        ];
+        assert_eq!(
+            DeviceTree::build(&non_hub_first),
+            DeviceTree { entries: vec![(0, 0), (1, 0), (2, 1)], max_depth: 1 }
+        );
+
+        let hub_first = [
+            TopologyNode::hub(0, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::device(0, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::device(2, 0),
+        ];
+        assert_eq!(
+            DeviceTree::build(&hub_first),
+            DeviceTree { entries: vec![(0, 0), (2, 1), (1, 0)], max_depth: 1 }
+        );
+
+        let non_hub_only =
+            [TopologyNode::device(0, XHCI_USB2_ROOT_HUB_ID), TopologyNode::device(2, 0)];
+        assert_eq!(
+            DeviceTree::build(&non_hub_only),
+            DeviceTree { entries: vec![(0, 0), (1, 0)], max_depth: 0 }
+        );
+    }
+
+    #[fuchsia::test]
+    fn device_tree_multi_controller_duplicate_hub_collision() {
+        let colliding_only = [
+            TopologyNode::hub(0, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::hub(0, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::device(2, 0),
+        ];
+        let colliding_tree = DeviceTree::build(&colliding_only);
+        assert_every_node_visited_once(&colliding_tree, colliding_only.len());
+        assert_eq!(
+            colliding_tree,
+            DeviceTree { entries: vec![(0, 0), (1, 0), (2, 0)], max_depth: 0 }
+        );
+
+        let with_unambiguous_hub = [
+            TopologyNode::hub(0, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::hub(0, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::device(2, 0),
+            TopologyNode::hub(3, XHCI_USB2_ROOT_HUB_ID),
+            TopologyNode::device(4, 3),
+        ];
+        let combined_tree = DeviceTree::build(&with_unambiguous_hub);
+        assert_every_node_visited_once(&combined_tree, with_unambiguous_hub.len());
+        assert_eq!(
+            combined_tree,
+            DeviceTree { entries: vec![(0, 0), (1, 0), (2, 0), (3, 0), (4, 1)], max_depth: 1 }
+        );
+    }
+
+    #[fuchsia::test]
+    fn device_tree_two_node_cycle_broken_symmetrically() {
+        let hub_zero = TopologyNode::hub(0, 1);
+        let hub_one = TopologyNode::hub(1, 0);
+        let child = TopologyNode::device(2, 1);
+
+        let permutations = [
+            [hub_zero, hub_one, child],
+            [hub_one, hub_zero, child],
+            [child, hub_zero, hub_one],
+            [child, hub_one, hub_zero],
+        ];
+        for nodes in permutations {
+            let tree = DeviceTree::build(&nodes);
+            assert_every_node_visited_once(&tree, nodes.len());
+            assert_eq!(tree.max_depth, 1);
+
+            let ordered: Vec<(u32, usize)> = tree
+                .entries
+                .iter()
+                .map(|&(index, depth)| (nodes[index].device_id, depth))
+                .collect();
+            assert!(ordered.contains(&(0, 0)), "hub 0 should be root: {ordered:?}");
+            assert!(ordered.contains(&(1, 0)), "hub 1 should be root: {ordered:?}");
+            let hub_one_position =
+                ordered.iter().position(|&entry| entry == (1, 0)).expect("hub 1 present");
+            assert_eq!(
+                ordered.get(hub_one_position + 1),
+                Some(&(2, 1)),
+                "child should remain attached at depth 1 under hub 1: {ordered:?}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn device_tree_three_node_cycle_with_child_broken_symmetrically() {
+        let hub_zero = TopologyNode::hub(0, 1);
+        let hub_one = TopologyNode::hub(1, 2);
+        let hub_two = TopologyNode::hub(2, 0);
+        let child = TopologyNode::device(3, 2);
+
+        let permutations = [
+            [hub_zero, hub_one, hub_two, child],
+            [hub_two, hub_zero, hub_one, child],
+            [child, hub_zero, hub_one, hub_two],
+            [hub_one, child, hub_two, hub_zero],
+        ];
+        for nodes in permutations {
+            let tree = DeviceTree::build(&nodes);
+            assert_every_node_visited_once(&tree, nodes.len());
+            assert_eq!(tree.max_depth, 1);
+
+            let ordered: Vec<(u32, usize)> = tree
+                .entries
+                .iter()
+                .map(|&(index, depth)| (nodes[index].device_id, depth))
+                .collect();
+            for cycle_device_id in [0, 1, 2] {
+                assert!(
+                    ordered.contains(&(cycle_device_id, 0)),
+                    "cycle node {cycle_device_id} should be root: {ordered:?}"
+                );
+            }
+            let hub_two_position =
+                ordered.iter().position(|&entry| entry == (2, 0)).expect("hub 2 present");
+            assert_eq!(
+                ordered.get(hub_two_position + 1),
+                Some(&(3, 1)),
+                "child should remain attached at depth 1 under hub 2: {ordered:?}"
+            );
+        }
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn get_device_info_identifies_hub_and_non_hub() {
+        let cases = [
+            (
+                "000",
+                MockDeviceConfig {
+                    device_id: 0,
+                    hub_id: XHCI_USB2_ROOT_HUB_ID,
+                    device_class: Some(USB_CLASS_HUB),
+                },
+                true,
+            ),
+            (
+                "002",
+                MockDeviceConfig {
+                    device_id: 2,
+                    hub_id: 0,
+                    device_class: Some(USB_CLASS_PER_INTERFACE),
+                },
+                false,
+            ),
+        ];
+
+        for (filename, config, expected_is_hub) in cases {
+            let expected_topology = TopologyNode {
+                device_id: config.device_id,
+                hub_id: config.hub_id,
+                is_hub: expected_is_hub,
+            };
+            let (proxy, stream) = create_proxy_and_stream::<DeviceMarker>();
+            let server_task = run_mock_device_server(stream, config, None);
+            let client_task = async move {
+                let device_node = get_device_info(proxy, filename).await?;
+                assert_eq!(device_node.filename, filename);
+                assert_eq!(device_node.topology, expected_topology);
+                drop(device_node);
+                Ok::<(), anyhow::Error>(())
+            };
+            try_join(server_task, client_task)
+                .await
+                .expect("get_device_info and mock server should succeed");
+        }
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn get_device_info_returns_error_on_descriptor_channel_close() {
+        let config =
+            MockDeviceConfig { device_id: 3, hub_id: XHCI_USB3_ROOT_HUB_ID, device_class: None };
+        let (proxy, stream) = create_proxy_and_stream::<DeviceMarker>();
+        let server_task = run_mock_device_server(stream, config, None);
+        let client_task = async move {
+            let Err(err) = get_device_info(proxy, "003").await else {
+                panic!("expected error when descriptor query fails");
+            };
+            assert!(
+                err.to_string().contains("DeviceGetDeviceDescriptor"),
+                "unexpected error: {err:?}"
+            );
+            Ok::<(), anyhow::Error>(())
+        };
+        try_join(server_task, client_task)
+            .await
+            .expect("mock server and client assertion should succeed");
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn list_tree_nodes_xhci_topology() {
+        let device_configs = [
+            (
+                "000",
+                MockDeviceConfig {
+                    device_id: 0,
+                    hub_id: XHCI_USB2_ROOT_HUB_ID,
+                    device_class: Some(USB_CLASS_HUB),
+                },
+            ),
+            (
+                "001",
+                MockDeviceConfig {
+                    device_id: 1,
+                    hub_id: XHCI_USB3_ROOT_HUB_ID,
+                    device_class: Some(USB_CLASS_PER_INTERFACE),
+                },
+            ),
+            (
+                "002",
+                MockDeviceConfig {
+                    device_id: 2,
+                    hub_id: 0,
+                    device_class: Some(USB_CLASS_PER_INTERFACE),
+                },
+            ),
+        ];
+
+        let (order_sender, order_receiver) = mpsc::unbounded();
+        let mut device_proxies = Vec::new();
+        let mut server_futures = Vec::new();
+        for (filename, config) in device_configs {
+            let (proxy, stream) = create_proxy_and_stream::<DeviceMarker>();
+            device_proxies.push((filename, proxy));
+            server_futures.push(run_mock_device_server(stream, config, Some(order_sender.clone())));
+        }
+        drop(order_sender);
+
+        let servers_task = try_join_all(server_futures);
+        let client_task = async move {
+            let mut devices = Vec::new();
+            for (filename, proxy) in device_proxies {
+                devices.push(get_device_info(proxy, filename).await?);
+            }
+            let args = Args { tree: true, verbose: false, configuration: None, device: None };
+            list_tree_nodes(&devices, &args).await;
+            drop(devices);
+            Ok::<(), anyhow::Error>(())
+        };
+
+        try_join(servers_task, client_task)
+            .await
+            .expect("list_tree_nodes and mock servers should succeed");
+
+        let listed_device_ids: Vec<u32> = order_receiver.collect().await;
+        assert_eq!(listed_device_ids, vec![0, 2, 1]);
     }
 }

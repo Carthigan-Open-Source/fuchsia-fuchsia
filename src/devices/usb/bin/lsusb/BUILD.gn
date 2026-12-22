@@ -58,7 +58,6 @@ rustc_library("lib") {
     "//sdk/rust/zx-status",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
-    "//src/lib/fuchsia-sync",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:argh",
     "//third_party/rust_crates:futures",
@@ -82,7 +81,6 @@ if (is_fuchsia) {
              "//sdk/rust/zx-status",
              "//src/lib/fidl/rust/fidl",
              "//src/lib/fuchsia-async",
-             "//src/lib/fuchsia-sync",
              "//third_party/rust_crates:anyhow",
              "//third_party/rust_crates:argh",
              "//third_party/rust_crates:futures",
@@ -139,6 +137,7 @@ fuchsia_component_manifest("lsusb-test_manifest") {
 
 fuchsia_test_component("lsusb-test_component") {
   cm_label = ":lsusb-test_manifest"
+  test_type = "device"
   deps = [
     ":lsusb",
     ":lsusb-test-bin_packaged",
