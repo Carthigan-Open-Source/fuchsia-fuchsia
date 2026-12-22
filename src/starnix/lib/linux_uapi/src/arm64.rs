@@ -5178,6 +5178,44 @@ pub const PTRACE_O_TRACESECCOMP: u32 = 128;
 pub const PTRACE_O_EXITKILL: u32 = 1048576;
 pub const PTRACE_O_SUSPEND_SECCOMP: u32 = 2097152;
 pub const PTRACE_O_MASK: u32 = 3145983;
+pub const __DQUOT_VERSION__: &'static std::ffi::CStr = c"dquot_6.6.0";
+pub const MAXQUOTAS: u32 = 3;
+pub const USRQUOTA: u32 = 0;
+pub const GRPQUOTA: u32 = 1;
+pub const PRJQUOTA: u32 = 2;
+pub const SUBCMDMASK: u32 = 255;
+pub const SUBCMDSHIFT: u32 = 8;
+pub const Q_SYNC: u32 = 8388609;
+pub const Q_QUOTAON: u32 = 8388610;
+pub const Q_QUOTAOFF: u32 = 8388611;
+pub const Q_GETFMT: u32 = 8388612;
+pub const Q_GETINFO: u32 = 8388613;
+pub const Q_SETINFO: u32 = 8388614;
+pub const Q_GETQUOTA: u32 = 8388615;
+pub const Q_SETQUOTA: u32 = 8388616;
+pub const Q_GETNEXTQUOTA: u32 = 8388617;
+pub const QFMT_VFS_OLD: u32 = 1;
+pub const QFMT_VFS_V0: u32 = 2;
+pub const QFMT_OCFS2: u32 = 3;
+pub const QFMT_VFS_V1: u32 = 4;
+pub const QFMT_SHMEM: u32 = 5;
+pub const QIF_DQBLKSIZE_BITS: u32 = 10;
+pub const QIF_DQBLKSIZE: u32 = 1024;
+pub const IIF_BGRACE: u32 = 1;
+pub const IIF_IGRACE: u32 = 2;
+pub const IIF_FLAGS: u32 = 4;
+pub const IIF_ALL: u32 = 7;
+pub const QUOTA_NL_NOWARN: u32 = 0;
+pub const QUOTA_NL_IHARDWARN: u32 = 1;
+pub const QUOTA_NL_ISOFTLONGWARN: u32 = 2;
+pub const QUOTA_NL_ISOFTWARN: u32 = 3;
+pub const QUOTA_NL_BHARDWARN: u32 = 4;
+pub const QUOTA_NL_BSOFTLONGWARN: u32 = 5;
+pub const QUOTA_NL_BSOFTWARN: u32 = 6;
+pub const QUOTA_NL_IHARDBELOW: u32 = 7;
+pub const QUOTA_NL_ISOFTBELOW: u32 = 8;
+pub const QUOTA_NL_BHARDBELOW: u32 = 9;
+pub const QUOTA_NL_BSOFTBELOW: u32 = 10;
 pub const GRND_NONBLOCK: u32 = 1;
 pub const GRND_RANDOM: u32 = 2;
 pub const GRND_INSECURE: u32 = 4;
@@ -20515,6 +20553,67 @@ pub struct ptrace_sud_config {
     pub offset: __u64,
     pub len: __u64,
 }
+pub const QIF_BLIMITS_B: _bindgen_ty_136 = 0;
+pub const QIF_SPACE_B: _bindgen_ty_136 = 1;
+pub const QIF_ILIMITS_B: _bindgen_ty_136 = 2;
+pub const QIF_INODES_B: _bindgen_ty_136 = 3;
+pub const QIF_BTIME_B: _bindgen_ty_136 = 4;
+pub const QIF_ITIME_B: _bindgen_ty_136 = 5;
+pub type _bindgen_ty_136 = crate::types::c_uint;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct if_dqblk {
+    pub dqb_bhardlimit: __u64,
+    pub dqb_bsoftlimit: __u64,
+    pub dqb_curspace: __u64,
+    pub dqb_ihardlimit: __u64,
+    pub dqb_isoftlimit: __u64,
+    pub dqb_curinodes: __u64,
+    pub dqb_btime: __u64,
+    pub dqb_itime: __u64,
+    pub dqb_valid: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct if_nextdqblk {
+    pub dqb_bhardlimit: __u64,
+    pub dqb_bsoftlimit: __u64,
+    pub dqb_curspace: __u64,
+    pub dqb_ihardlimit: __u64,
+    pub dqb_isoftlimit: __u64,
+    pub dqb_curinodes: __u64,
+    pub dqb_btime: __u64,
+    pub dqb_itime: __u64,
+    pub dqb_valid: __u32,
+    pub dqb_id: __u32,
+}
+pub const DQF_ROOT_SQUASH_B: _bindgen_ty_137 = 0;
+pub const DQF_SYS_FILE_B: _bindgen_ty_137 = 16;
+pub const DQF_PRIVATE: _bindgen_ty_137 = 17;
+pub type _bindgen_ty_137 = crate::types::c_uint;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct if_dqinfo {
+    pub dqi_bgrace: __u64,
+    pub dqi_igrace: __u64,
+    pub dqi_flags: __u32,
+    pub dqi_valid: __u32,
+}
+pub const QUOTA_NL_C_UNSPEC: _bindgen_ty_138 = 0;
+pub const QUOTA_NL_C_WARNING: _bindgen_ty_138 = 1;
+pub const __QUOTA_NL_C_MAX: _bindgen_ty_138 = 2;
+pub type _bindgen_ty_138 = crate::types::c_uint;
+pub const QUOTA_NL_A_UNSPEC: _bindgen_ty_139 = 0;
+pub const QUOTA_NL_A_QTYPE: _bindgen_ty_139 = 1;
+pub const QUOTA_NL_A_EXCESS_ID: _bindgen_ty_139 = 2;
+pub const QUOTA_NL_A_WARNING: _bindgen_ty_139 = 3;
+pub const QUOTA_NL_A_DEV_MAJOR: _bindgen_ty_139 = 4;
+pub const QUOTA_NL_A_DEV_MINOR: _bindgen_ty_139 = 5;
+pub const QUOTA_NL_A_CAUSED_ID: _bindgen_ty_139 = 6;
+pub const QUOTA_NL_A_PAD: _bindgen_ty_139 = 7;
+pub const __QUOTA_NL_A_MAX: _bindgen_ty_139 = 8;
+pub type _bindgen_ty_139 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct rand_pool_info {
@@ -20978,17 +21077,17 @@ pub struct sock_diag_req {
     pub sdiag_family: __u8,
     pub sdiag_protocol: __u8,
 }
-pub const SK_MEMINFO_RMEM_ALLOC: _bindgen_ty_136 = 0;
-pub const SK_MEMINFO_RCVBUF: _bindgen_ty_136 = 1;
-pub const SK_MEMINFO_WMEM_ALLOC: _bindgen_ty_136 = 2;
-pub const SK_MEMINFO_SNDBUF: _bindgen_ty_136 = 3;
-pub const SK_MEMINFO_FWD_ALLOC: _bindgen_ty_136 = 4;
-pub const SK_MEMINFO_WMEM_QUEUED: _bindgen_ty_136 = 5;
-pub const SK_MEMINFO_OPTMEM: _bindgen_ty_136 = 6;
-pub const SK_MEMINFO_BACKLOG: _bindgen_ty_136 = 7;
-pub const SK_MEMINFO_DROPS: _bindgen_ty_136 = 8;
-pub const SK_MEMINFO_VARS: _bindgen_ty_136 = 9;
-pub type _bindgen_ty_136 = crate::types::c_uint;
+pub const SK_MEMINFO_RMEM_ALLOC: _bindgen_ty_140 = 0;
+pub const SK_MEMINFO_RCVBUF: _bindgen_ty_140 = 1;
+pub const SK_MEMINFO_WMEM_ALLOC: _bindgen_ty_140 = 2;
+pub const SK_MEMINFO_SNDBUF: _bindgen_ty_140 = 3;
+pub const SK_MEMINFO_FWD_ALLOC: _bindgen_ty_140 = 4;
+pub const SK_MEMINFO_WMEM_QUEUED: _bindgen_ty_140 = 5;
+pub const SK_MEMINFO_OPTMEM: _bindgen_ty_140 = 6;
+pub const SK_MEMINFO_BACKLOG: _bindgen_ty_140 = 7;
+pub const SK_MEMINFO_DROPS: _bindgen_ty_140 = 8;
+pub const SK_MEMINFO_VARS: _bindgen_ty_140 = 9;
+pub type _bindgen_ty_140 = crate::types::c_uint;
 pub const sknetlink_groups_SKNLGRP_NONE: sknetlink_groups = 0;
 pub const sknetlink_groups_SKNLGRP_INET_TCP_DESTROY: sknetlink_groups = 1;
 pub const sknetlink_groups_SKNLGRP_INET_UDP_DESTROY: sknetlink_groups = 2;
@@ -20996,20 +21095,20 @@ pub const sknetlink_groups_SKNLGRP_INET6_TCP_DESTROY: sknetlink_groups = 3;
 pub const sknetlink_groups_SKNLGRP_INET6_UDP_DESTROY: sknetlink_groups = 4;
 pub const sknetlink_groups___SKNLGRP_MAX: sknetlink_groups = 5;
 pub type sknetlink_groups = crate::types::c_uint;
-pub const SK_DIAG_BPF_STORAGE_REQ_NONE: _bindgen_ty_137 = 0;
-pub const SK_DIAG_BPF_STORAGE_REQ_MAP_FD: _bindgen_ty_137 = 1;
-pub const __SK_DIAG_BPF_STORAGE_REQ_MAX: _bindgen_ty_137 = 2;
-pub type _bindgen_ty_137 = crate::types::c_uint;
-pub const SK_DIAG_BPF_STORAGE_REP_NONE: _bindgen_ty_138 = 0;
-pub const SK_DIAG_BPF_STORAGE: _bindgen_ty_138 = 1;
-pub const __SK_DIAG_BPF_STORAGE_REP_MAX: _bindgen_ty_138 = 2;
-pub type _bindgen_ty_138 = crate::types::c_uint;
-pub const SK_DIAG_BPF_STORAGE_NONE: _bindgen_ty_139 = 0;
-pub const SK_DIAG_BPF_STORAGE_PAD: _bindgen_ty_139 = 1;
-pub const SK_DIAG_BPF_STORAGE_MAP_ID: _bindgen_ty_139 = 2;
-pub const SK_DIAG_BPF_STORAGE_MAP_VALUE: _bindgen_ty_139 = 3;
-pub const __SK_DIAG_BPF_STORAGE_MAX: _bindgen_ty_139 = 4;
-pub type _bindgen_ty_139 = crate::types::c_uint;
+pub const SK_DIAG_BPF_STORAGE_REQ_NONE: _bindgen_ty_141 = 0;
+pub const SK_DIAG_BPF_STORAGE_REQ_MAP_FD: _bindgen_ty_141 = 1;
+pub const __SK_DIAG_BPF_STORAGE_REQ_MAX: _bindgen_ty_141 = 2;
+pub type _bindgen_ty_141 = crate::types::c_uint;
+pub const SK_DIAG_BPF_STORAGE_REP_NONE: _bindgen_ty_142 = 0;
+pub const SK_DIAG_BPF_STORAGE: _bindgen_ty_142 = 1;
+pub const __SK_DIAG_BPF_STORAGE_REP_MAX: _bindgen_ty_142 = 2;
+pub type _bindgen_ty_142 = crate::types::c_uint;
+pub const SK_DIAG_BPF_STORAGE_NONE: _bindgen_ty_143 = 0;
+pub const SK_DIAG_BPF_STORAGE_PAD: _bindgen_ty_143 = 1;
+pub const SK_DIAG_BPF_STORAGE_MAP_ID: _bindgen_ty_143 = 2;
+pub const SK_DIAG_BPF_STORAGE_MAP_VALUE: _bindgen_ty_143 = 3;
+pub const __SK_DIAG_BPF_STORAGE_MAX: _bindgen_ty_143 = 4;
+pub type _bindgen_ty_143 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct statx_timestamp {
@@ -21169,27 +21268,27 @@ pub struct taskstats {
     pub irq_count: __u64,
     pub irq_delay_total: __u64,
 }
-pub const TASKSTATS_CMD_UNSPEC: _bindgen_ty_140 = 0;
-pub const TASKSTATS_CMD_GET: _bindgen_ty_140 = 1;
-pub const TASKSTATS_CMD_NEW: _bindgen_ty_140 = 2;
-pub const __TASKSTATS_CMD_MAX: _bindgen_ty_140 = 3;
-pub type _bindgen_ty_140 = crate::types::c_uint;
-pub const TASKSTATS_TYPE_UNSPEC: _bindgen_ty_141 = 0;
-pub const TASKSTATS_TYPE_PID: _bindgen_ty_141 = 1;
-pub const TASKSTATS_TYPE_TGID: _bindgen_ty_141 = 2;
-pub const TASKSTATS_TYPE_STATS: _bindgen_ty_141 = 3;
-pub const TASKSTATS_TYPE_AGGR_PID: _bindgen_ty_141 = 4;
-pub const TASKSTATS_TYPE_AGGR_TGID: _bindgen_ty_141 = 5;
-pub const TASKSTATS_TYPE_NULL: _bindgen_ty_141 = 6;
-pub const __TASKSTATS_TYPE_MAX: _bindgen_ty_141 = 7;
-pub type _bindgen_ty_141 = crate::types::c_uint;
-pub const TASKSTATS_CMD_ATTR_UNSPEC: _bindgen_ty_142 = 0;
-pub const TASKSTATS_CMD_ATTR_PID: _bindgen_ty_142 = 1;
-pub const TASKSTATS_CMD_ATTR_TGID: _bindgen_ty_142 = 2;
-pub const TASKSTATS_CMD_ATTR_REGISTER_CPUMASK: _bindgen_ty_142 = 3;
-pub const TASKSTATS_CMD_ATTR_DEREGISTER_CPUMASK: _bindgen_ty_142 = 4;
-pub const __TASKSTATS_CMD_ATTR_MAX: _bindgen_ty_142 = 5;
-pub type _bindgen_ty_142 = crate::types::c_uint;
+pub const TASKSTATS_CMD_UNSPEC: _bindgen_ty_144 = 0;
+pub const TASKSTATS_CMD_GET: _bindgen_ty_144 = 1;
+pub const TASKSTATS_CMD_NEW: _bindgen_ty_144 = 2;
+pub const __TASKSTATS_CMD_MAX: _bindgen_ty_144 = 3;
+pub type _bindgen_ty_144 = crate::types::c_uint;
+pub const TASKSTATS_TYPE_UNSPEC: _bindgen_ty_145 = 0;
+pub const TASKSTATS_TYPE_PID: _bindgen_ty_145 = 1;
+pub const TASKSTATS_TYPE_TGID: _bindgen_ty_145 = 2;
+pub const TASKSTATS_TYPE_STATS: _bindgen_ty_145 = 3;
+pub const TASKSTATS_TYPE_AGGR_PID: _bindgen_ty_145 = 4;
+pub const TASKSTATS_TYPE_AGGR_TGID: _bindgen_ty_145 = 5;
+pub const TASKSTATS_TYPE_NULL: _bindgen_ty_145 = 6;
+pub const __TASKSTATS_TYPE_MAX: _bindgen_ty_145 = 7;
+pub type _bindgen_ty_145 = crate::types::c_uint;
+pub const TASKSTATS_CMD_ATTR_UNSPEC: _bindgen_ty_146 = 0;
+pub const TASKSTATS_CMD_ATTR_PID: _bindgen_ty_146 = 1;
+pub const TASKSTATS_CMD_ATTR_TGID: _bindgen_ty_146 = 2;
+pub const TASKSTATS_CMD_ATTR_REGISTER_CPUMASK: _bindgen_ty_146 = 3;
+pub const TASKSTATS_CMD_ATTR_DEREGISTER_CPUMASK: _bindgen_ty_146 = 4;
+pub const __TASKSTATS_CMD_ATTR_MAX: _bindgen_ty_146 = 5;
+pub type _bindgen_ty_146 = crate::types::c_uint;
 pub type cc_t = crate::types::c_uchar;
 pub type speed_t = crate::types::c_uint;
 pub type tcflag_t = crate::types::c_uint;
@@ -21892,10 +21991,10 @@ pub struct usb_set_sel_req {
     pub u2_sel: __le16,
     pub u2_pel: __le16,
 }
-pub const FUNCTIONFS_DESCRIPTORS_MAGIC: _bindgen_ty_143 = 1;
-pub const FUNCTIONFS_STRINGS_MAGIC: _bindgen_ty_143 = 2;
-pub const FUNCTIONFS_DESCRIPTORS_MAGIC_V2: _bindgen_ty_143 = 3;
-pub type _bindgen_ty_143 = crate::types::c_uint;
+pub const FUNCTIONFS_DESCRIPTORS_MAGIC: _bindgen_ty_147 = 1;
+pub const FUNCTIONFS_STRINGS_MAGIC: _bindgen_ty_147 = 2;
+pub const FUNCTIONFS_DESCRIPTORS_MAGIC_V2: _bindgen_ty_147 = 3;
+pub type _bindgen_ty_147 = crate::types::c_uint;
 pub const functionfs_flags_FUNCTIONFS_HAS_FS_DESC: functionfs_flags = 1;
 pub const functionfs_flags_FUNCTIONFS_HAS_HS_DESC: functionfs_flags = 2;
 pub const functionfs_flags_FUNCTIONFS_HAS_SS_DESC: functionfs_flags = 4;
@@ -22793,53 +22892,53 @@ pub struct xfrm_stats {
     pub replay: __u32,
     pub integrity_failed: __u32,
 }
-pub const XFRM_POLICY_TYPE_MAIN: _bindgen_ty_144 = 0;
-pub const XFRM_POLICY_TYPE_SUB: _bindgen_ty_144 = 1;
-pub const XFRM_POLICY_TYPE_MAX: _bindgen_ty_144 = 2;
-pub const XFRM_POLICY_TYPE_ANY: _bindgen_ty_144 = 255;
-pub type _bindgen_ty_144 = crate::types::c_uint;
-pub const XFRM_POLICY_IN: _bindgen_ty_145 = 0;
-pub const XFRM_POLICY_OUT: _bindgen_ty_145 = 1;
-pub const XFRM_POLICY_FWD: _bindgen_ty_145 = 2;
-pub const XFRM_POLICY_MASK: _bindgen_ty_145 = 3;
-pub const XFRM_POLICY_MAX: _bindgen_ty_145 = 3;
-pub type _bindgen_ty_145 = crate::types::c_uint;
+pub const XFRM_POLICY_TYPE_MAIN: _bindgen_ty_148 = 0;
+pub const XFRM_POLICY_TYPE_SUB: _bindgen_ty_148 = 1;
+pub const XFRM_POLICY_TYPE_MAX: _bindgen_ty_148 = 2;
+pub const XFRM_POLICY_TYPE_ANY: _bindgen_ty_148 = 255;
+pub type _bindgen_ty_148 = crate::types::c_uint;
+pub const XFRM_POLICY_IN: _bindgen_ty_149 = 0;
+pub const XFRM_POLICY_OUT: _bindgen_ty_149 = 1;
+pub const XFRM_POLICY_FWD: _bindgen_ty_149 = 2;
+pub const XFRM_POLICY_MASK: _bindgen_ty_149 = 3;
+pub const XFRM_POLICY_MAX: _bindgen_ty_149 = 3;
+pub type _bindgen_ty_149 = crate::types::c_uint;
 pub const xfrm_sa_dir_XFRM_SA_DIR_IN: xfrm_sa_dir = 1;
 pub const xfrm_sa_dir_XFRM_SA_DIR_OUT: xfrm_sa_dir = 2;
 pub type xfrm_sa_dir = crate::types::c_uint;
-pub const XFRM_SHARE_ANY: _bindgen_ty_146 = 0;
-pub const XFRM_SHARE_SESSION: _bindgen_ty_146 = 1;
-pub const XFRM_SHARE_USER: _bindgen_ty_146 = 2;
-pub const XFRM_SHARE_UNIQUE: _bindgen_ty_146 = 3;
-pub type _bindgen_ty_146 = crate::types::c_uint;
-pub const XFRM_MSG_BASE: _bindgen_ty_147 = 16;
-pub const XFRM_MSG_NEWSA: _bindgen_ty_147 = 16;
-pub const XFRM_MSG_DELSA: _bindgen_ty_147 = 17;
-pub const XFRM_MSG_GETSA: _bindgen_ty_147 = 18;
-pub const XFRM_MSG_NEWPOLICY: _bindgen_ty_147 = 19;
-pub const XFRM_MSG_DELPOLICY: _bindgen_ty_147 = 20;
-pub const XFRM_MSG_GETPOLICY: _bindgen_ty_147 = 21;
-pub const XFRM_MSG_ALLOCSPI: _bindgen_ty_147 = 22;
-pub const XFRM_MSG_ACQUIRE: _bindgen_ty_147 = 23;
-pub const XFRM_MSG_EXPIRE: _bindgen_ty_147 = 24;
-pub const XFRM_MSG_UPDPOLICY: _bindgen_ty_147 = 25;
-pub const XFRM_MSG_UPDSA: _bindgen_ty_147 = 26;
-pub const XFRM_MSG_POLEXPIRE: _bindgen_ty_147 = 27;
-pub const XFRM_MSG_FLUSHSA: _bindgen_ty_147 = 28;
-pub const XFRM_MSG_FLUSHPOLICY: _bindgen_ty_147 = 29;
-pub const XFRM_MSG_NEWAE: _bindgen_ty_147 = 30;
-pub const XFRM_MSG_GETAE: _bindgen_ty_147 = 31;
-pub const XFRM_MSG_REPORT: _bindgen_ty_147 = 32;
-pub const XFRM_MSG_MIGRATE: _bindgen_ty_147 = 33;
-pub const XFRM_MSG_NEWSADINFO: _bindgen_ty_147 = 34;
-pub const XFRM_MSG_GETSADINFO: _bindgen_ty_147 = 35;
-pub const XFRM_MSG_NEWSPDINFO: _bindgen_ty_147 = 36;
-pub const XFRM_MSG_GETSPDINFO: _bindgen_ty_147 = 37;
-pub const XFRM_MSG_MAPPING: _bindgen_ty_147 = 38;
-pub const XFRM_MSG_SETDEFAULT: _bindgen_ty_147 = 39;
-pub const XFRM_MSG_GETDEFAULT: _bindgen_ty_147 = 40;
-pub const __XFRM_MSG_MAX: _bindgen_ty_147 = 41;
-pub type _bindgen_ty_147 = crate::types::c_uint;
+pub const XFRM_SHARE_ANY: _bindgen_ty_150 = 0;
+pub const XFRM_SHARE_SESSION: _bindgen_ty_150 = 1;
+pub const XFRM_SHARE_USER: _bindgen_ty_150 = 2;
+pub const XFRM_SHARE_UNIQUE: _bindgen_ty_150 = 3;
+pub type _bindgen_ty_150 = crate::types::c_uint;
+pub const XFRM_MSG_BASE: _bindgen_ty_151 = 16;
+pub const XFRM_MSG_NEWSA: _bindgen_ty_151 = 16;
+pub const XFRM_MSG_DELSA: _bindgen_ty_151 = 17;
+pub const XFRM_MSG_GETSA: _bindgen_ty_151 = 18;
+pub const XFRM_MSG_NEWPOLICY: _bindgen_ty_151 = 19;
+pub const XFRM_MSG_DELPOLICY: _bindgen_ty_151 = 20;
+pub const XFRM_MSG_GETPOLICY: _bindgen_ty_151 = 21;
+pub const XFRM_MSG_ALLOCSPI: _bindgen_ty_151 = 22;
+pub const XFRM_MSG_ACQUIRE: _bindgen_ty_151 = 23;
+pub const XFRM_MSG_EXPIRE: _bindgen_ty_151 = 24;
+pub const XFRM_MSG_UPDPOLICY: _bindgen_ty_151 = 25;
+pub const XFRM_MSG_UPDSA: _bindgen_ty_151 = 26;
+pub const XFRM_MSG_POLEXPIRE: _bindgen_ty_151 = 27;
+pub const XFRM_MSG_FLUSHSA: _bindgen_ty_151 = 28;
+pub const XFRM_MSG_FLUSHPOLICY: _bindgen_ty_151 = 29;
+pub const XFRM_MSG_NEWAE: _bindgen_ty_151 = 30;
+pub const XFRM_MSG_GETAE: _bindgen_ty_151 = 31;
+pub const XFRM_MSG_REPORT: _bindgen_ty_151 = 32;
+pub const XFRM_MSG_MIGRATE: _bindgen_ty_151 = 33;
+pub const XFRM_MSG_NEWSADINFO: _bindgen_ty_151 = 34;
+pub const XFRM_MSG_GETSADINFO: _bindgen_ty_151 = 35;
+pub const XFRM_MSG_NEWSPDINFO: _bindgen_ty_151 = 36;
+pub const XFRM_MSG_GETSPDINFO: _bindgen_ty_151 = 37;
+pub const XFRM_MSG_MAPPING: _bindgen_ty_151 = 38;
+pub const XFRM_MSG_SETDEFAULT: _bindgen_ty_151 = 39;
+pub const XFRM_MSG_GETDEFAULT: _bindgen_ty_151 = 40;
+pub const __XFRM_MSG_MAX: _bindgen_ty_151 = 41;
+pub type _bindgen_ty_151 = crate::types::c_uint;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct xfrm_user_sec_ctx {
@@ -25463,6 +25562,16 @@ pub const F2FS_IOC_ABORT_ATOMIC_WRITE: __u32 = 62725;
 pub const F2FS_IOC_GET_FEATURES: __u32 = 2147808524;
 pub const SYNC_IOC_MERGE: __u32 = 3224387075;
 pub const SYNC_IOC_FILE_INFO: __u32 = 3224911364;
+pub const QIF_BLIMITS: __u32 = 1;
+pub const QIF_SPACE: __u32 = 2;
+pub const QIF_ILIMITS: __u32 = 4;
+pub const QIF_INODES: __u32 = 8;
+pub const QIF_BTIME: __u32 = 16;
+pub const QIF_ITIME: __u32 = 32;
+pub const QIF_LIMITS: __u32 = 5;
+pub const QIF_USAGE: __u32 = 10;
+pub const QIF_TIMES: __u32 = 48;
+pub const QIF_ALL: __u32 = 63;
 pub type __uint128_t = u128;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
@@ -25642,6 +25751,7 @@ pub struct xt_target {
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/posix_types.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/prctl.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/ptrace.h |
+//    //third_party/android/platform/bionic/libc/kernel/uapi/linux/quota.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/random.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/reboot.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/resource.h |
