@@ -45,19 +45,18 @@ class ClientSet {
   void DispatchOnDisplaysChanged(std::span<const display::DisplayId> added_display_ids,
                                  std::span<const display::DisplayId> removed_display_ids);
 
-  // Finds the client that submitted `driver_config_stamp` (if still connected)
-  // and dispatches legacy `OnVsync` (if `!client.uses_split_vsync_events()`)
-  // or `OnConfigLatched` (if `client.uses_split_vsync_events()` and
-  // `newly_latched` is true), plus `OnVsync2` to the owning split client if
-  // VSync is enabled for `display_id`.
+  // Finds the client that submitted `latched_config_stamp` (if still connected)
+  // and dispatches `OnConfigLatched` to it.
   //
-  // Guarantees `OnConfigLatched` is sent before `OnVsync2` when both apply.
+  // `display_id` and `latched_config_stamp` must be valid.
+  void DispatchOnDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
+                                      display::DriverConfigStamp latched_config_stamp);
+
+  // Dispatches `OnVsync2` to the owning client if VSync is enabled for
+  // `display_id`.
   //
-  // `display_id` must be valid. `driver_config_stamp` may be
-  // `display::kInvalidDriverConfigStamp`.
-  void DispatchLegacyEngineVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
-                                 display::DriverConfigStamp driver_config_stamp,
-                                 bool newly_latched);
+  // `display_id` must be valid.
+  void DispatchOnDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp);
 
   // Dispatches the event to all clients.
   void DispatchOnCaptureComplete();

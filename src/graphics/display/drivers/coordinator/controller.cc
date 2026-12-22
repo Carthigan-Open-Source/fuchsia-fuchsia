@@ -313,13 +313,15 @@ void Controller::ProcessDisplayVsync(display::DisplayId display_id,
 
   const bool newly_latched =
       driver_config_stamp > display_info.latest_latched_driver_config_stamp();
+  // Per the `CoordinatorListener` FIDL contract, `OnConfigLatched` must be
+  // delivered before `OnVsync2` when both occur on the same hardware edge.
   if (newly_latched) {
     display_info.SetLatestLatchedDriverConfigStamp(driver_config_stamp);
     RetireConfigsBefore(display_info, driver_config_stamp);
+    clients_.DispatchOnDisplayConfigLatched(display_id, timestamp_mono, driver_config_stamp);
   }
 
-  clients_.DispatchLegacyEngineVsync(display_id, timestamp_mono, driver_config_stamp,
-                                     newly_latched);
+  clients_.DispatchOnDisplayVsync2(display_id, timestamp_mono);
 }
 
 void Controller::SubmitConfig(DisplayConfig& display_config,

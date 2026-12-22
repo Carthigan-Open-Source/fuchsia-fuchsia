@@ -56,6 +56,7 @@
 #include "src/graphics/display/lib/api-types/cpp/pixel-format.h"
 #include "src/graphics/display/lib/api-types/cpp/power-mode.h"
 #include "src/graphics/display/lib/api-types/cpp/rectangle.h"
+#include "src/graphics/display/lib/api-types/cpp/vsync-ack-cookie.h"
 #include "src/lib/testing/predicates/status.h"
 
 namespace display_coordinator {
@@ -77,19 +78,18 @@ class MockCoordinatorListener
     }
   }
 
-  // TODO(https://fxbug.dev/589034029): Add ClientTest coverage for OnVsync,
-  // OnVsync2, and OnConfigLatched field forwarding.
-  void OnVsync(OnVsyncRequestView request, OnVsyncCompleter::Sync& completer) override {
+  void OnVsync(OnVsyncRequestView request, OnVsyncCompleter::Sync& completer) override {}
+  void OnVsync2(OnVsync2RequestView request, OnVsync2Completer::Sync& completer) override {
     latest_vsync_display_id_ = display::DisplayId(request->display_id);
     latest_vsync_timestamp_ = zx::time_monotonic(request->timestamp);
-    latest_displayed_config_stamp_ = display::ConfigStamp(request->displayed_config_stamp);
-    vsync_events_.emplace_back(latest_vsync_display_id_, latest_displayed_config_stamp_);
+    latest_vsync_cookie_ = display::VsyncAckCookie(request->cookie);
   }
-  void OnVsync2(OnVsync2RequestView request, OnVsync2Completer::Sync& completer) override {}
   void OnConfigLatched(OnConfigLatchedRequestView request,
                        OnConfigLatchedCompleter::Sync& completer) override {
-    latched_events_.emplace_back(display::DisplayId(request->display_id),
-                                 display::ConfigStamp(request->latched_config_stamp));
+    latest_latched_display_id_ = display::DisplayId(request->display_id);
+    latest_latched_timestamp_ = zx::time_monotonic(request->timestamp);
+    latest_latched_config_stamp_ = display::ConfigStamp(request->latched_config_stamp);
+    latched_events_.emplace_back(latest_latched_display_id_, latest_latched_config_stamp_);
   }
 
   void OnClientOwnershipChange(OnClientOwnershipChangeRequestView request,
@@ -112,12 +112,10 @@ class MockCoordinatorListener
   bool client_has_ownership() const { return client_has_ownership_; }
   display::DisplayId latest_vsync_display_id() const { return latest_vsync_display_id_; }
   zx::time_monotonic latest_vsync_timestamp() const { return latest_vsync_timestamp_; }
-  display::ConfigStamp latest_displayed_config_stamp() const {
-    return latest_displayed_config_stamp_;
-  }
-  const std::vector<std::pair<display::DisplayId, display::ConfigStamp>>& vsync_events() const {
-    return vsync_events_;
-  }
+  display::VsyncAckCookie latest_vsync_cookie() const { return latest_vsync_cookie_; }
+  display::DisplayId latest_latched_display_id() const { return latest_latched_display_id_; }
+  zx::time_monotonic latest_latched_timestamp() const { return latest_latched_timestamp_; }
+  display::ConfigStamp latest_latched_config_stamp() const { return latest_latched_config_stamp_; }
   const std::vector<std::pair<display::DisplayId, display::ConfigStamp>>& latched_events() const {
     return latched_events_;
   }
@@ -128,8 +126,10 @@ class MockCoordinatorListener
   bool client_has_ownership_ = false;
   display::DisplayId latest_vsync_display_id_ = display::kInvalidDisplayId;
   zx::time_monotonic latest_vsync_timestamp_ = zx::time_monotonic::infinite_past();
-  display::ConfigStamp latest_displayed_config_stamp_ = display::kInvalidConfigStamp;
-  std::vector<std::pair<display::DisplayId, display::ConfigStamp>> vsync_events_;
+  display::VsyncAckCookie latest_vsync_cookie_ = display::kInvalidVsyncAckCookie;
+  display::DisplayId latest_latched_display_id_ = display::kInvalidDisplayId;
+  zx::time_monotonic latest_latched_timestamp_ = zx::time_monotonic::infinite_past();
+  display::ConfigStamp latest_latched_config_stamp_ = display::kInvalidConfigStamp;
   std::vector<std::pair<display::DisplayId, display::ConfigStamp>> latched_events_;
 };
 
@@ -191,6 +191,8 @@ struct OutstandingImport {
 
 class ClientTest : public ::testing::Test {
  public:
+  static constexpr display::DisplayId kDisplayId{1};
+
   void SetUp() override {
     auto [engine_client_end, engine_server_end] =
         fdf::Endpoints<fuchsia_hardware_display_engine::Engine>::Create();
@@ -216,7 +218,7 @@ class ClientTest : public ::testing::Test {
            testing::MockEngineFidl::CompleteCoordinatorConnectionCompleter::Sync& completer) {
           constexpr display::EngineInfo kEngineInfo({
               .max_layer_count = 3,
-              .max_connected_display_count = 1,
+              .max_connected_display_count = 2,
               .is_capture_supported = true,
           });
           completer.buffer(arena).Reply(kEngineInfo.ToFidl());
@@ -227,6 +229,8 @@ class ClientTest : public ::testing::Test {
     ASSERT_OK(create_controller_result);
     controller_ = std::move(create_controller_result).value();
 
+    AddDisplay(kDisplayId);
+
     zx::result<> create_result = controller_->CreateClient(display::ClientPriority::kCompositor,
                                                            std::move(coordinator_server_end),
                                                            std::move(listener_client_end));
@@ -235,6 +239,18 @@ class ClientTest : public ::testing::Test {
     client_ = controller_->ClientsForTesting().GetClientOwningDisplays();
     ASSERT_EQ(display::ClientPriority::kCompositor, client_->priority());
     ASSERT_EQ(ClientId(1), client_->id());
+  }
+
+  void AddDisplay(display::DisplayId display_id) {
+    auto added_display_info = std::make_unique<AddedDisplayInfo>();
+    added_display_info->display_id = display_id;
+    added_display_info->pixel_formats = {display::PixelFormat::kB8G8R8A8};
+    added_display_info->preferred_modes = {
+        display::Mode(
+            {.active_width = 640, .active_height = 480, .refresh_rate_millihertz = 60'000}),
+    };
+    controller_->OnDisplayAdded(std::move(added_display_info));
+    driver_runtime_.RunUntilIdle();
   }
 
   // `PrepareStop()` releases the client's remaining images, and then its
@@ -250,6 +266,7 @@ class ClientTest : public ::testing::Test {
     controller_.reset();
     mock_engine_.CheckAllCallsReplayed();
     driver_runtime_.ShutdownAllDispatchers(/*dut_initial_dispatcher=*/nullptr);
+    mock_engine_.CheckAllCallsReplayed();
   }
 
   // Runs `Controller::PrepareStop()`, and waits for its last engine call.
@@ -467,8 +484,8 @@ class ClientTest : public ::testing::Test {
   fdf::UnownedSynchronizedDispatcher driver_dispatcher_ = driver_runtime_.GetForegroundDispatcher();
   fdf::UnownedSynchronizedDispatcher engine_dispatcher_ =
       driver_runtime_.StartBackgroundDispatcher();
-  testing::MockEngineFidl mock_engine_;
 
+  testing::MockEngineFidl mock_engine_;
   MockCoordinatorListener mock_coordinator_listener;
   std::optional<fidl::ServerBindingRef<fuchsia_hardware_display::CoordinatorListener>>
       listener_server_binding_;
@@ -484,25 +501,47 @@ class ClientTest : public ::testing::Test {
   bool prepare_stop_called_ = false;
 };
 
-TEST_F(ClientTest, ClientVSyncDelivery) {
+TEST_F(ClientTest, ClientConfigLatchedDelivery) {
   constexpr display::DriverConfigStamp kDriverStampValue(1);
   constexpr display::ConfigStamp kClientStampValue(2);
+  constexpr zx::time_monotonic kLatchTimestamp(123'456'789);
 
   client_->UpdateConfigStampMapping({
+      .display_id = kDisplayId,
       .driver_stamp = kDriverStampValue,
       .client_stamp = kClientStampValue,
   });
 
-  client_->OnDisplayVsync(display::kInvalidDisplayId, 0, kDriverStampValue);
+  client_->OnDisplayConfigLatched(kDisplayId, kLatchTimestamp, kDriverStampValue);
 
   driver_runtime_.RunUntilIdle();
-  EXPECT_EQ(mock_coordinator_listener.latest_displayed_config_stamp(), kClientStampValue);
+  EXPECT_EQ(mock_coordinator_listener.latest_latched_display_id(), kDisplayId);
+  EXPECT_EQ(mock_coordinator_listener.latest_latched_timestamp(), kLatchTimestamp);
+  EXPECT_EQ(mock_coordinator_listener.latest_latched_config_stamp(), kClientStampValue);
+}
+
+TEST_F(ClientTest, ClientVsync2Delivery) {
+  constexpr zx::time_monotonic kVsyncTimestamp(987'654'321);
+
+  client_->OnDisplayVsync2(kDisplayId, kVsyncTimestamp);
+
+  driver_runtime_.RunUntilIdle();
+  EXPECT_EQ(mock_coordinator_listener.latest_vsync_display_id(), kDisplayId);
+  EXPECT_EQ(mock_coordinator_listener.latest_vsync_timestamp(), kVsyncTimestamp);
+  EXPECT_EQ(mock_coordinator_listener.latest_vsync_cookie(), display::kInvalidVsyncAckCookie);
 }
 
 TEST_F(ClientTest, ClientVSyncPeerClosed) {
+  client_->UpdateConfigStampMapping({
+      .display_id = kDisplayId,
+      .driver_stamp = display::DriverConfigStamp(1),
+      .client_stamp = display::ConfigStamp(2),
+  });
   listener_server_binding_->Close(ZX_OK);
+  driver_runtime_.RunUntilIdle();
 
-  client_->OnDisplayVsync(display::kInvalidDisplayId, 0, display::kInvalidDriverConfigStamp);
+  client_->OnDisplayVsync2(kDisplayId, zx::time_monotonic(0));
+  client_->OnDisplayConfigLatched(kDisplayId, zx::time_monotonic(0), display::DriverConfigStamp(1));
 }
 
 TEST_F(ClientTest, ClientMustDrainUntilThrottledPendingStamps) {
@@ -512,13 +551,14 @@ TEST_F(ClientTest, ClientMustDrainUntilThrottledPendingStamps) {
 
   for (size_t i = 0; i < kNumPendingStamps; i++) {
     client_->UpdateConfigStampMapping({
+        .display_id = kDisplayId,
         .driver_stamp = display::DriverConfigStamp(kDriverStampValues[i]),
         .client_stamp = display::ConfigStamp(kClientStampValues[i]),
     });
   }
 
-  client_->OnDisplayVsync(display::kInvalidDisplayId, 0,
-                          display::DriverConfigStamp(kDriverStampValues.back()));
+  client_->OnDisplayConfigLatched(kDisplayId, zx::time_monotonic(0),
+                                  display::DriverConfigStamp(kDriverStampValues.back()));
 
   EXPECT_EQ(client_->pending_displayed_config_stamps().size(), 1u);
   EXPECT_EQ(client_->pending_displayed_config_stamps().front().driver_stamp,
@@ -528,6 +568,7 @@ TEST_F(ClientTest, ClientMustDrainUntilThrottledPendingStamps) {
 TEST_F(ClientTest, PerDisplayConfigStampPruningPreservesOtherDisplay) {
   constexpr display::DisplayId kDisplay1(1);
   constexpr display::DisplayId kDisplay2(2);
+  AddDisplay(kDisplay2);
 
   client_->UpdateConfigStampMapping({
       .display_id = kDisplay1,
@@ -540,21 +581,22 @@ TEST_F(ClientTest, PerDisplayConfigStampPruningPreservesOtherDisplay) {
       .client_stamp = display::ConfigStamp(20),
   });
 
-  // A VSync on display 2 must not prune display 1's earlier pending stamp.
-  client_->OnDisplayVsync(kDisplay2, 0, display::DriverConfigStamp(2));
+  // A latch on display 2 must not prune display 1's earlier pending stamp.
+  client_->OnDisplayConfigLatched(kDisplay2, zx::time_monotonic(0), display::DriverConfigStamp(2));
   driver_runtime_.RunUntilIdle();
-  EXPECT_EQ(mock_coordinator_listener.latest_displayed_config_stamp(), display::ConfigStamp(20));
+  EXPECT_EQ(mock_coordinator_listener.latest_latched_config_stamp(), display::ConfigStamp(20));
   EXPECT_EQ(client_->pending_displayed_config_stamps().size(), 2u);
 
-  // Display 1's subsequent VSync must still resolve to its client stamp.
-  client_->OnDisplayVsync(kDisplay1, 0, display::DriverConfigStamp(1));
+  // Display 1's subsequent latch must still resolve to its client stamp.
+  client_->OnDisplayConfigLatched(kDisplay1, zx::time_monotonic(0), display::DriverConfigStamp(1));
   driver_runtime_.RunUntilIdle();
-  EXPECT_EQ(mock_coordinator_listener.latest_displayed_config_stamp(), display::ConfigStamp(10));
+  EXPECT_EQ(mock_coordinator_listener.latest_latched_config_stamp(), display::ConfigStamp(10));
 }
 
 TEST_F(ClientTest, InterleavedPerDisplayConfigStampsAndMismatchedVsync) {
   constexpr display::DisplayId kDisplay1(1);
   constexpr display::DisplayId kDisplay2(2);
+  AddDisplay(kDisplay2);
 
   client_->UpdateConfigStampMapping({
       .display_id = kDisplay1,
@@ -577,18 +619,17 @@ TEST_F(ClientTest, InterleavedPerDisplayConfigStampsAndMismatchedVsync) {
       .client_stamp = display::ConfigStamp(40),
   });
 
-  // Mismatched (kDisplay1, 2) delivers kInvalidConfigStamp without evicting any stamps.
-  client_->OnDisplayVsync(kDisplay1, 0, display::DriverConfigStamp(2));
+  // Mismatched (kDisplay1, 2) delivers no OnConfigLatched and evicts no stamps.
+  client_->OnDisplayConfigLatched(kDisplay1, zx::time_monotonic(0), display::DriverConfigStamp(2));
   driver_runtime_.RunUntilIdle();
-  EXPECT_EQ(mock_coordinator_listener.latest_displayed_config_stamp(),
-            display::kInvalidConfigStamp);
+  EXPECT_TRUE(mock_coordinator_listener.latched_events().empty());
   EXPECT_EQ(client_->pending_displayed_config_stamps().size(), 4u);
 
-  // VSync (kDisplay2, 4) evicts (kDisplay2, 2) while preserving (kDisplay1, 1),
+  // Latch (kDisplay2, 4) evicts (kDisplay2, 2) while preserving (kDisplay1, 1),
   // (kDisplay1, 3), and (kDisplay2, 4).
-  client_->OnDisplayVsync(kDisplay2, 0, display::DriverConfigStamp(4));
+  client_->OnDisplayConfigLatched(kDisplay2, zx::time_monotonic(0), display::DriverConfigStamp(4));
   driver_runtime_.RunUntilIdle();
-  EXPECT_EQ(mock_coordinator_listener.latest_displayed_config_stamp(), display::ConfigStamp(40));
+  EXPECT_EQ(mock_coordinator_listener.latest_latched_config_stamp(), display::ConfigStamp(40));
   const auto& pending = client_->pending_displayed_config_stamps();
   ASSERT_EQ(pending.size(), 3u);
   auto it = pending.begin();
@@ -602,18 +643,19 @@ TEST_F(ClientTest, InterleavedPerDisplayConfigStampsAndMismatchedVsync) {
   EXPECT_EQ(it->driver_stamp, display::DriverConfigStamp(4));
 
   // Both kDisplay1 stamps remain resolvable.
-  client_->OnDisplayVsync(kDisplay1, 0, display::DriverConfigStamp(1));
+  client_->OnDisplayConfigLatched(kDisplay1, zx::time_monotonic(0), display::DriverConfigStamp(1));
   driver_runtime_.RunUntilIdle();
-  EXPECT_EQ(mock_coordinator_listener.latest_displayed_config_stamp(), display::ConfigStamp(10));
+  EXPECT_EQ(mock_coordinator_listener.latest_latched_config_stamp(), display::ConfigStamp(10));
 
-  client_->OnDisplayVsync(kDisplay1, 0, display::DriverConfigStamp(3));
+  client_->OnDisplayConfigLatched(kDisplay1, zx::time_monotonic(0), display::DriverConfigStamp(3));
   driver_runtime_.RunUntilIdle();
-  EXPECT_EQ(mock_coordinator_listener.latest_displayed_config_stamp(), display::ConfigStamp(30));
+  EXPECT_EQ(mock_coordinator_listener.latest_latched_config_stamp(), display::ConfigStamp(30));
 }
 
 TEST_F(ClientTest, OnDisplaysChangedRemovesOnlyRemovedDisplayStamps) {
   constexpr display::DisplayId kDisplay1(1);
   constexpr display::DisplayId kDisplay2(2);
+  AddDisplay(kDisplay2);
 
   client_->UpdateConfigStampMapping({
       .display_id = kDisplay1,
@@ -632,9 +674,9 @@ TEST_F(ClientTest, OnDisplaysChangedRemovesOnlyRemovedDisplayStamps) {
   ASSERT_EQ(client_->pending_displayed_config_stamps().size(), 1u);
   EXPECT_EQ(client_->pending_displayed_config_stamps().front().display_id, kDisplay2);
 
-  client_->OnDisplayVsync(kDisplay2, 0, display::DriverConfigStamp(2));
+  client_->OnDisplayConfigLatched(kDisplay2, zx::time_monotonic(0), display::DriverConfigStamp(2));
   driver_runtime_.RunUntilIdle();
-  EXPECT_EQ(mock_coordinator_listener.latest_displayed_config_stamp(), display::ConfigStamp(20));
+  EXPECT_EQ(mock_coordinator_listener.latest_latched_config_stamp(), display::ConfigStamp(20));
 }
 
 TEST_F(ClientTest, ClientClosesFidlConnection) {
@@ -1305,15 +1347,15 @@ TEST_F(MultiDisplayClientTest, SubmitConfigStalledDisplay1AndReadyDisplay2Record
   }
   CommitConfig(display::ConfigStamp(2));
 
-  // Route VSyncs through Controller::OnDisplayVsync() and ClientSet::DispatchLegacyEngineVsync():
+  // Route VSyncs through Controller::OnDisplayVsync() and ClientSet::DispatchOnDisplayConfigLatched():
   // display 1 should report stamp 1 (stalled on old image), display 2 should report stamp 2.
   controller_->OnDisplayVsync(kDisplay1, zx::time_monotonic(100), d1_driver_stamp);
   controller_->OnDisplayVsync(kDisplay2, zx::time_monotonic(200), d2_driver_stamp);
   driver_runtime_.RunUntilIdle();
 
-  ASSERT_GE(mock_listener_.vsync_events().size(), 2u);
-  const auto& ev1 = mock_listener_.vsync_events()[mock_listener_.vsync_events().size() - 2];
-  const auto& ev2 = mock_listener_.vsync_events()[mock_listener_.vsync_events().size() - 1];
+  ASSERT_GE(mock_listener_.latched_events().size(), 2u);
+  const auto& ev1 = mock_listener_.latched_events()[mock_listener_.latched_events().size() - 2];
+  const auto& ev2 = mock_listener_.latched_events()[mock_listener_.latched_events().size() - 1];
   EXPECT_EQ(ev1, std::make_pair(kDisplay1, display::ConfigStamp(1)));
   EXPECT_EQ(ev2, std::make_pair(kDisplay2, display::ConfigStamp(2)));
 
