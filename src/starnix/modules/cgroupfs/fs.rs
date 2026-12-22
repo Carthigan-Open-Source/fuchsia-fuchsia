@@ -17,16 +17,16 @@ use starnix_uapi::file_mode::FileMode;
 use starnix_uapi::{CGROUP_SUPER_MAGIC, CGROUP2_SUPER_MAGIC, errno, error, mode, statfs};
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
-use crate::directory::{CgroupDirectory, CgroupDirectoryHandle};
+use crate::directory::CgroupDirectory;
 
 pub struct CgroupV1Fs {
     /// Root cgroup of this hierarchy, held to keep the hierarchy alive while mounted.
     _root: Arc<CgroupRoot>,
 
-    /// All directory nodes of the filesystem. Held to keep the [`DirectoryNodes`] allocation
-    /// alive while [`CgroupDirectory`] nodes hold `Weak` references to it.
+    /// All non-root directory nodes of the filesystem. Held to keep the [`DirectoryNodes`]
+    /// allocation alive while [`CgroupDirectory`] nodes hold `Weak` references to it.
     _dir_nodes: Arc<DirectoryNodes>,
 
     /// Name of this filesystem, which is also the name of the cgroup v1 hierarchy.
@@ -108,16 +108,14 @@ impl CgroupV1Fs {
 
         let hierarchy_key = CgroupV1Key { controllers, name };
 
-        let dir_nodes =
-            DirectoryNodes::new(Arc::downgrade(&root), CgroupVersion::V1(hierarchy_key));
-        let root_dir = dir_nodes.root.clone();
+        let dir_nodes = DirectoryNodes::new(CgroupVersion::V1(hierarchy_key));
         let fs = FileSystem::new(
             kernel,
             CacheMode::Uncached,
             CgroupV1Fs { _dir_nodes: dir_nodes.clone(), _root: root.clone(), name: fs_name },
             options,
         )?;
-        root_dir.create_root_interface_files(&fs);
+        let root_dir = CgroupDirectory::new_root(Arc::downgrade(&root), &fs, &dir_nodes);
         let root_ino = fs.allocate_ino();
         fs.create_root_with_info(
             root_ino,
@@ -141,8 +139,8 @@ impl FileSystemOps for CgroupV1Fs {
 }
 
 pub struct CgroupV2Fs {
-    /// All directory nodes of the filesystem. Held to keep the [`DirectoryNodes`] allocation
-    /// alive while [`CgroupDirectory`] nodes hold `Weak` references to it.
+    /// All non-root directory nodes of the filesystem. Held to keep the [`DirectoryNodes`]
+    /// allocation alive while [`CgroupDirectory`] nodes hold `Weak` references to it.
     _dir_nodes: Arc<DirectoryNodes>,
 }
 
@@ -152,20 +150,19 @@ impl CgroupV2Fs {
         options: FileSystemOptions,
     ) -> Result<FileSystemHandle, Errno> {
         let kernel = current_task.kernel();
-        let dir_nodes =
-            DirectoryNodes::new(Arc::downgrade(&kernel.cgroups.cgroup2), CgroupVersion::V2);
-        let root = dir_nodes.root.clone();
+        let dir_nodes = DirectoryNodes::new(CgroupVersion::V2);
         let fs = FileSystem::new(
             kernel,
             CacheMode::Uncached,
             CgroupV2Fs { _dir_nodes: dir_nodes.clone() },
             options,
         )?;
-        root.create_root_interface_files(&fs);
+        let root_dir =
+            CgroupDirectory::new_root(Arc::downgrade(&kernel.cgroups.cgroup2), &fs, &dir_nodes);
         let root_ino = fs.allocate_ino();
         fs.create_root_with_info(
             root_ino,
-            root,
+            root_dir,
             FsNodeInfo::new(mode!(IFDIR, 0o555), FsCred::root()),
         );
         dir_nodes.populate_from_root(&fs, &kernel.cgroups.cgroup2, FsCred::root())?;
@@ -189,12 +186,8 @@ pub(crate) enum CgroupVersion {
     V2,
 }
 
-/// All directory nodes of a cgroup hierarchy.
+/// All non-root directory nodes of a cgroup hierarchy.
 pub(crate) struct DirectoryNodes {
-    /// [`CgroupRoot`]'s directory handle. The [`FileSystem`] owns the `FsNode` of the root, and so
-    /// we do not have an [`FsNodeHandle`] of the root.
-    root: CgroupDirectoryHandle,
-
     /// All non-root cgroup directories, keyed by cgroup's ID. Every non-root cgroup has a
     /// corresponding node.
     nodes: LockDepMutex<HashMap<u64, FsNodeHandle>, CgroupDirectoryNodesLock>,
@@ -204,15 +197,8 @@ pub(crate) struct DirectoryNodes {
 }
 
 impl DirectoryNodes {
-    pub(crate) fn new(
-        root_cgroup: Weak<CgroupRoot>,
-        version: CgroupVersion,
-    ) -> Arc<DirectoryNodes> {
-        Arc::new_cyclic(|weak_self| Self {
-            root: CgroupDirectory::new_root(root_cgroup, weak_self.clone()),
-            nodes: Default::default(),
-            version,
-        })
+    pub(crate) fn new(version: CgroupVersion) -> Arc<DirectoryNodes> {
+        Arc::new(Self { nodes: Default::default(), version })
     }
 
     /// Looks for the corresponding node in the filesystem, errors if not found.
@@ -236,12 +222,7 @@ impl DirectoryNodes {
         mode: FileMode,
         owner: FsCred,
     ) -> FsNodeHandle {
-        let directory = CgroupDirectory::new(
-            Arc::downgrade(cgroup) as Weak<dyn CgroupOps>,
-            fs,
-            self,
-            owner.clone(),
-        );
+        let directory = CgroupDirectory::new(Arc::downgrade(cgroup), fs, self, owner.clone());
         // Per `mkdir(2)`: "The argument mode specifies the file mode bits to be
         // applied when a new directory is created."
         let node = fs.create_node_and_allocate_node_id(
@@ -327,11 +308,77 @@ mod test {
             let dir_nodes = cgroupfs._dir_nodes.clone();
             assert!(dir_nodes.nodes.lock().is_empty(), "new filesystem does not contain nodes");
 
-            let root_dir = dir_nodes.root.clone();
-            assert!(root_dir.has_interface_files(), "root directory is initialized");
+            let root_node = fs.root();
+            let root_dir = root_node.node.downcast_ops::<CgroupDirectory>().expect("downcast_ops");
+            assert!(
+                root_dir.lookup(root_node, current_task, "cgroup.procs".into()).is_ok(),
+                "root directory has core interface files"
+            );
         })
         .await;
     }
+
+    #[::fuchsia::test]
+    async fn test_interface_files_static_vs_dynamic() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let registry = kernel.expando.get::<FsRegistry>();
+            registry.register_singleton(
+                b"cgroup2".into(),
+                FileSystemTypeFlags::empty(),
+                CgroupV2Fs::new_fs,
+            );
+            registry.register(b"cgroup".into(), FileSystemTypeFlags::empty(), CgroupV1Fs::new_fs);
+
+            let v2_fs = current_task
+                .create_filesystem(b"cgroup2".into(), Default::default())
+                .expect("create_filesystem v2");
+            let v2_root_node = v2_fs.root();
+            let v2_root_dir =
+                v2_root_node.node.downcast_ops::<CgroupDirectory>().expect("downcast_ops");
+            assert!(!v2_root_dir.is_dynamic(), "v2 root should use static interface files");
+
+            let v2_child_node = v2_root_dir
+                .mkdir(
+                    &v2_root_node.node,
+                    current_task,
+                    "v2_child".into(),
+                    FileMode::default(),
+                    FsCred::root(),
+                )
+                .expect("mkdir v2 child");
+            let v2_child_dir =
+                v2_child_node.downcast_ops::<CgroupDirectory>().expect("downcast_ops");
+            assert!(v2_child_dir.is_dynamic(), "v2 non-root should use dynamic interface files");
+
+            let v1_options = FileSystemOptions {
+                params: MountParams::parse(b"memory".into()).unwrap(),
+                ..Default::default()
+            };
+            let v1_fs = current_task
+                .create_filesystem(b"cgroup".into(), v1_options)
+                .expect("create_filesystem v1");
+            let v1_root_node = v1_fs.root();
+            let v1_root_dir =
+                v1_root_node.node.downcast_ops::<CgroupDirectory>().expect("downcast_ops");
+            assert!(!v1_root_dir.is_dynamic(), "v1 root should use static interface files");
+
+            let v1_child_node = v1_root_dir
+                .mkdir(
+                    &v1_root_node.node,
+                    current_task,
+                    "v1_child".into(),
+                    FileMode::default(),
+                    FsCred::root(),
+                )
+                .expect("mkdir v1 child");
+            let v1_child_dir =
+                v1_child_node.downcast_ops::<CgroupDirectory>().expect("downcast_ops");
+            assert!(!v1_child_dir.is_dynamic(), "v1 non-root should use static interface files");
+        })
+        .await;
+    }
+
     #[::fuchsia::test]
     async fn test_cgroup_v1_remount_preserves_tree() {
         spawn_kernel_and_run(async move |current_task| {
@@ -348,10 +395,9 @@ mod test {
                 let fs1 = current_task
                     .create_filesystem(b"cgroup".into(), options.clone())
                     .expect("create_filesystem");
-                let cgroupfs1 = fs1.downcast_ops::<CgroupV1Fs>().expect("downcast_ops");
-                let dir_nodes1 = cgroupfs1._dir_nodes.clone();
-                let root_dir1 = dir_nodes1.root.clone();
                 let root_node1 = fs1.root();
+                let root_dir1 =
+                    root_node1.node.downcast_ops::<CgroupDirectory>().expect("downcast_ops");
 
                 root_dir1
                     .mkdir(
@@ -371,10 +417,9 @@ mod test {
             let fs2 = current_task
                 .create_filesystem(b"cgroup".into(), options)
                 .expect("create_filesystem");
-            let cgroupfs2 = fs2.downcast_ops::<CgroupV1Fs>().expect("downcast_ops");
-            let dir_nodes2 = cgroupfs2._dir_nodes.clone();
-            let root_dir2 = dir_nodes2.root.clone();
             let root_node2 = fs2.root();
+            let root_dir2 =
+                root_node2.node.downcast_ops::<CgroupDirectory>().expect("downcast_ops");
 
             let lookup_result2 = root_dir2.lookup(root_node2, current_task, "test_child".into());
             assert!(lookup_result2.is_ok(), "child cgroup should be preserved on remount");
