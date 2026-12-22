@@ -12,7 +12,6 @@ load("//tools/fidl/gidl:gidl.bzl", "gidl")
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange
 gidl(
     name = "cpp_goldens",
     fidl = CONFORMANCE_SUITE_FIDL_TARGET,
@@ -135,4 +134,3 @@ verify_golden_files(
         "//tools/fidl:__subpackages__",
     ],
 )
-# LINT.ThenChange(BUILD.gn)

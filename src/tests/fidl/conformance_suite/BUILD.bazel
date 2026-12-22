@@ -6,14 +6,12 @@ load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:transformer=visibility
 _CONFORMANCE_SUITE_VISIBILITY = [
-    ":__pkg__",
     "//sdk/lib/fidl/cpp/tests/conformance:__pkg__",
+    "//sdk/lib/fidl/cpp/wire/tests/conformance:__pkg__",
     "//sdk/lib/fidl/hlcpp/tests/conformance:__pkg__",
     "//src/developer/fuchsia-controller:__pkg__",
     "//src/lib/dynfidl/rust:__pkg__",
-    "//sdk/lib/fidl/cpp/wire/tests/conformance:__pkg__",
     "//src/lib/fidl/rust:__pkg__",
     "//src/lib/fidl/rust_next/conformance:__pkg__",
     "//src/lib/fidl_codec/rust:__pkg__",

@@ -54,6 +54,8 @@ hlcpp_bindings_libraries_visibility = [
     "//src/sys/test_manager/fidl/fuchsia.test.debug:__pkg__",
     "//src/testing/fidl:__pkg__",
     "//src/tests/benchmarks/fidl/benchmark_suite:__pkg__",
+    # Bazel-only.
+    # @bazel2gn:skip
     "//src/tests/fidl/conformance_suite:__pkg__",
     "//src/tests/fidl/dangerous_identifiers:__pkg__",
     "//src/tests/fidl/dynsuite/client_suite/fidl:__pkg__",
