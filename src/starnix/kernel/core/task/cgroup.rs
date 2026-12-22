@@ -12,8 +12,8 @@ use crate::task::{Kernel, Pid, Task, TaskFlags, ThreadGroup};
 use crate::vfs::{FsStr, FsString, PathBuilder};
 use starnix_logging::{CATEGORY_STARNIX, log_warn, track_stub};
 use starnix_sync::{
-    CgroupChildrenLock, CgroupPidTableLock, CgroupStateLock, CgroupV1Level, LockDepGuard,
-    LockDepMutex, LockGuarded, allow_subclass,
+    CgroupChildrenLock, CgroupPidTableLock, CgroupStateLock, CgroupSubtreeControlLock,
+    CgroupV1Level, LockDepGuard, LockDepMutex, LockGuarded, allow_subclass,
 };
 use starnix_uapi::errors::Errno;
 use starnix_uapi::signals::SIGKILL;
@@ -355,7 +355,8 @@ pub trait CgroupOps: Send + Sync + 'static {
     fn get_subtree_control(&self) -> Result<BTreeSet<ControllerType>, Errno>;
 
     /// Enables and disables cgroup v2 controllers for this cgroup's immediate children
-    /// (`cgroup.subtree_control`). Callers must ensure `enable` and `disable` are disjoint.
+    /// (`cgroup.subtree_control`). Only valid on cgroup v2 hierarchies; callers must ensure
+    /// `enable` and `disable` are disjoint.
     ///
     /// Errors with:
     /// - `ENODEV` if the cgroup has been deleted.
@@ -452,6 +453,11 @@ fn sync_task_scheduler_role(task: &Task) {
     }
 }
 
+/// Marker state guarded by [`CgroupRoot::subtree_control_lock`] to prove at compile time that
+/// hierarchy-wide `subtree_control` serialization is held.
+#[derive(Debug, Default)]
+struct SubtreeControlLock;
+
 /// `CgroupRoot` is the root of the cgroup hierarchy. The root cgroup is different from the rest of
 /// the cgroups in a cgroup hierarchy (sub-cgroups of the root) in a few ways:
 ///
@@ -474,6 +480,10 @@ pub struct CgroupRoot {
     /// Set on the cgroup v2 root once a cgroup v1 `cpuset` hierarchy is mounted.
     v1_cpuset_mounted: LockGuarded<AtomicBool, CgroupV1State>,
 
+    /// Serializes `cgroup.subtree_control` updates across this hierarchy so parent validation
+    /// and child availability updates cannot race with concurrent child updates.
+    subtree_control_lock: LockDepMutex<SubtreeControlLock, CgroupSubtreeControlLock>,
+
     /// Look up cgroup by pid. Must be locked before child states.
     pid_table: LockDepMutex<CgroupPidTable, CgroupPidTableLock>,
 
@@ -493,6 +503,7 @@ impl CgroupRoot {
             hierarchy_id,
             controllers,
             v1_cpuset_mounted: LockGuarded::new(AtomicBool::new(false)),
+            subtree_control_lock: Default::default(),
             pid_table: Default::default(),
             children: Default::default(),
             weak_self: weak_self.clone(),
@@ -651,10 +662,12 @@ impl CgroupOps for CgroupRoot {
         enable: &BTreeSet<ControllerType>,
         disable: &BTreeSet<ControllerType>,
     ) -> Result<(), Errno> {
+        debug_assert!(self.is_cgroup2());
+        let subtree_control_lock = self.subtree_control_lock.lock();
         if !enable.is_subset(&self.get_available_controllers()?) {
             return error!(ENOENT);
         }
-        self.children.lock().update_subtree_control(enable, disable)
+        self.children.lock().update_subtree_control(enable, disable, &subtree_control_lock)
     }
 }
 
@@ -741,7 +754,9 @@ impl CgroupChildren {
         &mut self,
         enable: &BTreeSet<ControllerType>,
         disable: &BTreeSet<ControllerType>,
+        _subtree_control_lock: &LockDepGuard<'_, SubtreeControlLock>,
     ) -> Result<(), Errno> {
+        debug_assert!(enable.is_disjoint(disable));
         let mut new_subtree_control = self.subtree_control.clone();
         for controller in enable {
             new_subtree_control.insert(*controller);
@@ -753,37 +768,23 @@ impl CgroupChildren {
             return Ok(());
         }
 
-        let children = self.get_children();
-        if !disable.is_empty() {
+        if !self.children.is_empty() && !self.subtree_control.is_disjoint(disable) {
             // Per https://docs.kernel.org/admin-guide/cgroup-v2.html#controlling-controllers:
             // "A controller can't be disabled if one or more children have it enabled."
-            // Remove disabled controllers from each child's `available_controllers` under the
-            // same child lock acquisition that checks `child.subtree_control`, so a child cannot
-            // concurrently enable a controller while its parent is disabling it.
-            for (i, child) in children.iter().enumerate() {
+            // `_subtree_control_lock` serializes all `update_subtree_control` calls across the
+            // hierarchy, so no child can enable a controller between this read-only check and the
+            // update pass below.
+            for child in self.children.values() {
                 let _token = allow_subclass();
-                let mut child_state = child.state.lock();
-                if !child_state.children.subtree_control.is_disjoint(disable) {
-                    drop(child_state);
-                    for prev_child in &children[..i] {
-                        let _token = allow_subclass();
-                        prev_child.state.lock().available_controllers =
-                            self.subtree_control.clone();
-                    }
+                if !child.state.lock().children.subtree_control.is_disjoint(disable) {
                     return error!(EBUSY);
                 }
-                child_state.available_controllers.retain(|c| !disable.contains(c));
             }
         }
 
-        // Apply newly enabled controllers only after `disable` has been validated across all
-        // children, so no child can observe and enable a newly added controller before a sibling
-        // rejects the update with `EBUSY`.
-        if !enable.is_empty() {
-            for child in &children {
-                let _token = allow_subclass();
-                child.state.lock().available_controllers = new_subtree_control.clone();
-            }
+        for child in self.children.values() {
+            let _token = allow_subclass();
+            child.state.lock().available_controllers = new_subtree_control.clone();
         }
 
         self.subtree_control = new_subtree_control;
@@ -1301,15 +1302,12 @@ impl CgroupOps for Cgroup {
         enable: &BTreeSet<ControllerType>,
         disable: &BTreeSet<ControllerType>,
     ) -> Result<(), Errno> {
+        let root = self.root()?;
+        debug_assert!(root.is_cgroup2());
+        let subtree_control_lock = root.subtree_control_lock.lock();
         // Hold `pid_table` when enabling controllers so `move_process_into_cgroup` cannot migrate a
         // process into or out of `self` mid-check (`CgroupPidTableLock => CgroupStateLock`).
-        let root;
-        let _pid_table = if !enable.is_empty() {
-            root = self.root()?;
-            Some(root.pid_table.lock())
-        } else {
-            None
-        };
+        let _pid_table = if !enable.is_empty() { Some(root.pid_table.lock()) } else { None };
         let mut state = self.state.lock();
         if state.deleted {
             return error!(ENODEV);
@@ -1326,7 +1324,7 @@ impl CgroupOps for Cgroup {
                 return error!(EBUSY);
             }
         }
-        state.children.update_subtree_control(enable, disable)
+        state.children.update_subtree_control(enable, disable, &subtree_control_lock)
     }
 }
 
@@ -1395,6 +1393,7 @@ impl CpusetOps for Cgroup {
 
 #[cfg(test)]
 mod test {
+    use super::ControllerType::{Blkio, Cpu, Cpuset, Memory};
     use super::*;
     use crate::task::ExitStatus;
     use crate::testing::spawn_kernel_and_run;
@@ -1587,106 +1586,176 @@ mod test {
         .await;
     }
 
+    fn controller_set(list: &[ControllerType]) -> BTreeSet<ControllerType> {
+        list.iter().copied().collect()
+    }
+
+    fn update_subtree_control(
+        cgroup: &impl CgroupOps,
+        enable: &[ControllerType],
+        disable: &[ControllerType],
+    ) -> Result<(), Errno> {
+        cgroup.update_subtree_control(&controller_set(enable), &controller_set(disable))
+    }
+
+    #[track_caller]
+    fn assert_subtree_control_propagated(
+        parent: &impl CgroupOps,
+        children: &[&CgroupHandle],
+        expected: &[ControllerType],
+    ) {
+        let expected = controller_set(expected);
+        assert_eq!(parent.get_subtree_control().expect("get parent subtree_control"), expected);
+        for (i, child) in children.iter().enumerate() {
+            assert_eq!(
+                child.get_available_controllers().expect("get child controllers"),
+                expected,
+                "child {i} available controllers"
+            );
+        }
+    }
+
     #[::fuchsia::test]
-    async fn cgroup_subtree_control_and_no_internal_process_constraint() {
+    async fn cgroup_subtree_control_propagation() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             let root = &kernel.cgroups.cgroup2;
-            let empty = BTreeSet::new();
-            let memory_set = BTreeSet::from([ControllerType::Memory]);
-            let cpu_memory_set = BTreeSet::from([ControllerType::Cpu, ControllerType::Memory]);
 
             assert_eq!(
                 root.get_available_controllers().expect("get root controllers"),
-                BTreeSet::from([
-                    ControllerType::Cpu,
-                    ControllerType::Cpuset,
-                    ControllerType::Memory,
-                    ControllerType::Blkio,
-                ])
+                controller_set(&[Cpu, Cpuset, Memory, Blkio])
             );
             assert!(root.get_subtree_control().expect("get root subtree_control").is_empty());
 
             let parent = root.new_child("parent".into()).expect("create parent");
             assert!(parent.get_available_controllers().expect("get parent controllers").is_empty());
 
-            // Cannot enable unavailable controller in child before parent enables it, while
-            // disabling an already-disabled (and unavailable) controller is a no-op.
-            assert_eq!(parent.update_subtree_control(&memory_set, &empty), error!(ENOENT));
-            parent
-                .update_subtree_control(&empty, &memory_set)
+            // Cannot enable an unavailable controller before the parent enables it; disabling an
+            // already-disabled (and unavailable) controller is a no-op.
+            assert_eq!(update_subtree_control(parent.as_ref(), &[Memory], &[]), error!(ENOENT));
+            update_subtree_control(parent.as_ref(), &[], &[Memory])
                 .expect("disabling unavailable controller is a no-op");
 
-            // Root can enable controllers in subtree_control, propagating availability to child.
-            root.update_subtree_control(&cpu_memory_set, &empty)
+            // Enabling controllers on root propagates to existing and newly created children.
+            update_subtree_control(root.as_ref(), &[Cpu, Memory], &[])
                 .expect("enable cpu and memory on root");
-            assert_eq!(
-                root.get_subtree_control().expect("get root subtree_control"),
-                cpu_memory_set
-            );
-            assert_eq!(
-                parent.get_available_controllers().expect("get parent controllers"),
-                cpu_memory_set
-            );
+            assert_subtree_control_propagated(root.as_ref(), &[&parent], &[Cpu, Memory]);
 
-            // Child created after subtree_control update inherits available_controllers.
             let sibling = root.new_child("sibling".into()).expect("create sibling");
             assert_eq!(
                 sibling.get_available_controllers().expect("get sibling controllers"),
-                cpu_memory_set
+                controller_set(&[Cpu, Memory])
             );
 
-            // Enabling cpu on `sibling` (index 1 after `parent` in `root`'s BTreeMap) causes
-            // disabling cpu on `root` to fail with EBUSY and roll back `parent`'s
-            // available_controllers.
-            let cpu_set = BTreeSet::from([ControllerType::Cpu]);
-            sibling.update_subtree_control(&cpu_set, &empty).expect("enable cpu on sibling");
-            assert_eq!(root.update_subtree_control(&empty, &cpu_set), error!(EBUSY));
-            assert_eq!(
-                parent.get_available_controllers().expect("parent controllers rolled back"),
-                cpu_memory_set
-            );
-            sibling.update_subtree_control(&empty, &cpu_set).expect("disable cpu on sibling");
-
-            // Enabling memory on `parent` makes it available to `grandchild` and prevents root
-            // from disabling memory.
-            parent.update_subtree_control(&memory_set, &empty).expect("enable memory on parent");
+            // Multi-level propagation: enabling memory on `parent` propagates to `grandchild`, and
+            // disabling clears it so `root` can also disable memory.
+            update_subtree_control(parent.as_ref(), &[Memory], &[])
+                .expect("enable memory on parent");
             let grandchild = parent.new_child("grandchild".into()).expect("create grandchild");
-            assert_eq!(
-                grandchild.get_available_controllers().expect("get grandchild controllers"),
-                memory_set
-            );
-            assert_eq!(root.update_subtree_control(&empty, &memory_set), error!(EBUSY));
+            assert_subtree_control_propagated(parent.as_ref(), &[&grandchild], &[Memory]);
 
-            // No internal process constraint: cannot add process to non-root cgroup with active
-            // subtree_control.
+            update_subtree_control(parent.as_ref(), &[], &[Memory])
+                .expect("disable memory on parent");
+            assert_subtree_control_propagated(parent.as_ref(), &[&grandchild], &[]);
+            update_subtree_control(root.as_ref(), &[], &[Memory]).expect("disable memory on root");
+            assert_subtree_control_propagated(root.as_ref(), &[&parent, &sibling], &[Cpu]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn cgroup_subtree_control_disable_busy_fails_without_partial_update() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root = &kernel.cgroups.cgroup2;
+            let parent = root.new_child("parent".into()).expect("create parent");
+            let sibling = root.new_child("sibling".into()).expect("create sibling");
+            update_subtree_control(root.as_ref(), &[Cpu, Memory], &[])
+                .expect("enable cpu and memory on root");
+
+            // Enabling cpu on `sibling` (ordered after `parent`) causes disabling cpu (or a mixed
+            // `+cpuset -cpu` update) on `root` to fail with EBUSY while leaving `root` and all
+            // children unchanged.
+            update_subtree_control(sibling.as_ref(), &[Cpu], &[]).expect("enable cpu on sibling");
+            assert_eq!(update_subtree_control(root.as_ref(), &[], &[Cpu]), error!(EBUSY));
+            assert_subtree_control_propagated(root.as_ref(), &[&parent, &sibling], &[Cpu, Memory]);
+            assert_eq!(update_subtree_control(root.as_ref(), &[Cpuset], &[Cpu]), error!(EBUSY));
+            assert_subtree_control_propagated(root.as_ref(), &[&parent, &sibling], &[Cpu, Memory]);
+
+            // Once `sibling` disables cpu, `root` can disable it.
+            update_subtree_control(sibling.as_ref(), &[], &[Cpu]).expect("disable cpu on sibling");
+            update_subtree_control(root.as_ref(), &[], &[Cpu]).expect("disable cpu on root");
+            assert_subtree_control_propagated(root.as_ref(), &[&parent, &sibling], &[Memory]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn cgroup_subtree_control_mixed_enable_and_disable() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root = &kernel.cgroups.cgroup2;
+            let parent = root.new_child("parent".into()).expect("create parent");
+            let sibling = root.new_child("sibling".into()).expect("create sibling");
+            update_subtree_control(root.as_ref(), &[Cpu, Memory], &[])
+                .expect("enable cpu and memory on root");
+
+            update_subtree_control(root.as_ref(), &[Cpuset], &[Cpu])
+                .expect("mixed +cpuset -cpu succeeds");
+            assert_subtree_control_propagated(
+                root.as_ref(),
+                &[&parent, &sibling],
+                &[Cpuset, Memory],
+            );
+
+            // Pairing an enable with an already-disabled controller succeeds and propagates the
+            // newly enabled controller.
+            update_subtree_control(root.as_ref(), &[Cpu], &[Blkio])
+                .expect("enable cpu alongside already-disabled blkio");
+            assert_subtree_control_propagated(
+                root.as_ref(),
+                &[&parent, &sibling],
+                &[Cpu, Cpuset, Memory],
+            );
+
+            update_subtree_control(root.as_ref(), &[], &[Cpuset]).expect("disable cpuset on root");
+            assert_subtree_control_propagated(root.as_ref(), &[&parent, &sibling], &[Cpu, Memory]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn cgroup_no_internal_process_constraint() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root = &kernel.cgroups.cgroup2;
+            let parent = root.new_child("parent".into()).expect("create parent");
+            update_subtree_control(root.as_ref(), &[Memory], &[]).expect("enable memory on root");
+            update_subtree_control(parent.as_ref(), &[Memory], &[])
+                .expect("enable memory on parent");
+            let grandchild = parent.new_child("grandchild".into()).expect("create grandchild");
+
+            // Cannot add a process to a non-root cgroup with active `subtree_control`.
             let task = current_task.clone_task_for_test(0, Some(SIGCHLD));
             assert_eq!(parent.add_process(task.thread_group()), error!(EBUSY));
 
-            // Moving process to grandchild (leaf) succeeds; moving from grandchild into `parent`
-            // fails with EBUSY without removing the process from grandchild; enabling
-            // subtree_control on grandchild while populated fails with EBUSY; moving back to root
-            // succeeds even though root has active subtree_control.
+            // Moving to leaf `grandchild` succeeds; moving back into `parent` fails with EBUSY
+            // without removing the process from `grandchild`; enabling `subtree_control` on the
+            // populated `grandchild` fails with EBUSY; moving back to `root` succeeds even though
+            // `root` has active `subtree_control`.
             grandchild.add_process(task.thread_group()).expect("add process to leaf grandchild");
             assert_eq!(parent.add_process(task.thread_group()), error!(EBUSY));
             assert_eq!(
                 root.get_cgroup(&task.pid).expect("task still in grandchild").as_ptr(),
                 Arc::as_ptr(&grandchild)
             );
-            assert_eq!(grandchild.update_subtree_control(&memory_set, &empty), error!(EBUSY));
+            assert_eq!(update_subtree_control(grandchild.as_ref(), &[Memory], &[]), error!(EBUSY));
             root.add_process(task.thread_group()).expect("move process back to root");
 
-            // Disabling memory on `parent` allows `parent` to accept processes and allows `root`
-            // to disable memory.
-            parent.update_subtree_control(&empty, &memory_set).expect("disable memory on parent");
-            assert!(
-                grandchild
-                    .get_available_controllers()
-                    .expect("get grandchild controllers")
-                    .is_empty()
-            );
+            // Disabling memory on `parent` allows `parent` to accept processes.
+            update_subtree_control(parent.as_ref(), &[], &[Memory])
+                .expect("disable memory on parent");
             parent.add_process(task.thread_group()).expect("add process to parent");
-            root.update_subtree_control(&empty, &memory_set).expect("disable memory on root");
         })
         .await;
     }
