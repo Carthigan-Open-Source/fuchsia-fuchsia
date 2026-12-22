@@ -33,7 +33,8 @@ const (
 	vidPIDHub     = "0409:55AA"
 	vidPIDStorage = "46F4:0001"
 
-	lsusbHeader = "ID    VID:PID   SPEED  MANUFACTURER PRODUCT"
+	lsusbHeader    = "ID    VID:PID   SPEED  MANUFACTURER PRODUCT"
+	busReadyMarker = "UsbHciSetBusInterface completed"
 
 	usbDiskSizeBytes = 10 * 1024 * 1024
 	pollTimeout      = 90 * time.Second
@@ -58,6 +59,8 @@ var (
 	mps0LineRe      = regexp.MustCompile(`^\s+bMaxPacketSize0\s+(\d+)\s*$`)
 	serialLineRe    = regexp.MustCompile(`^\s+iSerialNumber\s+\d+\s+(.+?)\s*$`)
 	lsblkLineRe     = regexp.MustCompile(`^([0-9]+)\s+10M\s+.*\blun0\b`)
+	// Matches a zxsh `ls` entry, including "?" when metadata() fails mid-unplug.
+	devfsEntryRe = regexp.MustCompile(`^[dcb?-]\s+\d+\s+\d+\s+(\S+)\s*$`)
 
 	crashMarkers = []string{
 		"ZIRCON KERNEL PANIC",
@@ -92,9 +95,10 @@ type usbDescriptorKey struct {
 }
 
 type xhciSession struct {
-	emu    *emulatortest.Instance
-	cancel context.CancelFunc
-	seq    int
+	emu      *emulatortest.Instance
+	cancel   context.CancelFunc
+	seq      int
+	busReady bool
 }
 
 func startXhciEmulator(t *testing.T, extraArgs ...string) *xhciSession {
@@ -124,14 +128,18 @@ func startXhciEmulator(t *testing.T, extraArgs ...string) *xhciSession {
 	return s
 }
 
-func (s *xhciSession) captureUntil(t *testing.T, stop string) []string {
-	t.Helper()
-	timeout := captureTimeout
+func cappedTimeout(t *testing.T, limit time.Duration) time.Duration {
 	if deadline, ok := t.Deadline(); ok {
-		if remaining := time.Until(deadline) - cleanupGrace; remaining < timeout {
-			timeout = remaining
+		if remaining := time.Until(deadline) - cleanupGrace; remaining < limit {
+			return remaining
 		}
 	}
+	return limit
+}
+
+func (s *xhciSession) captureUntil(t *testing.T, stop string) []string {
+	t.Helper()
+	timeout := cappedTimeout(t, captureTimeout)
 	if timeout <= 0 {
 		s.cancel()
 		t.Fatalf("no time remaining before test deadline to wait for %q", stop)
@@ -175,6 +183,9 @@ func (s *xhciSession) captureUntil(t *testing.T, stop string) []string {
 	didTimeout := stopTimer()
 	captured = true
 	for _, line := range lines {
+		if strings.Contains(line, busReadyMarker) {
+			s.busReady = true
+		}
 		for _, marker := range crashMarkers {
 			if strings.Contains(line, marker) {
 				t.Fatalf("unexpected crash in serial output (matched %q): %s", marker, strings.TrimSpace(line))
@@ -188,6 +199,13 @@ func (s *xhciSession) captureUntil(t *testing.T, stop string) []string {
 		t.Fatalf("timed out after %s waiting for %q (emulator canceled just as output matched)", timeout, stop)
 	}
 	return lines
+}
+
+func (s *xhciSession) waitForBusReady(t *testing.T) {
+	t.Helper()
+	if !s.busReady {
+		s.captureUntil(t, busReadyMarker)
+	}
 }
 
 func (s *xhciSession) runCommand(t *testing.T, cmd string) []string {
@@ -319,6 +337,24 @@ func parseLsusbTree(lines []string) (map[usbTreeNodeKey]int, bool) {
 	return counts, sawHeader
 }
 
+func (s *xhciSession) countDevfsUsbDevices(t *testing.T) (int, bool, []string) {
+	t.Helper()
+	lines := s.runCommand(t, `ls /dev/class/usb-device && echo "LSDEV_"OK`)
+	count := 0
+	ok := false
+	for _, raw := range lines {
+		line := strings.TrimRight(raw, "\r\n")
+		if line == "LSDEV_OK" {
+			ok = true
+			continue
+		}
+		if devfsEntryRe.MatchString(line) {
+			count++
+		}
+	}
+	return count, ok, lines
+}
+
 func waitForLsusbMap[K comparable](t *testing.T, s *xhciSession, cmd, label string, parse func([]string) (map[K]int, bool), want map[K]int) {
 	t.Helper()
 	deadline := time.Now().Add(pollTimeout)
@@ -338,10 +374,39 @@ func waitForLsusbMap[K comparable](t *testing.T, s *xhciSession, cmd, label stri
 }
 
 // waitForUsbDevices polls plain `lsusb` until the flat device inventory matches
-// want; callers verifying hub-to-child topology use waitForUsbTree.
+// want; callers verifying hub-to-child topology use waitForUsbTree. It also
+// cross-checks /dev/class/usb-device so lsusb's 200 ms watcher timeout cannot
+// make a still-present device look removed on a slow host.
 func (s *xhciSession) waitForUsbDevices(t *testing.T, want map[usbDeviceKey]int) {
 	t.Helper()
-	waitForLsusbMap(t, s, "lsusb", "lsusb devices", parseLsusb, want)
+	wantTotal := 0
+	for _, n := range want {
+		wantTotal += n
+	}
+	deadline := time.Now().Add(pollTimeout)
+	for {
+		lines := s.runCommand(t, "lsusb")
+		got, ok := parseLsusb(lines)
+		devfsChecked := false
+		devfsCount := -1
+		devfsOK := false
+		var devfsLines []string
+		if ok && maps.Equal(got, want) {
+			devfsChecked = true
+			devfsCount, devfsOK, devfsLines = s.countDevfsUsbDevices(t)
+			if devfsOK && devfsCount == wantTotal {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			devfsStatus := "not checked"
+			if devfsChecked {
+				devfsStatus = fmt.Sprintf("ok=%v count=%d want=%d\nlast devfs output:\n%s", devfsOK, devfsCount, wantTotal, formatLines(devfsLines))
+			}
+			t.Fatalf("timed out waiting for lsusb devices (ok=%v):\n got: %v\nwant: %v\nlast output:\n%s\ndevfs: %s", ok, got, want, formatLines(lines), devfsStatus)
+		}
+		time.Sleep(pollInterval)
+	}
 }
 
 func (s *xhciSession) waitForUsbTree(t *testing.T, want map[usbTreeNodeKey]int) {
@@ -369,6 +434,29 @@ func (s *xhciSession) waitForUsbBlockDevice(t *testing.T) string {
 			t.Fatalf("timed out waiting for 10M lun0 USB block device in lsblk\nlast output:\n%s", formatLines(lines))
 		}
 		time.Sleep(pollInterval)
+	}
+}
+
+func (s *xhciSession) runBlktest(t *testing.T, blockID string) {
+	t.Helper()
+	lines := s.runCommand(t, fmt.Sprintf(
+		`blktest -d /block/%s/fuchsia.storage.block.Block && echo "BLKTEST_"OK || echo "BLKTEST_"FAIL`,
+		blockID,
+	))
+	var sawPassed, sawFailed, sawOK bool
+	for _, line := range lines {
+		if strings.Contains(line, "[  PASSED  ]") {
+			sawPassed = true
+		}
+		if strings.Contains(line, "[  FAILED  ]") {
+			sawFailed = true
+		}
+		if strings.Contains(line, "BLKTEST_OK") {
+			sawOK = true
+		}
+	}
+	if !sawOK || !sawPassed || sawFailed {
+		t.Fatalf("blktest failed on /block/%s (ok=%v passed=%v failed=%v)\noutput:\n%s", blockID, sawOK, sawPassed, sawFailed, formatLines(lines))
 	}
 }
 

@@ -10,7 +10,6 @@ package main
 
 import (
 	"fmt"
-	"strings"
 	"testing"
 )
 
@@ -38,23 +37,5 @@ func TestQemuXhciMassStorage(t *testing.T) {
 	})
 
 	blockID := s.waitForUsbBlockDevice(t)
-	lines := s.runCommand(t, fmt.Sprintf(
-		`blktest -d /block/%s/fuchsia.storage.block.Block && echo "BLKTEST_"OK || echo "BLKTEST_"FAIL`,
-		blockID,
-	))
-	var sawPassed, sawFailed, sawOK bool
-	for _, line := range lines {
-		if strings.Contains(line, "[  PASSED  ]") {
-			sawPassed = true
-		}
-		if strings.Contains(line, "[  FAILED  ]") {
-			sawFailed = true
-		}
-		if strings.Contains(line, "BLKTEST_OK") {
-			sawOK = true
-		}
-	}
-	if !sawOK || !sawPassed || sawFailed {
-		t.Fatalf("blktest failed on /block/%s (ok=%v passed=%v failed=%v)\noutput:\n%s", blockID, sawOK, sawPassed, sawFailed, formatLines(lines))
-	}
+	s.runBlktest(t, blockID)
 }

@@ -69,3 +69,17 @@ emulator_go_test(
         "//tools/emulator/emulatortest",
     ],
 )
+
+emulator_go_test(
+    name = "qemu_xhci_hotplug_test",
+    srcs = [
+        "common_test.go",
+        "qemu_xhci_hotplug_test.go",
+        "qmp_test.go",
+    ],
+    product_bundle = ":test_product_bundle",
+    deps = [
+        "//tools/emulator",
+        "//tools/emulator/emulatortest",
+    ],
+)
