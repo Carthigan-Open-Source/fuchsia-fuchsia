@@ -58,6 +58,8 @@ rule implementations, Jiri snapshot metadata, and build platform constraints.
 -   **`on_demand_migration/`**:
     -   `schemas/direct_prebuilt_allowlist.schema.json`: JSON Schema validating
         allowlist structure during `fx build //build/prebuilt:tests`.
+    -   `scripts/prebuilt_metrics/`: Standalone pin audit and cache invalidation
+        probe (`parsers.py`, `prebuilt_metrics.py`) for Bazel and GN targets.
     -   `scripts/ratchet/languages.py`: Language-family classifiers,
         comment-stripping scanners, and per-language remediation messages.
     -   `scripts/ratchet/ratchet.py`: CLI checking affected files against
@@ -181,6 +183,7 @@ rule implementations, Jiri snapshot metadata, and build platform constraints.
     -   The GN `cipd_prebuilt()` template and `fetch_cipd_prebuilt.sh` wrapper.
     -   The direct-prebuilt ratchet scanner (`languages.py`, `ratchet.py`),
         JSON Schema, and public `fuchsia.git` baseline allowlist.
+    -   The prebuilt pin probe (`on_demand_migration/scripts/prebuilt_metrics/`).
 -   **`//build/bazel/rules` and `//build/bazel/scripts` own**:
     -   Bazel `cipd_prebuilt_file()` / `cipd_prebuilt_directory()` rule
         definitions, `fetch_cipd_prebuilt.py`, and `fx_host_tool` /
@@ -211,6 +214,10 @@ rule implementations, Jiri snapshot metadata, and build platform constraints.
     `:tests` so `fx test` matches both leaf `python_host_test` targets), or
     invoke `unittest` directly without a GN build:
     `./scripts/fuchsia-vendored-python -m unittest discover -s build/prebuilt/on_demand_migration/scripts/ratchet -p '*_test.py' -v`.
+-   **Prebuilt pin probe Python unit tests**: Run via
+    `fx test //build/prebuilt/on_demand_migration/scripts/prebuilt_metrics`, or
+    invoke `unittest` directly without a GN build:
+    `./scripts/fuchsia-vendored-python -m unittest discover -s build/prebuilt/on_demand_migration/scripts/prebuilt_metrics -p '*_test.py' -v`.
 -   **Bazel fetch helper tests**:
     `fx bazel test --config=host //build/bazel/scripts:fetch_cipd_prebuilt_test`
     (or `./scripts/fuchsia-vendored-python -m unittest build/bazel/scripts/fetch_cipd_prebuilt_test.py -v`).
