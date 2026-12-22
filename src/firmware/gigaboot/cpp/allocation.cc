@@ -4,8 +4,6 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-#include "phys/allocation/allocation.h"
-
 #include <inttypes.h>
 #include <zircon/assert.h>
 
@@ -18,6 +16,16 @@
 #include "main.h"
 #include "utils.h"
 
+namespace std {
+
+const nothrow_t nothrow;
+
+}  // namespace std
+
+#ifndef GIGABOOT_BOOT_GBL
+
+#include "phys/allocation/allocation.h"
+
 // The phys Allocation type is supported in EFI via AllocatePages/FreePages.
 
 namespace {
@@ -27,12 +35,6 @@ using gigaboot::kUefiPageSize;
 constexpr size_t EfiPageCount(size_t bytes) { return (bytes + kUefiPageSize - 1) / kUefiPageSize; }
 
 }  // namespace
-
-namespace std {
-
-const nothrow_t nothrow;
-
-}  // namespace std
 
 // This is where actual allocation happens.
 // The returned object is default-constructed if it fails.
@@ -182,6 +184,8 @@ void Allocation::reset() {
     type_ = memalloc::Type::kMaxAllocated;
   }
 }
+
+#endif  // GIGABOOT_BOOT_GBL
 
 // Plain new/delete is supported in EFI via AllocatePool/FreePool.
 // Aligned variants are not supported.

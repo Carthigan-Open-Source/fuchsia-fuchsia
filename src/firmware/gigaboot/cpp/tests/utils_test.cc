@@ -5,9 +5,10 @@
 #include "utils.h"
 
 #include <lib/abr/abr.h>
-#include <lib/zircon_boot/test/mock_zircon_boot_ops.h>
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <memory>
 #include <string_view>
 
@@ -406,6 +407,47 @@ TEST(EfiGuidTest, Endianness) {
   }
 }
 
+class FakeAbrStorage {
+ public:
+  void Enable() { enabled_ = true; }
+
+  AbrOps GetAbrOps() {
+    return AbrOps{
+        .context = this,
+        .read_abr_metadata = ReadAbrMetaData,
+        .write_abr_metadata = WriteAbrMetaData,
+        .read_abr_metadata_custom = nullptr,
+        .write_abr_metadata_custom = nullptr,
+    };
+  }
+
+ private:
+  static bool ReadAbrMetaData(void* context, size_t size, uint8_t* buffer) {
+    auto* self = static_cast<FakeAbrStorage*>(context);
+    if (!self->enabled_ || size > self->data_.size() || (size > 0 && buffer == nullptr)) {
+      return false;
+    }
+    if (size > 0) {
+      memcpy(buffer, self->data_.data(), size);
+    }
+    return true;
+  }
+
+  static bool WriteAbrMetaData(void* context, const uint8_t* buffer, size_t size) {
+    auto* self = static_cast<FakeAbrStorage*>(context);
+    if (!self->enabled_ || size > self->data_.size() || (size > 0 && buffer == nullptr)) {
+      return false;
+    }
+    if (size > 0) {
+      memcpy(self->data_.data(), buffer, size);
+    }
+    return true;
+  }
+
+  bool enabled_ = false;
+  std::array<uint8_t, sizeof(AbrData)> data_{};
+};
+
 class LoadRebootModeTest : public testing::Test {
  protected:
   static EFIAPI efi_status GetBootbyteVar(char16_t*, efi_guid*, uint32_t*, size_t* size,
@@ -437,8 +479,8 @@ class LoadRebootModeTest : public testing::Test {
     };
     gEfiSystemTable->RuntimeServices = &runtime_services_;
     if (with_durable_boot) {
-      mock_zb_ops_.AddPartition(GPT_DURABLE_BOOT_NAME, sizeof(AbrData));
-      AbrOps abr_ops = mock_zb_ops_.GetAbrOps();
+      abr_storage_.Enable();
+      AbrOps abr_ops = abr_storage_.GetAbrOps();
       EXPECT_EQ(AbrMarkSlotActive(&abr_ops, kAbrSlotIndexA), kAbrResultOk);
     }
     return cleanup;
@@ -447,7 +489,7 @@ class LoadRebootModeTest : public testing::Test {
   MockStubService stub_service_;
   Device image_device_{{"disk0", "image"}};
   efi_runtime_services runtime_services_{};
-  MockZirconBootOps mock_zb_ops_;
+  FakeAbrStorage abr_storage_;
   static uint8_t bootbyte_;
   static efi_status bootbyte_status_;
 };
@@ -457,70 +499,70 @@ efi_status LoadRebootModeTest::bootbyte_status_ = EFI_SUCCESS;
 
 TEST_F(LoadRebootModeTest, OneShotRecoveryConsumedOnceAcrossBoots) {
   auto cleanup = SetupEfi();
-  AbrOps abr_ops = mock_zb_ops_.GetAbrOps();
+  AbrOps abr_ops = abr_storage_.GetAbrOps();
 
   // Simulate x64 `dm reboot-recovery`, which sets both ABR one-shot recovery in `durable_boot`
   // and `RTC_BOOT_RECOVERY` in the EFI `bootbyte` variable.
   ASSERT_EQ(AbrSetOneShotRecovery(&abr_ops, true), kAbrResultOk);
   ASSERT_TRUE(SetRebootMode(RebootMode::kRecovery));
 
-  EXPECT_EQ(LoadRebootMode(mock_zb_ops_.GetZirconBootOps(), false), RebootMode::kRecovery);
+  EXPECT_EQ(LoadRebootMode(abr_storage_.GetAbrOps(), false), RebootMode::kRecovery);
   EXPECT_EQ(bootbyte_, RebootModeToByte(RebootMode::kNormal));
 
   // Subsequent boot (even when GBL skips `AbrGetBootSlot()` in recovery mode) must boot normally.
-  EXPECT_EQ(LoadRebootMode(mock_zb_ops_.GetZirconBootOps(), false), RebootMode::kNormal);
+  EXPECT_EQ(LoadRebootMode(abr_storage_.GetAbrOps(), false), RebootMode::kNormal);
 }
 
 TEST_F(LoadRebootModeTest, OneShotBootloaderConsumedOnceAcrossBoots) {
   auto cleanup = SetupEfi();
-  AbrOps abr_ops = mock_zb_ops_.GetAbrOps();
+  AbrOps abr_ops = abr_storage_.GetAbrOps();
 
   ASSERT_EQ(AbrSetOneShotBootloader(&abr_ops, true), kAbrResultOk);
   ASSERT_TRUE(SetRebootMode(RebootMode::kBootloader));
 
-  EXPECT_EQ(LoadRebootMode(mock_zb_ops_.GetZirconBootOps(), false), RebootMode::kBootloader);
+  EXPECT_EQ(LoadRebootMode(abr_storage_.GetAbrOps(), false), RebootMode::kBootloader);
   EXPECT_EQ(bootbyte_, RebootModeToByte(RebootMode::kNormal));
-  EXPECT_EQ(LoadRebootMode(mock_zb_ops_.GetZirconBootOps(), false), RebootMode::kNormal);
+  EXPECT_EQ(LoadRebootMode(abr_storage_.GetAbrOps(), false), RebootMode::kNormal);
 }
 
 TEST_F(LoadRebootModeTest, BootloaderTakesPrecedenceOverRecoveryWhenBothFlagsSet) {
   auto cleanup = SetupEfi();
-  AbrOps abr_ops = mock_zb_ops_.GetAbrOps();
+  AbrOps abr_ops = abr_storage_.GetAbrOps();
 
   ASSERT_EQ(AbrSetOneShotRecovery(&abr_ops, true), kAbrResultOk);
   ASSERT_EQ(AbrSetOneShotBootloader(&abr_ops, true), kAbrResultOk);
 
-  EXPECT_EQ(LoadRebootMode(mock_zb_ops_.GetZirconBootOps(), false), RebootMode::kBootloader);
-  EXPECT_EQ(LoadRebootMode(mock_zb_ops_.GetZirconBootOps(), false), RebootMode::kNormal);
+  EXPECT_EQ(LoadRebootMode(abr_storage_.GetAbrOps(), false), RebootMode::kBootloader);
+  EXPECT_EQ(LoadRebootMode(abr_storage_.GetAbrOps(), false), RebootMode::kNormal);
 }
 
 TEST_F(LoadRebootModeTest, LegacyBootbyteFallbackWithoutAbrPartition) {
   auto cleanup = SetupEfi(/*with_durable_boot=*/false);
   ASSERT_TRUE(SetRebootMode(RebootMode::kRecovery));
 
-  EXPECT_EQ(LoadRebootMode(mock_zb_ops_.GetZirconBootOps(), false), RebootMode::kRecovery);
-  EXPECT_EQ(LoadRebootMode(mock_zb_ops_.GetZirconBootOps(), false), RebootMode::kNormal);
+  EXPECT_EQ(LoadRebootMode(abr_storage_.GetAbrOps(), false), RebootMode::kRecovery);
+  EXPECT_EQ(LoadRebootMode(abr_storage_.GetAbrOps(), false), RebootMode::kNormal);
 }
 
 TEST_F(LoadRebootModeTest, ResetBootbyteFailureFallsBackToNormal) {
   auto cleanup = SetupEfi();
-  AbrOps abr_ops = mock_zb_ops_.GetAbrOps();
+  AbrOps abr_ops = abr_storage_.GetAbrOps();
   ASSERT_EQ(AbrSetOneShotRecovery(&abr_ops, true), kAbrResultOk);
   bootbyte_status_ = EFI_DEVICE_ERROR;
 
-  EXPECT_EQ(LoadRebootMode(mock_zb_ops_.GetZirconBootOps(), false), RebootMode::kNormal);
+  EXPECT_EQ(LoadRebootMode(abr_storage_.GetAbrOps(), false), RebootMode::kNormal);
 }
 
 TEST_F(LoadRebootModeTest, CommandlineFastbootOverridesAbrOneShot) {
   auto cleanup = SetupEfi();
-  AbrOps abr_ops = mock_zb_ops_.GetAbrOps();
+  AbrOps abr_ops = abr_storage_.GetAbrOps();
   ASSERT_EQ(AbrSetOneShotRecovery(&abr_ops, true), kAbrResultOk);
 
   char16_t args[] = u"boot_mode=fastboot";
   gEfiLoadedImage->LoadOptions = args;
   gEfiLoadedImage->LoadOptionsSize = sizeof(args);
 
-  EXPECT_EQ(LoadRebootMode(mock_zb_ops_.GetZirconBootOps(), false), RebootMode::kBootloader);
+  EXPECT_EQ(LoadRebootMode(abr_storage_.GetAbrOps(), false), RebootMode::kBootloader);
 }
 
 }  // namespace

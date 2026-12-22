@@ -64,7 +64,7 @@ zx_library("in_tree") {
   deps = [ "//zircon/system/public" ]
   visibility = [
     ":*",
-    "//src/firmware/gigaboot/cpp/tests:*",
+    "//src/firmware/gigaboot/cpp/*",
     "//src/firmware/lib/abr/test:*",
     "//src/firmware/lib/zircon_boot/*",
   ]

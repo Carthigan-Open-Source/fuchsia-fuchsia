@@ -24,6 +24,7 @@ test("gigaboot_unittests") {
     "utils_test.cc",
   ]
   deps = [
+    "..:legacy_zircon_boot",
     "..:lib",
     "//sdk/lib/fit",
     "//src/firmware/gigaboot/lib:shared",
