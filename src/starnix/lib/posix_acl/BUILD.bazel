@@ -1,0 +1,43 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "posix_acl",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = [
+        "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/lib:__subpackages__",
+        "//src/starnix/modules:__subpackages__",
+    ],
+    deps = [
+        "//src/starnix/lib/linux_uapi",
+        "//src/starnix/lib/starnix_uapi",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "posix_acl_test",
+    crate = ":posix_acl",
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "posix_acl-tests",
+    unit_tests = [":posix_acl_test"],
+)

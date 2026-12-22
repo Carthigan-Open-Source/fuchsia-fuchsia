@@ -72,7 +72,7 @@ pub struct PosixAcl {
 /// validation (`EINVAL` for invalid permission bits, missing/duplicate/out-of-order tags, or
 /// missing `Mask`) runs after ownership checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct UnvalidatedPosixAcl<'a> {
+pub struct UnvalidatedPosixAcl<'a> {
     raw_entries: &'a [u8],
 }
 
@@ -91,7 +91,7 @@ fn decode_xattr_tag(raw: &posix_acl_xattr_entry) -> Result<PosixAclTag, Errno> {
 
 impl UnvalidatedPosixAcl<'_> {
     /// Validates permission bits and canonical POSIX.1e tag grammar, returning a [`PosixAcl`].
-    pub(super) fn validate(self) -> Result<PosixAcl, Errno> {
+    pub fn validate(self) -> Result<PosixAcl, Errno> {
         let entry_size = std::mem::size_of::<posix_acl_xattr_entry>();
         let mut entries = Vec::with_capacity(self.raw_entries.len() / entry_size);
         for chunk in self.raw_entries.chunks_exact(entry_size) {
@@ -153,9 +153,7 @@ impl PosixAcl {
     /// - Returns `ENOTSUP` for unsupported versions.
     /// - Returns `EINVAL` for truncated headers, non-multiple-of-8 entry sections, unknown entry
     ///   tags, or `ACL_UNDEFINED_ID` on named `ACL_USER`/`ACL_GROUP` entries.
-    pub(super) fn decode_xattr<'a>(
-        bytes: &'a [u8],
-    ) -> Result<Option<UnvalidatedPosixAcl<'a>>, Errno> {
+    pub fn decode_xattr<'a>(bytes: &'a [u8]) -> Result<Option<UnvalidatedPosixAcl<'a>>, Errno> {
         if bytes.is_empty() {
             return Ok(None);
         }
