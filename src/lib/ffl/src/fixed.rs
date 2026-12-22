@@ -78,7 +78,9 @@ impl<I: Copy, const FRAC: usize> Fixed<I, FRAC> {
         let scaled_abs = if src_frac > dst_frac {
             let delta = src_frac - dst_frac;
             let rounded = crate::utility::round_half_to_even::<u128>(prod_abs, delta);
-            if let Some(power) = 1u128.checked_shl(delta as u32) { rounded / power } else { 0 }
+            // Shift, rather than divide by `1 << delta`: the result is the same for an unsigned
+            // value, and a 128-bit division needs a runtime helper that the kernel does not link.
+            rounded.checked_shr(delta as u32).unwrap_or(0)
         } else if src_frac < dst_frac {
             let delta = dst_frac - src_frac;
             if prod_abs <= (u128::MAX >> delta) { prod_abs << delta } else { u128::MAX }

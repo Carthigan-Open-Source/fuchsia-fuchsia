@@ -109,15 +109,17 @@ macro_rules! impl_convert_value {
                 let src_adj_frac = FixedFormat::<$I_SRC, FRAC_SRC>::ADJUSTED_FRACTIONAL_BITS;
                 let _dst_adj_frac = FixedFormat::<$I_DST, FRAC_DST>::ADJUSTED_FRACTIONAL_BITS;
 
-                let src_adj_factor = FixedFormat::<$I_SRC, FRAC_SRC>::ADJUSTMENT_FACTOR as i128;
+                let src_adj_factor = FixedFormat::<$I_SRC, FRAC_SRC>::ADJUSTMENT_FACTOR;
                 let _dst_adj_factor = FixedFormat::<$I_DST, FRAC_DST>::ADJUSTMENT_FACTOR as i128;
 
                 if FRAC_SRC > FRAC_DST {
-                    let shifted_value = promoted_value / src_adj_factor;
+                    // Divide by the adjustment factor in the narrower source type before widening,
+                    // then shift after `round_half_to_even` (which clears the low `delta` bits so
+                    // `rounded` is an exact multiple of `1 << delta`) to avoid 128-bit division.
+                    let shifted_value = i128::from(val / src_adj_factor);
                     let delta = src_adj_frac - FRAC_DST;
                     let rounded = crate::utility::round_half_to_even::<i128>(shifted_value, delta);
-                    let power = 1i128 << delta;
-                    let converted_value = rounded / power;
+                    let converted_value = rounded >> delta;
                     Value { value: crate::utility::clamp_cast(converted_value) }
                 } else if FRAC_SRC < FRAC_DST {
                     let delta = FRAC_DST - FRAC_SRC;
@@ -142,15 +144,17 @@ macro_rules! impl_convert_value {
                 let src_adj_frac = FixedFormat::<$I_SRC, FRAC_SRC>::ADJUSTED_FRACTIONAL_BITS;
                 let _dst_adj_frac = FixedFormat::<$I_DST, FRAC_DST>::ADJUSTED_FRACTIONAL_BITS;
 
-                let src_adj_factor = FixedFormat::<$I_SRC, FRAC_SRC>::ADJUSTMENT_FACTOR as i128;
+                let src_adj_factor = FixedFormat::<$I_SRC, FRAC_SRC>::ADJUSTMENT_FACTOR;
                 let _dst_adj_factor = FixedFormat::<$I_DST, FRAC_DST>::ADJUSTMENT_FACTOR as i128;
 
                 if FRAC_SRC > FRAC_DST {
-                    let shifted_value = promoted_value / src_adj_factor;
+                    // Divide by the adjustment factor in the narrower source type before widening,
+                    // then shift after `round_half_to_even` (which clears the low `delta` bits so
+                    // `rounded` is an exact multiple of `1 << delta`) to avoid 128-bit division.
+                    let shifted_value = i128::from(val / src_adj_factor);
                     let delta = src_adj_frac - FRAC_DST;
                     let rounded = crate::utility::round_half_to_even::<i128>(shifted_value, delta);
-                    let power = 1i128 << delta;
-                    let converted_value = rounded / power;
+                    let converted_value = rounded >> delta;
                     Value { value: crate::utility::clamp_cast(converted_value) }
                 } else if FRAC_SRC < FRAC_DST {
                     let delta = FRAC_DST - FRAC_SRC;
@@ -205,14 +209,16 @@ macro_rules! impl_convert_value_i128 {
                 let promoted_value: i128 = crate::utility::clamp_cast(val);
 
                 let src_adj_frac = FixedFormat::<$I_SRC, FRAC_SRC>::ADJUSTED_FRACTIONAL_BITS;
-                let src_adj_factor = FixedFormat::<$I_SRC, FRAC_SRC>::ADJUSTMENT_FACTOR as i128;
+                let src_adj_factor = FixedFormat::<$I_SRC, FRAC_SRC>::ADJUSTMENT_FACTOR;
 
                 if FRAC_SRC > FRAC_DST {
-                    let shifted_value = promoted_value / src_adj_factor;
+                    // Divide by the adjustment factor in the narrower source type before widening,
+                    // then shift after `round_half_to_even` (which clears the low `delta` bits so
+                    // `rounded` is an exact multiple of `1 << delta`) to avoid 128-bit division.
+                    let shifted_value = i128::from(val / src_adj_factor);
                     let delta = src_adj_frac - FRAC_DST;
                     let rounded = crate::utility::round_half_to_even::<i128>(shifted_value, delta);
-                    let power = 1i128 << delta;
-                    let converted_value = rounded / power;
+                    let converted_value = rounded >> delta;
                     Value { value: converted_value }
                 } else if FRAC_SRC < FRAC_DST {
                     let delta = FRAC_DST - FRAC_SRC;
