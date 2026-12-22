@@ -21,10 +21,11 @@ Key decisions:
 fx add-test //src/graphics/display:tools
 ```
 
-If you're iterating on the tool, include the display drivers' `tests` bundle.
+If you're iterating on the tool, run its unit tests directly with `fx test` (or
+add `//src/graphics:tests` to your build configuration).
 
 ```posix-terminal
-fx add-test //src/graphics/display:tests
+fx test //src/graphics/display/bin/display-tool:display-tool-test
 ```
 
 Use `balanced` or `release` builds for frame rate testing. The current scene
