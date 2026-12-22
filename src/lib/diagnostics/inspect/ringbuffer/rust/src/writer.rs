@@ -41,6 +41,13 @@ const MIN_BUFFER_SIZE: usize = HEADER_SIZE + 1;
 pub struct RingBuffer {
     blob: BlobProperty,
     header: RingBufferHeader,
+    /// Upper bound on the payload prefix `0..dirty_payload_bytes` that may contain non-zero bytes.
+    ///
+    /// Starts at `0` for freshly allocated VMOs from [`Self::new`] so [`Self::clear_and_zero`]
+    /// avoids faulting untouched VMO pages, starts at `capacity` for [`Self::from_blob`] because
+    /// a reused blob may already hold non-zero payload bytes, grows monotonically up to `capacity`
+    /// as records are appended, and resets to `0` after [`Self::clear_and_zero`].
+    dirty_payload_bytes: u32,
 }
 
 impl RingBuffer {
@@ -83,7 +90,7 @@ impl RingBuffer {
         let name = name.into();
         node.atomic_update(|locked_node| {
             let blob = locked_node.create_blob_property(name, blob_payload_size);
-            Self::from_blob(blob)
+            Self::from_new_blob(blob)
         })
     }
 
@@ -92,8 +99,8 @@ impl RingBuffer {
     ///
     /// Usable ring payload capacity is `blob.payload_capacity() - HEADER_SIZE`. Initialization
     /// does not zero the remaining payload bytes so fresh `BlobProperty` allocations avoid
-    /// faulting untouched VMO pages; callers reusing a previously written `BlobProperty` should
-    /// zero its payload first if residual bytes must not remain. To prevent readers from observing
+    /// faulting untouched VMO pages; callers reusing a previously written `BlobProperty` can call
+    /// [`Self::clear_and_zero`] if residual bytes must be wiped. To prevent readers from observing
     /// an uninitialized header, create the blob and call `from_blob` inside the same
     /// [`Node::atomic_update`] closure.
     ///
@@ -108,10 +115,23 @@ impl RingBuffer {
     ///   [`MAX_CAPACITY`].
     /// - [`WriteError::Inspect`] if [`BlobProperty::atomic_write`] returns an unexpected error.
     pub fn from_blob(blob: BlobProperty) -> Result<Self, WriteError> {
+        Self::from_dirty_blob(blob)
+    }
+
+    fn from_new_blob(blob: BlobProperty) -> Result<Self, WriteError> {
+        Self::from_blob_initialized(blob, false)
+    }
+
+    fn from_dirty_blob(blob: BlobProperty) -> Result<Self, WriteError> {
+        Self::from_blob_initialized(blob, true)
+    }
+
+    fn from_blob_initialized(blob: BlobProperty, assume_dirty: bool) -> Result<Self, WriteError> {
         let header = blob
             .atomic_write(|reader_writer| initialize_slice(reader_writer.as_mut_slice()))
             .map_err(map_inspect_error)??;
-        Ok(Self { blob, header })
+        let dirty_payload_bytes = if assume_dirty { header.capacity() } else { 0 };
+        Ok(Self { blob, header, dirty_payload_bytes })
     }
 
     /// Appends `payload` as a new record, evicting the oldest live records as needed.
@@ -146,11 +166,49 @@ impl RingBuffer {
         let length_prefix = &encoded_length[..varint_length];
         self.blob
             .atomic_write(|reader_writer| {
+                let previous_wraparounds = self.header.write_head_wraparounds();
                 append_encoded_to_slice(
                     &mut self.header,
                     reader_writer.as_mut_slice(),
                     length_prefix,
                     payload,
+                )?;
+                if self.header.write_head_wraparounds() != previous_wraparounds {
+                    self.dirty_payload_bytes = self.header.capacity();
+                } else {
+                    self.dirty_payload_bytes =
+                        self.dirty_payload_bytes.max(self.header.write_head());
+                }
+                Ok(())
+            })
+            .map_err(map_inspect_error)?
+    }
+
+    /// Clears all live records, resets all mutable header fields (`read_head`, `write_head`,
+    /// `live_records`, `dropped_records`, `write_head_wraparounds`, and `reserved`) to `0`, and
+    /// zeroes all payload bytes that may have been written, within a single
+    /// [`BlobProperty::atomic_write`] transaction.
+    ///
+    /// To avoid faulting untouched physical VMO pages on empty or lightly used ring buffers
+    /// created with [`Self::new`], only the payload prefix that has actually been written is
+    /// zeroed (or the entire `capacity` once writes have reached or wrapped around the end of the
+    /// buffer, or on buffers created via [`Self::from_blob`] whose prior contents are unknown).
+    ///
+    /// # Errors
+    ///
+    /// - [`WriteError::NoOp`] if the backing [`BlobProperty`] is a no-op.
+    /// - [`WriteError::BufferTooSmall`] if the backing [`BlobProperty`] slice is shorter than
+    ///   `HEADER_SIZE + 1` (33 bytes).
+    /// - [`WriteError::CapacityExceedsMax`] if the backing payload length exceeds
+    ///   [`MAX_CAPACITY`].
+    /// - [`WriteError::Inspect`] if [`BlobProperty::atomic_write`] returns an unexpected error.
+    pub fn clear_and_zero(&mut self) -> Result<(), WriteError> {
+        self.blob
+            .atomic_write(|reader_writer| {
+                clear_and_zero_slice(
+                    &mut self.header,
+                    &mut self.dirty_payload_bytes,
+                    reader_writer.as_mut_slice(),
                 )
             })
             .map_err(map_inspect_error)?
@@ -367,6 +425,59 @@ fn append_encoded_to_slice(
     Ok(())
 }
 
+/// Computes how many leading payload bytes (`0..len`) must be zeroed during
+/// [`clear_and_zero_slice`].
+///
+/// Returns the full `payload_length` whenever writes have ever reached or wrapped around the end
+/// of the buffer (`write_head_wraparounds > 0`, `dropped_records > 0`, `read_head != 0`, a full
+/// buffer with `live_records > 0 && write_head == 0`, or `dirty_payload_bytes >= payload_length`)
+/// or when `header.capacity()` does not match `payload_length`. Otherwise returns
+/// `max(dirty_payload_bytes, header.write_head())` clamped to `payload_length`, leaving unwritten
+/// trailing bytes untouched so uncommitted VMO pages are not faulted.
+fn compute_bytes_to_zero(
+    header: &RingBufferHeader,
+    payload_length: usize,
+    dirty_payload_bytes: u32,
+) -> usize {
+    if header.write_head_wraparounds() > 0
+        || header.dropped_records() > 0
+        || header.read_head() != 0
+        || (header.live_records() > 0 && header.write_head() == 0)
+        || (header.capacity() as usize) != payload_length
+        || (dirty_payload_bytes as usize) >= payload_length
+    {
+        return payload_length;
+    }
+    let used_prefix = dirty_payload_bytes.max(header.write_head()) as usize;
+    used_prefix.min(payload_length)
+}
+
+/// Zeroes the dirty prefix of `buffer`'s payload and resets its `"RB01"` header to an empty state,
+/// updating `*header` and resetting `*dirty_payload_bytes` to `0`.
+///
+/// Leaves `buffer`, `*header`, and `*dirty_payload_bytes` unchanged on error.
+///
+/// # Errors
+///
+/// - [`WriteError::BufferTooSmall`] if `buffer.len() < HEADER_SIZE + 1` (33 bytes).
+/// - [`WriteError::CapacityExceedsMax`] if the payload length exceeds [`MAX_CAPACITY`].
+fn clear_and_zero_slice(
+    header: &mut RingBufferHeader,
+    dirty_payload_bytes: &mut u32,
+    buffer: &mut [u8],
+) -> Result<(), WriteError> {
+    let (header_bytes, payload_bytes) = split_header_and_payload_mut(buffer)?;
+    let capacity_u32 = validate_payload_capacity(payload_bytes.len())?;
+    let bytes_to_zero = compute_bytes_to_zero(header, payload_bytes.len(), *dirty_payload_bytes);
+
+    payload_bytes[..bytes_to_zero].fill(0);
+    let fresh_header = RingBufferHeader::new(capacity_u32);
+    header_bytes.copy_from_slice(fresh_header.as_bytes());
+    *header = fresh_header;
+    *dirty_payload_bytes = 0;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,8 +671,11 @@ mod tests {
     fn append_checks_capacity_before_locking_blob() {
         // Using a no-op `BlobProperty` proves oversized records are rejected before `atomic_write`
         // (otherwise `WriteError::NoOp` would be returned).
-        let mut ring =
-            RingBuffer { blob: BlobProperty::default(), header: RingBufferHeader::new(8) };
+        let mut ring = RingBuffer {
+            blob: BlobProperty::default(),
+            header: RingBufferHeader::new(8),
+            dirty_payload_bytes: 0,
+        };
         assert_eq!(
             ring.append(&[0u8; 8]),
             Err(WriteError::RecordExceedsCapacity { encoded_length: 9, capacity: 8 })
@@ -570,8 +684,11 @@ mod tests {
 
     #[fuchsia::test]
     fn append_returns_noop_when_backing_blob_is_noop() {
-        let mut ring =
-            RingBuffer { blob: BlobProperty::default(), header: RingBufferHeader::new(8) };
+        let mut ring = RingBuffer {
+            blob: BlobProperty::default(),
+            header: RingBufferHeader::new(8),
+            dirty_payload_bytes: 0,
+        };
         assert_eq!(ring.append(b"ok"), Err(WriteError::NoOp));
     }
 
@@ -1278,5 +1395,268 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[fuchsia::test]
+    fn clear_and_zero_slice_on_fresh_empty_buffer_touches_no_payload_bytes() {
+        let mut buffer = vec![0xAAu8; HEADER_SIZE + 32];
+        let mut header = initialize_slice(&mut buffer).unwrap();
+        let mut dirty_payload_bytes = 0;
+
+        clear_and_zero_slice(&mut header, &mut dirty_payload_bytes, &mut buffer).unwrap();
+
+        assert_eq!(header, RingBufferHeader::new(32));
+        assert_eq!(dirty_payload_bytes, 0);
+        // Unwritten sentinel bytes prove no payload bytes were touched.
+        assert_eq!(&buffer[HEADER_SIZE..], &[0xAAu8; 32]);
+    }
+
+    #[fuchsia::test]
+    fn clear_and_zero_slice_zeroes_only_written_prefix_before_wrap() {
+        let mut buffer = vec![0xAAu8; HEADER_SIZE + 32];
+        let mut header = initialize_slice(&mut buffer).unwrap();
+        append_to_slice(&mut header, &mut buffer, b"hello").unwrap(); // 6 bytes framed
+        let mut dirty_payload_bytes = header.write_head();
+        assert_eq!(dirty_payload_bytes, 6);
+
+        clear_and_zero_slice(&mut header, &mut dirty_payload_bytes, &mut buffer).unwrap();
+
+        assert_eq!(header, RingBufferHeader::new(32));
+        assert_eq!(dirty_payload_bytes, 0);
+        assert_eq!(&buffer[HEADER_SIZE..HEADER_SIZE + 6], &[0u8; 6]);
+        assert_eq!(&buffer[HEADER_SIZE + 6..], &[0xAAu8; 26]);
+    }
+
+    #[fuchsia::test]
+    fn clear_and_zero_slice_zeroes_full_payload_after_wrap_including_dead_gap() {
+        // Capacity 12: evicting `"ABCDEFGH"` (9 bytes) to write `"zz"` (3 bytes) leaves non-zero
+        // dead-gap bytes in offsets `3..9`.
+        let mut buffer = vec![0xAAu8; HEADER_SIZE + 12];
+        let mut header = initialize_slice(&mut buffer).unwrap();
+        append_to_slice(&mut header, &mut buffer, b"ABCDEFGH").unwrap();
+        append_to_slice(&mut header, &mut buffer, b"xy").unwrap();
+        append_to_slice(&mut header, &mut buffer, b"zz").unwrap();
+        assert_eq!(&buffer[HEADER_SIZE + 3..HEADER_SIZE + 9], b"CDEFGH");
+        let mut dirty_payload_bytes = 12;
+
+        clear_and_zero_slice(&mut header, &mut dirty_payload_bytes, &mut buffer).unwrap();
+
+        assert_eq!(header, RingBufferHeader::new(12));
+        assert_eq!(dirty_payload_bytes, 0);
+        assert_eq!(&buffer[HEADER_SIZE..], &[0u8; 12]);
+        let (decoded_header, records) = decode_all_records(&buffer);
+        assert_eq!(decoded_header, header);
+        assert!(records.is_empty());
+    }
+
+    #[fuchsia::test]
+    fn clear_and_zero_slice_zeroes_full_payload_when_buffer_filled_exactly_to_capacity() {
+        let mut buffer = vec![0xAAu8; HEADER_SIZE + 8];
+        let mut header = initialize_slice(&mut buffer).unwrap();
+        append_to_slice(&mut header, &mut buffer, b"abc").unwrap(); // 4 bytes
+        append_to_slice(&mut header, &mut buffer, b"def").unwrap(); // 4 bytes -> write_head = 0, wraparounds = 1
+        assert_eq!(header.write_head(), 0);
+        assert_eq!(header.write_head_wraparounds(), 1);
+        let mut dirty_payload_bytes = 0;
+
+        clear_and_zero_slice(&mut header, &mut dirty_payload_bytes, &mut buffer).unwrap();
+
+        assert_eq!(header, RingBufferHeader::new(8));
+        assert_eq!(dirty_payload_bytes, 0);
+        assert_eq!(&buffer[HEADER_SIZE..], &[0u8; 8]);
+    }
+
+    #[fuchsia::test]
+    fn clear_and_zero_slice_zeroes_full_payload_after_wraparound_counter_overflows_to_zero() {
+        let mut buffer = vec![0xAAu8; HEADER_SIZE + 4];
+        let mut header = initialize_slice(&mut buffer).unwrap();
+        append_to_slice(&mut header, &mut buffer, b"abc").unwrap();
+        header.set_write_head_wraparounds(u32::MAX);
+        buffer[..HEADER_SIZE].copy_from_slice(header.as_bytes());
+        // Evicts `"abc"` (dropped_records = 1) and wraps `write_head_wraparounds` to 0.
+        append_to_slice(&mut header, &mut buffer, b"def").unwrap();
+        assert_eq!(header.write_head_wraparounds(), 0);
+        assert_eq!(header.dropped_records(), 1);
+        let mut dirty_payload_bytes = 0;
+
+        clear_and_zero_slice(&mut header, &mut dirty_payload_bytes, &mut buffer).unwrap();
+
+        assert_eq!(header, RingBufferHeader::new(4));
+        assert_eq!(dirty_payload_bytes, 0);
+        assert_eq!(&buffer[HEADER_SIZE..], &[0u8; 4]);
+    }
+
+    #[fuchsia::test]
+    fn clear_and_zero_slice_zeroes_full_payload_when_assumed_dirty() {
+        let mut buffer = vec![0x5Au8; HEADER_SIZE + 16];
+        let mut header = initialize_slice(&mut buffer).unwrap();
+        let mut dirty_payload_bytes = header.capacity();
+
+        clear_and_zero_slice(&mut header, &mut dirty_payload_bytes, &mut buffer).unwrap();
+
+        assert_eq!(header, RingBufferHeader::new(16));
+        assert_eq!(dirty_payload_bytes, 0);
+        assert_eq!(&buffer[HEADER_SIZE..], &[0u8; 16]);
+    }
+
+    #[fuchsia::test]
+    fn clear_and_zero_slice_zeroes_full_payload_when_full_at_zero_write_head_without_wrap_count() {
+        let mut buffer = vec![0xAAu8; HEADER_SIZE + 8];
+        let mut header = initialize_slice(&mut buffer).unwrap();
+        append_to_slice(&mut header, &mut buffer, b"1234567").unwrap(); // fills capacity (8 bytes)
+        header.set_write_head_wraparounds(0);
+        assert_eq!(header.live_records(), 1);
+        assert_eq!(header.write_head(), 0);
+        assert_eq!(header.dropped_records(), 0);
+        let mut dirty_payload_bytes = 0;
+
+        clear_and_zero_slice(&mut header, &mut dirty_payload_bytes, &mut buffer).unwrap();
+
+        assert_eq!(header, RingBufferHeader::new(8));
+        assert_eq!(dirty_payload_bytes, 0);
+        assert_eq!(&buffer[HEADER_SIZE..], &[0u8; 8]);
+    }
+
+    #[fuchsia::test]
+    fn clear_and_zero_slice_zeroes_full_payload_on_nonzero_read_head() {
+        let mut buffer = vec![0x5Au8; HEADER_SIZE + 16];
+        let mut header = initialize_slice(&mut buffer).unwrap();
+        header.set_read_head(4);
+        let mut dirty_payload_bytes = 0;
+
+        clear_and_zero_slice(&mut header, &mut dirty_payload_bytes, &mut buffer).unwrap();
+
+        assert_eq!(header, RingBufferHeader::new(16));
+        assert_eq!(dirty_payload_bytes, 0);
+        assert_eq!(&buffer[HEADER_SIZE..], &[0u8; 16]);
+    }
+
+    #[fuchsia::test]
+    fn clear_and_zero_slice_zeroes_full_payload_on_capacity_mismatch() {
+        let mut buffer = vec![0x5Au8; HEADER_SIZE + 16];
+        let mut header = RingBufferHeader::new(8);
+        let mut dirty_payload_bytes = 0;
+
+        clear_and_zero_slice(&mut header, &mut dirty_payload_bytes, &mut buffer).unwrap();
+
+        assert_eq!(header, RingBufferHeader::new(16));
+        assert_eq!(dirty_payload_bytes, 0);
+        assert_eq!(&buffer[HEADER_SIZE..], &[0u8; 16]);
+    }
+
+    #[fuchsia::test]
+    fn clear_and_zero_slice_after_full_clear_and_partial_write_only_zeroes_new_prefix() {
+        let mut buffer = vec![0xAAu8; HEADER_SIZE + 12];
+        let mut header = initialize_slice(&mut buffer).unwrap();
+        append_to_slice(&mut header, &mut buffer, b"12345678901").unwrap(); // fills capacity (12 bytes)
+        let mut dirty_payload_bytes = 12;
+
+        clear_and_zero_slice(&mut header, &mut dirty_payload_bytes, &mut buffer).unwrap();
+        assert_eq!(dirty_payload_bytes, 0);
+        assert_eq!(&buffer[HEADER_SIZE..], &[0u8; 12]);
+
+        // Place sentinels in the tail, write 3 bytes at the start, then clear again: only `0..3`
+        // should be zeroed.
+        buffer[HEADER_SIZE + 3..].fill(0xBB);
+        append_to_slice(&mut header, &mut buffer, b"hi").unwrap();
+        dirty_payload_bytes = header.write_head();
+        clear_and_zero_slice(&mut header, &mut dirty_payload_bytes, &mut buffer).unwrap();
+
+        assert_eq!(dirty_payload_bytes, 0);
+        assert_eq!(&buffer[HEADER_SIZE..HEADER_SIZE + 3], &[0u8; 3]);
+        assert_eq!(&buffer[HEADER_SIZE + 3..], &[0xBBu8; 9]);
+    }
+
+    #[fuchsia::test]
+    fn clear_and_zero_slice_rejects_header_only_buffer() {
+        let mut buffer = vec![0x5Au8; HEADER_SIZE];
+        let mut header = RingBufferHeader::new(8);
+        let mut dirty_payload_bytes = 4;
+
+        assert_eq!(
+            clear_and_zero_slice(&mut header, &mut dirty_payload_bytes, &mut buffer),
+            Err(WriteError::BufferTooSmall { actual: HEADER_SIZE, min: MIN_BUFFER_SIZE })
+        );
+        assert_eq!(header, RingBufferHeader::new(8));
+        assert_eq!(dirty_payload_bytes, 4);
+        assert_eq!(buffer, vec![0x5Au8; HEADER_SIZE]);
+    }
+
+    #[fuchsia::test]
+    fn clear_and_zero_returns_noop_when_backing_blob_is_noop() {
+        let mut ring = RingBuffer {
+            blob: BlobProperty::default(),
+            header: RingBufferHeader::new(8),
+            dirty_payload_bytes: 4,
+        };
+        assert_eq!(ring.clear_and_zero(), Err(WriteError::NoOp));
+        assert_eq!(ring.dirty_payload_bytes, 4);
+    }
+
+    #[fuchsia::test]
+    async fn clear_and_zero_resets_counters_and_zeroes_inspector_payload() {
+        let inspector = Inspector::default();
+        let mut ring = RingBuffer::new(inspector.root(), "events", 8).unwrap();
+        ring.append(b"aa").unwrap();
+        ring.append(b"bb").unwrap();
+        ring.append(b"cc").unwrap(); // wraps and evicts `"aa"`
+        assert_eq!(ring.live_records(), 2);
+        assert_eq!(ring.dropped_records(), 1);
+        assert_eq!(ring.write_head_wraparounds(), 1);
+        assert_eq!(ring.dirty_payload_bytes, 8);
+
+        ring.clear_and_zero().unwrap();
+
+        assert_eq!(ring.capacity(), 8);
+        assert_eq!(ring.live_records(), 0);
+        assert_eq!(ring.dropped_records(), 0);
+        assert_eq!(ring.write_head_wraparounds(), 0);
+        assert_eq!(ring.dirty_payload_bytes, 0);
+
+        let buffer = read_blob_bytes(&inspector, "events").await.unwrap();
+        let (header, records) = decode_all_records(&buffer);
+        assert_eq!(header, RingBufferHeader::new(8));
+        assert!(records.is_empty());
+        assert_eq!(&buffer[HEADER_SIZE..], &[0u8; 8]);
+    }
+
+    #[fuchsia::test]
+    async fn clear_and_zero_allows_subsequent_appends_and_tracks_dirty_bytes() {
+        let inspector = Inspector::default();
+        let mut ring = RingBuffer::new(inspector.root(), "events", 16).unwrap();
+        ring.append(b"first").unwrap();
+        assert_eq!(ring.dirty_payload_bytes, 6);
+
+        ring.clear_and_zero().unwrap();
+        assert_eq!(ring.dirty_payload_bytes, 0);
+
+        ring.append(b"second").unwrap();
+        assert_eq!(ring.dirty_payload_bytes, 7);
+        assert_eq!(ring.live_records(), 1);
+        assert_eq!(ring.dropped_records(), 0);
+        assert_eq!(ring.write_head_wraparounds(), 0);
+
+        let buffer = read_blob_bytes(&inspector, "events").await.unwrap();
+        let (header, records) = decode_all_records(&buffer);
+        assert_eq!(header, *ring.header());
+        assert_eq!(records, vec![b"second".to_vec()]);
+    }
+
+    #[fuchsia::test]
+    async fn clear_and_zero_wipes_reused_from_blob_payload() {
+        let inspector = Inspector::default();
+        let blob = inspector.root().create_blob_property("reused", HEADER_SIZE + 16);
+        blob.write_at(0, &[0x5Au8; HEADER_SIZE + 16]).unwrap();
+
+        let mut ring = RingBuffer::from_blob(blob).unwrap();
+        assert_eq!(ring.dirty_payload_bytes, 16);
+        ring.clear_and_zero().unwrap();
+
+        assert_eq!(ring.dirty_payload_bytes, 0);
+        let buffer = read_blob_bytes(&inspector, "reused").await.unwrap();
+        let (header, records) = decode_all_records(&buffer);
+        assert_eq!(header, RingBufferHeader::new(16));
+        assert!(records.is_empty());
+        assert_eq!(&buffer[HEADER_SIZE..], &[0u8; 16]);
     }
 }
