@@ -88,7 +88,12 @@ impl PacketReceiverMap {
     }
 
     /// Registers a `PacketReceiver` with the executor and returns a registration.
-    /// The `PacketReceiver` will be deregistered when the `Registration` is dropped.
+    /// The `PacketReceiver` will be deregistered when the `ReceiverRegistration` is dropped.
+    ///
+    /// Dropping the `ReceiverRegistration` prevents future packets from being dispatched, but an
+    /// already in-flight `PacketReceiver::receive_packet` call on another thread may continue
+    /// executing after `drop` returns. Dropping `receiver` is deferred until the current epoch
+    /// completes.
     pub fn register<T: PacketReceiver>(
         &self,
         executor: Arc<Executor>,
@@ -262,8 +267,10 @@ impl<T: ?Sized> RawReceiverRegistration<T> {
 
 /// A registration of a `PacketReceiver`.
 ///
-/// When dropped, it will automatically deregister the `PacketReceiver`. Unlike
-/// `RawReceiverRegistration`, this involves a heap allocation.
+/// When dropped, it will automatically deregister the `PacketReceiver`, preventing future packets
+/// from being dispatched. Unlike `RawReceiverRegistration`, this involves a heap allocation, and
+/// dropping the registration does not wait for any in-flight `PacketReceiver::receive_packet` call
+/// on another thread to return; dropping `T` is deferred until the current epoch completes.
 // NOTE: purposefully does not implement `Clone`.
 #[derive(Debug)]
 pub struct ReceiverRegistration<T: Send + 'static>(
