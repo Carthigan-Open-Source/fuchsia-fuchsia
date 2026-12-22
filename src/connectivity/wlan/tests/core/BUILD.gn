@@ -351,11 +351,14 @@ python_mobly_test("rvr_test_2g_tx") {
     "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_host_test_data",
     "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_host_test_data",
     "//sdk/fidl/fuchsia.wlan.stats:fuchsia.wlan.stats_host_test_data",
+    "//src/connectivity/wlan/tests/utils:wlan_test_utils",
     "//src/testing/end_to_end/honeydew",
     "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
     "//src/testing/end_to_end/mobly_controller/iperf",
     "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
   ]
+
+  produces_perf_results = true
 }
 
 python_mobly_test("rvr_test_2g_rx") {
@@ -371,11 +374,14 @@ python_mobly_test("rvr_test_2g_rx") {
     "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_host_test_data",
     "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_host_test_data",
     "//sdk/fidl/fuchsia.wlan.stats:fuchsia.wlan.stats_host_test_data",
+    "//src/connectivity/wlan/tests/utils:wlan_test_utils",
     "//src/testing/end_to_end/honeydew",
     "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
     "//src/testing/end_to_end/mobly_controller/iperf",
     "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
   ]
+
+  produces_perf_results = true
 }
 
 python_mobly_test("rvr_test_5g_tx") {
@@ -391,11 +397,14 @@ python_mobly_test("rvr_test_5g_tx") {
     "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_host_test_data",
     "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_host_test_data",
     "//sdk/fidl/fuchsia.wlan.stats:fuchsia.wlan.stats_host_test_data",
+    "//src/connectivity/wlan/tests/utils:wlan_test_utils",
     "//src/testing/end_to_end/honeydew",
     "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
     "//src/testing/end_to_end/mobly_controller/iperf",
     "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
   ]
+
+  produces_perf_results = true
 }
 
 python_mobly_test("rvr_test_5g_rx") {
@@ -411,11 +420,14 @@ python_mobly_test("rvr_test_5g_rx") {
     "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_host_test_data",
     "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_host_test_data",
     "//sdk/fidl/fuchsia.wlan.stats:fuchsia.wlan.stats_host_test_data",
+    "//src/connectivity/wlan/tests/utils:wlan_test_utils",
     "//src/testing/end_to_end/honeydew",
     "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
     "//src/testing/end_to_end/mobly_controller/iperf",
     "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
   ]
+
+  produces_perf_results = true
 }
 
 # This is a helper group so developers can easily add all tests to their build.

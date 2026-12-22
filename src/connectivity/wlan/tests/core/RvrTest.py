@@ -8,6 +8,7 @@ import logging
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum, auto, unique
+from typing import Literal
 
 import fuchsia_wlan_base_test
 from attenuator import (
@@ -25,7 +26,9 @@ from honeydew.affordances.connectivity.wlan.errors import (
 from honeydew.affordances.connectivity.wlan.utils.types import (
     KNOWN_COUNTRY_CODES,
 )
-from iperf.iperf_server import IPerfResult, IPerfServerOverSsh
+from honeydew.typing.custom_types import MacAddress
+from iperf.iperf_server import IPerfServerOverSsh
+from legacy_access_point.access_point import AccessPoint
 from legacy_access_point.ap_lib.hostapd_ap_preset import create_ap_preset
 from legacy_access_point.ap_lib.hostapd_security import (
     Security as HostapdSecurity,
@@ -33,6 +36,7 @@ from legacy_access_point.ap_lib.hostapd_security import (
 from libs.validation import MapValidator
 from mobly import asserts, signals, test_runner
 from mobly.config_parser import TestRunConfig
+from openwrt_access_point import OpenWrtAP
 from openwrt_access_point.lib.access_point_config import (
     AccessPointConfig,
     Band,
@@ -46,10 +50,11 @@ from openwrt_access_point.lib.access_point_config import (
 from openwrt_access_point.lib.access_point_config_mapper import (
     AccessPointConfigMapper as ConfigMapper,
 )
+from wlan_test_utils import rvr_utils, throughput_utils
 
 logger = logging.getLogger(__name__)
 
-REPORTING_SPEED_UNITS = "Mbps"
+REPORTING_SPEED_UNITS = rvr_utils.REPORTING_SPEED_UNITS
 
 
 @unique
@@ -64,37 +69,12 @@ class IPVersion(StrEnum):
 
 
 @dataclass(frozen=True)
-class RateByRange:
-    relative_attn: int
-    throughput: float
-
-
-@dataclass(frozen=True)
 class TestParams:
     band: Band
     security: Security
     password: str | None
     ip_version: IPVersion
     direction: TrafficDirection
-
-
-def write_csv_rvr_data(
-    test_name: str, csv_path: str, results: list[RateByRange]
-) -> None:
-    """Writes the CSV data for the RvR test
-
-    Args:
-        test_name: The name of test that was run.
-        csv_path: Where to put the csv file.
-        results: A list of RateByRange results to be put in the csv file.
-    """
-    csv_file_name = f"{csv_path}rvr_throughput_vs_attn_{test_name}.csv"
-    with open(csv_file_name, "w+") as csv_fileId:
-        csv_fileId.write(
-            f"Attenuation(db),Throughput({REPORTING_SPEED_UNITS})\n"
-        )
-        for res in results:
-            csv_fileId.write(f"{res.relative_attn},{res.throughput}\n")
 
 
 class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
@@ -112,10 +92,11 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
     attenuators: list[Attenuator]
     attenuators_2g: list[Attenuator]
     attenuators_5g: list[Attenuator]
+    dut_board: str
+    reporter: rvr_utils.RvrReporter
 
     def __init__(self, configs: TestRunConfig) -> None:
         super().__init__(configs)
-        self.rvr_graph_summary: list[object] = []
 
         params = MapValidator(self.user_params["rvr_settings"])
         self.starting_attn = params.get(int, "starting_attn", 0)
@@ -192,6 +173,14 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             "attenuator_ports_wifi_5g",
         )
 
+        self.dut_board = self.dut.board.lower()
+        self.reporter = rvr_utils.RvrReporter(
+            self.log_path,
+            publish_fuchsiaperf=True,
+            fuchsiaperf_suite_name=rvr_utils.FUCHSIAPERF_SUITE_NAME,
+        )
+        self.reporter.write_initial_json()
+
     async def setup_test(self) -> None:
         await super().setup_test()
         self.iperf_server.start()
@@ -205,6 +194,12 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         if self.access_point is not None:
             self.access_point.stop_all_aps()
         await super().teardown_test()
+
+    async def teardown_class(self) -> None:
+        try:
+            self.reporter.finalize_reports()
+        finally:
+            await super().teardown_class()
 
     async def _wait_for_dut_ip(self, ip_version: IPVersion) -> None:
         netstack_iface = await self.dut.netstack.wait_for_interface(
@@ -230,7 +225,7 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         band: Band,
         traffic_dir: TrafficDirection,
         ip_version: IPVersion,
-    ) -> list[RateByRange]:
+    ) -> tuple[list[rvr_utils.RvrStepResult], rvr_utils.RvrSweepMetadata]:
         """Sets up and runs the RvR test.
 
         Args:
@@ -242,8 +237,16 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             ip_version: ipv4 or ipv6.
 
         Returns:
-            The RateByRange results.
+            Tuple of per-step RvR results and sweep metadata.
         """
+        ap: OpenWrtAP | AccessPoint | None = (
+            self.openwrt_ap
+            if self.openwrt_ap is not None
+            else self.access_point
+        )
+        if ap is None:
+            raise signals.TestError("Requires at least one access point")
+
         match band:
             case Band.BAND_2G:
                 rvr_attenuators = self.attenuators_2g
@@ -261,6 +264,7 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         # find the network in its scan results.
         associate_counter = 0
         associate_max_attempts = 3
+        channel_bandwidth: Literal[20, 80] = 20 if band == Band.BAND_2G else 80
         target_channel = (
             band.default_channel
             if self.openwrt_ap is not None
@@ -273,7 +277,7 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 channel = BssChannel(
                     band,
                     target_channel,
-                    HeMode(bw=20 if band == Band.BAND_2G else 80),
+                    HeMode(bw=channel_bandwidth),
                 )
                 config = AccessPointConfig(
                     radios=[
@@ -328,12 +332,35 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             )
 
         await self._wait_for_dut_ip(ip_version)
+        dut_mac = await iface.get_mac_address()
         if self.openwrt_ap is None:
             self.iperf_server.renew_test_interface_ip_address()
         iperf_server_ip_address = self.iperf_server.get_addr()
 
-        results = await self.rvr_loop(
+        max_phy_mbps = rvr_utils.resolve_max_phy_mbps(
+            dut_board=self.dut_board,
+            ap=ap,
+            band=band,
+            channel_bandwidth=channel_bandwidth,
+        )
+        direction: Literal["tx", "rx"] = (
+            "tx" if traffic_dir is TrafficDirection.TX else "rx"
+        )
+        metadata = rvr_utils.RvrSweepMetadata(
+            ap="ap0",
+            security=ConfigMapper.to_hostapd_security(security).value,
+            band=throughput_utils.format_band(band),
+            channel=target_channel,
+            channel_bandwidth=channel_bandwidth,
+            direction=direction,
+            phy_possible_mbps=max_phy_mbps,
+        )
+
+        results, dut_mac = await self.rvr_loop(
             iface=iface,
+            ap=ap,
+            band=band,
+            dut_mac=dut_mac,
             traffic_dir=traffic_dir,
             rvr_attenuators=rvr_attenuators,
             iperf_server_ip_address=iperf_server_ip_address,
@@ -342,11 +369,14 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             security=security,
             password=password,
             channel=target_channel,
-            reverse=False,
+            sweep_phase=rvr_utils.SweepPhase.FORWARD,
         )
         if self.reverse_rvr_after_forward:
-            results = results + await self.rvr_loop(
+            reverse_results, dut_mac = await self.rvr_loop(
                 iface=iface,
+                ap=ap,
+                band=band,
+                dut_mac=dut_mac,
                 traffic_dir=traffic_dir,
                 rvr_attenuators=rvr_attenuators,
                 iperf_server_ip_address=iperf_server_ip_address,
@@ -355,14 +385,18 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 security=security,
                 password=password,
                 channel=target_channel,
-                reverse=True,
+                sweep_phase=rvr_utils.SweepPhase.REVERSE,
             )
+            results = results + reverse_results
 
-        return results
+        return results, metadata
 
     async def rvr_loop(
         self,
         iface: wlan_core.ClientIface,
+        ap: OpenWrtAP | AccessPoint,
+        band: Band,
+        dut_mac: MacAddress,
         traffic_dir: TrafficDirection,
         rvr_attenuators: list[Attenuator],
         iperf_server_ip_address: str,
@@ -371,11 +405,12 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         security: Security,
         password: str | None,
         channel: int,
-        reverse: bool,
-    ) -> list[RateByRange]:
+        sweep_phase: rvr_utils.SweepPhase,
+    ) -> tuple[list[rvr_utils.RvrStepResult], MacAddress]:
         """The loop that goes through each attenuation level and runs the iperf
-        throughput measurement.
+        throughput and link metric measurement.
         """
+        reverse = sweep_phase is rvr_utils.SweepPhase.REVERSE
         starting_attn = self.starting_attn
         ending_attn = self.ending_attn
         step_size_in_db = self.step_size_in_db
@@ -385,7 +420,8 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             step_size_in_db = step_size_in_db * -1
             await iface.disconnect()
 
-        results: list[RateByRange] = []
+        results: list[rvr_utils.RvrStepResult] = []
+        current_dut_mac = dut_mac
 
         for step in range(starting_attn, ending_attn, step_size_in_db):
             try:
@@ -404,8 +440,15 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
             logger.info(f"Running iperf at relative attenuation of {step} dB")
 
-            throughput = await self._run_iperf(
+            (
+                throughput_mbps,
+                link_metrics,
+                current_dut_mac,
+            ) = await self._run_iperf(
                 iface=iface,
+                ap=ap,
+                band=band,
+                dut_mac=current_dut_mac,
                 traffic_dir=traffic_dir,
                 iperf_server_ip_address=iperf_server_ip_address,
                 ip_version=ip_version,
@@ -416,17 +459,29 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 reverse=reverse,
             )
             logger.info(
-                f"Iperf traffic complete. {traffic_dir} traffic received at "
-                f"{throughput} {REPORTING_SPEED_UNITS} at relative attenuation "
-                f"of {step} db"
+                f"Iperf traffic complete ({sweep_phase}). {traffic_dir} traffic "
+                f"received at {throughput_mbps} {REPORTING_SPEED_UNITS} at "
+                f"relative attenuation of {step} dB | {link_metrics.format_summary()}"
             )
-            results.append(RateByRange(step, throughput))
+            for line in link_metrics.format_sample_table():
+                logger.debug(line)
+            results.append(
+                rvr_utils.RvrStepResult(
+                    sweep_phase=sweep_phase,
+                    relative_attn=step,
+                    throughput_mbps=throughput_mbps,
+                    link_metrics=link_metrics,
+                )
+            )
 
-        return results
+        return results, current_dut_mac
 
     async def _run_iperf(
         self,
         iface: wlan_core.ClientIface,
+        ap: OpenWrtAP | AccessPoint,
+        band: Band,
+        dut_mac: MacAddress,
         traffic_dir: TrafficDirection,
         iperf_server_ip_address: str,
         ip_version: IPVersion,
@@ -435,7 +490,8 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         password: str | None,
         channel: int,
         reverse: bool,
-    ) -> float:
+    ) -> tuple[float, throughput_utils.LinkMetricSummary, MacAddress]:
+        empty_metrics = throughput_utils.LinkMetricSummary.from_samples([])
         status = await iface.status()
         if status.connected is None:
             if reverse:
@@ -465,20 +521,21 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                         # to get an IP at the next iteration of this reverse
                         # test.
                         await iface.disconnect()
-                        return 0
+                        return 0.0, empty_metrics, dut_mac
+                    dut_mac = await iface.get_mac_address()
                     self._restart_iperf_server()
                 except WlanError:
                     logger.info(
                         f"Association failed. Marking a 0 {REPORTING_SPEED_UNITS} "
                         "for throughput. Skipping running traffic."
                     )
-                    return 0
+                    return 0.0, empty_metrics, dut_mac
             else:
                 logger.info(
                     f"Device no longer associated. Marking a 0 {REPORTING_SPEED_UNITS} "
                     "for throughput. Skipping running traffic."
                 )
-                return 0
+                return 0.0, empty_metrics, dut_mac
 
         logger.debug("Pinging iperf server from DUT")
         try:
@@ -497,7 +554,7 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                 f"Marking a 0 {REPORTING_SPEED_UNITS} for throughput. "
                 "Skipping running traffic."
             )
-            return 0
+            return 0.0, empty_metrics, dut_mac
 
         logger.info(f'Iperf server "{iperf_server_ip_address}" is pingable.')
 
@@ -525,14 +582,27 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         cmd = f"iperf3 {' '.join(args)}"
         iperf_timeout = float(self.dwell_time_in_secs * 2)
         max_attempts = 2
-        output = None
+        output: str | None = None
+        link_metrics = empty_metrics
         for attempt in range(max_attempts):
             try:
-                output = await asyncio.to_thread(
-                    self.dut.ffx.run_shell_cmd,
-                    cmd=cmd,
-                    timeout=iperf_timeout,
-                    log_status_on_failure=False,
+                (
+                    output,
+                    link_metrics,
+                ) = await rvr_utils.run_iperf_with_link_metrics(
+                    run_iperf_client=lambda: asyncio.to_thread(
+                        self.dut.ffx.run_shell_cmd,
+                        cmd=cmd,
+                        timeout=iperf_timeout,
+                        log_status_on_failure=False,
+                    ),
+                    dwell_time_secs=self.dwell_time_in_secs,
+                    ap=ap,
+                    dut_mac=dut_mac,
+                    band=band,
+                    sample_dut_metrics=lambda: throughput_utils.sample_dut_link_metrics(
+                        iface, best_effort=True
+                    ),
                 )
                 break
             except Exception as e:
@@ -546,48 +616,27 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                     f"Iperf traffic failed or timed out. Marking 0 {REPORTING_SPEED_UNITS} "
                     f"for throughput: {e}"
                 )
-                return 0
+                return 0.0, empty_metrics, dut_mac
 
         if not output:
-            return 0
+            return 0.0, link_metrics, dut_mac
 
         try:
-            iperf_results = IPerfResult(
-                output,
-                reporting_speed_units=REPORTING_SPEED_UNITS,
-            )
-            if iperf_results.error:
-                self._restart_iperf_server()
-                logger.error(f"Errors in iperf logs:\n{iperf_results.error}")
-            if iperf_results.avg_send_rate:
-                return iperf_results.avg_send_rate
-
-            logger.error(
-                '"avg_send_rate" not found in iPerf3 results. Marking 0 '
-                f"{REPORTING_SPEED_UNITS} for throughput."
-                f"\n{iperf_results.get_json()}"
-            )
-            return 0
-        except ValueError as e:
-            self._restart_iperf_server()
-            logger.error(
-                f"No data in iPerf3 output. Marking 0 {REPORTING_SPEED_UNITS} "
-                f"for throughput: {e}"
-            )
-            return 0
+            throughput_mbps = rvr_utils.parse_iperf_tcp_mbps(output)
+            return throughput_mbps, link_metrics, dut_mac
         except Exception as e:
             self._restart_iperf_server()
             logger.error(
-                f"Unknown exception. Marking 0 {REPORTING_SPEED_UNITS} for "
-                f"throughput: {e}"
+                f"Failed to parse iPerf3 output. Marking 0 {REPORTING_SPEED_UNITS} "
+                f"for throughput: {e}"
             )
-            return 0
+            return 0.0, link_metrics, dut_mac
 
     async def _test_rvr(self, t: TestParams) -> None:
         ssid = AccessPointConfig.random_string(20)
         if self.access_point is not None:
             self.access_point.stop_all_aps()
-        results = await self.run_rvr(
+        results, metadata = await self.run_rvr(
             ssid,
             security=t.security,
             password=t.password,
@@ -595,10 +644,15 @@ class RvrTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             traffic_dir=t.direction,
             ip_version=t.ip_version,
         )
-        write_csv_rvr_data(
+        rvr_utils.write_csv_rvr_data(
             self.current_test_info.name,
             self.current_test_info.output_path,
             results,
+        )
+        self.reporter.record_test_case(
+            test_name=self.current_test_info.name,
+            metadata=metadata,
+            results=results,
         )
 
 
