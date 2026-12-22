@@ -67,17 +67,156 @@ pub enum ReadError {
 }
 
 /// Errors returned when writing to an `"RB01"` ring buffer.
+#[non_exhaustive]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum WriteError {
-    /// The write start offset was greater than or equal to `capacity`.
-    #[error("circular write offset {offset} is out of bounds for capacity {capacity}")]
-    OffsetOutOfBounds { offset: u32, capacity: u32 },
-
-    /// The input slice length exceeded `capacity`.
-    #[error("circular write length {length} exceeds capacity {capacity}")]
-    LengthExceedsCapacity { length: usize, capacity: u32 },
-
     /// Checked offset, length, or index arithmetic overflowed.
     #[error("arithmetic overflow while computing circular write bounds")]
     ArithmeticOverflow,
+
+    /// The ring buffer header was invalid or inconsistent with the backing payload.
+    #[error("ring buffer header is corrupted")]
+    CorruptedHeader,
+
+    /// Evicting the final live record still left non-zero occupied bytes in the ring buffer.
+    #[error("evicting the last live record left {remaining_used_bytes} used bytes")]
+    DroppingLastRecordLeftUsedBytes { remaining_used_bytes: u32 },
+
+    /// The evicted record length exceeded the header's occupied bytes.
+    #[error("evicted record length {evicted_bytes} exceeds used bytes {used_bytes}")]
+    EvictionExceedsUsedBytes { evicted_bytes: u32, used_bytes: u32 },
+
+    /// An internal ring buffer implementation invariant was violated.
+    #[error("internal ring buffer invariant failed")]
+    InvariantFailed,
+
+    /// The encoded record frame (varint length prefix plus payload) exceeded `capacity`.
+    #[error("encoded record length {encoded_length} exceeds capacity {capacity}")]
+    RecordExceedsCapacity { encoded_length: usize, capacity: u32 },
+}
+
+/// Internal errors returned by `pub(crate)` header-transition and circular-slice write helpers.
+///
+/// Mapped onto [`WriteError`] at the writer boundary via [`From`] so helper-only precondition
+/// failures map to [`WriteError::InvariantFailed`] and [`Self::LengthExceedsCapacity`] maps to
+/// [`WriteError::RecordExceedsCapacity`] rather than exposing helper-internal variants on the
+/// public [`WriteError`] enum.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum InternalWriteError {
+    /// Checked offset, length, or index arithmetic overflowed.
+    #[error("arithmetic overflow while computing circular write bounds")]
+    ArithmeticOverflow,
+
+    /// An append transition was called with a zero-byte record frame length.
+    #[error("attempted to append zero bytes")]
+    AttemptedToAppendZeroBytes,
+
+    /// An eviction transition was called with a zero-byte record frame length.
+    #[error("attempted to evict zero bytes")]
+    AttemptedToEvictZeroBytes,
+
+    /// The ring buffer header was invalid or inconsistent with the backing payload.
+    #[error("ring buffer header is corrupted")]
+    CorruptedHeader,
+
+    /// Evicting the final live record still left non-zero occupied bytes in the ring buffer.
+    #[error("evicting the last live record left {remaining_used_bytes} used bytes")]
+    DroppingLastRecordLeftUsedBytes { remaining_used_bytes: u32 },
+
+    /// The evicted record length exceeded the header's occupied bytes.
+    #[error("evicted record length {evicted_bytes} exceeds used bytes {used_bytes}")]
+    EvictionExceedsUsedBytes { evicted_bytes: u32, used_bytes: u32 },
+
+    /// The encoded record frame exceeded available free bytes without evicting older records first.
+    #[error("insufficient free space: need {needed} bytes, only {available} available")]
+    InsufficientSpace { needed: u32, available: u32 },
+
+    /// The write or frame length exceeded `capacity`.
+    #[error("write length {length} exceeds capacity {capacity}")]
+    LengthExceedsCapacity { length: usize, capacity: u32 },
+
+    /// Eviction was requested on a ring buffer header with no live records.
+    #[error("cannot evict from an empty ring buffer")]
+    NoLiveRecords,
+
+    /// The write start offset was greater than or equal to `capacity`.
+    #[error("circular write offset {offset} is out of bounds for capacity {capacity}")]
+    OffsetOutOfBounds { offset: u32, capacity: u32 },
+}
+
+impl From<InternalWriteError> for WriteError {
+    fn from(error: InternalWriteError) -> Self {
+        match error {
+            InternalWriteError::ArithmeticOverflow => Self::ArithmeticOverflow,
+            InternalWriteError::CorruptedHeader => Self::CorruptedHeader,
+            InternalWriteError::DroppingLastRecordLeftUsedBytes { remaining_used_bytes } => {
+                Self::DroppingLastRecordLeftUsedBytes { remaining_used_bytes }
+            }
+            InternalWriteError::EvictionExceedsUsedBytes { evicted_bytes, used_bytes } => {
+                Self::EvictionExceedsUsedBytes { evicted_bytes, used_bytes }
+            }
+            InternalWriteError::AttemptedToAppendZeroBytes
+            | InternalWriteError::AttemptedToEvictZeroBytes
+            | InternalWriteError::InsufficientSpace { .. }
+            | InternalWriteError::NoLiveRecords
+            | InternalWriteError::OffsetOutOfBounds { .. } => Self::InvariantFailed,
+            InternalWriteError::LengthExceedsCapacity { length, capacity } => {
+                Self::RecordExceedsCapacity { encoded_length: length, capacity }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[fuchsia::test]
+    fn internal_write_error_maps_to_write_error() {
+        assert_eq!(
+            WriteError::from(InternalWriteError::LengthExceedsCapacity { length: 7, capacity: 6 }),
+            WriteError::RecordExceedsCapacity { encoded_length: 7, capacity: 6 }
+        );
+        assert_eq!(
+            WriteError::from(InternalWriteError::EvictionExceedsUsedBytes {
+                evicted_bytes: 5,
+                used_bytes: 4,
+            }),
+            WriteError::EvictionExceedsUsedBytes { evicted_bytes: 5, used_bytes: 4 }
+        );
+        assert_eq!(
+            WriteError::from(InternalWriteError::DroppingLastRecordLeftUsedBytes {
+                remaining_used_bytes: 2,
+            }),
+            WriteError::DroppingLastRecordLeftUsedBytes { remaining_used_bytes: 2 }
+        );
+        assert_eq!(
+            WriteError::from(InternalWriteError::AttemptedToAppendZeroBytes),
+            WriteError::InvariantFailed
+        );
+        assert_eq!(
+            WriteError::from(InternalWriteError::AttemptedToEvictZeroBytes),
+            WriteError::InvariantFailed
+        );
+        assert_eq!(
+            WriteError::from(InternalWriteError::InsufficientSpace { needed: 4, available: 2 }),
+            WriteError::InvariantFailed
+        );
+        assert_eq!(
+            WriteError::from(InternalWriteError::NoLiveRecords),
+            WriteError::InvariantFailed
+        );
+        assert_eq!(
+            WriteError::from(InternalWriteError::OffsetOutOfBounds { offset: 6, capacity: 6 }),
+            WriteError::InvariantFailed
+        );
+        assert_eq!(
+            WriteError::from(InternalWriteError::CorruptedHeader),
+            WriteError::CorruptedHeader
+        );
+        assert_eq!(
+            WriteError::from(InternalWriteError::ArithmeticOverflow),
+            WriteError::ArithmeticOverflow
+        );
+    }
 }
