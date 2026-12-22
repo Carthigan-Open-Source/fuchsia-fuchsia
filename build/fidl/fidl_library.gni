@@ -624,9 +624,15 @@ template("fidl_library") {
       generated_sources = fidl_json
     }
 
-    public_deps = [
-      ":$compilation_target_name",
+    public_deps = [ ":$compilation_target_name" ]
+
+    validations = [ ":$lint_target_name" ]
+
+    # Keep linting as a validation so it never blocks downstream FIDL bindings
+    # or compilations.
+    assert_no_deps = [
       ":$lint_target_name",
+      "//tools/fidl/fidlc:fidl-lint.host",
     ]
 
     deps = category_allowlist_deps
