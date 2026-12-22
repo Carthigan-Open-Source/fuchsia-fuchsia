@@ -61,7 +61,6 @@ fx_cc_library(
         "//src/ui/scenic/lib/utils",
         "//zircon/system/ulib/inspect",
         "//zircon/system/ulib/trace",
-        "@cobalt//:buckets_config",
     ],
     alwayslink = True,
 )

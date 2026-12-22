@@ -9,12 +9,13 @@
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/zx/time.h>
 
+#include <array>
 #include <deque>
 #include <functional>
+#include <vector>
 
 #include "src/ui/scenic/lib/scheduling/frame_scheduler.h"
 #include "src/ui/scenic/lib/utils/metrics.h"
-#include "third_party/cobalt/src/lib/client/cpp/buckets_config.h"
 
 namespace scheduling {
 
@@ -42,7 +43,10 @@ class FrameStats {
   static constexpr zx::duration kMinTimeElapsedInCurrentMin = zx::msec(5);
 
  private:
-  typedef std::unordered_map<uint32_t, uint32_t> CobaltFrameHistogram;
+  // Matches `kScenicRenderTimeMigratedIntBucketsNumBuckets + 2` (underflow + 140 linear + overflow;
+  // verified via `static_assert` in `frame_stats.cc`).
+  static constexpr size_t kNumHistogramBuckets = 142;
+  using CobaltFrameHistogram = std::array<uint32_t, kNumHistogramBuckets>;
   static constexpr size_t kNumFramesToReport = 200;
   static constexpr size_t kNumDroppedFramesToReport = 50;
   static constexpr size_t kNumDelayedFramesToReport = 50;
@@ -127,19 +131,23 @@ class FrameStats {
 
   void ReportStats(inspect::Inspector* insp) const;
 
-  // Note that both scenic_render_time and scenic_latch_to_actual_presentation
-  // metrics in Cobalt has the same histogram settings. Therefore we create only
-  // one bucket config for both usages.
-  void InitializeFrameTimeBucketConfig();
-
-  uint32_t GetCobaltBucketIndex(zx::duration duration);
+  // Computes the Cobalt `LinearIntegerBuckets` index for `scenic_render_time` and
+  // `scenic_latch_to_actual_presentation` (which share the same config): index 0 is underflow,
+  // followed by the linear buckets, and the last index is overflow.
+  //
+  // Computed arithmetically because `RecordFrame()` calls this twice per frame, whereas
+  // `IntegerBucketConfig::BucketIndex()` binary-searches a heap-allocated table. The returned
+  // index is always in `[0, kNumHistogramBuckets)`, so callers can index a `CobaltFrameHistogram`
+  // directly.
+  static uint32_t GetCobaltBucketIndex(zx::duration duration);
 
   // Flush all histograms into Cobalt and empty them.
   void LogFrameTimes();
 
-  // Helper function to convert histograms in unordered_map format to Cobalt-readable
-  // vector of histogram buckets.
-  std::vector<fuchsia_metrics::HistogramBucket> CreateMetricsBucketsFromHistogram(
+  // Converts a histogram into Cobalt-readable histogram buckets. Zero-count buckets are omitted,
+  // so an empty result means the histogram has no samples (which `LogFrameTimes()` relies on to
+  // skip logging empty histograms).
+  static std::vector<fuchsia_metrics::HistogramBucket> CreateMetricsBucketsFromHistogram(
       const CobaltFrameHistogram& histogram);
 
   uint64_t frame_count_ = 0;
@@ -158,15 +166,12 @@ class FrameStats {
   inspect::LazyNode inspect_frame_stats_dump_;
 
   // Histograms for collecting latch point to actual presentation times.
-  CobaltFrameHistogram cobalt_on_time_frame_times_histogram_;
-  CobaltFrameHistogram cobalt_dropped_frame_times_histogram_;
-  CobaltFrameHistogram cobalt_delayed_frame_times_histogram_;
+  CobaltFrameHistogram cobalt_on_time_frame_times_histogram_{};
+  CobaltFrameHistogram cobalt_dropped_frame_times_histogram_{};
+  CobaltFrameHistogram cobalt_delayed_frame_times_histogram_{};
 
   // Histogram for collecting render start to render done times.
-  CobaltFrameHistogram cobalt_render_times_histogram_;
-
-  // Used for getting the cobalt histogram bucket number given a frame time number.
-  std::unique_ptr<cobalt::config::IntegerBucketConfig> frame_times_bucket_config_;
+  CobaltFrameHistogram cobalt_render_times_histogram_{};
 
   metrics::Metrics* metrics_logger_;
 
