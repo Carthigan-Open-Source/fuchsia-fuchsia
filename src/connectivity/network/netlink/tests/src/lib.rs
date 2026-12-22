@@ -16,10 +16,11 @@ use fuchsia_async::{self as fasync, TimeoutExt};
 use futures::channel::{mpsc, oneshot};
 use futures::{AsyncReadExt as _, AsyncWriteExt as _, FutureExt as _, StreamExt as _};
 use linux_uapi::{
-    rt_class_t_RT_TABLE_COMPAT, rt_class_t_RT_TABLE_MAIN, rtnetlink_groups_RTNLGRP_IPV4_ROUTE,
+    rt_class_t_RT_TABLE_COMPAT, rt_class_t_RT_TABLE_MAIN, rtnetlink_groups_RTNLGRP_IPV4_IFADDR,
+    rtnetlink_groups_RTNLGRP_IPV4_ROUTE, rtnetlink_groups_RTNLGRP_IPV6_IFADDR,
     rtnetlink_groups_RTNLGRP_IPV6_ROUTE, rtnetlink_groups_RTNLGRP_ND_USEROPT,
 };
-use net_declare::{fidl_mac, net_ip_v6, std_ip};
+use net_declare::{fidl_mac, fidl_subnet, net_ip_v6, std_ip};
 use net_types::Witness;
 use net_types::ip::{Ip, IpAddress, IpVersion, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr};
 use netemul::{RealmTcpListener as _, RealmTcpStream as _, RealmUdpSocket as _, TestRealm};
@@ -29,9 +30,10 @@ use netlink::messaging::{
 use netlink::multicast_groups::ModernGroup;
 use netlink::protocol_family::NetlinkClient as _;
 use netlink_packet_core::{
-    ErrorMessage, NLM_F_ACK, NLM_F_REQUEST, NetlinkDeserializable, NetlinkMessage, NetlinkPayload,
-    NetlinkSerializable,
+    ErrorMessage, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST, NetlinkDeserializable, NetlinkMessage,
+    NetlinkPayload, NetlinkSerializable,
 };
+use netlink_packet_route::address::{AddressAttribute, AddressMessage};
 use netlink_packet_route::route::{
     RouteAttribute, RouteFlags, RouteHeader, RouteMessage, RouteProtocol, RouteScope, RouteType,
 };
@@ -2147,4 +2149,138 @@ async fn sock_destroy_id_mismatch<I: Ip>(name: &str) {
 
     let res = client_socket.write_all(&[0u8]).await;
     assert!(res.is_ok(), "Socket should still work");
+}
+
+#[netstack_test]
+async fn address_messages_include_ifa_local_for_ipv4_only(name: &str) {
+    let sandbox = netemul::TestSandbox::new().expect("create sandbox");
+    let realm = sandbox.create_netstack_realm::<Netstack3, _>(name).expect("create realm");
+    let (netlink, _join_handle) = start_test_netlink(&realm).await;
+
+    let network = sandbox.create_network("network").await.expect("create network");
+    let interface = realm
+        .join_network_with_if_config(&network, "ep", Default::default())
+        .await
+        .expect("join network");
+
+    let mut client = add_route_client(&netlink);
+    for group in [
+        ModernGroup(rtnetlink_groups_RTNLGRP_IPV4_IFADDR),
+        ModernGroup(rtnetlink_groups_RTNLGRP_IPV6_IFADDR),
+    ] {
+        assert!(
+            client.client.add_membership(group).expect("add IFADDR membership").is_noop(),
+            "should not produce blocking work"
+        );
+    }
+
+    fn assert_address_ifa_local(message: &AddressMessage) -> std::net::IpAddr {
+        let mut ifa_address = None;
+        let mut ifa_local = None;
+        for attribute in &message.attributes {
+            match attribute {
+                AddressAttribute::Address(addr) => ifa_address = Some(*addr),
+                AddressAttribute::Local(addr) => ifa_local = Some(*addr),
+                _ => {}
+            }
+        }
+        let addr = ifa_address.expect("address message must include IFA_ADDRESS");
+        match message.header.family() {
+            AddressFamily::Inet => {
+                assert_eq!(
+                    ifa_local,
+                    Some(addr),
+                    "IPv4 address message must include IFA_LOCAL equal to IFA_ADDRESS"
+                );
+            }
+            AddressFamily::Inet6 => {
+                assert_eq!(ifa_local, None, "IPv6 address message must not include IFA_LOCAL");
+            }
+            family => panic!("unexpected address family: {family:?}"),
+        }
+        addr
+    }
+
+    async fn dump_addresses(client: &mut NetlinkClient) -> HashSet<std::net::IpAddr> {
+        let mut dump_request: NetlinkMessage<RouteNetlinkMessage> =
+            RouteNetlinkMessage::GetAddress(AddressMessage::default()).into();
+        dump_request.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+        dump_request.finalize();
+        client.sender.0.unbounded_send(FakeCreds::attach(dump_request)).expect("send RTM_GETADDR");
+
+        let mut dumped_addrs = HashSet::new();
+        while let Some(received) = client.receiver.next().await {
+            if received.group.is_some() {
+                continue;
+            }
+            match received.message.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewAddress(addr_msg)) => {
+                    let addr = assert_address_ifa_local(&addr_msg);
+                    let _: bool = dumped_addrs.insert(addr);
+                }
+                NetlinkPayload::Done(_) => return dumped_addrs,
+                other => panic!("unexpected RTM_GETADDR response payload: {other:?}"),
+            }
+        }
+        panic!("netlink response stream terminated before NLMSG_DONE");
+    }
+
+    // Complete an initial dump so the spawned netlink worker has registered
+    // `client` before adding addresses directly via Netstack FIDL.
+    let initial_addrs = dump_addresses(&mut client).await;
+    assert!(initial_addrs.contains(&std_ip!("127.0.0.1")));
+    assert!(initial_addrs.contains(&std_ip!("::1")));
+
+    let v4_subnet = fidl_subnet!("192.0.2.1/24");
+    let v6_subnet = fidl_subnet!("2001:db8::1/64");
+    let expected_v4 = std_ip!("192.0.2.1");
+    let expected_v6 = std_ip!("2001:db8::1");
+
+    interface.add_address_and_subnet_route(v4_subnet).await.expect("add IPv4 address");
+    interface.add_address_and_subnet_route(v6_subnet).await.expect("add IPv6 address");
+
+    let mut saw_new_v4 = false;
+    let mut saw_new_v6 = false;
+    while !saw_new_v4 || !saw_new_v6 {
+        let received = client.receiver.next().await.expect("receive RTM_NEWADDR notification");
+        if let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewAddress(addr_msg)) =
+            received.message.payload
+        {
+            let addr = assert_address_ifa_local(&addr_msg);
+            if addr == expected_v4 {
+                assert_eq!(received.group, Some(ModernGroup(rtnetlink_groups_RTNLGRP_IPV4_IFADDR)));
+                saw_new_v4 = true;
+            } else if addr == expected_v6 {
+                assert_eq!(received.group, Some(ModernGroup(rtnetlink_groups_RTNLGRP_IPV6_IFADDR)));
+                saw_new_v6 = true;
+            }
+        }
+    }
+
+    let dumped_addrs = dump_addresses(&mut client).await;
+    assert!(dumped_addrs.contains(&std_ip!("127.0.0.1")));
+    assert!(dumped_addrs.contains(&std_ip!("::1")));
+    assert!(dumped_addrs.contains(&expected_v4));
+    assert!(dumped_addrs.contains(&expected_v6));
+
+    assert!(interface.del_address_and_subnet_route(v4_subnet).await.expect("delete IPv4 address"));
+    assert!(interface.del_address_and_subnet_route(v6_subnet).await.expect("delete IPv6 address"));
+
+    let mut saw_del_v4 = false;
+    let mut saw_del_v6 = false;
+    while !saw_del_v4 || !saw_del_v6 {
+        let received = client.receiver.next().await.expect("receive RTM_DELADDR notification");
+        if let NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelAddress(addr_msg)) =
+            received.message.payload
+        {
+            let addr = assert_address_ifa_local(&addr_msg);
+            if addr == expected_v4 {
+                assert_eq!(received.group, Some(ModernGroup(rtnetlink_groups_RTNLGRP_IPV4_IFADDR)));
+                saw_del_v4 = true;
+            } else if addr == expected_v6 {
+                assert_eq!(received.group, Some(ModernGroup(rtnetlink_groups_RTNLGRP_IPV6_IFADDR)));
+                saw_del_v6 = true;
+            }
+        }
+    }
 }

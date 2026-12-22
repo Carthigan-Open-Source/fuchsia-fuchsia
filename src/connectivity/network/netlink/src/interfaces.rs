@@ -1599,20 +1599,31 @@ fn interface_properties_to_address_messages(
                 // not have any corresponding values in `fnet_interfaces_ext::Properties` or
                 // `fnet_interfaces_ext::Address`.
                 //
-                // IFA_LOCAL
                 // IFA_BROADCAST
                 // IFA_ANYCAST
                 // IFA_CACHEINFO
                 //
                 // IFA_MULTICAST is documented via the netlink_packet_route crate but is not
                 // present on the rtnetlink page.
-                let nlas = vec![
-                    AddressAttribute::Address(addr_bytes),
-                    AddressAttribute::Label(name.clone()),
-                    // SAFETY: This unwrap is safe because AddressFlags overlaps with
-                    // AddressHeaderFlags.
-                    AddressAttribute::Flags(AddressFlags::from_bits(flags.bits().into()).unwrap()),
-                ];
+                let mut nlas = Vec::with_capacity(4);
+                nlas.push(AddressAttribute::Address(addr_bytes));
+                match addr_bytes {
+                    IpAddr::V4(_) => {
+                        // On Linux, IPv4 address messages include `IFA_LOCAL`
+                        // alongside `IFA_ADDRESS` (equal for non-point-to-point
+                        // interfaces).
+                        nlas.push(AddressAttribute::Local(addr_bytes));
+                    }
+                    IpAddr::V6(_) => {
+                        // IPv6 omits `IFA_LOCAL`.
+                    }
+                }
+                nlas.push(AddressAttribute::Label(name.clone()));
+                // SAFETY: This unwrap is safe because AddressFlags overlaps with
+                // AddressHeaderFlags.
+                nlas.push(AddressAttribute::Flags(
+                    AddressFlags::from_bits(flags.bits().into()).unwrap(),
+                ));
 
                 let mut addr_message = AddressMessage::default();
                 addr_message.header = addr_header;
@@ -1904,11 +1915,16 @@ pub(crate) mod testutil {
         addr_header.scope = u8::from(scope);
         addr_header.index = interface_id.into();
 
-        let nlas = vec![
-            AddressAttribute::Address(addr),
-            AddressAttribute::Label(interface_name),
-            AddressAttribute::Flags(AddressFlags::from_bits(flags).unwrap()),
-        ];
+        let mut nlas = Vec::with_capacity(4);
+        nlas.push(AddressAttribute::Address(addr));
+        match addr {
+            IpAddr::V4(_) => nlas.push(AddressAttribute::Local(addr)),
+            IpAddr::V6(_) => {
+                // IPv6 omits `IFA_LOCAL`.
+            }
+        }
+        nlas.push(AddressAttribute::Label(interface_name));
+        nlas.push(AddressAttribute::Flags(AddressFlags::from_bits(flags).unwrap()));
 
         let mut addr_message = AddressMessage::default();
         addr_message.header = addr_header;
@@ -1967,6 +1983,7 @@ mod tests {
     use futures::stream::Stream;
     use linux_uapi::{IFA_F_PERMANENT, IFA_F_TENTATIVE, rtnetlink_groups_RTNLGRP_IPV4_ROUTE};
     use net_declare::fidl_subnet;
+    use netlink_packet_core::NetlinkPayload;
     use pretty_assertions::assert_eq;
     use test_case::test_case;
 
@@ -2149,6 +2166,73 @@ mod tests {
             ),
         )]);
         assert_eq!(actual, expected);
+    }
+
+    #[fuchsia::test(logging = false)]
+    fn test_address_ifa_local_attribute() {
+        let interface_name: String = "test".into();
+        let interface_id = 1;
+        let v4_subnet = fidl_subnet!("192.0.2.1/24");
+        let v6_subnet = fidl_subnet!("2001:db8::1/64");
+        let interface = create_interface(
+            interface_id,
+            interface_name.clone(),
+            ETHERNET,
+            true,
+            vec![
+                fnet_interfaces_ext::Address {
+                    addr: v4_subnet,
+                    valid_until: fnet_interfaces_ext::NoInterest,
+                    assignment_state: AddressAssignmentState::Assigned,
+                    preferred_lifetime_info: fnet_interfaces_ext::NoInterest,
+                },
+                fnet_interfaces_ext::Address {
+                    addr: v6_subnet,
+                    valid_until: fnet_interfaces_ext::NoInterest,
+                    assignment_state: AddressAssignmentState::Assigned,
+                    preferred_lifetime_info: fnet_interfaces_ext::NoInterest,
+                },
+            ],
+        );
+
+        let messages = interface_properties_to_address_messages(&interface).unwrap();
+        let v4_ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+        let v6_ip = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1));
+
+        let v4_message = messages.get(&v4_subnet.addr).expect("missing IPv4 message");
+        let expected_v4_attrs = vec![
+            AddressAttribute::Address(v4_ip),
+            AddressAttribute::Local(v4_ip),
+            AddressAttribute::Label(interface_name.clone()),
+            AddressAttribute::Flags(AddressFlags::Permanent),
+        ];
+        let v6_message = messages.get(&v6_subnet.addr).expect("missing IPv6 message");
+        let expected_v6_attrs = vec![
+            AddressAttribute::Address(v6_ip),
+            AddressAttribute::Label(interface_name),
+            AddressAttribute::Flags(AddressFlags::Permanent),
+        ];
+
+        for (netlink_message, expected_attrs) in [
+            (v4_message.to_rtnl_new_addr(UNSPECIFIED_SEQUENCE_NUMBER, false), &expected_v4_attrs),
+            (v4_message.to_rtnl_del_addr(UNSPECIFIED_SEQUENCE_NUMBER), &expected_v4_attrs),
+            (v6_message.to_rtnl_new_addr(UNSPECIFIED_SEQUENCE_NUMBER, false), &expected_v6_attrs),
+            (v6_message.to_rtnl_del_addr(UNSPECIFIED_SEQUENCE_NUMBER), &expected_v6_attrs),
+        ] {
+            let mut buffer = vec![0; netlink_message.buffer_len()];
+            netlink_message.serialize(&mut buffer);
+            let decoded =
+                NetlinkMessage::<RouteNetlinkMessage>::deserialize(&buffer, Default::default())
+                    .expect("deserialize address message");
+            match decoded.payload {
+                NetlinkPayload::InnerMessage(
+                    RouteNetlinkMessage::NewAddress(inner) | RouteNetlinkMessage::DelAddress(inner),
+                ) => {
+                    assert_eq!(&inner.attributes, expected_attrs);
+                }
+                other => panic!("unexpected payload: {other:?}"),
+            }
+        }
     }
 
     #[test]
