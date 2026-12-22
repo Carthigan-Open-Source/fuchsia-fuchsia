@@ -18,7 +18,10 @@ package(default_applicable_licenses = ["//:license"])
 
 rustc_binary(
     name = "bench-bin",
-    srcs = ["src/main.rs"],
+    srcs = [
+        "src/main.rs",
+        "src/varint.rs",
+    ],
     binary_name = "inspect_ringbuffer_benchmarks",
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
