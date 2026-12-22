@@ -7,11 +7,8 @@ group("testing") {
   deps = [
     ":tests",
     ":timekeeper_integration",
-    "fake-hrtimer",
-    "fake-wake-alarms",
     "realm-proxy",
     "utc-handle-vendor",
-    "wake-alarms",
   ]
 }
 

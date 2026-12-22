@@ -4,14 +4,6 @@
 
 import("//build/bazel/bazel_fuchsia_package.gni")
 
-group("wake-alarms") {
-  testonly = true
-  public_deps = [
-    ":bin",
-    ":tests",
-  ]
-}
-
 group("tests") {
   testonly = true
   public_deps = []

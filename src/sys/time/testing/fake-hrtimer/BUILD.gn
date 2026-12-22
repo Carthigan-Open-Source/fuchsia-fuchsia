@@ -4,14 +4,6 @@
 
 import("//build/bazel/bazel_fuchsia_package.gni")
 
-group("fake-hrtimer") {
-  testonly = true
-  public_deps = [
-    ":bin",
-    ":tests",
-  ]
-}
-
 group("tests") {
   testonly = true
   deps = [ ":fake-hrtimer-unittests" ]

@@ -11,15 +11,6 @@ bazel_fuchsia_package("pkg") {
   package_name = "zircon_transport_rust_next"
 }
 
-group("hermetic-tests") {
-  testonly = true
-  deps = [
-    ":realm-test-pkg",
-    "child:test-pkg",
-    "parent:test-pkg",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
