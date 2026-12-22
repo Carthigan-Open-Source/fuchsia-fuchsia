@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use bitflags::bitflags;
-use chrono::naive::NaiveDateTime;
+use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
@@ -81,9 +81,17 @@ impl FromStr for Permission {
     }
 }
 
-// Naive date time object with format string to use for formatting.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct FormattedDateTimeObj(NaiveDateTime, String);
+/// OBEX ISO 8601 timestamp at 1-second resolution in either local time or UTC
+/// (`YYYYMMDDTHHMMSS` or `YYYYMMDDTHHMMSSZ`, years `0000..=9999`). Subseconds are truncated when
+/// formatted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FormattedDateTimeObj(DateTimeKind);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DateTimeKind {
+    Local(NaiveDateTime),
+    Utc(DateTime<Utc>),
+}
 
 impl FormattedDateTimeObj {
     /// The ISO 8601 time format used in the Time Header packet.
@@ -92,12 +100,62 @@ impl FormattedDateTimeObj {
     /// UTC time.
     const ISO_8601_UTC_TIME_FORMAT: &'static str = "%Y%m%dT%H%M%SZ";
     const ISO_8601_TIME_FORMAT: &'static str = "%Y%m%dT%H%M%S";
+    const MIN_YEAR: i32 = 0;
+    const MAX_YEAR: i32 = 9999;
 
-    fn new(dt: NaiveDateTime) -> Self {
-        Self(dt, Self::ISO_8601_TIME_FORMAT.to_string())
+    fn validate_year(year: i32) -> Result<(), Error> {
+        if !(Self::MIN_YEAR..=Self::MAX_YEAR).contains(&year) {
+            return Err(Error::InvalidData(format!(
+                "ISO 8601 year {year} out of supported range {}..={}",
+                Self::MIN_YEAR,
+                Self::MAX_YEAR,
+            )));
+        }
+        Ok(())
     }
-    fn new_utc(dt: NaiveDateTime) -> Self {
-        Self(dt, Self::ISO_8601_UTC_TIME_FORMAT.to_string())
+
+    /// Creates a local OBEX ISO 8601 timestamp if its year is within `0000..=9999`.
+    pub fn try_new_local(dt: NaiveDateTime) -> Result<Self, Error> {
+        Self::validate_year(dt.year())?;
+        Ok(Self(DateTimeKind::Local(dt)))
+    }
+
+    /// Creates a UTC OBEX ISO 8601 timestamp if its year is within `0000..=9999`.
+    pub fn try_new_utc(dt: DateTime<Utc>) -> Result<Self, Error> {
+        Self::validate_year(dt.year())?;
+        Ok(Self(DateTimeKind::Utc(dt)))
+    }
+
+    /// Returns the inner local timestamp if this value is in local time.
+    pub fn as_local(&self) -> Option<NaiveDateTime> {
+        match self.0 {
+            DateTimeKind::Local(dt) => Some(dt),
+            DateTimeKind::Utc(_) => None,
+        }
+    }
+
+    /// Returns the inner UTC timestamp if this value is in UTC.
+    pub fn as_utc(&self) -> Option<DateTime<Utc>> {
+        match self.0 {
+            DateTimeKind::Local(_) => None,
+            DateTimeKind::Utc(dt) => Some(dt),
+        }
+    }
+}
+
+impl TryFrom<NaiveDateTime> for FormattedDateTimeObj {
+    type Error = Error;
+
+    fn try_from(dt: NaiveDateTime) -> Result<Self, Self::Error> {
+        Self::try_new_local(dt)
+    }
+}
+
+impl TryFrom<DateTime<Utc>> for FormattedDateTimeObj {
+    type Error = Error;
+
+    fn try_from(dt: DateTime<Utc>) -> Result<Self, Self::Error> {
+        Self::try_new_utc(dt)
     }
 }
 
@@ -120,13 +178,16 @@ impl FromStr for FormattedDateTimeObj {
         }
         let dt = NaiveDateTime::parse_from_str(raw, Self::ISO_8601_TIME_FORMAT)
             .map_err(|_| Error::InvalidData(s.to_string()))?;
-        Ok(if is_utc { Self::new_utc(dt) } else { Self::new(dt) })
+        if is_utc { Self::try_new_utc(dt.and_utc()) } else { Self::try_new_local(dt) }
     }
 }
 
 impl fmt::Display for FormattedDateTimeObj {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0.format(self.1.as_str()))
+        match self.0 {
+            DateTimeKind::Local(dt) => write!(f, "{}", dt.format(Self::ISO_8601_TIME_FORMAT)),
+            DateTimeKind::Utc(dt) => write!(f, "{}", dt.format(Self::ISO_8601_UTC_TIME_FORMAT)),
+        }
     }
 }
 
@@ -199,13 +260,31 @@ impl FolderListingAttribute {
     }
 }
 
+fn insert_attribute(attrs: &mut Attributes, attr: FolderListingAttribute) -> Result<(), Error> {
+    let key = attr.xml_attribute_name();
+    if attrs.contains_key(key) {
+        return Err(Error::InvalidData(format!("duplicate \"{key}\"")));
+    }
+    let _ = attrs.insert(key, attr);
+    Ok(())
+}
+
+fn required_name(attrs: &Attributes) -> &str {
+    match attrs.get(NAME_ATTR) {
+        Some(FolderListingAttribute::Name(name)) => name.as_str(),
+        _ => unreachable!("File and Folder require a Name attribute"),
+    }
+}
+
+fn normalize_display_name(display_name: impl Into<String>) -> Option<String> {
+    let display_name = display_name.into();
+    (!display_name.is_empty()).then_some(display_name)
+}
+
 fn parse_attributes(attributes: &[OwnedAttribute]) -> Result<Attributes, Error> {
     let mut attrs = Attributes::new();
     for a in attributes {
-        let attr = FolderListingAttribute::try_from_xml_attribute(a)?;
-        if attrs.insert(attr.xml_attribute_name(), attr).is_some() {
-            return Err(Error::InvalidData(format!("duplicate \"{}\"", a.name.local_name)));
-        }
+        insert_attribute(&mut attrs, FolderListingAttribute::try_from_xml_attribute(a)?)?;
     }
     Ok(attrs)
 }
@@ -218,6 +297,39 @@ pub struct File {
 }
 
 impl File {
+    /// Creates a new file element with the required name attribute.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            data: None,
+            attributes: Attributes::from([(NAME_ATTR, FolderListingAttribute::Name(name.into()))]),
+        }
+    }
+
+    /// Returns the required file name.
+    pub fn name(&self) -> &str {
+        required_name(&self.attributes)
+    }
+
+    /// Returns the optional file display name.
+    pub fn display_name(&self) -> Option<&str> {
+        self.data.as_deref()
+    }
+
+    /// Sets the optional file display name, clearing it if empty.
+    pub fn set_display_name(&mut self, display_name: impl Into<String>) {
+        self.data = normalize_display_name(display_name);
+    }
+
+    /// Returns an iterator over the file's attributes.
+    pub fn attributes(&self) -> impl Iterator<Item = &FolderListingAttribute> {
+        self.attributes.values()
+    }
+
+    /// Adds an attribute to this file, returning an error if it already exists.
+    pub fn try_add_attribute(&mut self, attr: FolderListingAttribute) -> Result<(), Error> {
+        insert_attribute(&mut self.attributes, attr)
+    }
+
     fn write<W: std::io::prelude::Write>(&self, writer: &mut EventWriter<W>) -> Result<(), Error> {
         // Build the file XML element.
         let mut builder = XmlWriteEvent::start_element(FILE_ELEM);
@@ -272,6 +384,42 @@ pub struct Folder {
 }
 
 impl Folder {
+    /// Creates a new folder element with the required name attribute.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            data: None,
+            attributes: Attributes::from([(NAME_ATTR, FolderListingAttribute::Name(name.into()))]),
+        }
+    }
+
+    /// Returns the required folder name.
+    pub fn name(&self) -> &str {
+        required_name(&self.attributes)
+    }
+
+    /// Returns the optional folder display name.
+    pub fn display_name(&self) -> Option<&str> {
+        self.data.as_deref()
+    }
+
+    /// Sets the optional folder display name, clearing it if empty.
+    pub fn set_display_name(&mut self, display_name: impl Into<String>) {
+        self.data = normalize_display_name(display_name);
+    }
+
+    /// Returns an iterator over the folder's attributes.
+    pub fn attributes(&self) -> impl Iterator<Item = &FolderListingAttribute> {
+        self.attributes.values()
+    }
+
+    /// Adds an attribute to this folder, rejecting duplicates and file-only attributes.
+    pub fn try_add_attribute(&mut self, attr: FolderListingAttribute) -> Result<(), Error> {
+        if matches!(attr, FolderListingAttribute::Type(_)) {
+            return Err(Error::InvalidData(TYPE_ATTR.to_string()));
+        }
+        insert_attribute(&mut self.attributes, attr)
+    }
+
     fn write<W: std::io::prelude::Write>(&self, writer: &mut EventWriter<W>) -> Result<(), Error> {
         // Build the file XML element.
         let mut builder = XmlWriteEvent::start_element(FOLDER_ELEM);
@@ -350,7 +498,7 @@ impl ParsedXmlEvent {
 /// FolderListing struct represents the list of the objects in the current folder.
 /// See OBEX v1.4 section 9.1.4 for XML Document Definition for OBEX folder listing.
 /// Version field is not stated explicitly since we only support version 1.0.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FolderListing {
     // Whether or current folder has a parent folder.
     parent_folder: bool,
@@ -361,8 +509,24 @@ pub struct FolderListing {
 impl FolderListing {
     const DEFAULT_VERSION: &'static str = "1.0";
 
-    fn new_empty() -> Self {
-        Self { parent_folder: false, files: Vec::new(), folders: Vec::new() }
+    /// Creates a new folder listing with the given parent-folder flag, folders, and files.
+    pub fn new(parent_folder: bool, folders: Vec<Folder>, files: Vec<File>) -> Self {
+        Self { parent_folder, files, folders }
+    }
+
+    /// Returns whether the listing includes a parent folder entry.
+    pub fn parent_folder(&self) -> bool {
+        self.parent_folder
+    }
+
+    /// Returns the child folders in the listing.
+    pub fn folders(&self) -> &[Folder] {
+        &self.folders
+    }
+
+    /// Returns the child files in the listing.
+    pub fn files(&self) -> &[File] {
+        &self.files
     }
 
     // Given the XML StartElement, checks whether or not it is a valid folder
@@ -418,7 +582,7 @@ impl Parser for FolderListing {
         let _ = Self::validate_folder_listing_element(xml_event)?;
 
         prev.push(ParsedXmlEvent::FolderListingElement);
-        let mut folder_listing = Self::new_empty();
+        let mut folder_listing = Self::default();
 
         // Process remaining elements elements.
         let mut finished_document = false;
@@ -564,7 +728,7 @@ mod tests {
             include_bytes!("../test/sample_folder_listing_1.xml");
         let folder_listing = FolderListing::parse(Cursor::new(EMPTY_FOLDER_LISTING_TEST_BYTES))
             .expect("should be ok");
-        assert_eq!(folder_listing, FolderListing::new_empty());
+        assert_eq!(folder_listing, FolderListing::default());
     }
 
     #[test]
@@ -622,21 +786,21 @@ mod tests {
                         data: None,
                         attributes: attrs([
                             FolderListingAttribute::Name("Jumar.txt".to_string()),
-                            FolderListingAttribute::Created(FormattedDateTimeObj(
-                                NaiveDateTime::new(
+                            FolderListingAttribute::Created(
+                                FormattedDateTimeObj::try_new_local(NaiveDateTime::new(
                                     NaiveDate::from_ymd_opt(1997, 12, 09).unwrap(),
                                     NaiveTime::from_hms_opt(09, 03, 00).unwrap(),
-                                ),
-                                FormattedDateTimeObj::ISO_8601_TIME_FORMAT.to_string(),
-                            )),
+                                ))
+                                .unwrap(),
+                            ),
                             FolderListingAttribute::Size("6672".to_string()),
-                            FolderListingAttribute::Modified(FormattedDateTimeObj(
-                                NaiveDateTime::new(
+                            FolderListingAttribute::Modified(
+                                FormattedDateTimeObj::try_new_local(NaiveDateTime::new(
                                     NaiveDate::from_ymd_opt(1997, 12, 22).unwrap(),
                                     NaiveTime::from_hms_opt(16, 41, 00).unwrap(),
-                                ),
-                                FormattedDateTimeObj::ISO_8601_TIME_FORMAT.to_string(),
-                            )),
+                                ))
+                                .unwrap(),
+                            ),
                             FolderListingAttribute::UserPerm(Permission::READ | Permission::WRITE),
                         ]),
                     },
@@ -644,22 +808,28 @@ mod tests {
                         data: None,
                         attributes: attrs([
                             FolderListingAttribute::Name("Obex.doc".to_string()),
-                            FolderListingAttribute::Created(FormattedDateTimeObj(
-                                NaiveDateTime::new(
-                                    NaiveDate::from_ymd_opt(1997, 01, 22).unwrap(),
-                                    NaiveTime::from_hms_opt(10, 23, 00).unwrap(),
-                                ),
-                                FormattedDateTimeObj::ISO_8601_UTC_TIME_FORMAT.to_string(),
-                            )),
+                            FolderListingAttribute::Created(
+                                FormattedDateTimeObj::try_new_utc(
+                                    NaiveDateTime::new(
+                                        NaiveDate::from_ymd_opt(1997, 01, 22).unwrap(),
+                                        NaiveTime::from_hms_opt(10, 23, 00).unwrap(),
+                                    )
+                                    .and_utc(),
+                                )
+                                .unwrap(),
+                            ),
                             FolderListingAttribute::Size("41042".to_string()),
                             FolderListingAttribute::Type("application/msword".to_string()),
-                            FolderListingAttribute::Modified(FormattedDateTimeObj(
-                                NaiveDateTime::new(
-                                    NaiveDate::from_ymd_opt(1997, 01, 22).unwrap(),
-                                    NaiveTime::from_hms_opt(10, 23, 00).unwrap(),
-                                ),
-                                FormattedDateTimeObj::ISO_8601_UTC_TIME_FORMAT.to_string(),
-                            )),
+                            FolderListingAttribute::Modified(
+                                FormattedDateTimeObj::try_new_utc(
+                                    NaiveDateTime::new(
+                                        NaiveDate::from_ymd_opt(1997, 01, 22).unwrap(),
+                                        NaiveTime::from_hms_opt(10, 23, 00).unwrap(),
+                                    )
+                                    .and_utc(),
+                                )
+                                .unwrap(),
+                            ),
                         ]),
                     },
                 ],
@@ -668,26 +838,29 @@ mod tests {
                         data: None,
                         attributes: attrs([
                             FolderListingAttribute::Name("System".to_string()),
-                            FolderListingAttribute::Created(FormattedDateTimeObj(
-                                NaiveDateTime::new(
+                            FolderListingAttribute::Created(
+                                FormattedDateTimeObj::try_new_local(NaiveDateTime::new(
                                     NaiveDate::from_ymd_opt(1996, 11, 03).unwrap(),
                                     NaiveTime::from_hms_opt(14, 15, 00).unwrap(),
-                                ),
-                                FormattedDateTimeObj::ISO_8601_TIME_FORMAT.to_string(),
-                            )),
+                                ))
+                                .unwrap(),
+                            ),
                         ]),
                     },
                     Folder {
                         data: None,
                         attributes: attrs([
                             FolderListingAttribute::Name("IR Inbox".to_string()),
-                            FolderListingAttribute::Created(FormattedDateTimeObj(
-                                NaiveDateTime::new(
-                                    NaiveDate::from_ymd_opt(1995, 03, 30).unwrap(),
-                                    NaiveTime::from_hms_opt(10, 50, 00).unwrap(),
-                                ),
-                                FormattedDateTimeObj::ISO_8601_UTC_TIME_FORMAT.to_string(),
-                            )),
+                            FolderListingAttribute::Created(
+                                FormattedDateTimeObj::try_new_utc(
+                                    NaiveDateTime::new(
+                                        NaiveDate::from_ymd_opt(1995, 03, 30).unwrap(),
+                                        NaiveTime::from_hms_opt(10, 50, 00).unwrap(),
+                                    )
+                                    .and_utc(),
+                                )
+                                .unwrap(),
+                            ),
                         ]),
                     },
                 ],
@@ -717,7 +890,7 @@ mod tests {
     #[test]
     fn build_empty_folder_listing_success() {
         // Empty folder listing example.
-        let empty_folder_listing = FolderListing::new_empty();
+        let empty_folder_listing = FolderListing::default();
         let mut buf = Vec::new();
         assert_eq!(empty_folder_listing.mime_type(), "application/xml");
         empty_folder_listing.build(&mut buf).expect("should have succeeded");
@@ -759,21 +932,21 @@ mod tests {
                 data: None,
                 attributes: attrs([
                     FolderListingAttribute::Name("Jumar.txt".to_string()),
-                    FolderListingAttribute::Created(FormattedDateTimeObj(
-                        NaiveDateTime::new(
+                    FolderListingAttribute::Created(
+                        FormattedDateTimeObj::try_new_local(NaiveDateTime::new(
                             NaiveDate::from_ymd_opt(1997, 12, 09).unwrap(),
                             NaiveTime::from_hms_opt(09, 03, 00).unwrap(),
-                        ),
-                        FormattedDateTimeObj::ISO_8601_TIME_FORMAT.to_string(),
-                    )),
+                        ))
+                        .unwrap(),
+                    ),
                     FolderListingAttribute::Size("6672".to_string()),
-                    FolderListingAttribute::Modified(FormattedDateTimeObj(
-                        NaiveDateTime::new(
+                    FolderListingAttribute::Modified(
+                        FormattedDateTimeObj::try_new_local(NaiveDateTime::new(
                             NaiveDate::from_ymd_opt(1997, 12, 22).unwrap(),
                             NaiveTime::from_hms_opt(16, 41, 00).unwrap(),
-                        ),
-                        FormattedDateTimeObj::ISO_8601_TIME_FORMAT.to_string(),
-                    )),
+                        ))
+                        .unwrap(),
+                    ),
                     FolderListingAttribute::UserPerm(Permission::READ | Permission::WRITE),
                 ]),
             }],
@@ -781,13 +954,13 @@ mod tests {
                 data: None,
                 attributes: attrs([
                     FolderListingAttribute::Name("System".to_string()),
-                    FolderListingAttribute::Created(FormattedDateTimeObj(
-                        NaiveDateTime::new(
+                    FolderListingAttribute::Created(
+                        FormattedDateTimeObj::try_new_local(NaiveDateTime::new(
                             NaiveDate::from_ymd_opt(1996, 11, 03).unwrap(),
                             NaiveTime::from_hms_opt(14, 15, 00).unwrap(),
-                        ),
-                        FormattedDateTimeObj::ISO_8601_TIME_FORMAT.to_string(),
-                    )),
+                        ))
+                        .unwrap(),
+                    ),
                 ]),
             }],
         };
@@ -815,8 +988,10 @@ mod tests {
             NaiveTime::from_hms_opt(09, 03, 00).unwrap(),
         );
         assert_ne!(
-            FolderListingAttribute::Created(FormattedDateTimeObj::new(dt)),
-            FolderListingAttribute::Created(FormattedDateTimeObj::new_utc(dt)),
+            FolderListingAttribute::Created(FormattedDateTimeObj::try_new_local(dt).unwrap()),
+            FolderListingAttribute::Created(
+                FormattedDateTimeObj::try_new_utc(dt.and_utc()).unwrap()
+            ),
         );
         assert_ne!(
             FolderListingAttribute::UserPerm(Permission::READ),
@@ -1041,5 +1216,170 @@ mod tests {
             let err = FolderListing::parse(Cursor::new(bad_xml)).expect_err("should fail");
             assert!(matches!(err, Error::InvalidData(_)), "unexpected error {err:?}");
         }
+    }
+
+    #[test]
+    fn default_folder_listing_is_empty() {
+        let default = FolderListing::default();
+        assert!(!default.parent_folder());
+        assert!(default.folders().is_empty());
+        assert!(default.files().is_empty());
+    }
+
+    #[test]
+    fn folder_and_file_roundtrip_with_attributes_and_display_name() {
+        let local_dt = FormattedDateTimeObj::try_new_local(NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+            NaiveTime::from_hms_opt(11, 30, 00).unwrap(),
+        ))
+        .expect("valid local");
+        let mut folder = Folder::new("inbox");
+        folder.set_display_name("Inbox folder");
+        folder.try_add_attribute(FolderListingAttribute::Created(local_dt)).expect("valid attr");
+        assert_eq!(folder.name(), "inbox");
+        assert_eq!(folder.display_name(), Some("Inbox folder"));
+        assert_eq!(
+            folder.attributes().collect::<Vec<_>>(),
+            vec![
+                &FolderListingAttribute::Created(local_dt),
+                &FolderListingAttribute::Name("inbox".to_string()),
+            ]
+        );
+
+        let utc_dt = FormattedDateTimeObj::try_new_utc(
+            NaiveDateTime::new(
+                NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+                NaiveTime::from_hms_opt(12, 00, 00).unwrap(),
+            )
+            .and_utc(),
+        )
+        .expect("valid utc");
+        let mut file = File::new("msg.txt");
+        file.set_display_name("Message");
+        file.try_add_attribute(FolderListingAttribute::Modified(utc_dt)).expect("valid attr");
+        file.try_add_attribute(FolderListingAttribute::Type("text/plain".to_string()))
+            .expect("valid attr");
+        assert_eq!(file.name(), "msg.txt");
+        assert_eq!(file.display_name(), Some("Message"));
+        assert_eq!(
+            file.attributes().collect::<Vec<_>>(),
+            vec![
+                &FolderListingAttribute::Modified(utc_dt),
+                &FolderListingAttribute::Name("msg.txt".to_string()),
+                &FolderListingAttribute::Type("text/plain".to_string()),
+            ]
+        );
+
+        let listing = FolderListing::new(true, vec![folder.clone()], vec![file.clone()]);
+        assert!(listing.parent_folder());
+        assert_eq!(listing.folders(), &[folder]);
+        assert_eq!(listing.files(), &[file]);
+
+        let mut buf = Vec::new();
+        listing.build(&mut buf).expect("should build");
+        assert_eq!(listing, FolderListing::parse(Cursor::new(buf)).expect("should parse"));
+    }
+
+    #[test]
+    fn formatted_datetime_year_bounds_and_accessors() {
+        for (year, month, day, hour, min, sec, expected) in [
+            (0, 1, 1, 0, 0, 0, "00000101T000000"),
+            (5, 6, 3, 12, 34, 56, "00050603T123456"),
+            (9999, 12, 31, 23, 59, 59, "99991231T235959"),
+        ] {
+            let naive = NaiveDate::from_ymd_opt(year, month, day)
+                .unwrap()
+                .and_hms_opt(hour, min, sec)
+                .unwrap();
+            let utc_dt = naive.and_utc();
+
+            let local = FormattedDateTimeObj::try_new_local(naive).expect("valid local boundary");
+            assert_eq!(FormattedDateTimeObj::try_from(naive).unwrap(), local);
+            assert_eq!(local.as_local(), Some(naive));
+            assert_eq!(local.as_utc(), None);
+            assert_eq!(local.to_string(), expected);
+
+            let utc = FormattedDateTimeObj::try_new_utc(utc_dt).expect("valid utc boundary");
+            assert_eq!(FormattedDateTimeObj::try_from(utc_dt).unwrap(), utc);
+            assert_eq!(utc.as_utc(), Some(utc_dt));
+            assert_eq!(utc.as_local(), None);
+            assert_eq!(utc.to_string(), format!("{expected}Z"));
+
+            let mut file = File::new("boundary.txt");
+            file.try_add_attribute(FolderListingAttribute::Created(local)).unwrap();
+            file.try_add_attribute(FolderListingAttribute::Modified(utc)).unwrap();
+            let listing = FolderListing::new(false, vec![], vec![file]);
+            let mut buf = Vec::new();
+            listing.build(&mut buf).expect("should build boundary years");
+            assert_eq!(listing, FolderListing::parse(Cursor::new(buf)).expect("should roundtrip"));
+        }
+
+        for invalid_year in [-1, 10_000] {
+            let naive =
+                NaiveDate::from_ymd_opt(invalid_year, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap();
+            let utc_dt = naive.and_utc();
+            assert!(matches!(
+                FormattedDateTimeObj::try_new_local(naive),
+                Err(Error::InvalidData(_))
+            ));
+            assert!(matches!(FormattedDateTimeObj::try_from(naive), Err(Error::InvalidData(_))));
+            assert!(matches!(
+                FormattedDateTimeObj::try_new_utc(utc_dt),
+                Err(Error::InvalidData(_))
+            ));
+            assert!(matches!(FormattedDateTimeObj::try_from(utc_dt), Err(Error::InvalidData(_))));
+        }
+    }
+
+    #[test]
+    fn empty_display_name_normalizes_to_none() {
+        let mut file = File::new("empty.txt");
+        file.set_display_name("Message");
+        assert_eq!(file.display_name(), Some("Message"));
+        file.set_display_name("");
+        assert_eq!(file.display_name(), None);
+
+        let mut folder = Folder::new("empty");
+        folder.set_display_name("Inbox");
+        assert_eq!(folder.display_name(), Some("Inbox"));
+        folder.set_display_name("");
+        assert_eq!(folder.display_name(), None);
+    }
+
+    #[test]
+    fn try_add_attribute_rejects_duplicates_and_folder_type() {
+        let mut folder = Folder::new("inbox");
+        let dt = FormattedDateTimeObj::from_str("20261211T120000Z").expect("valid utc");
+        let other_dt = FormattedDateTimeObj::from_str("20261212T130000Z").expect("valid utc");
+        folder.try_add_attribute(FolderListingAttribute::Modified(dt)).expect("valid attr");
+        let folder_snapshot = folder.clone();
+
+        assert!(matches!(
+            folder.try_add_attribute(FolderListingAttribute::Name("other".to_string())),
+            Err(Error::InvalidData(_))
+        ));
+        assert!(matches!(
+            folder.try_add_attribute(FolderListingAttribute::Modified(other_dt)),
+            Err(Error::InvalidData(_))
+        ));
+        assert!(matches!(
+            folder.try_add_attribute(FolderListingAttribute::Type("text/plain".to_string())),
+            Err(Error::InvalidData(_))
+        ));
+        assert_eq!(folder, folder_snapshot);
+
+        let mut file = File::new("msg.txt");
+        file.try_add_attribute(FolderListingAttribute::Modified(dt)).expect("valid attr");
+        let file_snapshot = file.clone();
+
+        assert!(matches!(
+            file.try_add_attribute(FolderListingAttribute::Name("other.txt".to_string())),
+            Err(Error::InvalidData(_))
+        ));
+        assert!(matches!(
+            file.try_add_attribute(FolderListingAttribute::Modified(other_dt)),
+            Err(Error::InvalidData(_))
+        ));
+        assert_eq!(file, file_snapshot);
     }
 }
