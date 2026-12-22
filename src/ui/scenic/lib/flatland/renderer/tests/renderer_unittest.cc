@@ -20,8 +20,10 @@
 #include <latch>
 #include <memory_resource>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
+#include "src/lib/fsl/handles/object_info.h"
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
 #include "src/ui/lib/escher/third_party/granite/vk/render_pass.h"
 #include "src/ui/lib/escher/vk/impl/render_pass_cache.h"
@@ -187,6 +189,106 @@ class ScopedAllocateMemoryCounterHook {
   static inline ScopedAllocateMemoryCounterHook* active_instance_ = nullptr;
 };
 
+class ScopedWaitIdleCounterHook {
+ public:
+  // Counts calls to `loader.vkQueueWaitIdle` and `loader.vkDeviceWaitIdle` for the lifetime of this
+  // guard.
+  ScopedWaitIdleCounterHook(vk::detail::DispatchLoaderDynamic& loader, uint32_t* queue_call_count,
+                            uint32_t* device_call_count)
+      : loader_(loader),
+        original_queue_wait_idle_(loader.vkQueueWaitIdle),
+        original_device_wait_idle_(loader.vkDeviceWaitIdle),
+        queue_call_count_(queue_call_count),
+        device_call_count_(device_call_count) {
+    FX_CHECK(active_instance_ == nullptr);
+    FX_CHECK(queue_call_count_ != nullptr);
+    FX_CHECK(device_call_count_ != nullptr);
+    active_instance_ = this;
+    loader_.vkQueueWaitIdle = &QueueWaitIdleTrampoline;
+    loader_.vkDeviceWaitIdle = &DeviceWaitIdleTrampoline;
+  }
+
+  ~ScopedWaitIdleCounterHook() {
+    loader_.vkQueueWaitIdle = original_queue_wait_idle_;
+    loader_.vkDeviceWaitIdle = original_device_wait_idle_;
+    active_instance_ = nullptr;
+  }
+
+  ScopedWaitIdleCounterHook(const ScopedWaitIdleCounterHook&) = delete;
+  ScopedWaitIdleCounterHook& operator=(const ScopedWaitIdleCounterHook&) = delete;
+
+ private:
+  static VkResult VKAPI_CALL QueueWaitIdleTrampoline(VkQueue queue) {
+    ScopedWaitIdleCounterHook* self = active_instance_;
+    ++(*self->queue_call_count_);
+    return self->original_queue_wait_idle_(queue);
+  }
+
+  static VkResult VKAPI_CALL DeviceWaitIdleTrampoline(VkDevice device) {
+    ScopedWaitIdleCounterHook* self = active_instance_;
+    ++(*self->device_call_count_);
+    return self->original_device_wait_idle_(device);
+  }
+
+  vk::detail::DispatchLoaderDynamic& loader_;
+  PFN_vkQueueWaitIdle original_queue_wait_idle_;
+  PFN_vkDeviceWaitIdle original_device_wait_idle_;
+  uint32_t* queue_call_count_;
+  uint32_t* device_call_count_;
+  static inline ScopedWaitIdleCounterHook* active_instance_ = nullptr;
+};
+
+class ScopedImportSemaphoreZirconHandleHook {
+ public:
+  struct ImportedSemaphore {
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    zx_koid_t koid = ZX_KOID_INVALID;
+  };
+
+  // Records the `VkSemaphore` handle and Zircon event KOID of every valid Zircon handle imported
+  // through `loader.vkImportSemaphoreZirconHandleFUCHSIA` for the lifetime of this guard.
+  // Because `escher::SemaphorePool` copies `dispatch_loader()` by value at construction, install
+  // this guard before creating `escher::Escher` and keep it alive until after `escher::Escher` is
+  // destroyed.
+  ScopedImportSemaphoreZirconHandleHook(vk::detail::DispatchLoaderDynamic& loader,
+                                        std::vector<ImportedSemaphore>* imported_semaphores)
+      : loader_(loader),
+        original_(loader.vkImportSemaphoreZirconHandleFUCHSIA),
+        imported_semaphores_(imported_semaphores) {
+    FX_CHECK(active_instance_ == nullptr);
+    FX_CHECK(imported_semaphores_ != nullptr);
+    active_instance_ = this;
+    loader_.vkImportSemaphoreZirconHandleFUCHSIA = &Trampoline;
+  }
+
+  ~ScopedImportSemaphoreZirconHandleHook() {
+    loader_.vkImportSemaphoreZirconHandleFUCHSIA = original_;
+    active_instance_ = nullptr;
+  }
+
+  ScopedImportSemaphoreZirconHandleHook(const ScopedImportSemaphoreZirconHandleHook&) = delete;
+  ScopedImportSemaphoreZirconHandleHook& operator=(const ScopedImportSemaphoreZirconHandleHook&) =
+      delete;
+
+ private:
+  static VkResult VKAPI_CALL
+  Trampoline(VkDevice device, const VkImportSemaphoreZirconHandleInfoFUCHSIA* import_info) {
+    ScopedImportSemaphoreZirconHandleHook* self = active_instance_;
+    if (import_info != nullptr && import_info->zirconHandle != ZX_HANDLE_INVALID) {
+      self->imported_semaphores_->push_back({
+          .semaphore = import_info->semaphore,
+          .koid = fsl::GetKoid(import_info->zirconHandle),
+      });
+    }
+    return self->original_(device, import_info);
+  }
+
+  vk::detail::DispatchLoaderDynamic& loader_;
+  PFN_vkImportSemaphoreZirconHandleFUCHSIA original_;
+  std::vector<ImportedSemaphore>* imported_semaphores_;
+  static inline ScopedImportSemaphoreZirconHandleHook* active_instance_ = nullptr;
+};
+
 static constexpr float kDegreesToRadians = glm::pi<float>() / 180.f;
 
 const size_t kBytesPerRGBAPixel = 4;
@@ -256,6 +358,44 @@ allocation::GlobalBufferCollectionId SetupBufferCollection(
   }
 
   return collection_id;
+}
+
+ImageMetadata ImportRenderTarget(async::TestLoop& loop, Renderer* renderer,
+                                 fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
+                                 uint32_t width = 64, uint32_t height = 32) {
+  const auto target_collection_id = allocation::GenerateUniqueBufferCollectionId();
+  auto [local_token, dup_token] = SysmemTokens::Create(sysmem_allocator);
+  EXPECT_TRUE(local_token.is_valid());
+  EXPECT_TRUE(dup_token.is_valid());
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferCollection(
+                target_collection_id, sysmem_allocator, std::move(dup_token),
+                BufferCollectionUsage::kRenderTarget, fuchsia_math::SizeU{width, height})));
+
+  // Bind the client token with empty constraints so the renderer's Vulkan constraints pick the
+  // device's supported format modifier (for example, `kGoogleGoldfishOptimal` on virtual GPUs).
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
+  fidl::Arena arena;
+  const fidl::OneWayStatus bind_result = sysmem_allocator->BindSharedCollection(
+      fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
+          .token(std::move(local_token))
+          .buffer_collection_request(std::move(server_end))
+          .Build());
+  EXPECT_TRUE(bind_result.ok());
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> target_ptr(std::move(client_end));
+  EXPECT_TRUE(
+      target_ptr->SetConstraints(fuchsia_sysmem2::BufferCollectionSetConstraintsRequest{}).is_ok());
+  EXPECT_TRUE(target_ptr->WaitForAllBuffersAllocated().is_ok());
+  EXPECT_TRUE(target_ptr->Release().is_ok());
+
+  const ImageMetadata render_target = {.collection_id = target_collection_id,
+                                       .identifier = allocation::GenerateUniqueImageId(),
+                                       .vmo_index = 0,
+                                       .width = width,
+                                       .height = height};
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferImage(render_target, BufferCollectionUsage::kRenderTarget)));
+  return render_target;
 }
 
 // RAII helper for client-image collections and images in renderer unit tests.
@@ -1455,6 +1595,277 @@ VK_TEST_F(VulkanRendererTest, AsyncEventSignalTest) {
   auto [escher, renderer] = CreateEscherAndRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
   AsyncEventSignalTest(loop, renderer.get(), sysmem_allocator, /*use_vulkan*/ true);
+}
+
+VK_TEST_F(VulkanRendererTest, RenderUnsignalsPreSignaledFenceAndSkipsInvalidFences) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+  const bool is_virtual_gpu = escher->device()->caps().is_virtual_gpu;
+
+  const ImageMetadata render_target = ImportRenderTarget(loop, renderer.get(), sysmem_allocator);
+
+  zx::event base_event;
+  ASSERT_EQ(zx::event::create(0, &base_event), ZX_OK);
+  zx::event fence_without_signal;
+  ASSERT_EQ(base_event.duplicate(ZX_DEFAULT_EVENT_RIGHTS & ~ZX_RIGHT_SIGNAL, &fence_without_signal),
+            ZX_OK);
+  zx::event fence_without_wait;
+  ASSERT_EQ(base_event.duplicate(ZX_DEFAULT_EVENT_RIGHTS & ~ZX_RIGHT_WAIT, &fence_without_wait),
+            ZX_OK);
+  zx::event fence_without_duplicate;
+  ASSERT_EQ(
+      base_event.duplicate(ZX_DEFAULT_EVENT_RIGHTS & ~ZX_RIGHT_DUPLICATE, &fence_without_duplicate),
+      ZX_OK);
+  zx::event fence_without_transfer;
+  ASSERT_EQ(
+      base_event.duplicate(ZX_DEFAULT_EVENT_RIGHTS & ~ZX_RIGHT_TRANSFER, &fence_without_transfer),
+      ZX_OK);
+  zx::event fence_without_inspect;
+  ASSERT_EQ(
+      base_event.duplicate(ZX_DEFAULT_EVENT_RIGHTS & ~ZX_RIGHT_INSPECT, &fence_without_inspect),
+      ZX_OK);
+
+  zx::event pre_signaled_fence;
+  ASSERT_EQ(zx::event::create(0, &pre_signaled_fence), ZX_OK);
+  zx::event pre_signaled_observer;
+  ASSERT_EQ(pre_signaled_fence.duplicate(ZX_RIGHT_SAME_RIGHTS, &pre_signaled_observer), ZX_OK);
+  ASSERT_EQ(pre_signaled_fence.signal(0, ZX_EVENT_SIGNALED), ZX_OK);
+
+  // Arm an edge-triggered wait while `pre_signaled_observer` is already signaled, so the wait fires
+  // only if `Render()` clears `ZX_EVENT_SIGNALED` and the GPU signals it again.
+  bool edge_wait_called = false;
+  zx_status_t edge_wait_status = ZX_ERR_INTERNAL;
+  async::WaitOnce pre_signaled_edge_wait(pre_signaled_observer.get(), ZX_EVENT_SIGNALED,
+                                         ZX_WAIT_ASYNC_EDGE);
+  ASSERT_EQ(pre_signaled_edge_wait.Begin(loop.dispatcher(),
+                                         [&edge_wait_called, &edge_wait_status](
+                                             async_dispatcher_t*, async::WaitOnce*,
+                                             zx_status_t status, const zx_packet_signal_t*) {
+                                           edge_wait_called = true;
+                                           edge_wait_status = status;
+                                         }),
+            ZX_OK);
+
+  zx::event trailing_valid_fence;
+  ASSERT_EQ(zx::event::create(0, &trailing_valid_fence), ZX_OK);
+
+  std::vector<zx::event> fences;
+  fences.emplace_back();
+  fences.push_back(std::move(fence_without_signal));
+  fences.push_back(std::move(fence_without_wait));
+  fences.push_back(std::move(fence_without_duplicate));
+  fences.push_back(std::move(fence_without_transfer));
+  fences.push_back(std::move(fence_without_inspect));
+  fences.push_back(std::move(pre_signaled_fence));
+  fences.push_back(std::move(trailing_valid_fence));
+
+  renderer->Render(render_target, {}, {.release_fences = fences});
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), is_virtual_gpu ? 1u : 0u);
+  renderer->WaitIdle();
+  loop.RunUntilIdle();
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 0u);
+
+  EXPECT_TRUE(edge_wait_called);
+  EXPECT_EQ(edge_wait_status, ZX_OK);
+  EXPECT_EQ(pre_signaled_observer.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_OK);
+  EXPECT_EQ(fences.back().wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr), ZX_OK);
+  // `base_event` stays unsignaled because every rights-attenuated duplicate of it was skipped
+  // rather than imported as a signal semaphore.
+  EXPECT_EQ(base_event.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_ERR_TIMED_OUT);
+}
+
+VK_TEST_F(VulkanRendererTest,
+          RenderKeepsSemaphoresAliveWhenCallerClosesFenceAndCleansUpOnDestruction) {
+  async::TestLoop loop;
+  std::vector<ScopedImportSemaphoreZirconHandleHook::ImportedSemaphore> imported_semaphores;
+  auto& env_dispatch_loader = const_cast<vk::detail::DispatchLoaderDynamic&>(
+      escher::test::EscherEnvironment::GetGlobalTestEnvironment()
+          ->GetVulkanDevice()
+          ->dispatch_loader());
+  ScopedImportSemaphoreZirconHandleHook import_hook(env_dispatch_loader, &imported_semaphores);
+
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+  const bool is_virtual_gpu = escher->device()->caps().is_virtual_gpu;
+
+  const ImageMetadata render_target = ImportRenderTarget(loop, renderer.get(), sysmem_allocator);
+
+  // Enable the virtual-GPU semaphore keepalive path explicitly on non-virtual GPUs; on virtual
+  // GPUs leave the constructor default untouched so the production default is exercised directly.
+  if (!is_virtual_gpu) {
+    renderer->set_keep_release_semaphores_alive_for_testing(true);
+  }
+
+  // Keepalive waits must not be registered when there are no valid release fences to keep alive.
+  renderer->Render(render_target, {}, {});
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 0u);
+  renderer->WaitIdle();
+  loop.RunUntilIdle();
+
+  {
+    std::vector<zx::event> invalid_fences;
+    invalid_fences.emplace_back();
+    renderer->Render(render_target, {}, {.release_fences = invalid_fences});
+  }
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 0u);
+  renderer->WaitIdle();
+  loop.RunUntilIdle();
+
+  // Frame 1: Submit two valid caller release fences - drop the first fence's sole handle
+  // immediately after `Render()` returns and keep an observer on the second. Verify that a single
+  // per-frame keepalive wait is armed on a distinct renderer-private fence imported after the
+  // caller fences, that `pending_semaphore_waits_` retains Frame 1's semaphores even after
+  // `escher->Cleanup()` retires the command buffer, and that pooled handles are reused once waits
+  // drain and `escher->Cleanup()` runs.
+  zx::event frame1_observer;
+  zx_koid_t frame1_dropped_koid = ZX_KOID_INVALID;
+  zx_koid_t frame1_observed_koid = ZX_KOID_INVALID;
+  imported_semaphores.clear();
+  {
+    zx::event dropped_fence;
+    ASSERT_EQ(zx::event::create(0, &dropped_fence), ZX_OK);
+    frame1_dropped_koid = fsl::GetKoid(dropped_fence.get());
+
+    zx::event observed_fence;
+    ASSERT_EQ(zx::event::create(0, &observed_fence), ZX_OK);
+    frame1_observed_koid = fsl::GetKoid(observed_fence.get());
+    ASSERT_EQ(observed_fence.duplicate(ZX_RIGHT_SAME_RIGHTS, &frame1_observer), ZX_OK);
+
+    std::vector<zx::event> fences;
+    fences.push_back(std::move(dropped_fence));
+    fences.push_back(std::move(observed_fence));
+    renderer->Render(render_target, {}, {.release_fences = fences});
+  }
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 1u);
+  const std::vector<zx_koid_t> frame1_wait_koids =
+      renderer->pending_semaphore_wait_koids_for_testing();
+  ASSERT_EQ(frame1_wait_koids.size(), 1u);
+  ASSERT_EQ(imported_semaphores.size(), 3u);
+  EXPECT_EQ(imported_semaphores[0].koid, frame1_dropped_koid);
+  EXPECT_EQ(imported_semaphores[1].koid, frame1_observed_koid);
+  EXPECT_NE(imported_semaphores.back().koid, frame1_dropped_koid);
+  EXPECT_NE(imported_semaphores.back().koid, frame1_observed_koid);
+  EXPECT_EQ(imported_semaphores.back().koid, frame1_wait_koids[0]);
+
+  std::unordered_set<VkSemaphore> frame1_semaphores;
+  for (const auto& entry : imported_semaphores) {
+    ASSERT_NE(entry.semaphore, VK_NULL_HANDLE);
+    frame1_semaphores.insert(entry.semaphore);
+  }
+  ASSERT_EQ(frame1_semaphores.size(), 3u);
+
+  // Retire Frame 1's command buffer (`CommandBuffer::signal_semaphores_`) before draining the
+  // async keepalive wait. `pending_semaphore_waits_` must be the sole owner keeping Frame 1's
+  // `VkSemaphore` handles out of `SemaphorePool`, so a probe render must not reuse any of them.
+  renderer->WaitIdle();
+  EXPECT_TRUE(escher->Cleanup());
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 1u);
+
+  imported_semaphores.clear();
+  {
+    zx::event probe_fence;
+    ASSERT_EQ(zx::event::create(0, &probe_fence), ZX_OK);
+    std::vector<zx::event> fences;
+    fences.push_back(std::move(probe_fence));
+    renderer->Render(render_target, {}, {.release_fences = fences});
+  }
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 2u);
+  ASSERT_EQ(imported_semaphores.size(), 2u);
+  std::unordered_set<VkSemaphore> pooled_semaphores = frame1_semaphores;
+  for (const auto& entry : imported_semaphores) {
+    ASSERT_NE(entry.semaphore, VK_NULL_HANDLE);
+    EXPECT_FALSE(frame1_semaphores.contains(entry.semaphore));
+    pooled_semaphores.insert(entry.semaphore);
+  }
+  ASSERT_EQ(pooled_semaphores.size(), 5u);
+
+  // Drain both keepalive waits and retire the probe command buffer so all 5 handles return to
+  // `SemaphorePool`.
+  renderer->WaitIdle();
+  loop.RunUntilIdle();
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 0u);
+  EXPECT_EQ(frame1_observer.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr), ZX_OK);
+  EXPECT_TRUE(escher->Cleanup());
+
+  // Frames 2 & 3: Submit a frame with two observed release fences followed by a second consecutive
+  // frame before calling `WaitIdle()` or running the loop. Verify `pending_semaphore_waits_` tracks
+  // one entry per frame (1u, then 2u), reuses all 5 pooled `VkSemaphore` handles, drains cleanly to
+  // 0u, and signals every caller observer.
+  imported_semaphores.clear();
+  zx::event frame2_observer_a;
+  zx::event frame2_observer_b;
+  zx::event frame3_observer;
+  {
+    zx::event fence_a;
+    zx::event fence_b;
+    ASSERT_EQ(zx::event::create(0, &fence_a), ZX_OK);
+    ASSERT_EQ(zx::event::create(0, &fence_b), ZX_OK);
+    ASSERT_EQ(fence_a.duplicate(ZX_RIGHT_SAME_RIGHTS, &frame2_observer_a), ZX_OK);
+    ASSERT_EQ(fence_b.duplicate(ZX_RIGHT_SAME_RIGHTS, &frame2_observer_b), ZX_OK);
+    std::vector<zx::event> fences;
+    fences.push_back(std::move(fence_a));
+    fences.push_back(std::move(fence_b));
+    renderer->Render(render_target, {}, {.release_fences = fences});
+  }
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 1u);
+  {
+    zx::event fence_c;
+    ASSERT_EQ(zx::event::create(0, &fence_c), ZX_OK);
+    ASSERT_EQ(fence_c.duplicate(ZX_RIGHT_SAME_RIGHTS, &frame3_observer), ZX_OK);
+    std::vector<zx::event> fences;
+    fences.push_back(std::move(fence_c));
+    renderer->Render(render_target, {}, {.release_fences = fences});
+  }
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 2u);
+  ASSERT_EQ(imported_semaphores.size(), 5u);
+  std::unordered_set<VkSemaphore> reused_semaphores;
+  for (const auto& entry : imported_semaphores) {
+    EXPECT_TRUE(pooled_semaphores.contains(entry.semaphore));
+    reused_semaphores.insert(entry.semaphore);
+  }
+  EXPECT_EQ(reused_semaphores, pooled_semaphores);
+  renderer->WaitIdle();
+  loop.RunUntilIdle();
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 0u);
+  EXPECT_EQ(frame2_observer_a.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_OK);
+  EXPECT_EQ(frame2_observer_b.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_OK);
+  EXPECT_EQ(frame3_observer.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr), ZX_OK);
+
+  // Teardown: verify `~VkRenderer()` skips `WaitIdle()` when `pending_semaphore_waits_` is empty
+  // and calls `WaitIdle()` once before clearing waits when a keepalive wait is still pending.
+  auto empty_renderer = std::make_unique<VkRenderer>(escher->GetWeakPtr());
+  {
+    auto& dispatch_loader =
+        const_cast<vk::detail::DispatchLoaderDynamic&>(escher->device()->dispatch_loader());
+    uint32_t queue_wait_idle_calls = 0;
+    uint32_t device_wait_idle_calls = 0;
+    ScopedWaitIdleCounterHook wait_idle_hook(dispatch_loader, &queue_wait_idle_calls,
+                                             &device_wait_idle_calls);
+
+    EXPECT_EQ(empty_renderer->pending_semaphore_waits_for_testing(), 0u);
+    empty_renderer.reset();
+    EXPECT_EQ(queue_wait_idle_calls, 0u);
+    EXPECT_EQ(device_wait_idle_calls, 0u);
+
+    {
+      zx::event caller_fence;
+      ASSERT_EQ(zx::event::create(0, &caller_fence), ZX_OK);
+      std::vector<zx::event> fences;
+      fences.push_back(std::move(caller_fence));
+      renderer->Render(render_target, {}, {.release_fences = fences});
+    }
+    EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 1u);
+    renderer.reset();
+    EXPECT_EQ(queue_wait_idle_calls, is_virtual_gpu ? 1u : 0u);
+    EXPECT_EQ(device_wait_idle_calls, 1u);
+  }
+  escher.reset();
+  loop.RunUntilIdle();
 }
 
 // This test actually renders a rectangle using the VKRenderer. We create a single rectangle,

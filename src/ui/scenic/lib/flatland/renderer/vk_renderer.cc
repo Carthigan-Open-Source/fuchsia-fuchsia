@@ -494,6 +494,7 @@ struct VkRenderer::VkGpuImage final : public Renderer::GpuImage {
 VkRenderer::VkRenderer(escher::EscherWeakPtr escher)
     : escher_(std::move(escher)),
       vk_device_(escher_->vk_device()),
+      vk_main_queue_(escher_->device()->vk_main_queue()),
       vk_loader_(escher_->device()->dispatch_loader()),
       is_virtual_gpu_(escher_->device()->caps().is_virtual_gpu),
       vk_physical_device_memory_properties_([this] {
@@ -506,7 +507,9 @@ VkRenderer::VkRenderer(escher::EscherWeakPtr escher)
       render_target_map_(8, &pool_resource_),
       readback_image_map_(4, &pool_resource_),
       pending_render_targets_(&pool_resource_),
-      main_dispatcher_(async_get_default_dispatcher()) {
+      keep_release_semaphores_alive_(is_virtual_gpu_),
+      main_dispatcher_(async_get_default_dispatcher()),
+      pending_semaphore_waits_(&pool_resource_) {
   auto gpu_uploader = escher::BatchGpuUploader::New(escher_, /*frame_trace_number*/ 0);
   FX_DCHECK(gpu_uploader);
 
@@ -521,6 +524,14 @@ VkRenderer::VkRenderer(escher::EscherWeakPtr escher)
 
 VkRenderer::~VkRenderer() {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+
+  // `WaitIdle()` must finish before canceling pending waits and returning their
+  // `escher::SemaphorePtr` references to `SemaphorePool`; explicit `clear()` keeps that ordering
+  // independent of member declaration order.
+  if (!pending_semaphore_waits_.empty()) {
+    WaitIdle();
+    pending_semaphore_waits_.clear();
+  }
 
   for (const auto* collections : {&render_target_collections_, &readback_collections_}) {
     for (const auto& [collection_id, collection] : *collections) {
@@ -1543,43 +1554,79 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
 
   // Create vk::semaphores from the zx::events.
   std::vector<escher::SemaphorePtr> semaphores;
-  for (auto& fence_original : render_args.release_fences) {
-    // Since the original fences are passed in by const reference, we
-    // duplicate them here so that the duped fences can be moved into
-    // the create info struct of the semaphore.
+  if (!render_args.release_fences.empty()) {
+    // Reserve room for the keepalive semaphore appended below when enabled (virtual GPUs).
+    semaphores.reserve(render_args.release_fences.size() +
+                       (keep_release_semaphores_alive_ ? 1 : 0));
+  }
+  for (const auto& fence_original : render_args.release_fences) {
+    // Duplicate the caller's fence with `ZX_DEFAULT_EVENT_RIGHTS` (`ZX_RIGHT_TRANSFER`,
+    // `ZX_RIGHT_DUPLICATE`, `ZX_RIGHT_WAIT`, `ZX_RIGHT_INSPECT`, and `ZX_RIGHT_SIGNAL`), which
+    // validates that `fence_original` is a valid handle possessing all rights required by
+    // `AllocateAndImport()` and `vkImportSemaphoreZirconHandleFUCHSIA()`.
     zx::event fence_copy;
-    {
-      const auto status = fence_original.duplicate(ZX_RIGHT_SAME_RIGHTS, &fence_copy);
-      FX_DCHECK(status == ZX_OK);
+    if (const zx_status_t status = fence_original.duplicate(ZX_DEFAULT_EVENT_RIGHTS, &fence_copy);
+        status != ZX_OK) {
+      FX_LOGS(ERROR) << "VkRenderer::Render: failed to duplicate release fence with default event "
+                        "rights: "
+                     << zx_status_get_string(status);
+      continue;
     }
 
-    const auto sema = escher_->semaphore_pool()->AllocateAndImport(std::move(fence_copy));
+    // Vulkan binary signal semaphores must be unsignaled when queued for device signaling
+    // (VUID-vkQueueSubmit-pSignalSemaphores-00067).
+    if (const zx_status_t status = fence_copy.signal(ZX_EVENT_SIGNALED, 0); status != ZX_OK) {
+      FX_LOGS(ERROR) << "VkRenderer::Render: failed to unsignal release fence: "
+                     << zx_status_get_string(status);
+      continue;
+    }
+
+    auto sema = escher_->semaphore_pool()->AllocateAndImport(std::move(fence_copy));
 
     // Create a flow event that ends in the magma system driver.
     if (TRACE_ENABLED()) {
       TRACE_FLOW_BEGIN("gfx", "semaphore", sema->koid());
     }
 
-    // TODO(https://fxbug.dev/42174813): Semaphore lifetime should be guaranteed by Escher. This
-    // wait is a workaround for the issue where we destroy semaphores before they are signalled.
-    if (is_virtual_gpu_) {
-      TRACE_DURATION("gfx", "VkRenderer::Render[WaitOnce]");
-      auto wait = std::make_shared<async::WaitOnce>(fence_original.get(), ZX_EVENT_SIGNALED,
-                                                    ZX_WAIT_ASYNC_TIMESTAMP);
-      zx_status_t wait_status =
-          wait->Begin(async_get_default_dispatcher(),
-                      [copy_ref = wait, sema](async_dispatcher_t*, async::WaitOnce*, zx_status_t,
-                                              const zx_packet_signal_t*) {
-                        // Let these fall out of scope.
-                      });
-      FX_DCHECK(wait_status == ZX_OK);
-    }
+    semaphores.emplace_back(std::move(sema));
+  }
 
-    semaphores.emplace_back(sema);
+  // TODO(https://fxbug.dev/42174813): Semaphore lifetime should be guaranteed by Escher. This
+  // wait is a workaround for the issue where we destroy semaphores before they are signalled.
+  // Wait on a renderer-private keepalive event appended after caller release fences so that
+  // callers closing or signaling their own event handles cannot cancel the wait or drop
+  // semaphore references before the virtual GPU finishes signaling. Assumes the Goldfish
+  // virtual-GPU ICD signals `VkSubmitInfo::pSignalSemaphores` in array order, so `keepalive_fence`
+  // signaling implies all preceding caller semaphores have finished signaling.
+  zx::event keepalive_fence;
+  if (keep_release_semaphores_alive_ && !semaphores.empty()) {
+    zx::event keepalive_fence_copy;
+    if (zx::event::create(0, &keepalive_fence) == ZX_OK &&
+        keepalive_fence.duplicate(ZX_RIGHT_SAME_RIGHTS, &keepalive_fence_copy) == ZX_OK) {
+      semaphores.emplace_back(
+          escher_->semaphore_pool()->AllocateAndImport(std::move(keepalive_fence_copy)));
+    } else {
+      keepalive_fence.reset();
+    }
   }
 
   // Submit the commands and wait for them to finish.
   frame->EndFrame(semaphores, nullptr, /*skip_escher_cleanup=*/true);
+
+  if (keepalive_fence.is_valid()) {
+    TRACE_DURATION("gfx", "VkRenderer::Render[WaitOnce]");
+    auto wait_it = pending_semaphore_waits_.emplace(
+        pending_semaphore_waits_.end(), std::move(keepalive_fence), std::move(semaphores));
+    const zx_status_t wait_status = wait_it->wait.Begin(
+        async_get_default_dispatcher(),
+        [this, wait_it](async_dispatcher_t*, async::WaitOnce*, zx_status_t,
+                        const zx_packet_signal_t*) { pending_semaphore_waits_.erase(wait_it); });
+    if (wait_status != ZX_OK) {
+      FX_LOGS(ERROR) << "VkRenderer::Render: failed to begin wait on keepalive fence: "
+                     << zx_status_get_string(wait_status);
+      pending_semaphore_waits_.erase(wait_it);
+    }
+  }
 }
 
 void VkRenderer::SetColorConversionValues(const fidl::Array<float, 9>& coefficients,
@@ -1670,10 +1717,31 @@ void VkRenderer::WrapGpuImage(VkGpuImage& slot, GlobalImageId id) {
                                                       std::move(sampler), std::move(escher_image));
 }
 
+std::vector<zx_koid_t> VkRenderer::pending_semaphore_wait_koids_for_testing() const {
+  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+
+  std::vector<zx_koid_t> koids;
+  koids.reserve(pending_semaphore_waits_.size());
+  for (const auto& pending : pending_semaphore_waits_) {
+    zx_info_handle_basic_t info = {};
+    const zx_status_t status =
+        pending.fence.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
+    koids.push_back(status == ZX_OK ? info.koid : ZX_KOID_INVALID);
+  }
+  return koids;
+}
+
 bool VkRenderer::WaitIdle() {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
 
-  return vk_device_.waitIdle() == vk::Result::eSuccess;
+  // TODO(https://fxbug.dev/599420541): On Goldfish and gfxstream virtual GPUs,
+  // `vkDeviceWaitIdle()` forwards to the host encoder without draining `ResourceTracker`'s worker
+  // pool tasks that signal imported Zircon semaphore events; only `vkQueueWaitIdle()` drains them.
+  bool ok = true;
+  if (is_virtual_gpu_) {
+    ok = vk_main_queue_.waitIdle(vk_loader_) == vk::Result::eSuccess;
+  }
+  return (vk_device_.waitIdle(vk_loader_) == vk::Result::eSuccess) && ok;
 }
 
 void VkRenderer::WarmPipelineCache() {

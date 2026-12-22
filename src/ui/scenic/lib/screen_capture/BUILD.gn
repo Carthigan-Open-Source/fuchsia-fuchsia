@@ -46,11 +46,13 @@ source_set("screen_capture") {
   public_deps = [
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
     "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+    "//sdk/lib/async:async-cpp",
     "//sdk/lib/fit",
     "//src/lib/fsl",
     "//src/ui/lib/escher",
     "//src/ui/scenic/lib/allocation",
     "//src/ui/scenic/lib/flatland/buffers",
     "//src/ui/scenic/lib/flatland/engine",
+    "//zircon/system/ulib/zx",
   ]
 }
