@@ -73,6 +73,7 @@ btf::add_fx_cli_deps() {
     "tools/devshell/fx_cli/fx_builtins/help.py"
     "tools/devshell/fx_cli/fx_builtins/host_tool.py"
     "tools/devshell/fx_cli/fx_builtins/metrics_cmd.py"
+    "tools/devshell/fx_cli/fx_builtins/set_cmd.py"
     "tools/devshell/fx_cli/fx_builtins/use.py"
     "tools/devshell/fx_cli/fx_builtins/vendor.py"
     "tools/devshell/fx_cli/fx_builtins/workspace.py"

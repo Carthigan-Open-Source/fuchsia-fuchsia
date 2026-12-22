@@ -15,6 +15,7 @@ _FX_BUILTINS_SRCS = [
     "fx_builtins/help.py",
     "fx_builtins/host_tool.py",
     "fx_builtins/metrics_cmd.py",
+    "fx_builtins/set_cmd.py",
     "fx_builtins/use.py",
     "fx_builtins/vendor.py",
     "fx_builtins/workspace.py",
@@ -130,7 +131,7 @@ host_py_test(
         "metrics.py",
         "registry.py",
         "test_utils.py",
-    ] + _FX_BUILTINS_SRCS,
+    ] + _SET_HELPER_SRCS + _FX_BUILTINS_SRCS,
     data = [
         "//tools/devshell/lib:agent_session_ids.txt",
         "//tools/devshell/lib:agents.txt",
@@ -138,7 +139,7 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    deps = ["//build/scripts:lock_utils"],
+    deps = ["//build/scripts:lock_utils"] + _SET_FINT_DEPS,
 )
 
 host_py_test(
@@ -168,7 +169,7 @@ host_py_test(
         "registry.py",
         "suggestions.py",
         "suggestions_test.py",
-    ] + _FX_BUILTINS_SRCS,
+    ] + _SET_HELPER_SRCS + _FX_BUILTINS_SRCS,
     data = [
         "//tools/devshell/lib:agent_session_ids.txt",
         "//tools/devshell/lib:agents.txt",
@@ -176,7 +177,7 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    deps = ["//build/scripts:lock_utils"],
+    deps = ["//build/scripts:lock_utils"] + _SET_FINT_DEPS,
 )
 
 host_py_test(
@@ -192,7 +193,7 @@ host_py_test(
         "registry.py",
         "suggestions.py",
         "test_utils.py",
-    ] + _FX_BUILTINS_SRCS,
+    ] + _SET_HELPER_SRCS + _FX_BUILTINS_SRCS,
     data = [
         "//scripts:fx",
         "//tools/devshell/lib:agent_session_ids.txt",
@@ -201,7 +202,7 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    deps = ["//build/scripts:lock_utils"],
+    deps = ["//build/scripts:lock_utils"] + _SET_FINT_DEPS,
 )
 
 host_py_test(
@@ -249,4 +250,26 @@ host_py_test(
     imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = _SET_FINT_DEPS,
+)
+
+host_py_test(
+    name = "set_cmd_test",
+    srcs = [
+        "__init__.py",
+        "builder.py",
+        "locator.py",
+        "metadata.py",
+        "metrics.py",
+        "registry.py",
+        "set_cmd_test.py",
+    ] + _SET_HELPER_SRCS + _FX_BUILTINS_SRCS,
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+        "//tools/devshell/lib:platform.sh",
+    ],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//build/scripts:lock_utils"] + _SET_FINT_DEPS,
 )

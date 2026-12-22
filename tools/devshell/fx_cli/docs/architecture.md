@@ -45,11 +45,14 @@ must remain decoupled from [`fx_builtins/`](../fx_builtins/README.md).
 -   **Layer 2 (Built-in subcommand package)**:
     -   [`fx_builtins/`](../fx_builtins/README.md): Contains `common.py`
         (`builder`, `locator`, `metadata`, `registry`), `use.py` (`common`,
-        `metadata`), `workspace.py` (`common`, `metadata`, `registry`),
-        `vendor.py` (`common`, `metadata`, `registry`), `metrics_cmd.py`
-        (`common`, `metadata`, `metrics`), and `help.py`, `host_tool.py`
-        (`common`, `builder`, `locator`, `metadata`, `registry`), re-exported
-        through [`fx_builtins/__init__.py`](../fx_builtins/__init__.py).
+        `metadata`), `set_cmd.py` (`common`; lazily imports `metrics`,
+        `set_args`, `set_prewarm`, `set_rbe`, and
+        `tools.integration.fint.{common,set_lib}`),
+        `workspace.py` (`common`, `metadata`, `registry`), `vendor.py`
+        (`common`, `metadata`, `registry`), `metrics_cmd.py` (`common`,
+        `metadata`, `metrics`), and `help.py`, `host_tool.py` (`common`,
+        `builder`, `locator`, `metadata`, `registry`), re-exported through
+        [`fx_builtins/__init__.py`](../fx_builtins/__init__.py).
 -   **Layer 3 (Front door & UX orchestration)**:
     -   [`suggestions.py`](../suggestions.py): Imports `fx_builtins` and
         `registry`. Computes typo suggestions for missing commands.
