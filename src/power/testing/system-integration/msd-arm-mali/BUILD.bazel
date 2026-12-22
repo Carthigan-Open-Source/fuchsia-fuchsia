@@ -1,0 +1,82 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "test",
+    srcs = ["test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+        "//sdk/fidl/fuchsia.driver.registrar:fuchsia.driver.registrar_cpp",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/diagnostics/reader/cpp:archive_reader",
+        "//sdk/lib/driver/power/cpp",
+        "//sdk/lib/fdio",
+        "//src/graphics/drivers/msd-arm-mali/include",
+        "//src/graphics/drivers/msd-arm-mali/tests/integration:mali_utils",
+        "//src/graphics/lib/magma/src/libmagma",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//src/graphics/magma/lib/magma_client/test_util:magma_map_cpu",
+        "//src/graphics/magma/lib/magma_client/test_util:test_device_helper",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/power/system-activity-governor/fake/fidl:test.sagcontrol_cpp",
+        "//src/power/testing/system-integration/util",
+    ],
+)
+
+fx_packaged_binary(
+    name = "test_packaged",
+    testonly = True,
+    binary = ":test",
+    binary_name = "mali_power_test",
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    testonly = True,
+    component_name = "mali_power_test_component",
+    includes = [
+        "//src/power/testing/system-integration/meta:client_wait_for_token.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/mali-power-test.cml",
+)
+
+fx_test_component(
+    name = "component",
+    compiled_manifest = ":component_manifest",
+    test_type = "driver_system",
+    deps = [":test_packaged"],
+)
+
+fx_package(
+    name = "mali_power_test_pkg",
+    testonly = True,
+    components = ["//src/graphics/drivers/msd-arm-mali:msd_arm_test"],
+    test_components = [":component"],
+)
+
+fx_test(
+    name = "mali_power_test",
+    environments = ["//build/testing/environments:vim3_env"],
+    package = ":mali_power_test_pkg",
+)
