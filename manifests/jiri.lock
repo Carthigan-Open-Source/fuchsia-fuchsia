@@ -1,38 +1,38 @@
 [
     {
         "package": "chromium/fuchsia/host_tools/linux/amd64/chromedriver",
-        "version": "version:162.0.8225.2",
-        "instance_id": "rWAcjT1oz-qvGEdfH85bKV47blFhBGFuVh7YqjIcgvIC"
+        "version": "version:162.0.8231.0",
+        "instance_id": "R-w7XgSRnbR3dQ6DMYl3psTHxEBIYAE1u6KW2aws7zUC"
     },
     {
         "package": "chromium/fuchsia/web_engine/amd64/debug-symbols",
-        "version": "version:162.0.8225.2",
-        "instance_id": "nU81TAfcPKYlVseEzYIhlq5BoNe7aY8E8o-QjokLCOUC"
+        "version": "version:162.0.8231.0",
+        "instance_id": "bRRbyg185KNEn48CcluwwioI0TpEh6_VwMPsL5GuC9QC"
     },
     {
         "package": "chromium/fuchsia/web_engine/amd64/tests",
-        "version": "version:162.0.8225.2",
-        "instance_id": "xvl1REXsQjyyu6S4uw4iyWS1G_K_Chxi2Z_pQb7ij9UC"
+        "version": "version:162.0.8231.0",
+        "instance_id": "DOe6-PAFgiJllhuXaPWfu3c99knOg0fviL2w6P9SB5cC"
     },
     {
         "package": "chromium/fuchsia/web_engine/amd64/web_engine",
-        "version": "version:162.0.8225.2",
-        "instance_id": "njmXbXWcEBrMaPhPTUbNGoR8x8kCIOrW7RgKaP8m5G8C"
+        "version": "version:162.0.8231.0",
+        "instance_id": "Ys_pV3EV3auPcjYLpVQ0bbPqAenWYDpnZjHMQzY1MwsC"
     },
     {
         "package": "chromium/fuchsia/web_engine/arm64/debug-symbols",
-        "version": "version:162.0.8225.2",
-        "instance_id": "echzvuKsa6LwLNARErA7FxIwrQg7875jxqkK9b0DMK4C"
+        "version": "version:162.0.8231.0",
+        "instance_id": "BywGmwbvbRZYOUvSciBrjVxf_pTI_E-puWV0h3JW7OcC"
     },
     {
         "package": "chromium/fuchsia/web_engine/arm64/tests",
-        "version": "version:162.0.8225.2",
-        "instance_id": "tExFtN1B5Udc0UNlnVcOsjLo4T6IVpMreZWbVGxgnCkC"
+        "version": "version:162.0.8231.0",
+        "instance_id": "9vl1GVn8_STuyZsr4J_ZHa6ROj9LrjESqTr06n2dLeoC"
     },
     {
         "package": "chromium/fuchsia/web_engine/arm64/web_engine",
-        "version": "version:162.0.8225.2",
-        "instance_id": "ByrApVa86yEK1mvQWBVGpfyk00PdUKh5goSCTYMx2ZQC"
+        "version": "version:162.0.8231.0",
+        "instance_id": "Lyi53QF2c0kaickYttcTiXm6E6QqtD0tvPG1ae-KevcC"
     },
     {
         "package": "fuchsia/cts/linux-amd64",
