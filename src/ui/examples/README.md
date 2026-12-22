@@ -149,7 +149,7 @@ Launch any session-compatible example on a running device or emulator with `ffx 
 ffx session add --name snake-flatland fuchsia-pkg://fuchsia.com/flatland-examples#meta/snake-flatland.cm
 ```
 
-To run the unit tests for the examples (`//src/ui/examples:tests` currently includes `flatland-rainbow-tests`, `simplest_sysmem_tests`, and `snake-flatland-tests`; `//src/ui/examples/escher/test:escher_examples_test` can be built and run separately):
+To run the unit tests for the examples (`//src/ui/examples:tests` currently includes `flatland-rainbow-tests` and `simplest_sysmem_tests`; `//src/ui/examples/snake-flatland:snake-flatland-tests` and `//src/ui/examples/escher/test:escher_examples_test` can be built and run separately):
 
 ```sh
 fx test //src/ui/examples:tests
