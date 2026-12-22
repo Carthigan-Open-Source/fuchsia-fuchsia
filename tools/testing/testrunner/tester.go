@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -152,6 +153,8 @@ type SubprocessTester struct {
 	powerCycleTimeout time.Duration
 	merger            *profileMerger
 	isBootTest        bool
+	usbDiagTimeout    time.Duration
+	usbDiagRan        atomic.Bool
 }
 
 type sandboxingProps struct {
@@ -250,6 +253,10 @@ func (t *SubprocessTester) populateBareLifecycle(test testsharder.Test, result *
 	// Bare C++ host tests use exit code 1 (GoogleTest) or 255 (-1 in zxtest)
 	// for normal test case failures.
 	result.SetLifecycleFromRunError(run.bareRunErr, 1, 255)
+}
+
+func (t *SubprocessTester) consumeUSBDiagRan() bool {
+	return t.usbDiagRan.Swap(false)
 }
 
 func (t *SubprocessTester) Test(ctx context.Context, test testsharder.Test, stdout io.Writer, stderr io.Writer, outDir string) (*runtests.TestDetails, error) {
@@ -603,6 +610,7 @@ func (t *SubprocessTester) Test(ctx context.Context, test testsharder.Test, stdo
 }
 
 func (t *SubprocessTester) ProcessResult(ctx context.Context, test testsharder.Test, outDir string, testResult *runtests.TestDetails, err error) (*runtests.TestDetails, error) {
+	t.usbDiagRan.Store(false)
 	testRun := t.getTestRun(test)
 	if testRun.needsPowerCycle {
 		// Exit code 40 signals that the device is in a bad state and
@@ -610,13 +618,17 @@ func (t *SubprocessTester) ProcessResult(ctx context.Context, test testsharder.T
 		// A device in this state may still pass the generic health
 		// check that's run in between tests so we explicitly check for
 		// it here so that we can recover the device before the next test.
+		// Run usb-diag under its own timeout before creating
+		// powerCycleCtx so a slow usb-diag never steals
+		// powerCycleTimeout from setPowerState.
+		r := newRunner(t.dir, t.env)
+		t.usbDiagRan.Store(runDMCUsbDiagWithTimeout(ctx, r, t.usbDiagTimeout))
 		powerCycleTimeout := defaultPowerCycleTimeout
 		if t.powerCycleTimeout > 0 {
 			powerCycleTimeout = t.powerCycleTimeout
 		}
 		powerCycleCtx, cancel := context.WithTimeout(ctx, powerCycleTimeout)
 		defer cancel()
-		r := newRunner(t.dir, t.env)
 		if powerCycleErr := setPowerState(powerCycleCtx, r, "cycle"); powerCycleErr != nil {
 			err = errors.Join(err, fmt.Errorf("failed to power cycle target: %w", powerCycleErr))
 		}
