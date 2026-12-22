@@ -42,7 +42,6 @@ rustc_library("dm_verity") {
   deps = [
     "//sdk/rust/zx-status",
     "//src/storage/lib/fsverity-merkle",
-    "//third_party/rust_crates:hex",
     "//third_party/rust_crates:thiserror",
   ]
 }
@@ -53,7 +52,6 @@ rustc_test("dm_verity_test") {
   deps = [
            "//sdk/rust/zx-status",
            "//src/storage/lib/fsverity-merkle",
-           "//third_party/rust_crates:hex",
            "//third_party/rust_crates:thiserror",
          ] + [ "//third_party/rust_crates:test-case" ]
 }

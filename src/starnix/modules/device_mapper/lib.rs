@@ -11,7 +11,6 @@ use dm_verity::{
 };
 use fuchsia_rcu::{RcuReadScope, RcuWeak};
 use linux_uapi::DM_UUID_LEN;
-use mundane::hash::{Digest, Hasher, Sha256, Sha512};
 use starnix_core::device::DeviceMode;
 use starnix_core::device::kobject::{Device, DeviceMetadata};
 use starnix_core::fs::sysfs::{BlockDeviceInfo, build_block_device_directory, get_sysfs};
@@ -717,7 +716,7 @@ impl VerityTarget {
             DmVerityError::RootHashMismatch => {
                 starnix_logging::log_warn!(
                     "Merkle tree root hash mismatch. Expected: {}",
-                    params.root_digest
+                    hex::encode(&params.root_digest)
                 );
                 errno!(EINVAL)
             }
@@ -738,6 +737,7 @@ impl VerityTarget {
 
     fn parameter_string(&self) -> String {
         let params = &self.params;
+        let salt = if params.salt.is_empty() { "-".to_string() } else { hex::encode(&params.salt) };
         let base_string = format!(
             "{} {} {} {} {} {} {} {} {} {}",
             params.version,
@@ -748,8 +748,8 @@ impl VerityTarget {
             params.num_data_blocks,
             params.hash_start_block,
             params.hash_algorithm.as_str(),
-            params.root_digest,
-            params.salt
+            hex::encode(&params.root_digest),
+            salt
         );
         let mut optional_arg_count = 0;
         let mut optional_string = String::new();
@@ -807,6 +807,20 @@ fn size_of_merkle_tree_preceding_leaf_nodes(
     total_size
 }
 
+fn parse_verity_digest_and_salt(
+    root_digest: &str,
+    salt: &str,
+    hash_algorithm: HashAlgorithm,
+) -> Result<(Vec<u8>, Vec<u8>), Errno> {
+    if root_digest.len() != hash_algorithm.digest_len() * 2 || salt.is_empty() {
+        return error!(EINVAL);
+    }
+    let root_digest = hex::decode(root_digest).map_err(|_| errno!(EINVAL))?;
+    let salt =
+        if salt == "-" { Vec::new() } else { hex::decode(salt).map_err(|_| errno!(EINVAL))? };
+    Ok((root_digest, salt))
+}
+
 // Parse the parameter string into a TargetType.
 
 fn parse_parameter_string(
@@ -816,8 +830,13 @@ fn parse_parameter_string(
 ) -> Result<TargetType, Errno> {
     match target_type {
         "verity" => {
-            let v: Vec<&str> = parameter_str.split(" ").collect();
+            let v: Vec<&str> = parameter_str.split_ascii_whitespace().collect();
+            if v.len() < 10 {
+                return error!(EINVAL);
+            }
             let hash_algorithm = v[7].parse::<HashAlgorithm>().map_err(|_| errno!(ENOTSUP))?;
+            let (root_digest, salt) = parse_verity_digest_and_salt(v[8], v[9], hash_algorithm)?;
+            let hash_size = hash_algorithm.digest_len() as u64;
             let mut params = DmVerityTargetParams {
                 version: String::from(v[0]),
                 block_device_path: String::from(v[1]),
@@ -827,8 +846,8 @@ fn parse_parameter_string(
                 num_data_blocks: v[5].parse::<u64>().unwrap(),
                 hash_start_block: v[6].parse::<u64>().unwrap(),
                 hash_algorithm,
-                root_digest: String::from(v[8]),
-                salt: String::from(v[9]),
+                root_digest,
+                salt,
                 optional_params: DmVerityTargetOptionalParams::default(),
             };
 
@@ -861,11 +880,6 @@ fn parse_parameter_string(
                 open_device(current_task, params.hash_device_path)?
             };
             params.hash_device_path = format!("{LOOP_MAJOR}:{minor}");
-
-            let hash_size: u64 = match params.hash_algorithm {
-                HashAlgorithm::Sha256 => <Sha256 as Hasher>::Digest::DIGEST_LEN as u64,
-                HashAlgorithm::Sha512 => <Sha512 as Hasher>::Digest::DIGEST_LEN as u64,
-            };
 
             debug_assert!(params.hash_block_size > 0);
             let data_size = params.num_data_blocks * params.data_block_size;
@@ -1368,6 +1382,7 @@ fn get_or_create_dm_device(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mundane::hash::{Digest, Hasher, Sha256};
     use starnix_core::fs::tmpfs::TmpFs;
     use starnix_core::mm::syscalls::do_mmap;
     use starnix_core::mm::{PAGE_SIZE, ProcSmapsFile, VMEX_RESOURCE};
@@ -1461,6 +1476,7 @@ mod tests {
     }
 
     fn new_verity_target(block_device: FileHandle) -> DmDeviceTarget {
+        let digest_len = HashAlgorithm::Sha256.digest_len();
         let params = DmVerityTargetParams {
             version: "1".to_string(),
             block_device_path: "7:0".to_string(),
@@ -1470,13 +1486,16 @@ mod tests {
             num_data_blocks: 1,
             hash_start_block: 1,
             hash_algorithm: HashAlgorithm::Sha256,
-            root_digest: "00".repeat(32),
-            salt: String::new(),
+            root_digest: vec![0u8; digest_len],
+            salt: Vec::new(),
             optional_params: DmVerityTargetOptionalParams::default(),
         };
-        let verity =
-            VerityTarget::create_and_verify(params, block_device, vec![0u8; 32].into_boxed_slice())
-                .expect("create_and_verify test verity target");
+        let verity = VerityTarget::create_and_verify(
+            params,
+            block_device,
+            vec![0u8; digest_len].into_boxed_slice(),
+        )
+        .expect("create_and_verify test verity target");
         DmDeviceTarget {
             sector_start: 0,
             length: *PAGE_SIZE / SECTOR_SIZE,
@@ -2481,6 +2500,309 @@ mod tests {
                     "{label}: get_file_token error mismatch"
                 );
             }
+        })
+        .await;
+    }
+
+    struct InMemoryBlockOps {
+        data: Arc<Vec<u8>>,
+    }
+
+    impl FileOps for InMemoryBlockOps {
+        fileops_impl_seekable!();
+        fileops_impl_noop_sync!();
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            offset: usize,
+            data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            if offset >= self.data.len() {
+                return Ok(0);
+            }
+            let available = std::cmp::min(data.available(), self.data.len() - offset);
+            data.write_all(&self.data[offset..offset + available])
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            error!(EPERM)
+        }
+    }
+
+    fn build_sha256_merkle_tree(data: &[u8], block_size: usize, salt: &[u8]) -> (Vec<u8>, String) {
+        assert!(data.len() > block_size && data.len().is_multiple_of(block_size));
+        let hash_block = |block: &[u8]| -> [u8; 32] {
+            let mut hasher = Sha256::default();
+            hasher.update(salt);
+            hasher.update(block);
+            hasher.finish().bytes()
+        };
+        let hash_level = |input: &[u8]| -> Vec<u8> {
+            let mut level = Vec::new();
+            for chunk in input.chunks(block_size) {
+                level.extend_from_slice(&hash_block(chunk));
+            }
+            let padded_len = level.len().next_multiple_of(block_size);
+            level.resize(padded_len, 0);
+            level
+        };
+
+        let mut levels = vec![hash_level(data)];
+        while levels.last().expect("non-empty levels").len() > block_size {
+            levels.push(hash_level(levels.last().expect("non-empty levels")));
+        }
+
+        let root_hash = hash_block(levels.last().expect("non-empty levels"));
+        // dm-verity stores levels top-down: root block first, leaf blocks last.
+        let mut tree = Vec::new();
+        for level in levels.iter().rev() {
+            tree.extend_from_slice(level);
+        }
+        (tree, hex::encode(&root_hash))
+    }
+
+    fn install_test_block_devices(current_task: &CurrentTask, loop_devices: Vec<(u32, Vec<u8>)>) {
+        let mut devices_map: BTreeMap<u32, Arc<Vec<u8>>> = BTreeMap::new();
+        for (minor, bytes) in loop_devices {
+            devices_map.insert(minor, Arc::new(bytes));
+        }
+
+        let registry_map = Arc::new(devices_map);
+        let registry_map_clone = Arc::clone(&registry_map);
+        current_task
+            .kernel()
+            .device_registry
+            .register_major(
+                "test-loop".into(),
+                DeviceMode::Block,
+                LOOP_MAJOR,
+                move |_current_task: &CurrentTask,
+                      id: DeviceId,
+                      _node: &NamespaceNode,
+                      _flags: OpenFlags|
+                      -> Result<Box<dyn FileOps>, Errno> {
+                    let Some(data) = registry_map_clone.get(&id.minor()) else {
+                        return error!(ENODEV);
+                    };
+                    Ok(Box::new(InMemoryBlockOps { data: Arc::clone(data) }))
+                },
+            )
+            .expect("register test loop major");
+
+        let root = current_task.fs().root();
+        let dev_dir = root
+            .create_node(current_task, "dev".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+            .expect("create /dev");
+        for &minor in registry_map.keys() {
+            let name = format!("loop{minor}");
+            let dev_id = DeviceId::new(LOOP_MAJOR, minor);
+            dev_dir
+                .create_node(current_task, name.as_str().into(), mode!(IFBLK, 0o600), dev_id)
+                .expect("create /dev/loopN");
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn verity_digest_and_salt_parsing_and_formatting() {
+        let root_hex = "01".repeat(HashAlgorithm::Sha256.digest_len());
+        let sha512_root_hex = "02".repeat(HashAlgorithm::Sha512.digest_len());
+        let non_hex_sha256 = "zz".repeat(HashAlgorithm::Sha256.digest_len());
+        let short_sha256 = "01".repeat(HashAlgorithm::Sha256.digest_len() - 1);
+        let long_sha256 = "01".repeat(HashAlgorithm::Sha256.digest_len() + 1);
+        let long_sha512 = "02".repeat(HashAlgorithm::Sha512.digest_len() + 1);
+
+        // Empty, "-", non-hex, odd-length, or wrong-length digest/salt tokens are rejected
+        // (including length mismatches for both SHA-256 and SHA-512 checked before hex decoding).
+        for (algo, digest, salt) in [
+            (HashAlgorithm::Sha256, "", "aa"),
+            (HashAlgorithm::Sha256, "-", "aa"),
+            (HashAlgorithm::Sha256, "zzzz", "aa"),
+            (HashAlgorithm::Sha256, non_hex_sha256.as_str(), "aa"),
+            (HashAlgorithm::Sha256, "abc", "aa"),
+            (HashAlgorithm::Sha256, short_sha256.as_str(), "aa"),
+            (HashAlgorithm::Sha256, long_sha256.as_str(), "aa"),
+            (HashAlgorithm::Sha256, sha512_root_hex.as_str(), "aa"),
+            (HashAlgorithm::Sha512, root_hex.as_str(), "aa"),
+            (HashAlgorithm::Sha512, long_sha512.as_str(), "aa"),
+            (HashAlgorithm::Sha256, root_hex.as_str(), ""),
+            (HashAlgorithm::Sha256, root_hex.as_str(), "zzzz"),
+            (HashAlgorithm::Sha256, root_hex.as_str(), "a"),
+        ] {
+            assert_eq!(
+                parse_verity_digest_and_salt(digest, salt, algo).unwrap_err(),
+                errno!(EINVAL),
+                "algo={algo:?}, digest={digest:?}, salt={salt:?}"
+            );
+        }
+
+        // "-" parses as an empty salt; hex strings (including uppercase) decode into raw bytes.
+        let (decoded_digest, empty_salt) =
+            parse_verity_digest_and_salt(&root_hex, "-", HashAlgorithm::Sha256)
+                .expect("parse '-' salt");
+        assert_eq!(decoded_digest, vec![0x01u8; HashAlgorithm::Sha256.digest_len()]);
+        assert!(empty_salt.is_empty());
+
+        let (decoded_digest, decoded_salt) =
+            parse_verity_digest_and_salt(&root_hex, "aabb", HashAlgorithm::Sha256)
+                .expect("parse hex salt");
+        assert_eq!(decoded_digest, vec![0x01u8; HashAlgorithm::Sha256.digest_len()]);
+        assert_eq!(decoded_salt, vec![0xaa, 0xbb]);
+
+        let (sha512_digest, sha512_empty_salt) =
+            parse_verity_digest_and_salt(&sha512_root_hex, "-", HashAlgorithm::Sha512)
+                .expect("parse sha512 '-' salt");
+        assert_eq!(sha512_digest, vec![0x02u8; HashAlgorithm::Sha512.digest_len()]);
+        assert!(sha512_empty_salt.is_empty());
+
+        let upper_root_hex = "AB".repeat(HashAlgorithm::Sha256.digest_len());
+        let (upper_digest, upper_salt) =
+            parse_verity_digest_and_salt(&upper_root_hex, "AAFF", HashAlgorithm::Sha256)
+                .expect("parse uppercase hex");
+        assert_eq!(upper_digest, vec![0xabu8; HashAlgorithm::Sha256.digest_len()]);
+        assert_eq!(upper_salt, vec![0xaa, 0xff]);
+
+        spawn_kernel_and_run(async move |current_task| {
+            // Fewer than 10 tokens (including trailing whitespace) return EINVAL instead of
+            // panicking.
+            for short in [
+                "",
+                "1 7:0 7:1 4096 4096 1 0 sha256",
+                &format!("1 7:0 7:1 4096 4096 1 0 sha256 {root_hex}"),
+                &format!("1 7:0 7:1 4096 4096 1 0 sha256 {root_hex}   "),
+            ] {
+                assert_eq!(
+                    parse_parameter_string(current_task, "verity", short.to_string()).unwrap_err(),
+                    errno!(EINVAL),
+                    "short={short:?}"
+                );
+            }
+
+            // Invalid, "-", odd-length, or wrong-length hex digests and invalid salts fail fast
+            // with EINVAL before opening backing devices.
+            for bad in [
+                "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256  zzzz  aa"
+                    .to_string(),
+                "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 - aa".to_string(),
+                "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 abc aa".to_string(),
+                "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 00 aa".to_string(),
+                format!(
+                    "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 {short_sha256} aa"
+                ),
+                format!(
+                    "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 {long_sha256} aa"
+                ),
+                format!(
+                    "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha512 {root_hex} aa"
+                ),
+                format!(
+                    "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 {root_hex}  zzzz"
+                ),
+                format!(
+                    "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 {root_hex} a"
+                ),
+            ] {
+                assert_eq!(
+                    parse_parameter_string(current_task, "verity", bad.clone()).unwrap_err(),
+                    errno!(EINVAL),
+                    "bad={bad:?}"
+                );
+            }
+
+            // "-" salt with extra whitespace parses past hex decoding and reaches device open.
+            let dash_salt_param = format!(
+                "1  /nonexistent/loop0  /nonexistent/loop1  4096 4096 1 0 sha256 {root_hex} -"
+            );
+            assert_eq!(
+                parse_parameter_string(current_task, "verity", dash_salt_param).unwrap_err(),
+                errno!(ENOENT)
+            );
+
+            // Positive multi-block (`num_data_blocks = 2`) `parse_parameter_string` tests with
+            // real in-memory backing devices, ensuring `MerkleVerifier` hashes multiple leaves
+            // with the empty (`"-"`) and hex salts and verifying `parameter_string()` formatting.
+            let mut data = vec![0x11u8; 4096];
+            data.extend_from_slice(&[0x22u8; 4096]);
+            let (empty_salt_tree, empty_salt_root_hex) = build_sha256_merkle_tree(&data, 4096, b"");
+            let (salted_tree, salted_root_hex) =
+                build_sha256_merkle_tree(&data, 4096, &[0xaa, 0xff]);
+            install_test_block_devices(
+                current_task,
+                vec![(0, data.clone()), (1, empty_salt_tree), (2, salted_tree)],
+            );
+
+            let TargetType::Verity(empty_salt_target) = parse_parameter_string(
+                current_task,
+                "verity",
+                format!("1 /dev/loop0 /dev/loop1 4096 4096 2 0 sha256 {empty_salt_root_hex} -"),
+            )
+            .expect("parse multi-block verity target with '-' empty salt") else {
+                panic!("expected verity target");
+            };
+            assert_eq!(
+                empty_salt_target.parameter_string(),
+                format!("1 7:0 7:1 4096 4096 2 0 sha256 {empty_salt_root_hex} -")
+            );
+            empty_salt_target
+                .verifier
+                .verify(0, &data[..4096])
+                .expect("verify block 0 with empty salt");
+            empty_salt_target
+                .verifier
+                .verify(4096, &data[4096..])
+                .expect("verify block 1 with empty salt");
+            let mut corrupted_block = data[..4096].to_vec();
+            corrupted_block[0] ^= 0xff;
+            assert!(
+                empty_salt_target.verifier.verify(0, &corrupted_block).is_err(),
+                "corrupted data block must fail verification"
+            );
+
+            // Supplying a non-empty salt against the empty-salt tree must fail root verification.
+            assert_eq!(
+                parse_parameter_string(
+                    current_task,
+                    "verity",
+                    format!(
+                        "1 /dev/loop0 /dev/loop1 4096 4096 2 0 sha256 {empty_salt_root_hex} aaff"
+                    ),
+                )
+                .unwrap_err(),
+                errno!(EINVAL)
+            );
+
+            // Uppercase hex root digest and salt parse cleanly and normalize to lowercase in
+            // `parameter_string()`.
+            let TargetType::Verity(upper_salted_target) = parse_parameter_string(
+                current_task,
+                "verity",
+                format!(
+                    "1 /dev/loop0 /dev/loop2 4096 4096 2 0 sha256 {} AAFF",
+                    salted_root_hex.to_ascii_uppercase()
+                ),
+            )
+            .expect("parse multi-block verity target with uppercase hex digest and salt") else {
+                panic!("expected verity target");
+            };
+            assert_eq!(
+                upper_salted_target.parameter_string(),
+                format!("1 7:0 7:2 4096 4096 2 0 sha256 {salted_root_hex} aaff")
+            );
+            upper_salted_target
+                .verifier
+                .verify(0, &data[..4096])
+                .expect("verify block 0 with hex salt");
+            upper_salted_target
+                .verifier
+                .verify(4096, &data[4096..])
+                .expect("verify block 1 with hex salt");
         })
         .await;
     }

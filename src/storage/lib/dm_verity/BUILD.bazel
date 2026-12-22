@@ -16,7 +16,6 @@ rustc_library(
     deps = [
         "//sdk/rust/zx-status",
         "//src/storage/lib/fsverity-merkle",
-        "//third_party/rust_crates/vendor:hex",
         "//third_party/rust_crates/vendor:thiserror",
     ],
 )

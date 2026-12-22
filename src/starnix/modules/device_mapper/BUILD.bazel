@@ -28,7 +28,6 @@ rustc_library(
     visibility = ["//src/starnix/modules:__pkg__"],
     deps = [
         "//src/lib/fuchsia-rcu",
-        "//src/lib/mundane",
         "//src/starnix/kernel/core",
         "//src/starnix/lib/linux_uapi",
         "//src/starnix/lib/starnix_ext",
@@ -38,6 +37,7 @@ rustc_library(
         "//src/starnix/lib/starnix_uapi",
         "//src/storage/lib/dm_verity",
         "//third_party/rust_crates/vendor:bitflags",
+        "//third_party/rust_crates/vendor:hex",
     ],
 )
 
@@ -56,6 +56,7 @@ rustc_test(
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/rust/zx",
         "//src/lib/fuchsia",
+        "//src/lib/mundane",
     ],
 )
 
