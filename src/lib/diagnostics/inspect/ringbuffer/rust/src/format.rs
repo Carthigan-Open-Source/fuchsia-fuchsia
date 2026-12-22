@@ -139,8 +139,6 @@ impl RingBufferHeader {
     }
 }
 
-// TODO(https://fxbug.dev/573704688): Remove once the reader and writer modules are added.
-#[allow(dead_code)]
 impl RingBufferHeader {
     /// Constructs a fresh, empty header for a ring buffer with `capacity` usable payload bytes.
     ///
@@ -286,8 +284,30 @@ impl RingBufferHeader {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_read_head(&mut self, read_head: u32) {
+        self.0.read_head = U32::new(read_head);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_write_head(&mut self, write_head: u32) {
+        self.0.write_head = U32::new(write_head);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dropped_records(&mut self, dropped_records: u32) {
+        self.0.dropped_records = U32::new(dropped_records);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_write_head_wraparounds(&mut self, write_head_wraparounds: u32) {
+        self.0.write_head_wraparounds = U32::new(write_head_wraparounds);
+    }
+
     /// Parses and validates the header at the start of `bytes`, returning
     /// `(header, payload_slice, used_bytes)`.
+    // TODO(https://fxbug.dev/573704688): Remove once the reader module is added.
+    #[allow(dead_code)]
     pub(crate) fn parse_from_prefix(bytes: &[u8]) -> Result<(Self, &[u8], u32), ReadError> {
         let (raw, payload) = RawHeader::read_from_prefix(bytes)
             .map_err(|_| ReadError::BufferTooSmall { actual: bytes.len(), min: HEADER_SIZE })?;

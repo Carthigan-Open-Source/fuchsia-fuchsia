@@ -6,7 +6,6 @@ mod circular_slice;
 mod circular_slice_mut;
 
 pub use circular_slice::CircularSlice;
-#[cfg(test)]
 pub(crate) use circular_slice_mut::CircularSliceMut;
 
 /// Advances `offset` by `step` bytes modulo `capacity` using checked arithmetic.

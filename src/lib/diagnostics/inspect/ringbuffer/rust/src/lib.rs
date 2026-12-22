@@ -26,14 +26,13 @@
 
 #![forbid(unsafe_code)]
 
-// TODO(https://fxbug.dev/573704688): Remove once the reader and writer modules are added.
+// TODO(https://fxbug.dev/573704688): Remove once the reader module is added.
 #[allow(dead_code)]
 pub(crate) mod circular;
 mod error;
 mod format;
-// TODO(https://fxbug.dev/573704688): Remove once the reader and writer modules are added.
-#[allow(dead_code)]
 pub(crate) mod varint;
+mod writer;
 
 pub use error::{ReadError, WriteError};
 pub use format::{HEADER_MAGIC, HEADER_SIZE, MAX_CAPACITY, RingBufferHeader};

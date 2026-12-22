@@ -25,6 +25,7 @@ rustc_library(
         "src/format.rs",
         "src/lib.rs",
         "src/varint.rs",
+        "src/writer.rs",
     ],
     crate_name = "inspect_ringbuffer",
     edition = "2024",
@@ -47,6 +48,8 @@ rustc_test(
     deps = [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:rand",
+        "//third_party/rust_crates/vendor:rand_xorshift",
     ],
 )
 

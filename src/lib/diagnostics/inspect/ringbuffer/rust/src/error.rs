@@ -66,13 +66,21 @@ pub enum ReadError {
     ZeroCapacity,
 }
 
-/// Errors returned when writing to an `"RB01"` ring buffer.
+/// Errors returned when initializing or writing to an `"RB01"` ring buffer.
 #[non_exhaustive]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum WriteError {
     /// Checked offset, length, or index arithmetic overflowed.
     #[error("arithmetic overflow while computing circular write bounds")]
     ArithmeticOverflow,
+
+    /// The backing buffer was too small to hold the header and at least one payload byte.
+    #[error("backing buffer size {actual} is smaller than minimum ring buffer size {min}")]
+    BufferTooSmall { actual: usize, min: usize },
+
+    /// The usable payload capacity exceeded [`crate::MAX_CAPACITY`].
+    #[error("ring buffer capacity {capacity} exceeds maximum {max}")]
+    CapacityExceedsMax { capacity: usize, max: usize },
 
     /// The ring buffer header was invalid or inconsistent with the backing payload.
     #[error("ring buffer header is corrupted")]
@@ -86,6 +94,10 @@ pub enum WriteError {
     #[error("evicted record length {evicted_bytes} exceeds used bytes {used_bytes}")]
     EvictionExceedsUsedBytes { evicted_bytes: u32, used_bytes: u32 },
 
+    /// A record's varint length prefix encountered during eviction was invalid.
+    #[error("invalid record length prefix during eviction: {0}")]
+    InvalidRecordLengthPrefix(#[source] ReadError),
+
     /// An internal ring buffer implementation invariant was violated.
     #[error("internal ring buffer invariant failed")]
     InvariantFailed,
@@ -93,6 +105,10 @@ pub enum WriteError {
     /// The encoded record frame (varint length prefix plus payload) exceeded `capacity`.
     #[error("encoded record length {encoded_length} exceeds capacity {capacity}")]
     RecordExceedsCapacity { encoded_length: usize, capacity: u32 },
+
+    /// The record payload length exceeded [`crate::MAX_RECORD_SIZE`].
+    #[error("record length {length} exceeds maximum record size {max_record_size}")]
+    RecordTooLarge { length: usize, max_record_size: usize },
 }
 
 /// Internal errors returned by `pub(crate)` header-transition and circular-slice write helpers.
