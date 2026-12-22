@@ -1450,11 +1450,13 @@ impl BinderDriver {
                     .get_task()
                     .ok_or_else(|| TransactionError::Dead(Some(errno!(EINVAL))))?;
 
+                // Linux maps binder transaction security denials to BR_FAILED_REPLY with -EPERM.
                 security::binder_transaction(
                     context.current_task,
                     &context.binder_proc.creds,
                     &target_proc.creds,
-                )?;
+                )
+                .map_err(|_| TransactionError::Failure(errno!(EPERM)))?;
 
                 let security_context: Option<FsString> =
                     object.flags.contains(BinderObjectFlags::TXN_SECURITY_CTX).then(|| {
@@ -2548,7 +2550,9 @@ impl BinderDriver {
                 return error!(ENOENT);
             };
 
-            security::binder_transfer_file(source.current_task, &target_proc.creds, &(file.0))?;
+            // Linux maps binder file-transfer security denials to -EPERM.
+            security::binder_transfer_file(source.current_task, &target_proc.creds, &(file.0))
+                .map_err(|_| errno!(EPERM))?;
 
             target_files.push(file);
         }
@@ -2613,11 +2617,13 @@ impl BinderDriver {
                     .ok_or_else(|| errno!(EINVAL))?;
                 let translated_object = match serialized_object {
                     SerializedBinderObject::Handle { handle, flags, cookie } => {
+                        // Linux maps binder handle-transfer security denials to -EPERM.
                         security::binder_transfer_binder(
                             source.current_task,
                             &source.binder_proc.creds,
                             &target_proc.creds,
-                        )?;
+                        )
+                        .map_err(|_| TransactionError::Failure(errno!(EPERM)))?;
 
                         match handle {
                             Handle::ContextManager => {
@@ -2667,11 +2673,13 @@ impl BinderDriver {
                         }
                     }
                     SerializedBinderObject::Object { local, flags } => {
+                        // Linux maps binder object-transfer security denials to -EPERM.
                         security::binder_transfer_binder(
                             source.current_task,
                             &source.binder_proc.creds,
                             &target_proc.creds,
-                        )?;
+                        )
+                        .map_err(|_| TransactionError::Failure(errno!(EPERM)))?;
 
                         let mut actions = RefCountActions::default();
                         release_after!(actions, (), {

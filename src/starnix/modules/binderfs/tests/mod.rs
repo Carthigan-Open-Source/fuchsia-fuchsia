@@ -25,15 +25,18 @@ use crate::thread::BinderThread;
 use starnix_core::mm::{
     DesiredAddress, MappingName, MappingOptions, MemoryAccessor, ProtectionFlags,
 };
+use starnix_core::security;
 use starnix_core::task::{CurrentTask, ExitStatus, Kernel};
 use starnix_core::testing::*;
 use starnix_core::vfs::{FdFlags, FdNumber, FileHandle};
 use starnix_types::ownership::{OwnedRef, Releasable, release_after};
+use starnix_uapi::auth::Credentials;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{
     binder_transaction_data, binder_transaction_data__bindgen_ty_1, binder_transaction_data_sg,
 };
+use std::ffi::CStr;
 use std::ops::Deref;
 use std::sync::{Arc, Weak};
 
@@ -74,18 +77,27 @@ struct BinderProcessFixture {
 }
 
 impl BinderProcessFixture {
-    fn new(current_task: &CurrentTask, device: &BinderDevice) -> Self {
-        let task = create_task(current_task.kernel(), "task");
+    fn from_task(task: AutoReleasableTask, device: &BinderDevice) -> Self {
         let (proc, thread) = device.create_process_and_thread(task.pid.clone(), &task.task);
+        let kernel = task.kernel().clone();
 
         mmap_shared_memory(&device, &task, &proc);
-        Self {
-            device: Arc::downgrade(device),
-            proc,
-            thread,
-            kernel: current_task.kernel().clone(),
-            task: Some(task),
-        }
+        Self { device: Arc::downgrade(device), proc, thread, kernel, task: Some(task) }
+    }
+
+    fn new(current_task: &CurrentTask, device: &BinderDevice) -> Self {
+        Self::from_task(create_task(current_task.kernel(), "task"), device)
+    }
+
+    fn new_with_selinux_context(
+        current_task: &CurrentTask,
+        device: &BinderDevice,
+        context: &CStr,
+    ) -> Self {
+        Self::from_task(
+            create_task_with_security_context(current_task.kernel(), "task", &context.to_owned()),
+            device,
+        )
     }
 
     fn new_current(current_task: &CurrentTask, device: &BinderDevice) -> Self {
@@ -130,9 +142,9 @@ impl BinderProcessFixture {
     }
 
     fn context<'a>(&'a self, current_task: &'a CurrentTask) -> OperationContext<'a> {
-        let current_task = if let Some(task) = self.task.as_ref() { &task } else { current_task };
+        let task = self.task.as_deref().unwrap_or(current_task);
         OperationContext::new(
-            current_task,
+            task,
             &self.proc,
             &self.thread,
             current_task.as_memory_accessor().expect("as_memory_accessor"),
@@ -160,6 +172,14 @@ impl Drop for BinderProcessFixture {
             task.write().set_exiting(ExitStatus::Exit(0));
         }
     }
+}
+
+/// Updates `task`'s SELinux security state to the context specified by `context`.
+fn set_task_selinux_context(task: &CurrentTask, context: &CStr) {
+    let mut creds = Credentials::clone(&task.current_creds());
+    creds.security_state =
+        security::task_for_context(task, context.to_bytes().into()).expect("valid context");
+    task.set_creds(creds);
 }
 
 /// Simulates an mmap call on the binder driver, setting up shared memory between the driver and
