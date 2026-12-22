@@ -29,7 +29,7 @@ cc_library(
     ],
     visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:__subpackages__"],
     deps = [
-        "@fuchsia_sdk//fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp_driver",
+        "@fuchsia_sdk//fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
         "@fuchsia_sdk//pkg/driver_logging_cpp",
     ],
 )

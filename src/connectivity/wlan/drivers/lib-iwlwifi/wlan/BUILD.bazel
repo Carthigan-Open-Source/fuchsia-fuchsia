@@ -17,6 +17,6 @@ cc_library(
     include_prefix = "third_party/driver-lib/wlan",
     visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/platform:__pkg__"],
     deps = [
-        "@fuchsia_sdk//fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp_driver",
+        "@fuchsia_sdk//fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
     ],
 )

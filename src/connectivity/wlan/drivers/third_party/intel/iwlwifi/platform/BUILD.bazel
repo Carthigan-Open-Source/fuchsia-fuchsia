@@ -110,12 +110,12 @@ cc_library(
         ":rcu_manager",
         "//src/connectivity/wlan/drivers/lib-iwlwifi/wlan",
         "//src/connectivity/wlan/drivers/lib-iwlwifi/log/cpp:dfv2",
-        "@fuchsia_sdk//fidl/fuchsia.wlan.softmac:fuchsia.wlan.softmac_cpp_driver",
+        "@fuchsia_sdk//fidl/fuchsia.wlan.softmac:fuchsia.wlan.softmac_cpp",
         "@fuchsia_sdk//pkg/driver_mmio_cpp",
-        "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp_wire",
+        "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
 
         # Needed only for library purposes (channel and ieee includes)
-        # "@fuchsia_sdk//fidl/fuchsia.hardware.wlan.associnfo:fuchsia.hardware.wlan.associnfo_cpp_driver",
+        # "@fuchsia_sdk//fidl/fuchsia.hardware.wlan.associnfo:fuchsia.hardware.wlan.associnfo_cpp",
     ],
 )
 
@@ -158,10 +158,10 @@ cc_library(
         ":rcu_manager",
         "//src/connectivity/wlan/lib/common/cpp:common",
         "//src/connectivity/wlan/drivers/lib/macaddr",
-        "@fuchsia_sdk//fidl/fuchsia.wlan.common:fuchsia.wlan.common_cpp_driver",
+        "@fuchsia_sdk//fidl/fuchsia.wlan.common:fuchsia.wlan.common_cpp",
         "//sdk/fidl/fuchsia.wlan.phy:fuchsia.wlan.phy_cpp",
-        "@fuchsia_sdk//fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp_driver",
-        "@fuchsia_sdk//fidl/fuchsia.wlan.softmac:fuchsia.wlan.softmac_cpp_driver",
+        "@fuchsia_sdk//fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
+        "@fuchsia_sdk//fidl/fuchsia.wlan.softmac:fuchsia.wlan.softmac_cpp",
         "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
         "@fuchsia_sdk//pkg/sync",
         "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:core",
