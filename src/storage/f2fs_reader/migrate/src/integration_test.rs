@@ -5,7 +5,7 @@
 use crate::*;
 use anyhow::Context;
 use block_client::RemoteBlockClient;
-use f2fs_reader::F2fsReader;
+use f2fs_reader::{BlockAddr, F2fsReader};
 use fidl::endpoints::Proxy;
 use fidl_fuchsia_fxfs::CryptMarker;
 use fidl_fuchsia_hardware_inlineencryption::DeviceMarker;
@@ -643,7 +643,9 @@ async fn test_migrate_preserves_short_noinline_symlink_block() {
     let symlink_ino = recurse_resolve_f2fs(&f2fs, dir_ino, "noinline_symlink").await;
     let symlink_inode = f2fs.read_inode(symlink_ino).await.expect("read inode");
     assert!(symlink_inode.inline_data.is_none());
-    let symlink_block = symlink_inode.data_block_addr(0);
+    let BlockAddr::Block(symlink_block) = symlink_inode.data_block_addr(0) else {
+        panic!("expected allocated symlink block");
+    };
 
     let crypt_service = Arc::new(CryptService::new(&[0; 32], &[1; 32], None));
     let (crypt_client_end, crypt_proxy) = fidl::endpoints::create_endpoints::<CryptMarker>();

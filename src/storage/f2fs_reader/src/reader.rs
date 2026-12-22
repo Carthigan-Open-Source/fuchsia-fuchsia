@@ -21,10 +21,37 @@ use storage_device::Device;
 use storage_device::buffer::Buffer;
 use zerocopy::FromBytes;
 
-// Used to indicate zero pages (when used as block_addr) and end of list (when used as nid).
+// On-disk F2FS block address sentinels (from Linux `include/linux/f2fs_fs.h`).
+// `NULL_ADDR` indicates a zero page (when used as block_addr) or end of list (when used as nid),
+// `COMPRESS_ADDR` marks slot 0 of a compressed cluster (slots 1..=k hold compressed blocks),
+// and `NEW_ADDR` indicates a preallocated page that has not been written on disk yet.
 pub const NULL_ADDR: u32 = 0;
-// Used to indicate a new page that hasn't been allocated yet.
+pub const COMPRESS_ADDR: u32 = 0xffff_fffe;
 pub const NEW_ADDR: u32 = 0xffffffff;
+
+/// Decoded on-disk F2FS block address from an inode or direct node table.
+///
+/// Maps the sentinel constants defined by the F2FS on-disk format (`NULL_ADDR`, `NEW_ADDR`, and
+/// `COMPRESS_ADDR`) into explicit variants.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BlockAddr {
+    /// Sparse or preallocated-unwritten zero block (`NULL_ADDR` or `NEW_ADDR`).
+    Unallocated,
+    /// Slot-0 marker for a compressed cluster (`COMPRESS_ADDR`).
+    Compressed,
+    /// Allocated physical block address on disk.
+    Block(u32),
+}
+
+impl From<u32> for BlockAddr {
+    fn from(raw: u32) -> Self {
+        match raw {
+            NULL_ADDR | NEW_ADDR => Self::Unallocated,
+            COMPRESS_ADDR => Self::Compressed,
+            addr => Self::Block(addr),
+        }
+    }
+}
 
 /// This trait is exposed to allow unit testing of Inode and other structs.
 /// It is implemented by F2fsReader.
@@ -454,8 +481,9 @@ impl F2fsReader {
         } else {
             // Targets too large to be inlined are stored in the first data block.
             ensure!(inode.header.size < BLOCK_SIZE as u64, "invalid symlink size");
-            let block_addr = inode.data_block_addr(0);
-            ensure!(block_addr != NULL_ADDR && block_addr != NEW_ADDR, "missing symlink block");
+            let BlockAddr::Block(block_addr) = inode.data_block_addr(0) else {
+                bail!("missing symlink block");
+            };
             self.read_raw_block(block_addr).await?.subslice(..inode.header.size as usize).to_vec()
         };
         if inode.header.advise_flags.contains(inode::AdviseFlags::Encrypted) {
@@ -497,17 +525,58 @@ impl F2fsReader {
             !inline_flags.contains(crate::InlineFlags::Data),
             "Can't use read_data() on inline file."
         );
-        let block_addr = inode.data_block_addr(block_num);
-        if block_addr == NULL_ADDR || block_addr == NEW_ADDR {
-            // Treat as an empty page
-            return Ok(None);
+        // Check compressed-cluster membership before returning `Ok(None)` on `Unallocated` so
+        // trailing saved slots `k+1..cluster_blocks-1` fail closed instead of appearing as sparse
+        // zeros.
+        let mut cached_block_addr = None;
+        if let Some(params) = inode.compression_params()? {
+            let cluster_blocks = 1u32 << params.log_cluster_size;
+            let cluster_start = (block_num / cluster_blocks) * cluster_blocks;
+            let cluster_addr = inode.data_block_addr(cluster_start);
+            ensure!(
+                cluster_addr != BlockAddr::Compressed,
+                "Block {block_num} belongs to a compressed cluster; use compressed_data_extents()"
+            );
+            if block_num == cluster_start {
+                cached_block_addr = Some(cluster_addr);
+            }
         }
+        let block_addr = match cached_block_addr.unwrap_or_else(|| inode.data_block_addr(block_num))
+        {
+            BlockAddr::Unallocated => return Ok(None),
+            BlockAddr::Compressed => {
+                bail!("Cannot read compressed cluster slot directly via read_data()")
+            }
+            BlockAddr::Block(addr) => addr,
+        };
         let buffer = self.read_raw_block(block_addr).await?;
         let mut data = buffer.to_vec();
         if let Some(decryptor) = self.get_decryptor_for_inode(inode) {
             decryptor.decrypt_data(inode.footer.ino, block_num, &mut data);
         }
         Ok(Some(data))
+    }
+
+    /// Reads and (when encrypted and the key is registered) decrypts a single physical block
+    /// belonging to a compressed cluster at `logical_block_num`, using `logical_block_num` as the
+    /// fscrypt DUN (matching F2FS's `COMPRESS_ADDR` slot-shifted encryption tweak).
+    pub async fn read_compressed_block_bytes(
+        &self,
+        inode: &Inode,
+        logical_block_num: u32,
+        physical_block_num: u32,
+    ) -> Result<Vec<u8>, Error> {
+        let main_end = self.superblock.main_end_blkaddr()?;
+        ensure!(
+            matches!(BlockAddr::from(physical_block_num), BlockAddr::Block(_))
+                && (self.superblock.main_blkaddr..main_end).contains(&physical_block_num),
+            "Invalid compressed physical block address {physical_block_num}"
+        );
+        let mut data = self.read_raw_block(physical_block_num).await?.to_vec();
+        if let Some(decryptor) = self.get_decryptor_for_inode(inode) {
+            decryptor.decrypt_data(inode.footer.ino, logical_block_num, &mut data);
+        }
+        Ok(data)
     }
 }
 
@@ -536,8 +605,11 @@ impl Reader for F2fsReader {
             .map_err(|_| anyhow!("device read failed"))?;
 
         for i in 0..count {
+            let Some(addr) = block_addr.checked_add(i as u32) else {
+                break;
+            };
             let subslice = buffer.as_ptr_slice().subslice(i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE);
-            self.cache.insert(block_addr + i as u32, subslice.to_vec());
+            self.cache.insert(addr, subslice.to_vec());
         }
         Ok(self.cache.get_buffer(block_addr, self.device.as_ref()).await.unwrap())
     }
@@ -600,6 +672,7 @@ impl Reader for F2fsReader {
 mod test {
     use super::*;
     use crate::dir::FileType;
+    use crate::inode::{Flags, InodeExtraAttr, InodeHeader, Mode};
     use crate::nat::NatJournalEntry;
     use crate::{open_f2fs_test_image, xattr};
     use std::collections::HashSet;
@@ -962,7 +1035,19 @@ mod test {
 
         // ...now try with the key
         f2fs.add_key(&[0u8; 64]);
-        resolve_inode_path(&f2fs, "/fscrypt/a/b/regular").await.expect("resolve fscrypt regular");
+        let regular_ino = resolve_inode_path(&f2fs, "/fscrypt/a/b/regular")
+            .await
+            .expect("resolve fscrypt regular");
+        let regular = f2fs.read_inode(regular_ino).await.expect("read fscrypt regular inode");
+        let BlockAddr::Block(regular_block_addr) = regular.data_block_addr(1) else {
+            panic!("expected allocated block for /fscrypt/a/b/regular slot 1");
+        };
+        // The fixture's second block uses the same fscrypt tweak as a payload in slot 1.
+        let payload = f2fs
+            .read_compressed_block_bytes(&regular, 1, regular_block_addr)
+            .await
+            .expect("read_compressed_block_bytes");
+        assert_eq!(&payload[..5], b"asdf\n");
         let inlined_ino = resolve_inode_path(&f2fs, "/fscrypt/a/b/inlined")
             .await
             .expect("resolve fscrypt inlined");
@@ -1214,9 +1299,9 @@ mod test {
         let large_dir_ino =
             resolve_inode_path(&f2fs, "/large_dir").await.expect("resolve large_dir");
         let large_dir_inode = f2fs.read_inode(large_dir_ino).await.expect("load large_dir");
-        let first_addr = large_dir_inode.data_block_addr(0);
-        assert_ne!(first_addr, NULL_ADDR);
-        assert_ne!(first_addr, NEW_ADDR);
+        let BlockAddr::Block(first_addr) = large_dir_inode.data_block_addr(0) else {
+            panic!("expected allocated directory block");
+        };
         let inode_blkaddr = large_dir_inode.block_addrs[0];
         let extra_size = large_dir_inode.extra.as_ref().map_or(0, |e| { e.extra_size } as usize);
         let addrs_offset = std::mem::size_of::<inode::InodeHeader>() + extra_size;
@@ -1252,5 +1337,64 @@ mod test {
             err.to_string().contains("Duplicate directory block address"),
             "unexpected error: {err}"
         );
+    }
+
+    #[fuchsia::test]
+    async fn test_read_data_and_compressed_block_bounds() {
+        let f2fs = F2fsReader::open_device(Arc::new(open_f2fs_test_image())).await.expect("open");
+        let main_blk = f2fs.superblock.main_blkaddr;
+        let main_end = f2fs.superblock.main_end_blkaddr().expect("main_end");
+        let block_count = f2fs.superblock.block_count as u32;
+
+        let mut header = InodeHeader::new_zeroed();
+        header.mode = Mode::RegularFile;
+        header.flags = Flags::Compression;
+        header.inline_flags = crate::InlineFlags::ExtraAttr;
+        header.size = 8 * BLOCK_SIZE as u64;
+        let mut extra = InodeExtraAttr::new_zeroed();
+        extra.extra_size = std::mem::size_of::<InodeExtraAttr>() as u16;
+        extra.compression_algorithm = 1;
+        extra.log_cluster_size = 2;
+
+        // Cluster 0: compressed (slot 0 marker, slot 1 payload, slot 2 NEW_ADDR, slot 3 NULL_ADDR).
+        // Cluster 1: uncompressed (slot 4 valid block, slot 5 sparse NULL_ADDR).
+        let mut inode = f2fs.read_inode(f2fs.root_ino()).await.expect("read root inode");
+        inode.header = header;
+        inode.extra = Some(extra);
+        inode.inline_data = None;
+        inode.inline_dentry = None;
+        inode.i_addrs =
+            vec![COMPRESS_ADDR, main_blk, NEW_ADDR, NULL_ADDR, main_blk, NULL_ADDR, 0, 0];
+        inode.context = None;
+
+        for slot in 0..4 {
+            assert!(
+                f2fs.read_data(&inode, slot).await.is_err(),
+                "read_data must fail closed on compressed cluster slot {slot}"
+            );
+        }
+        assert!(f2fs.read_data(&inode, 4).await.unwrap().is_some());
+        assert!(f2fs.read_data(&inode, 5).await.unwrap().is_none());
+
+        // `read_compressed_block_bytes` rejects sentinels and out-of-range addresses.
+        for bad_addr in [NULL_ADDR, NEW_ADDR, COMPRESS_ADDR, main_blk - 1, main_end, block_count] {
+            assert!(
+                f2fs.read_compressed_block_bytes(&inode, 1, bad_addr).await.is_err(),
+                "expected error for physical block {bad_addr}"
+            );
+        }
+        assert_eq!(
+            f2fs.read_compressed_block_bytes(&inode, 1, main_blk).await.unwrap().len(),
+            BLOCK_SIZE
+        );
+
+        // Misplaced `COMPRESS_ADDR` on an uncompressed inode fails closed.
+        inode.header.flags = Flags::empty();
+        assert!(f2fs.read_data(&inode, 0).await.is_err());
+
+        // `read_raw_symlink` rejects `COMPRESS_ADDR`.
+        inode.header.mode = Mode::from_bits_retain(0o120000);
+        inode.header.size = 4;
+        assert!(f2fs.read_raw_symlink(&inode).await.is_err());
     }
 }
