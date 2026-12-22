@@ -3185,14 +3185,14 @@ rustc_library("ahash-v0_8_15") {
 
   deps = []
   deps += [ ":cfg-if-v1_0_5" ]
-  deps += [ ":getrandom-v0_4_3" ]
+  deps += [ ":getrandom-v0_4_4" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":zerocopy-v0_8_66" ]
   if (!(false && false)) {
     deps += [ ":once_cell-v1_21_4" ]
   }
   if (current_cpu == "wasm32") {
-    deps += [ ":getrandom-v0_4_3" ]
+    deps += [ ":getrandom-v0_4_4" ]
   }
 
   rustenv = []
@@ -7158,7 +7158,7 @@ rustc_library("crypto-bigint-v0_7_11") {
   deps += [ ":zeroize-v1_9_1" ]
   deps += [ ":cpubits-v0_1_1" ]
   deps += [ ":ctutils-v0_4_8" ]
-  deps += [ ":getrandom-v0_4_3" ]
+  deps += [ ":getrandom-v0_4_4" ]
   deps += [ ":hybrid-array-v0_4_15" ]
   deps += [ ":num-traits-v0_2_19" ]
   deps += [ ":rand_core-v0_10_1" ]
@@ -7239,7 +7239,7 @@ rustc_library("crypto-common-v0_2_2") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":getrandom-v0_4_3" ]
+  deps += [ ":getrandom-v0_4_4" ]
   deps += [ ":hybrid-array-v0_4_15" ]
   deps += [ ":rand_core-v0_10_1" ]
 
@@ -10382,18 +10382,18 @@ rustc_library("getrandom-v0_3_4") {
   applicable_licenses = [ ":getrandom-v0_3_4.license" ]
 }
 
-license("getrandom-v0_4_3.license") {
+license("getrandom-v0_4_4.license") {
   public_package_name = "getrandom"
   license_files = [
-    "//third_party/rust_crates/vendor/getrandom-0.4.3/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/getrandom-0.4.3/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/getrandom-0.4.4/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/getrandom-0.4.4/LICENSE-MIT",
   ]
 }
 
-rustc_library("getrandom-v0_4_3") {
+rustc_library("getrandom-v0_4_4") {
   crate_name = "getrandom"
-  source_root = "//third_party/rust_crates/vendor/getrandom-0.4.3/src/lib.rs"
-  output_name = "getrandom-ff0545eacb93ce03"
+  source_root = "//third_party/rust_crates/vendor/getrandom-0.4.4/src/lib.rs"
+  output_name = "getrandom-304d86073c101e11"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -10413,18 +10413,21 @@ rustc_library("getrandom-v0_4_3") {
     deps += [ ":js-sys-v0_3_102" ]
   }
   if (false && false) {
-    deps += [ ":r-efi-v6_0_0" ]
+    deps += [ ":r-efi-v7_0_0" ]
   }
-  if (false || false || false || false || false || (false && false)) {
+  if (false || false || false || false || false || false || (false && false)) {
     deps += [ ":libc-v0_2_191" ]
   }
   if (false || false || false || false) {
     deps += [ ":libc-v0_2_191" ]
   }
-  if (false || false || false || false) {
+  if (current_os == "mac" || false || false || false || false) {
     deps += [ ":libc-v0_2_191" ]
   }
-  if (current_os == "mac" || false || false || false) {
+  if (false || false || false) {
+    deps += [ ":libc-v0_2_191" ]
+  }
+  if (false) {
     deps += [ ":libc-v0_2_191" ]
   }
   if (false) {
@@ -10439,14 +10442,14 @@ rustc_library("getrandom-v0_4_3") {
 
   rustenv = [
     "CARGO_PKG_NAME=getrandom",
-    "CARGO_PKG_VERSION=0.4.3",
-    "CARGO_MANIFEST_DIR=${gn_source_root}/third_party/rust_crates/vendor/getrandom-0.4.3",
+    "CARGO_PKG_VERSION=0.4.4",
+    "CARGO_MANIFEST_DIR=${gn_source_root}/third_party/rust_crates/vendor/getrandom-0.4.4",
   ]
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=ff0545eacb93ce03",
-    "-Cextra-filename=-ff0545eacb93ce03",
+    "-Cmetadata=304d86073c101e11",
+    "-Cextra-filename=-304d86073c101e11",
     "--cfg=feature=\"std\"",
     "--cfg=feature=\"sys_rng\"",
     "--cfg=feature=\"wasm_js\"",
@@ -10454,7 +10457,7 @@ rustc_library("getrandom-v0_4_3") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":getrandom-v0_4_3.license" ]
+  applicable_licenses = [ ":getrandom-v0_4_4.license" ]
 }
 
 license("ghash-v0_6_0.license") {
@@ -17533,10 +17536,10 @@ rustc_library("r-efi-v5_3_0") {
   applicable_licenses = [ "//build/licenses:fuchsia_license" ]
 }
 
-rustc_library("r-efi-v6_0_0") {
+rustc_library("r-efi-v7_0_0") {
   crate_name = "r_efi"
-  source_root = "//third_party/rust_crates/empty/r-efi-6/src/lib.rs"
-  output_name = "r_efi-6ab74b82ed4adb3e"
+  source_root = "//third_party/rust_crates/empty/r-efi-7/src/lib.rs"
+  output_name = "r_efi-d80f49c903412584"
   edition = "2015"
   disable_clippy = true
   enforce_source_listing = false
@@ -17548,8 +17551,8 @@ rustc_library("r-efi-v6_0_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=6ab74b82ed4adb3e",
-    "-Cextra-filename=-6ab74b82ed4adb3e",
+    "-Cmetadata=d80f49c903412584",
+    "-Cextra-filename=-d80f49c903412584",
   ]
 
   visibility = [ ":*" ]
@@ -17642,7 +17645,7 @@ rustc_library("rand-v0_10_4") {
   deps += [ ":rand_core-v0_10_1" ]
   if (!is_kernel) {
     deps += [ ":chacha20-v0_10_2" ]
-    deps += [ ":getrandom-v0_4_3" ]
+    deps += [ ":getrandom-v0_4_4" ]
   }
 
   rustenv = []
@@ -22331,7 +22334,7 @@ rustc_library("tempfile-v3_27_0") {
     deps += [ ":rustix-v1_1_6" ]
   }
   if (true || false || false) {
-    deps += [ ":getrandom-v0_4_3" ]
+    deps += [ ":getrandom-v0_4_4" ]
   }
   if (false) {
     deps += [ ":windows-sys-v0_61_2" ]
@@ -25095,7 +25098,7 @@ rustc_library("uuid-v1_29_3") {
     deps += [ ":js-sys-v0_3_102" ]
   }
   if (!(current_cpu == "wasm32" && (current_os == "unknown" || false))) {
-    deps += [ ":getrandom-v0_4_3" ]
+    deps += [ ":getrandom-v0_4_4" ]
   }
 
   rustenv = []
@@ -26470,10 +26473,10 @@ rustc_library("zip-v9_9_0") {
     deps += [ ":nix-v0_32_0" ]
   }
   if (!(current_cpu == "wasm32")) {
-    deps += [ ":getrandom-v0_4_3" ]
+    deps += [ ":getrandom-v0_4_4" ]
   }
   if (current_cpu == "wasm32") {
-    deps += [ ":getrandom-v0_4_3" ]
+    deps += [ ":getrandom-v0_4_4" ]
   }
   if (true) {
     deps += [ ":libc-v0_2_191" ]

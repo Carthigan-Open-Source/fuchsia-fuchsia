@@ -462,7 +462,7 @@ pkg-config = { path = "empty/pkg-config" }
 portable-atomic = { path = "empty/portable-atomic" }
 portable-atomic-util = { path = "empty/portable-atomic-util" }
 r-efi = { path = "empty/r-efi" }
-r-efi-6 = { package = "r-efi", path = "empty/r-efi-6" }
+r-efi-7 = { package = "r-efi", path = "empty/r-efi-7" }
 security-framework-3 = { package = "security-framework", path = "empty/security-framework-3" }
 vcpkg = { path = "empty/vcpkg" }
 wasi-0_11_0_preview1 = { path = "empty/wasi-0.11.0-wasi-snapshot-preview1", package = "wasi" }
@@ -746,8 +746,8 @@ rustflags = []
 env_vars = [ "CARGO_PKG_NAME=getrandom", "CARGO_PKG_VERSION=0.3.4", "CARGO_MANIFEST_DIR=${gn_source_root}/third_party/rust_crates/vendor/getrandom-0.3.4" ]
 rustflags = []
 
-[gn.package.getrandom."0.4.3"]
-env_vars = [ "CARGO_PKG_NAME=getrandom", "CARGO_PKG_VERSION=0.4.3", "CARGO_MANIFEST_DIR=${gn_source_root}/third_party/rust_crates/vendor/getrandom-0.4.3" ]
+[gn.package.getrandom."0.4.4"]
+env_vars = [ "CARGO_PKG_NAME=getrandom", "CARGO_PKG_VERSION=0.4.4", "CARGO_MANIFEST_DIR=${gn_source_root}/third_party/rust_crates/vendor/getrandom-0.4.4" ]
 rustflags = []
 
 [gn.package.handlebars."6.4.4"]

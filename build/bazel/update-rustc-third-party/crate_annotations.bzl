@@ -133,10 +133,10 @@ CRATE_ANNOTATIONS = {
             },
         ),
         crate.annotation(
-            version = "0.4.3",
+            version = "0.4.4",
             rustc_env = {
                 "CARGO_PKG_NAME": "getrandom",
-                "CARGO_PKG_VERSION": "0.4.3",
+                "CARGO_PKG_VERSION": "0.4.4",
             },
         ),
     ],
