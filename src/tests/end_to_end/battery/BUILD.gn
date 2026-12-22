@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/python/python_mobly_test.gni")
 import("//build/testing/environments.gni")
 
@@ -56,29 +57,6 @@ if (is_host) {
     environments = [ emu_env ]
   }
 
-  # (2) Standard `iris_env` infra (battery eliminator)
-  python_mobly_test("battery_test_fc") {
-    main_source = "battery_test.py"
-    sources = [ "utils.py" ]
-    libraries = _common_battery_test_libraries
-    params = {
-      has_real_battery = false
-    }
-    environments = [ iris_env ]
-  }
-
-  # (3) Real-battery test bench & (4) Real device with physical battery
-  python_mobly_test("battery_real_battery_test") {
-    main_source = "battery_test.py"
-    sources = [ "utils.py" ]
-    libraries = _common_battery_test_libraries
-    params = {
-      has_real_battery = true
-      skip_reboot_test = true
-    }
-    environments = [ iris_env ]
-  }
-
   python_mobly_test("composite_battery_restart_emu_test") {
     main_source = "composite_battery_restart_test.py"
     sources = [ "utils.py" ]
@@ -126,7 +104,7 @@ group("e2e_battery_emu_tests") {
 group("e2e_battery_infra_tests") {
   testonly = true
   public_deps = [
-    ":battery_test_fc($host_toolchain)",
+    ":battery_test_fc",
     ":composite_battery_restart_test($host_toolchain)",
   ]
 }
@@ -134,7 +112,7 @@ group("e2e_battery_infra_tests") {
 group("e2e_battery_real_battery_tests") {
   testonly = true
   public_deps = [
-    ":battery_real_battery_test($host_toolchain)",
+    ":battery_real_battery_test",
     ":composite_battery_restart_real_battery_test($host_toolchain)",
   ]
 }
@@ -153,4 +131,16 @@ group("tests") {
     ":e2e_battery_emu_tests",
     ":e2e_battery_infra_tests",
   ]
+}
+
+# Mobly E2E tests defined in BUILD.bazel. These suites keep the GN labels
+# that other GN targets (including downstream vendor bundles) reference.
+bazel_test_suite("battery_test_fc") {
+  tests = [ "//src/tests/end_to_end/battery:battery_test_fc" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("battery_real_battery_test") {
+  tests = [ "//src/tests/end_to_end/battery:battery_real_battery_test" ]
+  test_kinds = [ "e2e" ]
 }

@@ -1,0 +1,44 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# (2) Standard `iris_env` infra (battery eliminator)
+python_mobly_test(
+    name = "battery_test_fc",
+    srcs = ["utils.py"],
+    environments = ["//build/testing/environments:iris_env"],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "battery_test.py",
+    params = {
+        "has_real_battery": False,
+    },
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (implicit-any-attribute in battery_test.py) and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+)
+
+# (3) Real-battery test bench & (4) Real device with physical battery
+python_mobly_test(
+    name = "battery_real_battery_test",
+    srcs = ["utils.py"],
+    environments = ["//build/testing/environments:iris_env"],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "battery_test.py",
+    params = {
+        "has_real_battery": True,
+        "skip_reboot_test": True,
+    },
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (implicit-any-attribute in battery_test.py) and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+)
