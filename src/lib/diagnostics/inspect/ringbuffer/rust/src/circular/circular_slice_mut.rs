@@ -4,7 +4,10 @@
 
 use super::advance_offset;
 use super::circular_slice::CircularSlice;
-use crate::error::{InternalWriteError, ReadError};
+use crate::error::InternalWriteError;
+#[cfg(test)]
+use crate::error::ReadError;
+#[cfg(test)]
 use std::borrow::Cow;
 
 /// Mutable view over a non-empty circular payload byte slice whose length fits in `u32`.
@@ -30,32 +33,10 @@ impl<'a> CircularSliceMut<'a> {
         Some(Self { bytes, capacity })
     }
 
-    /// Returns the usable payload capacity in bytes.
-    #[inline]
-    pub(crate) const fn capacity(&self) -> u32 {
-        self.capacity
-    }
-
     /// Borrows this mutable circular slice as a read-only [`CircularSlice`].
     #[inline]
     pub(crate) fn as_circular_slice(&self) -> CircularSlice<'_> {
         CircularSlice::from_validated_parts(self.bytes, self.capacity)
-    }
-
-    /// Reads a single byte at `offset`.
-    ///
-    /// Convenience wrapper around [`CircularSlice::read_byte`].
-    #[inline]
-    pub(crate) fn read_byte(&self, offset: u32) -> Result<u8, ReadError> {
-        self.as_circular_slice().read_byte(offset)
-    }
-
-    /// Reads `length` bytes starting at `offset`, wrapping from `capacity` back to `0` if needed.
-    ///
-    /// Convenience wrapper around [`CircularSlice::read_cow`].
-    #[inline]
-    pub(crate) fn read_cow(&self, offset: u32, length: u32) -> Result<Cow<'_, [u8]>, ReadError> {
-        self.as_circular_slice().read_cow(offset, length)
     }
 
     /// Writes `data` starting at `offset`, wrapping from `capacity` back to `0` if needed.
@@ -128,6 +109,34 @@ impl<'a> CircularSliceMut<'a> {
         }
 
         Ok((next_offset, wrapped))
+    }
+}
+
+// These convenience wrappers are currently only called from unit tests, so they are gated behind
+// `#[cfg(test)]` to avoid `#[allow(dead_code)]`. It is fine to remove `#[cfg(test)]` if non-test
+// code needs them.
+#[cfg(test)]
+impl<'a> CircularSliceMut<'a> {
+    /// Returns the usable payload capacity in bytes.
+    #[inline]
+    pub(crate) const fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    /// Reads a single byte at `offset`.
+    ///
+    /// Convenience wrapper around [`CircularSlice::read_byte`].
+    #[inline]
+    pub(crate) fn read_byte(&self, offset: u32) -> Result<u8, ReadError> {
+        self.as_circular_slice().read_byte(offset)
+    }
+
+    /// Reads `length` bytes starting at `offset`, wrapping from `capacity` back to `0` if needed.
+    ///
+    /// Convenience wrapper around [`CircularSlice::read_cow`].
+    #[inline]
+    pub(crate) fn read_cow(&self, offset: u32, length: u32) -> Result<Cow<'_, [u8]>, ReadError> {
+        self.as_circular_slice().read_cow(offset, length)
     }
 }
 
