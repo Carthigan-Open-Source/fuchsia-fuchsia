@@ -159,6 +159,9 @@ if (is_host) {
       "targets/target_test.go",
     ]
     embed = [ ":targets" ]
-    deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
+    deps = [
+      "//third_party/golibs:github.com/google/go-cmp/cmp",
+      "//tools/lib/color",
+    ]
   }
 }

@@ -50,8 +50,10 @@ type MockTarget struct {
 	emptyNodename         bool
 	nodename              string
 	serialSocketPath      string
+	useProductBundles     bool
 	sshClientFunc         func(attempt int) (*sshutil.Client, error)
 	sshClientCalls        int
+	startFunc             func(ctx context.Context, args []string, pbPath string, isBootTest bool) error
 	testConfigFunc        func(expectsSSH bool) (any, error)
 	addPkgRepoErr         error
 	addFFXPkgRepoErr      error
@@ -146,6 +148,9 @@ func (m *MockTarget) SetupSSHControlMaster(ctx context.Context, sshKey, addr str
 func (m *MockTarget) SSHControlMasterRunning() bool { return false }
 func (m *MockTarget) SSHKey() string                { return "ssh-key" }
 func (m *MockTarget) Start(ctx context.Context, args []string, pbPath string, isBootTest bool) error {
+	if m.startFunc != nil {
+		return m.startFunc(ctx, args, pbPath, isBootTest)
+	}
 	return nil
 }
 func (m *MockTarget) StartSerialServer() error {
@@ -174,7 +179,7 @@ func (m *MockTarget) GetFFX() *targets.FFXInstance { return m.ffx }
 func (m *MockTarget) UseFFXExperiment(exp botanist.Experiment) bool {
 	return m.ffx.Experiments.Contains(exp)
 }
-func (m *MockTarget) UseProductBundles() bool { return false }
+func (m *MockTarget) UseProductBundles() bool { return m.useProductBundles }
 func (m *MockTarget) FFXEnv() []string        { return nil }
 func (m *MockTarget) GetSharedData() string   { return m.sharedData }
 
@@ -2569,4 +2574,275 @@ exit 1
 			}
 		})
 	}
+}
+
+func TestDispatchTestsDMCUsbDiag(t *testing.T) {
+	writeDMCLogger := func(t *testing.T, tmpDir, extraBody string) (string, string) {
+		t.Helper()
+		callsFile := filepath.Join(tmpDir, "dmc_calls.log")
+		dmcPath := filepath.Join(tmpDir, "dmc")
+		script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\n%s\n", callsFile, extraBody)
+		if err := os.WriteFile(dmcPath, []byte(script), 0o755); err != nil {
+			t.Fatalf("failed to write mock dmc script: %v", err)
+		}
+		return dmcPath, callsFile
+	}
+
+	readDMCCalls := func(t *testing.T, callsFile string) []string {
+		t.Helper()
+		data, err := os.ReadFile(callsFile)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			t.Fatalf("failed to read %s: %v", callsFile, err)
+		}
+		trimmed := strings.TrimSpace(string(data))
+		if trimmed == "" {
+			return nil
+		}
+		return strings.Split(trimmed, "\n")
+	}
+
+	sshAuthErr := errors.New("ssh auth failed")
+	timeoutErr := sshutil.ConnectionError{
+		Err: fmt.Errorf("timed out trying to connect to ssh after 2m0s: %w", context.DeadlineExceeded),
+	}
+
+	tests := []struct {
+		name          string
+		unsetDMCPath  bool
+		dmcExtra      string
+		nodename      string
+		expectsSSH    bool
+		startErr      error
+		sshErr        error
+		wantErrIs     error
+		wantErrSubstr string
+		wantCalls     []string
+	}{
+		{
+			name:          "start_failure",
+			nodename:      "fuchsia-node-1",
+			startErr:      errors.New("start failed"),
+			wantErrSubstr: constants.FailedToStartTargetMsg,
+			wantCalls:     []string{"usb-diag -nodename fuchsia-node-1 -timeout 5"},
+		},
+		{
+			name:       "ssh_non_timeout_failure",
+			nodename:   "fuchsia-node-1",
+			expectsSSH: true,
+			sshErr:     sshAuthErr,
+			wantErrIs:  sshAuthErr,
+			wantCalls:  []string{"usb-diag -nodename fuchsia-node-1 -timeout 5"},
+		},
+		{
+			name:       "ssh_timeout_power_cycle_fails",
+			nodename:   "fuchsia-node-1",
+			expectsSSH: true,
+			dmcExtra:   "if [ \"$1\" = \"set-power-state\" ]; then exit 1; fi",
+			sshErr:     timeoutErr,
+			wantErrIs:  context.DeadlineExceeded,
+			wantCalls: []string{
+				"usb-diag -nodename fuchsia-node-1 -timeout 5",
+				"set-power-state --nodename fuchsia-node-1 --state cycle",
+			},
+		},
+		{
+			name:       "ssh_timeout_power_cycle_succeeds_then_ssh_fails",
+			nodename:   "fuchsia-node-1",
+			expectsSSH: true,
+			sshErr:     timeoutErr,
+			wantErrIs:  context.DeadlineExceeded,
+			wantCalls: []string{
+				"usb-diag -nodename fuchsia-node-1 -timeout 5",
+				"set-power-state --nodename fuchsia-node-1 --state cycle",
+			},
+		},
+		{
+			name:         "noop_dmc_path_unset",
+			unsetDMCPath: true,
+			nodename:     "fuchsia-node-1",
+			expectsSSH:   true,
+			sshErr:       sshAuthErr,
+			wantErrIs:    sshAuthErr,
+		},
+		{
+			name:          "noop_emulator_start_failure",
+			nodename:      targets.DefaultEmulatorNodename,
+			startErr:      errors.New("emu start failed"),
+			wantErrSubstr: constants.FailedToStartTargetMsg,
+		},
+		{
+			name:       "noop_emulator_ssh_timeout",
+			nodename:   targets.DefaultEmulatorNodename,
+			expectsSSH: true,
+			sshErr:     timeoutErr,
+			wantErrIs:  context.DeadlineExceeded,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			t.Setenv(testrunnerconstants.TestOutDirEnvKey, tmpDir)
+			dmcPath, callsFile := writeDMCLogger(t, tmpDir, tc.dmcExtra)
+			if tc.unsetDMCPath {
+				t.Setenv(testrunnerconstants.DMCPathEnvKey, "")
+			} else {
+				t.Setenv(testrunnerconstants.DMCPathEnvKey, dmcPath)
+			}
+
+			target := &MockTarget{nodename: tc.nodename}
+			if tc.startErr != nil {
+				target.startFunc = func(context.Context, []string, string, bool) error {
+					return tc.startErr
+				}
+			}
+			if tc.sshErr != nil {
+				target.sshClientFunc = func(int) (*sshutil.Client, error) {
+					return nil, tc.sshErr
+				}
+			}
+			cmd := &RunCommand{
+				expectsSSH:        tc.expectsSSH,
+				productBundles:    "test-bundles",
+				productBundleName: "test-bundle-name",
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			err := runTestStages(ctx, cancel, cmd, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", make(botanist.Experiments))
+			if err == nil {
+				t.Fatal("runTestStages error = nil, want non-nil error")
+			}
+			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+				t.Fatalf("runTestStages error = %v, want %v", err, tc.wantErrIs)
+			}
+			if tc.wantErrSubstr != "" && !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("runTestStages error = %v, want substring %q", err, tc.wantErrSubstr)
+			}
+			got := readDMCCalls(t, callsFile)
+			if !slices.Equal(got, tc.wantCalls) {
+				t.Errorf("dmc calls = %q, want %q", got, tc.wantCalls)
+			}
+		})
+	}
+
+	t.Run("start_targets_multi_target_failure", func(t *testing.T) {
+		tests := []struct {
+			name          string
+			targetAUsePBs bool
+			targetAFunc   func(context.Context, []string, string, bool) error
+			targetBFunc   func(context.Context, []string, string, bool) error
+			wantCalls     []string
+		}{
+			{
+				name: "healthy_sibling_completed",
+				targetAFunc: func(context.Context, []string, string, bool) error {
+					return nil
+				},
+				targetBFunc: func(context.Context, []string, string, bool) error {
+					return errors.New("start failed on target B")
+				},
+				wantCalls: []string{"usb-diag -nodename fuchsia-node-b -timeout 5"},
+			},
+			{
+				name: "healthy_sibling_canceled_by_errgroup",
+				targetAFunc: func(ctx context.Context, _ []string, _ string, _ bool) error {
+					<-ctx.Done()
+					return ctx.Err()
+				},
+				targetBFunc: func(context.Context, []string, string, bool) error {
+					return errors.New("start failed on target B")
+				},
+				wantCalls: []string{"usb-diag -nodename fuchsia-node-b -timeout 5"},
+			},
+			{
+				name:          "product_bundle_read_error_skips_canceled_sibling",
+				targetAUsePBs: true,
+				targetBFunc: func(ctx context.Context, _ []string, _ string, _ bool) error {
+					<-ctx.Done()
+					return ctx.Err()
+				},
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				tmpDir := t.TempDir()
+				t.Setenv(testrunnerconstants.TestOutDirEnvKey, tmpDir)
+				dmcPath, callsFile := writeDMCLogger(t, tmpDir, "")
+				t.Setenv(testrunnerconstants.DMCPathEnvKey, dmcPath)
+
+				targetA := &MockTarget{
+					nodename:          "fuchsia-node-a",
+					useProductBundles: tc.targetAUsePBs,
+					startFunc:         tc.targetAFunc,
+				}
+				targetB := &MockTarget{
+					nodename:  "fuchsia-node-b",
+					startFunc: tc.targetBFunc,
+				}
+				cmd := &RunCommand{
+					productBundles:    filepath.Join(tmpDir, "missing_bundles.json"),
+					productBundleName: "test-bundle-name",
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				err := runTestStages(ctx, cancel, cmd, nil, []targets.FuchsiaTarget{targetA, targetB}, targetA, nil, "tests.json", make(botanist.Experiments))
+				if err == nil || !strings.Contains(err.Error(), constants.FailedToStartTargetMsg) {
+					t.Fatalf("runTestStages error = %v, want %q", err, constants.FailedToStartTargetMsg)
+				}
+				got := readDMCCalls(t, callsFile)
+				if !slices.Equal(got, tc.wantCalls) {
+					t.Errorf("dmc calls = %q, want %q", got, tc.wantCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("start_targets_skips_duplicate_after_placeInFastboot", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv(testrunnerconstants.TestOutDirEnvKey, tmpDir)
+		dmcPath, callsFile := writeDMCLogger(t, tmpDir, `
+if [ "$1" = "health-check" ]; then
+  printf '[{"nodename":"fuchsia-node-1","state":"healthy","status_message":"","dms_state":"AVAILABLE"}]\n'
+fi
+`)
+		t.Setenv(testrunnerconstants.DMCPathEnvKey, dmcPath)
+
+		pbFile := filepath.Join(tmpDir, "product_bundles.json")
+		if err := os.WriteFile(pbFile, []byte(`[{"name":"test-bundle-name","path":"/tmp/pb"}]`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ffxScript := mockFFXPrelude + `
+if [[ "$*" == *"target flash"* ]]; then
+  exit 1
+fi
+`
+		dev := newStrictTestDevice(t, ffxScript, targets.DeviceConfig{
+			SerialNumber:     "SER123",
+			MaxFlashAttempts: 2,
+			Network:          targets.NetworkProperties{Nodename: "fuchsia-node-1"},
+		}, make(botanist.Experiments))
+		defer dev.Stop()
+
+		cmd := &RunCommand{
+			productBundles:    pbFile,
+			productBundleName: "test-bundle-name",
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		err := runTestStages(ctx, cancel, cmd, nil, []targets.FuchsiaTarget{dev}, dev, nil, "tests.json", make(botanist.Experiments))
+		if err == nil || !strings.Contains(err.Error(), constants.FailedToStartTargetMsg) {
+			t.Fatalf("runTestStages error = %v, want %q", err, constants.FailedToStartTargetMsg)
+		}
+		got := readDMCCalls(t, callsFile)
+		want := []string{
+			"usb-diag -nodename fuchsia-node-1 -timeout 5",
+			"reset-devices fuchsia-node-1",
+			"health-check fuchsia-node-1",
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("dmc calls = %q, want %q", got, want)
+		}
+	})
 }

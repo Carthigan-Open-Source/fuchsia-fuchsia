@@ -198,5 +198,8 @@ host_go_test(
     ],
     embed = [":targets"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = ["//third_party/golibs:github.com/google/go-cmp/cmp"],
+    deps = [
+        "//third_party/golibs:github.com/google/go-cmp/cmp",
+        "//tools/lib/color",
+    ],
 )
