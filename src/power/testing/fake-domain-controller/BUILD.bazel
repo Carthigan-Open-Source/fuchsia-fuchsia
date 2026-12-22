@@ -40,7 +40,6 @@ rustc_binary(
     ],
 )
 
-# @bazel2gn:raw_attribute:output_name = "fake_domain_controller_bin_test"
 rustc_test(
     name = "bin_test",
     crate = ":bin",

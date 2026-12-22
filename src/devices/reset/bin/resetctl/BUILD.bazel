@@ -10,7 +10,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "bin",
     srcs = [
@@ -18,8 +17,6 @@ fx_cc_test_binary(
         "resetctl.h",
         "resetctl-test.cc",
     ],
-    gn_output_name = "resetctl-test",
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_cpp",
         "//sdk/lib/async:async-cpp",
@@ -36,7 +33,6 @@ fx_unittest_package(
     unit_tests = [":bin"],
 )
 
-# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "resetctl",
     srcs = [
@@ -44,7 +40,6 @@ fx_cc_binary(
         "resetctl.cc",
         "resetctl.h",
     ],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_cpp",
         "//sdk/lib/component/incoming/cpp",

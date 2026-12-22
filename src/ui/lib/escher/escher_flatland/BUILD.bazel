@@ -26,13 +26,11 @@ fx_cc_library(
     hdrs = ["escher_flatland.h"],
     # TODO(https://fxbug.dev/570694755): In GN, -Wno-extra-semi is inherited
     # via transitive public_configs from //src/ui/lib/escher deps; preserve in
-    # Bazel without altering the generated BUILD.gn.
-    # @bazel2gn:skip
+    # Bazel.
     copts = ["-Wno-extra-semi"],
     implementation_deps = ["//src/ui/lib/escher:hack_filesystem"],
     # Uses unguarded Fuchsia FIDL/Zircon headers and Fuchsia-only Vulkan/Escher
-    # deps; skip in bazel2gn to match the unconditional GN source_set().
-    # @bazel2gn:skip
+    # deps.
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/ui/examples/escher-flatland:__pkg__",

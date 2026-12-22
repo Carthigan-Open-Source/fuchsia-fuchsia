@@ -75,9 +75,6 @@ rustc_test(
     name = "bin_test",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate = ":bin",
-    # Preserves the `bt_rootcanal_bin_test` GN output_name to avoid a generic
-    # `bin_test` binary name collision.
-    crate_name = "bt_rootcanal_bin_test",
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 

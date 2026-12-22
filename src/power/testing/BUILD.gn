@@ -14,7 +14,6 @@ group("tests") {
     "client:tests",
     "fake-activity-governor:tests",
     "fake-battery:tests",
-    "fake-domain-controller:tests",
     "fake-shutdown-shim:tests",
     "system-integration:tests",
     "thermal-test-control:tests",

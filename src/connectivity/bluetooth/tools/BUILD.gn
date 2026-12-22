@@ -57,16 +57,12 @@ group("tests") {
   deps = [
     "bt-avdtp-tool:tests",
     "bt-avrcp-controller:tests",
-    "bt-bredr-profile:tests",
-    "bt-cli:tests",
     "bt-fct-hci:tests",
     "bt-le-broadcast-assistant:tests",
     "bt-le-central:tests",
     "bt-le-peripheral:tests",
     "bt-map-mce-tool:tests",
-    "bt-rootcanal:tests",
     "bt-snoop-cli:tests",
-    "lib/pairing-delegate:pairing-delegate-unittests",
     "tests",
   ]
 }

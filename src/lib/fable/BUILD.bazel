@@ -17,18 +17,12 @@ rustc_library(
     ],
 )
 
-# Runs only in Bazel: only GN test groups used the old GN test, and the GN
-# copy of :fable-lib is a 1:1 translation.
-# @bazel2gn:skip
 rustc_test(
     name = "fable-lib_test",
     crate = ":fable-lib",
-    visibility = ["//visibility:private"],
     deps = ["//sdk/fidl/fuchsia.intl:fuchsia.intl_rust"],
 )
 
-# Runs only in Bazel: only GN test groups used the old GN test.
-# @bazel2gn:skip
 fx_unittest_package(
     name = "fable-lib-unit-tests",
     unit_tests = [":fable-lib_test"],

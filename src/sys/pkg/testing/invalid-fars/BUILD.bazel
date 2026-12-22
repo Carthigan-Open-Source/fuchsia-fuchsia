@@ -64,12 +64,9 @@ compiled_action(
         "$(RULEDIR)",
     ],
     tool = ":generator",
-    visibility = ["//src/sys/pkg/lib/far/go:__pkg__"],  # @bazel2gn:skip
+    visibility = ["//src/sys/pkg/lib/far/go:__pkg__"],
 )
 
-# List the individual output files instead of `:generate-invalid-fars` because
-# `bazel2gn` only expands a `:<compiled_action>` label in `srcs` when the
-# action has a single output.
 fuchsia_package_resource_group(
     name = "resource",
     testonly = True,

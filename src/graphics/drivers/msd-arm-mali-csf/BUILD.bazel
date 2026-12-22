@@ -20,8 +20,6 @@ load(
 package(default_applicable_licenses = ["//:license"])
 
 # Edit this target locally to include firmware resources for local development.
-# Skipped by bazel2gn so BUILD.gn can document the intentionally empty group.
-# @bazel2gn:skip
 fuchsia_package_resource_collection(
     name = "firmware",
     resources = [],
@@ -94,8 +92,6 @@ fx_package(
 rustc_test(
     name = "driver_test",
     crate = ":driver_cdylib",
-    # Disambiguate the GN output_name in ${root_out_dir} from generic `driver_test`.
-    crate_name = "msd_arm_mali_csf_driver_test",
     link_deps = ["//src/devices/bin/driver_runtime"],
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],

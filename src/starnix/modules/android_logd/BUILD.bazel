@@ -40,8 +40,6 @@ rustc_library(
 rustc_test(
     name = "android_logd_test",
     crate = ":android_logd",
-    # Matches program.binary in meta/starnix_android_logd_tests.cml for the GN copy.
-    crate_name = "starnix_modules_android_logd_lib_test",
     # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
     exclude_toolchain_tags = [
         "asan",
