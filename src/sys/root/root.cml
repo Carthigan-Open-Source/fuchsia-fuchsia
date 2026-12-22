@@ -217,6 +217,25 @@
             availability: "optional",
             source_availability: "unknown",
         },
+        {
+            directory: "log-storage",
+            from: "#core",
+            to: "#bootstrap",
+            dependency: "weak",
+            availability: "optional",
+            source_availability: "unknown",
+        },
+
+        // Exposed by `starnix_runner.core_shard.cml` on Starnix products
+        // (analogous to `fuchsia.memorypressure.Provider` above).
+        {
+            protocol: "fuchsia.time.TimezoneOffsetWatcher",
+            from: "#core",
+            to: "#bootstrap",
+            dependency: "weak",
+            availability: "optional",
+            source_availability: "unknown",
+        },
 
         // Trace manager may be excluded from builds where tracing is not
         // expected to be used for observability, such as in the bringup

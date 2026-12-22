@@ -31,7 +31,15 @@
             protocol: [
                 "fuchsia.component.DetectBinder",
                 "fuchsia.component.KernelDebugBrokerBinder",
+                "fuchsia.time.TimezoneOffsetWatcher",
             ],
+            availability: "optional",
+        },
+        {
+            directory: "log-storage",
+            from: "parent",
+            rights: [ "rw*" ],
+            path: "/logs",
             availability: "optional",
         },
         {
