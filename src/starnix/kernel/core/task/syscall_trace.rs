@@ -47,6 +47,8 @@ thread_local! {
 pub struct SyscallTraceScope(());
 
 impl Drop for SyscallTraceScope {
+    #[cold]
+    #[inline(never)]
     fn drop(&mut self) {
         complete_syscall_trace();
     }
@@ -55,9 +57,9 @@ impl Drop for SyscallTraceScope {
 /// Starts a duration for `syscall_decl` on the current thread under its trace category
 /// (`CATEGORY_STARNIX_SYSCALLS_FS` or `CATEGORY_STARNIX_SYSCALLS`).
 ///
-/// Returns `None`, without calling `syscall_decl.trace_name()`, if neither applicable category is
-/// enabled. Otherwise the duration ends when the returned scope is dropped, or earlier at a call to
-/// [`complete_syscall_trace`].
+/// Returns `None`, without calling `syscall_decl.is_fs()` or `syscall_decl.trace_name()`, if
+/// neither applicable category is enabled. Otherwise the duration ends when the returned scope is
+/// dropped, or earlier at a call to [`complete_syscall_trace`].
 #[inline]
 pub fn begin_syscall_trace(syscall_decl: SyscallDecl) -> Option<SyscallTraceScope> {
     // The context is dropped right away. `complete_syscall_trace` acquires it again, so the trace
@@ -66,10 +68,24 @@ pub fn begin_syscall_trace(syscall_decl: SyscallDecl) -> Option<SyscallTraceScop
     static FS_CACHE: trace_site_t = trace_site_t::new(0);
     let syscalls_enabled =
         TraceCategoryContext::acquire_cached(CATEGORY_STARNIX_SYSCALLS, &SYSCALLS_CACHE).is_some();
+    let fs_enabled =
+        TraceCategoryContext::acquire_cached(CATEGORY_STARNIX_SYSCALLS_FS, &FS_CACHE).is_some();
 
-    let kind = if syscall_decl.is_fs()
-        && TraceCategoryContext::acquire_cached(CATEGORY_STARNIX_SYSCALLS_FS, &FS_CACHE).is_some()
-    {
+    if !syscalls_enabled && !fs_enabled {
+        return None;
+    }
+
+    begin_syscall_trace_enabled(syscall_decl, syscalls_enabled, fs_enabled)
+}
+
+#[cold]
+#[inline(never)]
+fn begin_syscall_trace_enabled(
+    syscall_decl: SyscallDecl,
+    syscalls_enabled: bool,
+    fs_enabled: bool,
+) -> Option<SyscallTraceScope> {
+    let kind = if fs_enabled && syscall_decl.is_fs() {
         // Filesystem syscalls start unconfirmed under `CATEGORY_STARNIX_SYSCALLS_FS` and are
         // confirmed when operating on a storage-backed filesystem (such as `ext4`). Unconfirmed
         // filesystem syscalls on in-memory or pseudo filesystems (such as `tmpfs` or `procfs`, or
@@ -124,32 +140,31 @@ pub fn confirm_fs_syscall_trace_if(is_storage_backed: impl FnOnce() -> bool) {
 #[inline]
 pub fn complete_syscall_trace() {
     if let Some(trace) = SYSCALL_TRACE.take() {
-        static SYSCALLS_CACHE: trace_site_t = trace_site_t::new(0);
-        static FS_CACHE: trace_site_t = trace_site_t::new(0);
-        let category = match trace.kind {
-            SyscallTraceKind::Fs { confirmed: true, .. }
-                if TraceCategoryContext::acquire_cached(
-                    CATEGORY_STARNIX_SYSCALLS_FS,
-                    &FS_CACHE,
-                )
-                .is_some() =>
-            {
-                CATEGORY_STARNIX_SYSCALLS_FS
-            }
-            SyscallTraceKind::Syscalls
-            | SyscallTraceKind::Fs { fallback_to_syscalls: true, .. }
-                if TraceCategoryContext::acquire_cached(
-                    CATEGORY_STARNIX_SYSCALLS,
-                    &SYSCALLS_CACHE,
-                )
-                .is_some() =>
-            {
-                CATEGORY_STARNIX_SYSCALLS
-            }
-            _ => return,
-        };
-        fuchsia_trace::complete_duration(category, trace.name, trace.start_time, &[]);
+        complete_active_syscall_trace(trace);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn complete_active_syscall_trace(trace: ActiveSyscallTrace) {
+    static SYSCALLS_CACHE: trace_site_t = trace_site_t::new(0);
+    static FS_CACHE: trace_site_t = trace_site_t::new(0);
+    let category = match trace.kind {
+        SyscallTraceKind::Fs { confirmed: true, .. }
+            if TraceCategoryContext::acquire_cached(CATEGORY_STARNIX_SYSCALLS_FS, &FS_CACHE)
+                .is_some() =>
+        {
+            CATEGORY_STARNIX_SYSCALLS_FS
+        }
+        SyscallTraceKind::Syscalls | SyscallTraceKind::Fs { fallback_to_syscalls: true, .. }
+            if TraceCategoryContext::acquire_cached(CATEGORY_STARNIX_SYSCALLS, &SYSCALLS_CACHE)
+                .is_some() =>
+        {
+            CATEGORY_STARNIX_SYSCALLS
+        }
+        _ => return,
+    };
+    fuchsia_trace::complete_duration(category, trace.name, trace.start_time, &[]);
 }
 
 /// Opens a syscall duration on the current thread even if `CATEGORY_STARNIX_SYSCALLS` is
@@ -196,6 +211,17 @@ mod tests {
 
     fn is_active_fs_trace_confirmed() -> bool {
         matches!(active_syscall_trace_kind(), Some(SyscallTraceKind::Fs { confirmed: true, .. }))
+    }
+
+    #[::fuchsia::test]
+    fn test_begin_syscall_trace_when_disabled() {
+        let getppid_decl = SyscallDecl::from_number(starnix_uapi::__NR_getppid as u64);
+        assert!(begin_syscall_trace(getppid_decl).is_none());
+        assert_eq!(active_syscall_trace_kind(), None);
+
+        let read_decl = SyscallDecl::from_number(starnix_uapi::__NR_read as u64);
+        assert!(begin_syscall_trace(read_decl).is_none());
+        assert_eq!(active_syscall_trace_kind(), None);
     }
 
     #[::fuchsia::test]
