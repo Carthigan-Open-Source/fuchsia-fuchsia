@@ -486,13 +486,15 @@ impl BufferAllocator {
         self.event.notify(usize::MAX);
     }
 
-    /// Zeroes out all unallocated ranges in the transfer buffer.
-    pub fn clean_transfer_buffer(&self) {
+    /// Zeroes out all unallocated ranges in the transfer buffer and returns the number of bytes
+    /// still allocated (including power-of-two buddy-block rounding).
+    pub fn clean_transfer_buffer(&self) -> usize {
         let inner = self.inner.lock();
         for range in inner.free_ranges() {
             // SAFETY: The range is not allocated.
             unsafe { self.source.clean_range(range) };
         }
+        inner.allocated_bytes()
     }
 }
 
@@ -831,7 +833,7 @@ mod tests {
         buf.fill(0xaa);
         std::mem::drop(buf);
 
-        allocator.clean_transfer_buffer();
+        assert_eq!(allocator.clean_transfer_buffer(), 0);
         let buf = allocator.allocate_buffer(BUFFER_SIZE).await;
         let mut data = vec![0u8; BUFFER_SIZE];
         buf.copy_to_slice(&mut data);
@@ -853,7 +855,7 @@ mod tests {
         std::mem::drop(buf1);
         std::mem::drop(buf3);
 
-        allocator.clean_transfer_buffer();
+        assert_eq!(allocator.clean_transfer_buffer(), 1024);
 
         let buf1 = allocator.allocate_buffer(1024).await;
         let mut data1 = vec![0u8; 1024];
