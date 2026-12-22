@@ -21,9 +21,9 @@ use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::buffers::{InputBuffer, VecOutputBuffer};
 use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::{
-    FileHandle, FileObject, FileObjectState, FileOps, FileReleaser, FileToken, FsString,
-    NamespaceNode, OutputBuffer, fileops_impl_dataless, fileops_impl_noop_sync,
-    fileops_impl_seekable, fileops_impl_seekless,
+    DirectoryMode, FdNumber, FileHandle, FileObject, FileObjectState, FileOps, FileReleaser,
+    FileToken, FsStr, FsString, LookupContext, NamespaceNode, OutputBuffer, fileops_impl_dataless,
+    fileops_impl_noop_sync, fileops_impl_seekable, fileops_impl_seekless,
 };
 use starnix_ext::map_ext::EntryExt;
 use starnix_logging::{bug_ref, log_trace, track_stub};
@@ -37,6 +37,7 @@ use starnix_uapi::errors::{ENOTSUP, Errno};
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_address::{UserCString, UserRef};
+use starnix_uapi::vfs::ResolveFlags;
 use starnix_uapi::{
     DM_ACTIVE_PRESENT_FLAG, DM_BUFFER_FULL_FLAG, DM_DEV_ARM_POLL, DM_DEV_CREATE, DM_DEV_REMOVE,
     DM_DEV_RENAME, DM_DEV_SET_GEOMETRY, DM_DEV_STATUS, DM_DEV_SUSPEND, DM_DEV_WAIT,
@@ -118,6 +119,13 @@ fn validate_verity_block_device(
 }
 
 const SECTOR_SIZE: u64 = 512;
+// Linux dm-verity requires power-of-two block sizes of at least one sector (512 bytes) and
+// supports block sizes up to 64 KiB.
+const MIN_DM_VERITY_BLOCK_SIZE: u64 = SECTOR_SIZE;
+const MAX_DM_VERITY_BLOCK_SIZE: u64 = 64 * 1024;
+// Upper bound on the leaf hash layer loaded into kernel memory for dm-verity verification
+// (64 MiB covers up to 8 GiB of 4 KiB SHA-256 blocks or 4 GiB of 4 KiB SHA-512 blocks).
+const MAX_VERITY_LEAF_NODES_SIZE: usize = 64 * 1024 * 1024;
 // The value of the data_size field in the output dm_ioctl struct when no data is returned as per
 // Linux 6.6.15.
 const DATA_SIZE: u32 = 305;
@@ -759,7 +767,7 @@ impl VerityTarget {
         }
         if params.optional_params.restart_on_corruption {
             optional_arg_count += 1;
-            optional_string.push_str(" restart on corruption");
+            optional_string.push_str(" restart_on_corruption");
         }
         if optional_arg_count > 0 {
             format!("{base_string} {optional_arg_count}{optional_string}")
@@ -769,42 +777,231 @@ impl VerityTarget {
     }
 }
 
-// Returns the FileHandle and minor number of the device found at `device path` formatted as
-// either /dev/loop# of MAJOR:MINOR
+// Parses an unsigned decimal integer strictly from ASCII digits. Rust's `str::parse::<T>()`
+// accepts a leading `'+'` on unsigned integer types, which dm-verity table parameters reject.
+fn parse_decimal<T: std::str::FromStr>(s: &str) -> Result<T, Errno> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return error!(EINVAL);
+    }
+    s.parse::<T>().map_err(|_| errno!(EINVAL))
+}
 
+fn validate_verity_block_sizes(
+    data_block_size: u64,
+    hash_block_size: u64,
+    hash_size: u64,
+) -> Result<(), Errno> {
+    for block_size in [data_block_size, hash_block_size] {
+        if !block_size.is_power_of_two()
+            || !(MIN_DM_VERITY_BLOCK_SIZE..=MAX_DM_VERITY_BLOCK_SIZE).contains(&block_size)
+        {
+            return error!(EINVAL);
+        }
+    }
+    if hash_size == 0 || hash_block_size / hash_size < 2 || hash_block_size % hash_size != 0 {
+        return error!(EINVAL);
+    }
+    if data_block_size != hash_block_size {
+        track_stub!(
+            TODO("https://fxbug.dev/598042860"),
+            "dm-verity unequal data and hash block sizes"
+        );
+        return error!(ENOTSUP);
+    }
+    Ok(())
+}
+
+fn open_block_device_path(
+    current_task: &CurrentTask,
+    path: &FsStr,
+    expected_dev_id: Option<DeviceId>,
+) -> Result<(DeviceId, FileHandle), Errno> {
+    let (dir, rel_path) =
+        current_task.resolve_dir_fd(FdNumber::AT_FDCWD, path, ResolveFlags::empty())?;
+    let mut context = LookupContext::default();
+    context.update_for_path(rel_path);
+    let node = current_task.lookup_path(&mut context, dir, rel_path)?;
+    if !node.entry.node.is_dir() && context.directory_mode == DirectoryMode::MustBeDirectory {
+        return error!(ENOTDIR);
+    }
+    let dev_id = {
+        let info = node.entry.node.info();
+        if !info.mode.is_blk() {
+            return error!(ENOTBLK);
+        }
+        if let Some(expected) = expected_dev_id {
+            if info.rdev != expected {
+                return error!(ENODEV);
+            }
+        }
+        info.rdev
+    };
+    let dev =
+        node.open(current_task, OpenFlags::RDONLY | OpenFlags::NONBLOCK | OpenFlags::LARGEFILE)?;
+    security::file_open(current_task, &dev)?;
+    Ok((dev_id, dev))
+}
+
+// Opens the block device identified by `device_path`, formatted as either a device path
+// (for example `/dev/loop0` or `/dev/block/loop0`) or `MAJOR:MINOR`.
 fn open_device(
     current_task: &CurrentTask,
-    device_path: String,
-) -> Result<(u64, FileHandle), Errno> {
-    let device_path_vec: Vec<&str> = device_path.split(":").collect();
-    if device_path_vec.len() == 1 {
-        let dev = current_task.open_file(device_path.as_str().into(), OpenFlags::RDONLY)?;
-        let loop_device_vec: Vec<&str> = device_path.split("loop").collect();
-        let minor = loop_device_vec[1].parse::<u64>().unwrap();
-        Ok((minor, dev))
-    } else {
-        let minor = device_path_vec[1].parse::<u64>().unwrap();
-        let dev = current_task
-            .open_file(format!("/dev/loop{minor}").as_str().into(), OpenFlags::RDONLY)?;
-        Ok((minor, dev))
+    device_path: &str,
+) -> Result<(DeviceId, FileHandle), Errno> {
+    if device_path.is_empty() {
+        return error!(EINVAL);
     }
+    if !device_path.contains('/') {
+        if let Some((major_str, minor_str)) = device_path.split_once(':') {
+            let major: u32 = parse_decimal(major_str)?;
+            let minor: u32 = parse_decimal(minor_str)?;
+            let (primary_path, fallback_path) = match major {
+                LOOP_MAJOR => (format!("/dev/loop{minor}"), format!("/dev/block/loop{minor}")),
+                DEVICE_MAPPER_MAJOR => {
+                    (format!("/dev/dm-{minor}"), format!("/dev/block/dm-{minor}"))
+                }
+                _ => return error!(ENODEV),
+            };
+            let expected_dev_id = DeviceId::new(major, minor);
+            return open_block_device_path(
+                current_task,
+                primary_path.as_str().into(),
+                Some(expected_dev_id),
+            )
+            .or_else(|e| {
+                if e == errno!(ENOENT) {
+                    open_block_device_path(
+                        current_task,
+                        fallback_path.as_str().into(),
+                        Some(expected_dev_id),
+                    )
+                } else {
+                    Err(e)
+                }
+            });
+        }
+    }
+    open_block_device_path(current_task, device_path.into(), None)
 }
 
 fn size_of_merkle_tree_preceding_leaf_nodes(
     leaf_nodes_size: u64,
     hash_size: u64,
     hash_block_size: u64,
-) -> u64 {
-    let mut total_size = 0;
+) -> Result<u64, Errno> {
+    if hash_size == 0 || !hash_block_size.is_power_of_two() {
+        return error!(EINVAL);
+    }
+    let hashes_per_block = hash_block_size / hash_size;
+    if hashes_per_block < 2 || hash_block_size % hash_size != 0 {
+        return error!(EINVAL);
+    }
+    let mut total_size: u64 = 0;
     let mut data_size = leaf_nodes_size;
     while data_size > hash_block_size {
         let num_hashes = data_size.div_ceil(hash_block_size);
-        let hashes_per_block = hash_block_size.div_ceil(hash_size);
         let hash_blocks = num_hashes.div_ceil(hashes_per_block);
-        data_size = hash_blocks * hash_block_size;
-        total_size += data_size;
+        data_size = hash_blocks.checked_mul(hash_block_size).ok_or_else(|| errno!(EINVAL))?;
+        total_size = total_size.checked_add(data_size).ok_or_else(|| errno!(EINVAL))?;
     }
-    total_size
+    Ok(total_size)
+}
+
+fn parse_verity_params(parameter_str: &str) -> Result<DmVerityTargetParams, Errno> {
+    let mut tokens = parameter_str.split_ascii_whitespace();
+    let version = tokens.next().ok_or_else(|| errno!(EINVAL))?;
+    let block_device_path = tokens.next().ok_or_else(|| errno!(EINVAL))?;
+    let hash_device_path = tokens.next().ok_or_else(|| errno!(EINVAL))?;
+    let data_block_size_str = tokens.next().ok_or_else(|| errno!(EINVAL))?;
+    let hash_block_size_str = tokens.next().ok_or_else(|| errno!(EINVAL))?;
+    let num_data_blocks_str = tokens.next().ok_or_else(|| errno!(EINVAL))?;
+    let hash_start_block_str = tokens.next().ok_or_else(|| errno!(EINVAL))?;
+    let hash_algorithm_str = tokens.next().ok_or_else(|| errno!(EINVAL))?;
+    let root_digest_str = tokens.next().ok_or_else(|| errno!(EINVAL))?;
+    let salt_str = tokens.next().ok_or_else(|| errno!(EINVAL))?;
+
+    match version {
+        "1" => {}
+        "0" => return error!(ENOTSUP),
+        _ => return error!(EINVAL),
+    }
+
+    let data_block_size: u64 = parse_decimal(data_block_size_str)?;
+    let hash_block_size: u64 = parse_decimal(hash_block_size_str)?;
+    let num_data_blocks: u64 = parse_decimal(num_data_blocks_str)?;
+    let hash_start_block: u64 = parse_decimal(hash_start_block_str)?;
+    let hash_algorithm =
+        hash_algorithm_str.parse::<HashAlgorithm>().map_err(|_| errno!(ENOTSUP))?;
+
+    let hash_size = hash_algorithm.digest_len() as u64;
+    validate_verity_block_sizes(data_block_size, hash_block_size, hash_size)?;
+    let (root_digest, salt) =
+        parse_verity_digest_and_salt(root_digest_str, salt_str, hash_algorithm)?;
+    if num_data_blocks == 0 {
+        return error!(EINVAL);
+    }
+
+    let mut optional_params = DmVerityTargetOptionalParams::default();
+    if let Some(num_optional_args_str) = tokens.next() {
+        let num_optional_args: usize = parse_decimal(num_optional_args_str)?;
+        let mut unsupported = false;
+        for _ in 0..num_optional_args {
+            let arg = tokens.next().ok_or_else(|| errno!(EINVAL))?;
+            match arg {
+                "ignore_zero_blocks" => {
+                    optional_params.ignore_zero_blocks = true;
+                }
+                "restart_on_corruption" => {
+                    if optional_params.restart_on_corruption {
+                        return error!(EINVAL);
+                    }
+                    optional_params.restart_on_corruption = true;
+                }
+                _ => unsupported = true,
+            }
+        }
+        if tokens.next().is_some() {
+            return error!(EINVAL);
+        }
+        if unsupported {
+            return error!(ENOTSUP);
+        }
+        if optional_params.restart_on_corruption {
+            track_stub!(TODO("https://fxbug.dev/338243823"), "Support restart on corruption.");
+        }
+    }
+
+    Ok(DmVerityTargetParams {
+        version: String::from(version),
+        block_device_path: String::from(block_device_path),
+        hash_device_path: String::from(hash_device_path),
+        data_block_size,
+        hash_block_size,
+        num_data_blocks,
+        hash_start_block,
+        hash_algorithm,
+        root_digest,
+        salt,
+        optional_params,
+    })
+}
+
+fn read_verity_leaf_hashes(
+    current_task: &CurrentTask,
+    hash_device: &FileHandle,
+    offset: usize,
+    leaf_nodes_size: usize,
+) -> Result<Box<[u8]>, Errno> {
+    if leaf_nodes_size == 0 || leaf_nodes_size > MAX_VERITY_LEAF_NODES_SIZE {
+        return error!(EINVAL);
+    }
+    let mut buf = VecOutputBuffer::new(leaf_nodes_size);
+    while buf.available() > 0 {
+        if hash_device.read_at(current_task, offset + buf.bytes_written(), &mut buf)? == 0 {
+            return error!(EINVAL);
+        }
+    }
+    Ok(Vec::from(buf).into_boxed_slice())
 }
 
 fn parse_verity_digest_and_salt(
@@ -822,88 +1019,79 @@ fn parse_verity_digest_and_salt(
 }
 
 // Parse the parameter string into a TargetType.
-
 fn parse_parameter_string(
     current_task: &CurrentTask,
+    dm_device: &Arc<DmDevice>,
     target_type: &str,
-    parameter_str: String,
+    parameter_str: &str,
 ) -> Result<TargetType, Errno> {
     match target_type {
         "verity" => {
-            let v: Vec<&str> = parameter_str.split_ascii_whitespace().collect();
-            if v.len() < 10 {
-                return error!(EINVAL);
-            }
-            let hash_algorithm = v[7].parse::<HashAlgorithm>().map_err(|_| errno!(ENOTSUP))?;
-            let (root_digest, salt) = parse_verity_digest_and_salt(v[8], v[9], hash_algorithm)?;
-            let hash_size = hash_algorithm.digest_len() as u64;
-            let mut params = DmVerityTargetParams {
-                version: String::from(v[0]),
-                block_device_path: String::from(v[1]),
-                hash_device_path: String::from(v[2]),
-                data_block_size: v[3].parse::<u64>().unwrap(),
-                hash_block_size: v[4].parse::<u64>().unwrap(),
-                num_data_blocks: v[5].parse::<u64>().unwrap(),
-                hash_start_block: v[6].parse::<u64>().unwrap(),
-                hash_algorithm,
-                root_digest,
-                salt,
-                optional_params: DmVerityTargetOptionalParams::default(),
-            };
+            let mut params = parse_verity_params(parameter_str)?;
+            let hash_size = params.hash_algorithm.digest_len() as u64;
 
-            if v.len() > 10 {
-                let num_optional_args = v[10].parse::<u64>().unwrap();
-                if num_optional_args > 2 {
-                    return error!(ENOTSUP);
-                }
-                for i in 0..num_optional_args {
-                    if v[11 + i as usize] == "ignore_zero_blocks" {
-                        params.optional_params.ignore_zero_blocks = true;
-                    } else if v[11 + i as usize] == "restart_on_corruption" {
-                        track_stub!(
-                            TODO("https://fxbug.dev/338243823"),
-                            "Support restart on corruption."
-                        );
-                        params.optional_params.restart_on_corruption = true;
-                    } else {
-                        return error!(ENOTSUP);
-                    }
-                }
-            }
-
-            let (minor, block_device) = open_device(current_task, params.block_device_path)?;
-            params.block_device_path = format!("{LOOP_MAJOR}:{minor}");
-
-            let (minor, hash_device) = if params.hash_device_path == params.block_device_path {
-                (minor, block_device.clone())
+            // When num_data_blocks == 1, dm-verity uses a 0-level tree with root_digest directly
+            // and never reads hash_device (still validating both block device paths below).
+            let tree_read_params = if params.num_data_blocks == 1 {
+                None
             } else {
-                open_device(current_task, params.hash_device_path)?
-            };
-            params.hash_device_path = format!("{LOOP_MAJOR}:{minor}");
+                let hashes_per_block = params.hash_block_size / hash_size;
+                let hash_blocks = params.num_data_blocks.div_ceil(hashes_per_block);
+                let leaf_nodes_size = hash_blocks
+                    .checked_mul(params.hash_block_size)
+                    .ok_or_else(|| errno!(EINVAL))?;
+                let leaf_nodes_size_usize =
+                    usize::try_from(leaf_nodes_size).map_err(|_| errno!(EINVAL))?;
+                if leaf_nodes_size_usize > MAX_VERITY_LEAF_NODES_SIZE {
+                    return error!(EINVAL);
+                }
 
-            debug_assert!(params.hash_block_size > 0);
-            let data_size = params.num_data_blocks * params.data_block_size;
-            let num_hashes = data_size.div_ceil(params.hash_block_size);
-            let hashes_per_block = params.hash_block_size.div_ceil(hash_size);
-            let hash_blocks = num_hashes.div_ceil(hashes_per_block);
-            let leaf_nodes_size = hash_blocks * params.hash_block_size;
-            let mut buffer = VecOutputBuffer::new(leaf_nodes_size as usize);
-            let offset = params.hash_start_block * params.hash_block_size
-                + size_of_merkle_tree_preceding_leaf_nodes(
+                let preceding_tree_size = size_of_merkle_tree_preceding_leaf_nodes(
                     leaf_nodes_size,
                     hash_size,
                     params.hash_block_size,
-                );
-            let bytes_read =
-                hash_device.ops().read(&hash_device, current_task, offset as usize, &mut buffer)?;
-            debug_assert!(bytes_read == leaf_nodes_size as usize);
+                )?;
+                let hash_start_offset = params
+                    .hash_start_block
+                    .checked_mul(params.hash_block_size)
+                    .ok_or_else(|| errno!(EINVAL))?;
+                let offset = hash_start_offset
+                    .checked_add(preceding_tree_size)
+                    .ok_or_else(|| errno!(EINVAL))?;
+                let end_offset =
+                    offset.checked_add(leaf_nodes_size).ok_or_else(|| errno!(EINVAL))?;
+                isize::try_from(end_offset).map_err(|_| errno!(EINVAL))?;
+                let offset_usize = usize::try_from(offset).map_err(|_| errno!(EINVAL))?;
+                Some((offset_usize, leaf_nodes_size_usize))
+            };
 
-            let leaf_hashes: Vec<u8> = buffer.into();
-            let verity_target = VerityTarget::create_and_verify(
-                params,
-                block_device,
-                leaf_hashes.into_boxed_slice(),
-            )?;
+            let (block_dev_id, block_device) =
+                open_device(current_task, &params.block_device_path)?;
+            validate_verity_block_device(dm_device, &block_device)?;
+            let (hash_dev_id, hash_device) = if params.hash_device_path == params.block_device_path
+            {
+                (block_dev_id, block_device.clone())
+            } else {
+                let (hash_dev_id, hash_device) =
+                    open_device(current_task, &params.hash_device_path)?;
+                validate_verity_block_device(dm_device, &hash_device)?;
+                (hash_dev_id, hash_device)
+            };
+            params.block_device_path = block_dev_id.to_string();
+            params.hash_device_path = hash_dev_id.to_string();
+
+            let leaf_hashes = if let Some((offset_usize, leaf_nodes_size_usize)) = tree_read_params
+            {
+                read_verity_leaf_hashes(
+                    current_task,
+                    &hash_device,
+                    offset_usize,
+                    leaf_nodes_size_usize,
+                )?
+            } else {
+                params.root_digest.clone().into_boxed_slice()
+            };
+            let verity_target = VerityTarget::create_and_verify(params, block_device, leaf_hashes)?;
             Ok(TargetType::Verity(Box::new(verity_target)))
         }
         "error" => Ok(TargetType::Error),
@@ -967,16 +1155,14 @@ impl FileOps for DeviceMapper {
                 let mut start_addr = (info_addr + info.data_start)?;
                 let mut num_targets = 0;
                 let dm_device = self.registry.get(&info)?;
-                let mut state = dm_device.state.lock();
-                let mut table = DmDeviceTable { ..Default::default() };
-                if flags.contains(DeviceMapperFlags::READONLY) {
-                    table.readonly = true;
-                    state.add_flags(DeviceMapperFlags::READONLY);
-                }
                 if info.target_count > 1 {
                     track_stub!(TODO("https://fxbug.dev/339701082"), "Support multiple targets.");
                     return error!(ENOTSUP);
                 }
+                let mut table = DmDeviceTable {
+                    readonly: flags.contains(DeviceMapperFlags::READONLY),
+                    ..Default::default()
+                };
                 track_stub!(
                     TODO("https://fxbug.dev/338245544"),
                     "Make sure targets are contiguous and non-overlapping"
@@ -1002,12 +1188,10 @@ impl FileOps for DeviceMapper {
 
                     let parsed_target_type = parse_parameter_string(
                         current_task,
+                        &dm_device,
                         &target_type.to_string(),
-                        parameters.to_string(),
+                        &parameters.to_string(),
                     )?;
-                    if let TargetType::Verity(verity_target) = &parsed_target_type {
-                        validate_verity_block_device(&dm_device, &verity_target.block_device)?;
-                    }
                     let device_target = DmDeviceTarget {
                         sector_start: target.sector_start,
                         length: target.length,
@@ -1024,18 +1208,24 @@ impl FileOps for DeviceMapper {
                 }
 
                 // Update the metadata of the dm device
-                state.set_inactive_table(table);
-                state.set_target_count(num_targets);
-                let i = uapi::dm_ioctl {
-                    name: state.name,
-                    version: state.version,
-                    uuid: state.uuid,
-                    dev: dm_device.number.bits(),
-                    data_size: DATA_SIZE,
-                    data_start: 0,
-                    flags: state.get_flags().bits(),
-                    target_count: state.get_target_count(),
-                    ..Default::default()
+                let i = {
+                    let mut state = dm_device.state.lock();
+                    if table.readonly {
+                        state.add_flags(DeviceMapperFlags::READONLY);
+                    }
+                    state.set_inactive_table(table);
+                    state.set_target_count(num_targets);
+                    uapi::dm_ioctl {
+                        name: state.name,
+                        version: state.version,
+                        uuid: state.uuid,
+                        dev: dm_device.number.bits(),
+                        data_size: DATA_SIZE,
+                        data_start: 0,
+                        flags: state.get_flags().bits(),
+                        target_count: state.get_target_count(),
+                        ..Default::default()
+                    }
                 };
                 log_trace!("DM_TABLE_LOAD returned dm_ioctl: {:?}", i);
                 current_task.write_object(user_info, &i)?;
@@ -1382,20 +1572,22 @@ fn get_or_create_dm_device(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mundane::hash::{Digest, Hasher, Sha256};
+    use mundane::hash::{Digest, Hasher, Sha256, Sha512};
     use starnix_core::fs::tmpfs::TmpFs;
     use starnix_core::mm::syscalls::do_mmap;
     use starnix_core::mm::{PAGE_SIZE, ProcSmapsFile, VMEX_RESOURCE};
     use starnix_core::task::TaskContainer;
     use starnix_core::testing::{anon_test_file, spawn_kernel_and_run};
     use starnix_core::vfs::{
-        Anon, FdFlags, FdNumber, FileMapping, FileWriteGuardMode, Namespace, WeakFileHandle,
+        Anon, DirectoryMode, FdFlags, FdNumber, FileMapping, FileWriteGuardMode, Namespace,
+        UnlinkKind, WeakFileHandle, WhatToMount,
     };
+    use starnix_uapi::auth::Credentials;
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::personality::PersonalityFlags;
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::user_address::UserAddress;
-    use starnix_uapi::{MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
+    use starnix_uapi::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
 
     struct OverPermissiveBackingOps {
         memory: Arc<MemoryObject>,
@@ -2506,6 +2698,7 @@ mod tests {
 
     struct InMemoryBlockOps {
         data: Arc<Vec<u8>>,
+        max_read_len: Option<usize>,
     }
 
     impl FileOps for InMemoryBlockOps {
@@ -2522,7 +2715,10 @@ mod tests {
             if offset >= self.data.len() {
                 return Ok(0);
             }
-            let available = std::cmp::min(data.available(), self.data.len() - offset);
+            let mut available = std::cmp::min(data.available(), self.data.len() - offset);
+            if let Some(cap) = self.max_read_len {
+                available = std::cmp::min(available, cap);
+            }
             data.write_all(&self.data[offset..offset + available])
         }
 
@@ -2533,7 +2729,7 @@ mod tests {
             _offset: usize,
             _data: &mut dyn InputBuffer,
         ) -> Result<usize, Errno> {
-            error!(EPERM)
+            error!(EACCES)
         }
     }
 
@@ -2570,9 +2766,19 @@ mod tests {
     }
 
     fn install_test_block_devices(current_task: &CurrentTask, loop_devices: Vec<(u32, Vec<u8>)>) {
-        let mut devices_map: BTreeMap<u32, Arc<Vec<u8>>> = BTreeMap::new();
-        for (minor, bytes) in loop_devices {
-            devices_map.insert(minor, Arc::new(bytes));
+        install_test_block_devices_with_caps(
+            current_task,
+            loop_devices.into_iter().map(|(minor, bytes)| (minor, bytes, None)).collect(),
+        );
+    }
+
+    fn install_test_block_devices_with_caps(
+        current_task: &CurrentTask,
+        loop_devices: Vec<(u32, Vec<u8>, Option<usize>)>,
+    ) {
+        let mut devices_map: BTreeMap<u32, (Arc<Vec<u8>>, Option<usize>)> = BTreeMap::new();
+        for (minor, bytes, max_read_len) in loop_devices {
+            devices_map.insert(minor, (Arc::new(bytes), max_read_len));
         }
 
         let registry_map = Arc::new(devices_map);
@@ -2589,10 +2795,13 @@ mod tests {
                       _node: &NamespaceNode,
                       _flags: OpenFlags|
                       -> Result<Box<dyn FileOps>, Errno> {
-                    let Some(data) = registry_map_clone.get(&id.minor()) else {
+                    let Some((data, max_read_len)) = registry_map_clone.get(&id.minor()) else {
                         return error!(ENODEV);
                     };
-                    Ok(Box::new(InMemoryBlockOps { data: Arc::clone(data) }))
+                    Ok(Box::new(InMemoryBlockOps {
+                        data: Arc::clone(data),
+                        max_read_len: *max_read_len,
+                    }))
                 },
             )
             .expect("register test loop major");
@@ -2601,12 +2810,31 @@ mod tests {
         let dev_dir = root
             .create_node(current_task, "dev".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
             .expect("create /dev");
+        let block_dir = dev_dir
+            .create_node(current_task, "block".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+            .expect("create /dev/block");
+        let tmp_dir = root
+            .create_node(current_task, "tmp".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+            .expect("create /tmp");
+        dev_dir
+            .create_node(current_task, "null".into(), mode!(IFCHR, 0o666), DeviceId::NULL)
+            .expect("create /dev/null");
+        tmp_dir
+            .create_node(current_task, "regular".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+            .expect("create /tmp/regular");
+        tmp_dir
+            .create_node(current_task, "fifo".into(), mode!(IFIFO, 0o600), DeviceId::NONE)
+            .expect("create /tmp/fifo");
+
         for &minor in registry_map.keys() {
             let name = format!("loop{minor}");
             let dev_id = DeviceId::new(LOOP_MAJOR, minor);
             dev_dir
                 .create_node(current_task, name.as_str().into(), mode!(IFBLK, 0o600), dev_id)
                 .expect("create /dev/loopN");
+            block_dir
+                .create_node(current_task, name.as_str().into(), mode!(IFBLK, 0o600), dev_id)
+                .expect("create /dev/block/loopN");
         }
     }
 
@@ -2669,62 +2897,7 @@ mod tests {
         assert_eq!(upper_digest, vec![0xabu8; HashAlgorithm::Sha256.digest_len()]);
         assert_eq!(upper_salt, vec![0xaa, 0xff]);
 
-        spawn_kernel_and_run(async move |current_task| {
-            // Fewer than 10 tokens (including trailing whitespace) return EINVAL instead of
-            // panicking.
-            for short in [
-                "",
-                "1 7:0 7:1 4096 4096 1 0 sha256",
-                &format!("1 7:0 7:1 4096 4096 1 0 sha256 {root_hex}"),
-                &format!("1 7:0 7:1 4096 4096 1 0 sha256 {root_hex}   "),
-            ] {
-                assert_eq!(
-                    parse_parameter_string(current_task, "verity", short.to_string()).unwrap_err(),
-                    errno!(EINVAL),
-                    "short={short:?}"
-                );
-            }
-
-            // Invalid, "-", odd-length, or wrong-length hex digests and invalid salts fail fast
-            // with EINVAL before opening backing devices.
-            for bad in [
-                "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256  zzzz  aa"
-                    .to_string(),
-                "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 - aa".to_string(),
-                "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 abc aa".to_string(),
-                "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 00 aa".to_string(),
-                format!(
-                    "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 {short_sha256} aa"
-                ),
-                format!(
-                    "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 {long_sha256} aa"
-                ),
-                format!(
-                    "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha512 {root_hex} aa"
-                ),
-                format!(
-                    "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 {root_hex}  zzzz"
-                ),
-                format!(
-                    "1 /nonexistent/loop0 /nonexistent/loop1 4096 4096 1 0 sha256 {root_hex} a"
-                ),
-            ] {
-                assert_eq!(
-                    parse_parameter_string(current_task, "verity", bad.clone()).unwrap_err(),
-                    errno!(EINVAL),
-                    "bad={bad:?}"
-                );
-            }
-
-            // "-" salt with extra whitespace parses past hex decoding and reaches device open.
-            let dash_salt_param = format!(
-                "1  /nonexistent/loop0  /nonexistent/loop1  4096 4096 1 0 sha256 {root_hex} -"
-            );
-            assert_eq!(
-                parse_parameter_string(current_task, "verity", dash_salt_param).unwrap_err(),
-                errno!(ENOENT)
-            );
-
+        spawn_kernel_and_run(async |current_task| {
             // Positive multi-block (`num_data_blocks = 2`) `parse_parameter_string` tests with
             // real in-memory backing devices, ensuring `MerkleVerifier` hashes multiple leaves
             // with the empty (`"-"`) and hex salts and verifying `parameter_string()` formatting.
@@ -2737,13 +2910,14 @@ mod tests {
                 current_task,
                 vec![(0, data.clone()), (1, empty_salt_tree), (2, salted_tree)],
             );
+            let dm_device = new_dm_device(None, false);
 
-            let TargetType::Verity(empty_salt_target) = parse_parameter_string(
-                current_task,
-                "verity",
-                format!("1 /dev/loop0 /dev/loop1 4096 4096 2 0 sha256 {empty_salt_root_hex} -"),
-            )
-            .expect("parse multi-block verity target with '-' empty salt") else {
+            let empty_salt_param =
+                format!("1 /dev/loop0 /dev/loop1 4096 4096 2 0 sha256 {empty_salt_root_hex} -");
+            let TargetType::Verity(empty_salt_target) =
+                parse_parameter_string(current_task, &dm_device, "verity", &empty_salt_param)
+                    .expect("parse multi-block verity target with '-' empty salt")
+            else {
                 panic!("expected verity target");
             };
             assert_eq!(
@@ -2766,29 +2940,24 @@ mod tests {
             );
 
             // Supplying a non-empty salt against the empty-salt tree must fail root verification.
+            let wrong_salt_param =
+                format!("1 /dev/loop0 /dev/loop1 4096 4096 2 0 sha256 {empty_salt_root_hex} aaff");
             assert_eq!(
-                parse_parameter_string(
-                    current_task,
-                    "verity",
-                    format!(
-                        "1 /dev/loop0 /dev/loop1 4096 4096 2 0 sha256 {empty_salt_root_hex} aaff"
-                    ),
-                )
-                .unwrap_err(),
+                parse_parameter_string(current_task, &dm_device, "verity", &wrong_salt_param)
+                    .unwrap_err(),
                 errno!(EINVAL)
             );
 
             // Uppercase hex root digest and salt parse cleanly and normalize to lowercase in
             // `parameter_string()`.
-            let TargetType::Verity(upper_salted_target) = parse_parameter_string(
-                current_task,
-                "verity",
-                format!(
-                    "1 /dev/loop0 /dev/loop2 4096 4096 2 0 sha256 {} AAFF",
-                    salted_root_hex.to_ascii_uppercase()
-                ),
-            )
-            .expect("parse multi-block verity target with uppercase hex digest and salt") else {
+            let upper_salted_param = format!(
+                "1 /dev/loop0 /dev/loop2 4096 4096 2 0 sha256 {} AAFF",
+                salted_root_hex.to_ascii_uppercase()
+            );
+            let TargetType::Verity(upper_salted_target) =
+                parse_parameter_string(current_task, &dm_device, "verity", &upper_salted_param)
+                    .expect("parse multi-block verity target with uppercase hex digest and salt")
+            else {
                 panic!("expected verity target");
             };
             assert_eq!(
@@ -2803,6 +2972,812 @@ mod tests {
                 .verifier
                 .verify(4096, &data[4096..])
                 .expect("verify block 1 with hex salt");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_size_of_merkle_tree_preceding_leaf_nodes() {
+        // Single-block leaf layer has no preceding levels.
+        assert_eq!(size_of_merkle_tree_preceding_leaf_nodes(4096, 32, 4096), Ok(0));
+        // 2 leaf blocks (8192 bytes) -> 1 parent block (4096 bytes) for SHA-256/4 KiB.
+        assert_eq!(size_of_merkle_tree_preceding_leaf_nodes(8192, 32, 4096), Ok(4096));
+        // 129 leaf blocks -> level 1 has 2 blocks (8192 bytes), level 0 has 1 block (4096 bytes).
+        assert_eq!(
+            size_of_merkle_tree_preceding_leaf_nodes(129 * 4096, 32, 4096),
+            Ok(2 * 4096 + 4096)
+        );
+        // SHA-512 with 4 KiB blocks (64 hashes/block): 65 leaf blocks -> 2 + 1 preceding blocks.
+        assert_eq!(
+            size_of_merkle_tree_preceding_leaf_nodes(65 * 4096, 64, 4096),
+            Ok(2 * 4096 + 4096)
+        );
+
+        // Degenerate or invalid parameters must return EINVAL immediately without looping or
+        // dividing by zero.
+        assert_eq!(size_of_merkle_tree_preceding_leaf_nodes(8192, 32, 0), error!(EINVAL));
+        assert_eq!(size_of_merkle_tree_preceding_leaf_nodes(8192, 0, 4096), error!(EINVAL));
+        assert_eq!(size_of_merkle_tree_preceding_leaf_nodes(8192, 32, 1), error!(EINVAL));
+        assert_eq!(size_of_merkle_tree_preceding_leaf_nodes(8192, 32, 32), error!(EINVAL));
+        assert_eq!(size_of_merkle_tree_preceding_leaf_nodes(8192, 64, 64), error!(EINVAL));
+        assert_eq!(size_of_merkle_tree_preceding_leaf_nodes(8192, 32, 96), error!(EINVAL));
+        assert_eq!(size_of_merkle_tree_preceding_leaf_nodes(8192, 32, 4097), error!(EINVAL));
+    }
+
+    #[::fuchsia::test]
+    fn test_parse_verity_params_validation() {
+        let root = "00".repeat(32);
+
+        // Fewer than 10 mandatory tokens (including trailing whitespace).
+        for short in [
+            "",
+            "1",
+            "1 7:0 7:1 4096 4096 1 0 sha256",
+            &format!("1 7:0 7:1 4096 4096 1 0 sha256 {root}"),
+            &format!("1 7:0 7:1 4096 4096 1 0 sha256 {root}   "),
+        ] {
+            assert_eq!(parse_verity_params(short).unwrap_err(), errno!(EINVAL), "short={short:?}");
+        }
+
+        // Version checks.
+        assert_eq!(
+            parse_verity_params(&format!("0 7:0 7:1 4096 4096 1 0 sha256 {root} aa")).unwrap_err(),
+            errno!(ENOTSUP)
+        );
+        assert_eq!(
+            parse_verity_params(&format!("2 7:0 7:1 4096 4096 1 0 sha256 {root} aa")).unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            parse_verity_params(&format!("bad 7:0 7:1 4096 4096 1 0 sha256 {root} aa"))
+                .unwrap_err(),
+            errno!(EINVAL)
+        );
+
+        // Non-numeric / negative / overflowing u64 fields.
+        for bad_num in ["bad", "-1", "+1", "18446744073709551616"] {
+            assert_eq!(
+                parse_verity_params(&format!("1 7:0 7:1 {bad_num} 4096 1 0 sha256 {root} aa"))
+                    .unwrap_err(),
+                errno!(EINVAL)
+            );
+            assert_eq!(
+                parse_verity_params(&format!("1 7:0 7:1 4096 {bad_num} 1 0 sha256 {root} aa"))
+                    .unwrap_err(),
+                errno!(EINVAL)
+            );
+            assert_eq!(
+                parse_verity_params(&format!("1 7:0 7:1 4096 4096 {bad_num} 0 sha256 {root} aa"))
+                    .unwrap_err(),
+                errno!(EINVAL)
+            );
+            assert_eq!(
+                parse_verity_params(&format!("1 7:0 7:1 4096 4096 1 {bad_num} sha256 {root} aa"))
+                    .unwrap_err(),
+                errno!(EINVAL)
+            );
+        }
+
+        // Unsupported hash algorithm.
+        assert_eq!(
+            parse_verity_params(&format!("1 7:0 7:1 4096 4096 1 0 md5 {root} aa")).unwrap_err(),
+            errno!(ENOTSUP)
+        );
+
+        // Optional argument counts and trailing tokens.
+        assert_eq!(
+            parse_verity_params(&format!("1 7:0 7:1 4096 4096 1 0 sha256 {root} aa 1"))
+                .unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            parse_verity_params(&format!(
+                "1 7:0 7:1 4096 4096 1 0 sha256 {root} aa 2 ignore_zero_blocks"
+            ))
+            .unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            parse_verity_params(&format!("1 7:0 7:1 4096 4096 1 0 sha256 {root} aa 0 trailing"))
+                .unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            parse_verity_params(&format!(
+                "1 7:0 7:1 4096 4096 1 0 sha256 {root} aa 1 ignore_zero_blocks trailing"
+            ))
+            .unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            parse_verity_params(&format!(
+                "1 7:0 7:1 4096 4096 1 0 sha256 {root} aa badcount ignore_zero_blocks"
+            ))
+            .unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            parse_verity_params(&format!(
+                "1 7:0 7:1 4096 4096 1 0 sha256 {root} aa 18446744073709551615"
+            ))
+            .unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            parse_verity_params(&format!(
+                "1 7:0 7:1 4096 4096 1 0 sha256 {root} aa 2 restart_on_corruption restart_on_corruption"
+            ))
+            .unwrap_err(),
+            errno!(EINVAL)
+        );
+        let p3 = parse_verity_params(&format!(
+            "1 7:0 7:1 4096 4096 1 0 sha256 {root} aa 3 ignore_zero_blocks restart_on_corruption ignore_zero_blocks"
+        ))
+        .expect("repeated ignore_zero_blocks");
+        assert!(p3.optional_params.ignore_zero_blocks);
+        assert!(p3.optional_params.restart_on_corruption);
+        assert_eq!(
+            parse_verity_params(&format!(
+                "1 7:0 7:1 4096 4096 1 0 sha256 {root} aa 1 unknown_flag"
+            ))
+            .unwrap_err(),
+            errno!(ENOTSUP)
+        );
+        assert_eq!(
+            parse_verity_params(&format!(
+                "1 7:0 7:1 4096 4096 1 0 sha256 {root} aa 2 restart_on_corruption unknown_flag"
+            ))
+            .unwrap_err(),
+            errno!(ENOTSUP)
+        );
+
+        // Invalid block sizes, malformed digest/salt, and zero data blocks fail before optional
+        // flags are parsed.
+        assert_eq!(
+            parse_verity_params(&format!("1 7:0 7:1 0 4096 1 0 sha256 {root} aa 1 unknown_flag"))
+                .unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            parse_verity_params(&format!("1 7:0 7:1 4096 512 1 0 sha256 {root} aa 1")).unwrap_err(),
+            errno!(ENOTSUP)
+        );
+        assert_eq!(
+            parse_verity_params("1 7:0 7:1 4096 4096 1 0 sha256 00 aa 1 unknown_flag").unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            parse_verity_params(&format!(
+                "1 7:0 7:1 4096 4096 1 0 sha256 {root} zzzz 1 unknown_flag"
+            ))
+            .unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            parse_verity_params(&format!(
+                "1 7:0 7:1 4096 4096 0 0 sha256 {root} aa 1 unknown_flag"
+            ))
+            .unwrap_err(),
+            errno!(EINVAL)
+        );
+
+        // Valid optional arguments: explicit 0 and 2 flags, plus hex / empty ("-") salt decoding.
+        let p0 = parse_verity_params(&format!("1 7:0 7:1 4096 4096 1 0 sha256 {root} aa 0"))
+            .expect("0 optional args");
+        assert_eq!(p0.optional_params, DmVerityTargetOptionalParams::default());
+        assert_eq!(p0.root_digest, vec![0u8; 32]);
+        assert_eq!(p0.salt, vec![0xaa]);
+
+        let p_no_salt = parse_verity_params(&format!("1  7:0  7:1  4096 4096 1 0 sha256 {root} -"))
+            .expect("empty salt with extra spaces");
+        assert_eq!(p_no_salt.root_digest, vec![0u8; 32]);
+        assert!(p_no_salt.salt.is_empty());
+
+        let p2 = parse_verity_params(&format!(
+            "1 7:0 7:1 4096 4096 1 0 sha256 {root} aabb 2 ignore_zero_blocks restart_on_corruption"
+        ))
+        .expect("2 optional args");
+        assert!(p2.optional_params.ignore_zero_blocks);
+        assert!(p2.optional_params.restart_on_corruption);
+        assert_eq!(p2.salt, vec![0xaa, 0xbb]);
+
+        // "-", wrong-length, odd-length, or non-hex root digests and odd-length salts are rejected.
+        let odd_root = "0".repeat(63);
+        let non_hex_root = "zz".repeat(32);
+        let short_root = "01".repeat(31);
+        let long_root = "01".repeat(33);
+        for bad_hex in [
+            "1 7:0 7:1 4096 4096 1 0 sha256 - aa".to_string(),
+            format!("1 7:0 7:1 4096 4096 1 0 sha256 {odd_root} aa"),
+            format!("1 7:0 7:1 4096 4096 1 0 sha256 {non_hex_root} aa"),
+            format!("1 7:0 7:1 4096 4096 1 0 sha256 {short_root} aa"),
+            format!("1 7:0 7:1 4096 4096 1 0 sha256 {long_root} aa"),
+            format!("1 7:0 7:1 4096 4096 1 0 sha512 {root} aa"),
+            format!("1 7:0 7:1 4096 4096 1 0 sha256 {root} a"),
+        ] {
+            assert_eq!(
+                parse_verity_params(&bad_hex).unwrap_err(),
+                errno!(EINVAL),
+                "bad_hex={bad_hex:?}"
+            );
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_open_device_validation() {
+        spawn_kernel_and_run(async |current_task| {
+            install_test_block_devices(
+                current_task,
+                vec![(0, vec![0u8; 4096]), (1, vec![0u8; 4096])],
+            );
+
+            // Register DEVICE_MAPPER_MAJOR for testing 254:N lookup (both /dev/dm-0 and
+            // /dev/block/dm-1 fallback).
+            device_mapper_init(current_task.kernel()).expect("device_mapper_init");
+
+            let dev_dir = current_task.lookup_path_from_root("/dev".into()).expect("/dev");
+            let block_dir =
+                current_task.lookup_path_from_root("/dev/block".into()).expect("/dev/block");
+
+            // Symlink to a block device must resolve and succeed.
+            block_dir
+                .create_symlink(current_task, "loop0-link".into(), "/dev/loop0".into())
+                .expect("create /dev/block/loop0-link");
+
+            // Remove /dev/loop1 so "7:1" exercises the /dev/block/loop1 fallback path.
+            dev_dir
+                .unlink(
+                    current_task,
+                    "loop1".into(),
+                    UnlinkKind::NonDirectory,
+                    DirectoryMode::AllowAny,
+                )
+                .expect("unlink /dev/loop1");
+
+            // Create /dev/dm-0 (primary) and /dev/block/dm-1 (fallback only).
+            dev_dir
+                .create_node(
+                    current_task,
+                    "dm-0".into(),
+                    mode!(IFBLK, 0o600),
+                    DeviceId::new(DEVICE_MAPPER_MAJOR, 0),
+                )
+                .expect("create /dev/dm-0");
+            block_dir
+                .create_node(
+                    current_task,
+                    "dm-1".into(),
+                    mode!(IFBLK, 0o600),
+                    DeviceId::new(DEVICE_MAPPER_MAJOR, 1),
+                )
+                .expect("create /dev/block/dm-1");
+
+            // Create /dev/loop2 with a mismatched rdev (minor 99) so "7:2" exercises the
+            // `info.rdev != expected_dev_id` check without opening the node.
+            dev_dir
+                .create_node(
+                    current_task,
+                    "loop2".into(),
+                    mode!(IFBLK, 0o600),
+                    DeviceId::new(LOOP_MAJOR, 99),
+                )
+                .expect("create mismatched /dev/loop2");
+
+            // Valid formats: /dev/loopN, /dev/block/loopN, symlink, and MAJOR:MINOR.
+            for path in ["/dev/loop0", "/dev/block/loop0", "/dev/block/loop0-link", "7:0"] {
+                let (dev_id, _handle) =
+                    open_device(current_task, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+                assert_eq!(dev_id, DeviceId::new(LOOP_MAJOR, 0), "{path}");
+            }
+
+            // Fallback path for LOOP_MAJOR ("7:1" -> /dev/block/loop1).
+            let (dev_id, _handle) = open_device(current_task, "7:1").expect("7:1 fallback");
+            assert_eq!(dev_id, DeviceId::new(LOOP_MAJOR, 1));
+
+            // DEVICE_MAPPER_MAJOR lookup: primary /dev/dm-0 and fallback /dev/block/dm-1.
+            let (dev_id, _handle) = open_device(current_task, "254:0").expect("254:0 primary");
+            assert_eq!(dev_id, DeviceId::new(DEVICE_MAPPER_MAJOR, 0));
+            let (dev_id, _handle) = open_device(current_task, "254:1").expect("254:1 fallback");
+            assert_eq!(dev_id, DeviceId::new(DEVICE_MAPPER_MAJOR, 1));
+
+            // Mismatched rdev must be rejected with ENODEV.
+            assert_eq!(open_device(current_task, "7:2").unwrap_err(), errno!(ENODEV));
+
+            // Non-block nodes (char device without registered driver, regular file, and FIFO)
+            // must return ENOTBLK without opening or blocking.
+            assert_eq!(open_device(current_task, "/dev/null").unwrap_err(), errno!(ENOTBLK));
+            assert_eq!(open_device(current_task, "/tmp/regular").unwrap_err(), errno!(ENOTBLK));
+            assert_eq!(open_device(current_task, "/tmp/fifo").unwrap_err(), errno!(ENOTBLK));
+
+            // Relative path containing a colon resolves as a filesystem path, not MAJOR:MINOR.
+            let root = current_task.fs().root();
+            root.create_node(
+                current_task,
+                "blk:0".into(),
+                mode!(IFBLK, 0o600),
+                DeviceId::new(LOOP_MAJOR, 0),
+            )
+            .expect("create ./blk:0");
+            let (dev_id, _handle) = open_device(current_task, "./blk:0").expect("./blk:0");
+            assert_eq!(dev_id, DeviceId::new(LOOP_MAJOR, 0));
+            assert_eq!(open_device(current_task, "./missing:0").unwrap_err(), errno!(ENOENT));
+
+            // Malformed paths and MAJOR:MINOR strings must return errors without panicking.
+            assert_eq!(open_device(current_task, "").unwrap_err(), errno!(EINVAL));
+            assert_eq!(open_device(current_task, "/dev/loop").unwrap_err(), errno!(ENOENT));
+            assert_eq!(open_device(current_task, "/dev/loopbad").unwrap_err(), errno!(ENOENT));
+            assert_eq!(open_device(current_task, "/dev/foo:bar").unwrap_err(), errno!(ENOENT));
+            assert_eq!(open_device(current_task, "7:bad").unwrap_err(), errno!(EINVAL));
+            assert_eq!(open_device(current_task, "7:0:1").unwrap_err(), errno!(EINVAL));
+            assert_eq!(open_device(current_task, ":0").unwrap_err(), errno!(EINVAL));
+            assert_eq!(open_device(current_task, "7:").unwrap_err(), errno!(EINVAL));
+            assert_eq!(open_device(current_task, "-7:0").unwrap_err(), errno!(EINVAL));
+            assert_eq!(
+                open_device(current_task, "7:99999999999999999999").unwrap_err(),
+                errno!(EINVAL)
+            );
+            assert_eq!(open_device(current_task, "1:3").unwrap_err(), errno!(ENODEV));
+            assert_eq!(open_device(current_task, "8:0").unwrap_err(), errno!(ENODEV));
+            assert_eq!(open_device(current_task, "7:99").unwrap_err(), errno!(ENOENT));
+
+            // Access checks enforced on open (`MountFlags::NODEV` and unprivileged creds).
+            let nodev_dir = root
+                .create_node(current_task, "nodev_mnt".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create /nodev_mnt");
+            nodev_dir
+                .mount(
+                    WhatToMount::Fs(TmpFs::new_fs(current_task.kernel())),
+                    MountpointFlags::NODEV,
+                )
+                .expect("mount nodev tmpfs");
+            let mounted_nodev =
+                current_task.lookup_path_from_root("/nodev_mnt".into()).expect("/nodev_mnt");
+            mounted_nodev
+                .create_node(
+                    current_task,
+                    "loop0".into(),
+                    mode!(IFBLK, 0o600),
+                    DeviceId::new(LOOP_MAJOR, 0),
+                )
+                .expect("create /nodev_mnt/loop0");
+            assert_eq!(open_device(current_task, "/nodev_mnt/loop0").unwrap_err(), errno!(EACCES));
+
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            let unpriv_err = open_device(current_task, "/dev/loop0").unwrap_err();
+            current_task.set_creds(Credentials::clone(&Credentials::root()));
+            assert_eq!(unpriv_err, errno!(EACCES));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_parse_parameter_string_bounds_and_short_hash_device() {
+        spawn_kernel_and_run(async |current_task| {
+            let block_size = 4096usize;
+            let data = vec![0x42u8; block_size * 2];
+            let salt = b"\xaa\xbb";
+            let (tree, root_hex) = build_sha256_merkle_tree(&data, block_size, salt);
+            let short_tree = tree[..block_size / 2].to_vec();
+            let mut combined_data_and_tree = data.clone();
+            combined_data_and_tree.extend_from_slice(&tree);
+
+            install_test_block_devices(
+                current_task,
+                vec![
+                    (0, data.clone()),
+                    (1, tree),
+                    (2, short_tree),
+                    (4, combined_data_and_tree),
+                ],
+            );
+            device_mapper_init(current_task.kernel()).expect("device_mapper_init");
+            let registry = current_task.kernel().expando.get::<DeviceMapperRegistry>();
+            let dm_control = anon_test_file(
+                current_task,
+                Box::new(DeviceMapper::new(registry.clone())),
+                OpenFlags::RDWR,
+            );
+            let page_addr = do_mmap(
+                current_task,
+                UserAddress::default(),
+                *PAGE_SIZE as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                FdNumber::from_raw(-1),
+                0,
+            )
+            .expect("mmap scratch page");
+            let mut create_io = uapi::dm_ioctl {
+                version: [DM_VERSION_MAJOR, DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL],
+                data_size: std::mem::size_of::<uapi::dm_ioctl>() as u32,
+                ..Default::default()
+            };
+            for (dst, &b) in create_io.name.iter_mut().zip(b"dm-self-hash\0") {
+                *dst = b as std::ffi::c_char;
+            }
+            current_task
+                .write_object(UserRef::<uapi::dm_ioctl>::new(page_addr), &create_io)
+                .expect("write DM_DEV_CREATE ioctl");
+            dm_control
+                .ops()
+                .ioctl(&dm_control, current_task, DM_DEV_CREATE, page_addr.into())
+                .expect("DM_DEV_CREATE dm-self-hash");
+            let dm_device = registry.get(&create_io).expect("get dm-self-hash");
+            let dev_dir = current_task.lookup_path_from_root("/dev".into()).expect("/dev");
+            dev_dir
+                .create_node(
+                    current_task,
+                    "dm-0".into(),
+                    mode!(IFBLK, 0o600),
+                    dm_device.number,
+                )
+                .expect("create /dev/dm-0");
+
+            // Invalid block sizes (0, <= hash_size, non-power-of-two, out of range).
+            for (dbs, hbs, algo, digest) in [
+                ("0", "4096", "sha256", root_hex.as_str()),
+                ("4096", "0", "sha256", root_hex.as_str()),
+                ("4096", "1", "sha256", root_hex.as_str()),
+                ("4096", "32", "sha256", root_hex.as_str()),
+                ("4096", "64", "sha512", &"00".repeat(64)),
+                ("256", "4096", "sha256", root_hex.as_str()),
+                ("4096", "256", "sha256", root_hex.as_str()),
+                ("513", "4096", "sha256", root_hex.as_str()),
+                ("4096", "4097", "sha256", root_hex.as_str()),
+                ("131072", "4096", "sha256", root_hex.as_str()),
+                ("4096", "131072", "sha256", root_hex.as_str()),
+            ] {
+                let param = format!("1 7:0 7:1 {dbs} {hbs} 2 0 {algo} {digest} aabb");
+                assert_eq!(
+                    parse_parameter_string(current_task, &dm_device, "verity", &param).unwrap_err(),
+                    errno!(EINVAL),
+                    "expected EINVAL for dbs={dbs}, hbs={hbs}, algo={algo}"
+                );
+            }
+
+            // Individually valid but unequal data_block_size and hash_block_size return ENOTSUP.
+            for (dbs, hbs) in [("4096", "512"), ("512", "4096")] {
+                let param = format!("1 7:0 7:1 {dbs} {hbs} 2 0 sha256 {root_hex} aabb");
+                assert_eq!(
+                    parse_parameter_string(current_task, &dm_device, "verity", &param).unwrap_err(),
+                    errno!(ENOTSUP),
+                    "expected ENOTSUP for dbs={dbs}, hbs={hbs}"
+                );
+            }
+
+            // Malformed root_digest or salt must fail with EINVAL before opening devices (passing
+            // nonexistent device paths that would otherwise return ENOENT).
+            for (digest, salt_str) in [("-", "aabb"), (root_hex.as_str(), "zzzz")] {
+                let param = format!(
+                    "1 /nonexistent/data /nonexistent/hash 4096 4096 2 0 sha256 {digest} {salt_str}"
+                );
+                assert_eq!(
+                    parse_parameter_string(current_task, &dm_device, "verity", &param).unwrap_err(),
+                    errno!(EINVAL),
+                    "expected fast-fail EINVAL for digest={digest}, salt={salt_str}"
+                );
+            }
+
+            // Overflowing end_offset (exceeding isize::MAX / MAX_LFS_FILESIZE) must also fail
+            // with EINVAL before opening devices.
+            let max_offset_hash_start = (isize::MAX as u64) / 4096;
+            let overflow_end_param = format!(
+                "1 /nonexistent/data /nonexistent/hash 4096 4096 2 {max_offset_hash_start} sha256 {root_hex} aabb"
+            );
+            assert_eq!(
+                parse_parameter_string(current_task, &dm_device, "verity", &overflow_end_param)
+                    .unwrap_err(),
+                errno!(EINVAL)
+            );
+
+            // Zero data blocks.
+            assert_eq!(
+                parse_parameter_string(
+                    current_task,
+                    &dm_device,
+                    "verity",
+                    &format!("1 7:0 7:1 4096 4096 0 0 sha256 {root_hex} aabb"),
+                )
+                .unwrap_err(),
+                errno!(EINVAL)
+            );
+
+            // Overflowing num_data_blocks, overflowing hash_start_block, and leaf_nodes_size cap.
+            for (num_blocks, hash_start) in [
+                (u64::MAX.to_string(), "0".to_string()),
+                ((u64::MAX / 4096 + 1).to_string(), "0".to_string()),
+                ("1000000000".to_string(), "0".to_string()),
+                ("2".to_string(), u64::MAX.to_string()),
+                ("2".to_string(), (u64::MAX / 4096).to_string()),
+            ] {
+                let param =
+                    format!("1 7:0 7:1 4096 4096 {num_blocks} {hash_start} sha256 {root_hex} aabb");
+                assert_eq!(
+                    parse_parameter_string(current_task, &dm_device, "verity", &param).unwrap_err(),
+                    errno!(EINVAL),
+                    "expected EINVAL for num_blocks={num_blocks}, hash_start={hash_start}"
+                );
+            }
+
+            // Self-referential dm device in hash_device_path (254:0) must fail with ELOOP inside
+            // both parse_parameter_string and DM_TABLE_LOAD without deadlocking or tripping
+            // LockDep.
+            let self_hash_param = format!("1 7:0 254:0 4096 4096 2 0 sha256 {root_hex} aabb");
+            assert_eq!(
+                parse_parameter_string(current_task, &dm_device, "verity", &self_hash_param)
+                    .unwrap_err(),
+                errno!(ELOOP)
+            );
+            let mut param_bytes = self_hash_param.into_bytes();
+            param_bytes.push(0);
+            let ioctl_size = std::mem::size_of::<uapi::dm_ioctl>();
+            let spec_size = std::mem::size_of::<uapi::dm_target_spec>();
+            let target_next = (spec_size + param_bytes.len()).next_multiple_of(8);
+            let mut spec = uapi::dm_target_spec {
+                sector_start: 0,
+                length: (data.len() as u64) / SECTOR_SIZE,
+                next: target_next as u32,
+                ..Default::default()
+            };
+            for (dst, &b) in spec.target_type.iter_mut().zip(b"verity\0") {
+                *dst = b as std::ffi::c_char;
+            }
+            let load_io = uapi::dm_ioctl {
+                version: [DM_VERSION_MAJOR, DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL],
+                name: create_io.name,
+                flags: DM_READONLY_FLAG,
+                target_count: 1,
+                data_start: ioctl_size as u32,
+                data_size: (ioctl_size + target_next) as u32,
+                ..Default::default()
+            };
+            let spec_addr = (page_addr + ioctl_size).expect("spec_addr");
+            let params_addr = (spec_addr + spec_size).expect("params_addr");
+            current_task
+                .write_object(UserRef::<uapi::dm_ioctl>::new(page_addr), &load_io)
+                .expect("write DM_TABLE_LOAD ioctl");
+            current_task
+                .write_object(UserRef::<uapi::dm_target_spec>::new(spec_addr), &spec)
+                .expect("write dm_target_spec");
+            current_task.write_memory(params_addr, &param_bytes).expect("write params");
+            assert_eq!(
+                dm_control
+                    .ops()
+                    .ioctl(&dm_control, current_task, DM_TABLE_LOAD, page_addr.into())
+                    .unwrap_err(),
+                errno!(ELOOP)
+            );
+            {
+                let state = dm_device.state.lock();
+                assert!(state.inactive_table.is_none());
+                assert!(!state.flags.contains(DeviceMapperFlags::READONLY));
+                assert_eq!(state.get_flags(), DeviceMapperFlags::empty());
+            }
+
+            // Short hash device read (only 2048 bytes available when 4096 required) and offset past
+            // EOF must return EINVAL without hitting debug_assert!.
+            assert_eq!(
+                parse_parameter_string(
+                    current_task,
+                    &dm_device,
+                    "verity",
+                    &format!("1 7:0 7:2 4096 4096 2 0 sha256 {root_hex} aabb"),
+                )
+                .unwrap_err(),
+                errno!(EINVAL)
+            );
+            assert_eq!(
+                parse_parameter_string(
+                    current_task,
+                    &dm_device,
+                    "verity",
+                    &format!("1 7:0 7:1 4096 4096 2 100 sha256 {root_hex} aabb"),
+                )
+                .unwrap_err(),
+                errno!(EINVAL)
+            );
+
+            // Valid verity parameters parse and format optional flags cleanly.
+            let valid_param = format!(
+                "1 /dev/block/loop0 /dev/loop1 4096 4096 2 0 sha256 {root_hex} aabb 2 ignore_zero_blocks restart_on_corruption"
+            );
+            let TargetType::Verity(target) =
+                parse_parameter_string(current_task, &dm_device, "verity", &valid_param)
+                    .expect("valid verity target")
+            else {
+                panic!("expected verity target");
+            };
+            assert_eq!(
+                target.parameter_string(),
+                format!(
+                    "1 7:0 7:1 4096 4096 2 0 sha256 {root_hex} aabb 2 ignore_zero_blocks restart_on_corruption"
+                )
+            );
+
+            // Shared data/hash block device (equal paths) must reuse the single opened file and
+            // read the Merkle tree from `hash_start > 0`.
+            let shared_param =
+                format!("1 /dev/loop4 /dev/loop4 4096 4096 2 2 sha256 {root_hex} aabb");
+            let TargetType::Verity(shared_target) =
+                parse_parameter_string(current_task, &dm_device, "verity", &shared_param)
+                    .expect("shared data/hash verity target")
+            else {
+                panic!("expected verity target");
+            };
+            assert_eq!(
+                shared_target.parameter_string(),
+                format!("1 7:4 7:4 4096 4096 2 2 sha256 {root_hex} aabb")
+            );
+            shared_target
+                .verifier
+                .verify(0, &data[..block_size])
+                .expect("verify block 0 on shared device");
+            shared_target
+                .verifier
+                .verify(block_size, &data[block_size..])
+                .expect("verify block 1 on shared device");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_verity_single_data_block_zero_level_tree() {
+        spawn_kernel_and_run(async |current_task| {
+            let block_size = 4096usize;
+            let data = vec![0x37u8; block_size];
+            let salt = b"\xaa\xbb";
+
+            let mut sha256 = Sha256::default();
+            sha256.update(salt);
+            sha256.update(&data);
+            let root_sha256 = hex::encode(&sha256.finish().bytes());
+
+            let mut sha512 = Sha512::default();
+            sha512.update(salt);
+            sha512.update(&data);
+            let root_sha512 = hex::encode(&sha512.finish().bytes());
+
+            let mut corrupted_data = data.clone();
+            corrupted_data[0] ^= 0xff;
+
+            // Hash device (7:1) is completely empty (0 bytes) to confirm no hash reads occur.
+            install_test_block_devices(
+                current_task,
+                vec![(0, data.clone()), (1, Vec::new()), (2, corrupted_data)],
+            );
+            let dm_device = new_dm_device(None, false);
+
+            // Device-path validation still applies to hash_device_path when num_data_blocks == 1.
+            let bad_hash_param =
+                format!("1 7:0 /nonexistent/hash 4096 4096 1 0 sha256 {root_sha256} aabb");
+            assert_eq!(
+                parse_parameter_string(current_task, &dm_device, "verity", &bad_hash_param)
+                    .unwrap_err(),
+                errno!(ENOENT)
+            );
+
+            let open_single_block_verity = |target_type: TargetType| {
+                let table = DmDeviceTable {
+                    targets: vec![DmDeviceTarget {
+                        sector_start: 0,
+                        length: (block_size as u64) / SECTOR_SIZE,
+                        status: 0,
+                        name: [0; DM_MAX_TYPE_NAME as usize],
+                        target_type,
+                    }],
+                    readonly: true,
+                };
+                let dev = new_dm_device(Some(table), false);
+                open_dm_device_file(current_task, &dev, OpenFlags::RDONLY)
+            };
+
+            // Both SHA-256 and SHA-512 single-block targets load cleanly with a 0-byte hash
+            // device (even with non-zero hash_start_block) and verify block 0 directly against
+            // root_digest.
+            for (algo, root_hex, hash_start) in
+                [("sha256", root_sha256.as_str(), 0), ("sha512", root_sha512.as_str(), 100)]
+            {
+                let param = format!(
+                    "1 7:0 7:1 {block_size} {block_size} 1 {hash_start} {algo} {root_hex} aabb"
+                );
+                let target_type =
+                    parse_parameter_string(current_task, &dm_device, "verity", &param)
+                        .unwrap_or_else(|e| panic!("single-block {algo} failed: {e:?}"));
+
+                let dm_file = open_single_block_verity(target_type);
+                let mut out = VecOutputBuffer::new(block_size);
+                assert_eq!(dm_file.ops().read(&dm_file, current_task, 0, &mut out), Ok(block_size));
+                assert_eq!(out.data(), data.as_slice());
+            }
+
+            // Corrupted data on block 0 must fail verification on read.
+            let corrupt_param =
+                format!("1 7:2 7:1 {block_size} {block_size} 1 0 sha256 {root_sha256} aabb");
+            let corrupt_target_type =
+                parse_parameter_string(current_task, &dm_device, "verity", &corrupt_param)
+                    .expect("single-block corrupted data loads");
+            let corrupt_file = open_single_block_verity(corrupt_target_type);
+            let mut corrupt_out = VecOutputBuffer::new(block_size);
+            assert_eq!(
+                corrupt_file.ops().read(&corrupt_file, current_task, 0, &mut corrupt_out),
+                error!(EINVAL)
+            );
+
+            // Mismatched root_digest loads (0-level tree has no hash tree) and rejects reads.
+            let bad_root = "00".repeat(32);
+            let mismatch_param =
+                format!("1 7:0 7:1 {block_size} {block_size} 1 0 sha256 {bad_root} aabb");
+            let mismatch_target_type =
+                parse_parameter_string(current_task, &dm_device, "verity", &mismatch_param)
+                    .expect("single-block mismatch loads");
+            let mismatch_file = open_single_block_verity(mismatch_target_type);
+            let mut mismatch_out = VecOutputBuffer::new(block_size);
+            assert_eq!(
+                mismatch_file.ops().read(&mismatch_file, current_task, 0, &mut mismatch_out),
+                error!(EINVAL)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_parse_parameter_string_multilevel_and_partial_reads() {
+        spawn_kernel_and_run(async |current_task| {
+            // 2049 blocks of 512 bytes with SHA-256 (16 hashes/block) yields:
+            // - leaf layer: ceil(2049 / 16) = 129 blocks = 66,048 bytes
+            // - preceding levels: level 1 = ceil(129 / 16) = 9 blocks, level 0 = 1 block
+            //   -> preceding_tree_size = 10 * 512 = 5,120 bytes (> 0).
+            let block_size = 512usize;
+            let num_blocks = 2049usize;
+            let data: Vec<u8> = (0..(block_size * num_blocks)).map(|i| (i % 251) as u8).collect();
+            let salt = b"\xaa\xbb";
+            let (tree, root_hex) = build_sha256_merkle_tree(&data, block_size, salt);
+            let leaf_nodes_size = 129 * block_size;
+            assert_eq!(
+                size_of_merkle_tree_preceding_leaf_nodes(
+                    leaf_nodes_size as u64,
+                    32,
+                    block_size as u64,
+                ),
+                Ok((10 * block_size) as u64)
+            );
+            assert_eq!(tree.len(), (10 + 129) * block_size);
+
+            // Minor 1 serves full reads; minor 2 caps each read at 10,000 bytes to exercise
+            // partial reads accumulating across multiple `read_at` calls.
+            install_test_block_devices_with_caps(
+                current_task,
+                vec![(0, data.clone(), None), (1, tree.clone(), None), (2, tree, Some(10_000))],
+            );
+            device_mapper_init(current_task.kernel()).expect("device_mapper_init");
+            let dm_device = current_task
+                .kernel()
+                .expando
+                .get::<DeviceMapperRegistry>()
+                .get_or_create_by_minor(current_task, 0)
+                .expect("dm-0");
+
+            for hash_minor in [1u32, 2u32] {
+                let param = format!(
+                    "1 7:0 7:{hash_minor} {block_size} {block_size} {num_blocks} 0 sha256 {root_hex} aabb"
+                );
+                let TargetType::Verity(target) =
+                    parse_parameter_string(current_task, &dm_device, "verity", &param)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "multilevel parse failed for hash_minor={hash_minor}: {e:?}"
+                            )
+                        })
+                else {
+                    panic!("expected verity target");
+                };
+                target.verifier.verify(0, &data[..block_size]).expect("verify first block");
+                let last_offset = (num_blocks - 1) * block_size;
+                target
+                    .verifier
+                    .verify(last_offset, &data[last_offset..])
+                    .expect("verify last block");
+            }
         })
         .await;
     }
