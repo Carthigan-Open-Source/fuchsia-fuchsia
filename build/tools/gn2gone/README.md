@@ -36,10 +36,14 @@ gn2gone empty-groups [--json]
 
 # Unsync READY directories (all of them, or the ones listed; --waves repeats
 # until no READY directories remain). Edits the working tree only; review,
-# then commit each repository yourself.
+# then commit each repository yourself. --dry-run prints the edits instead.
 gn2gone unsync //sdk/fidl/fuchsia.nand
 gn2gone unsync --waves
+gn2gone unsync --dry-run
 ```
+
+`-o <file>` writes any command's report (for example `scan --json`) to a file
+instead of stdout, which keeps it clean of `fx bazel run`'s own output.
 
 Build and run with Bazel:
 
@@ -51,11 +55,19 @@ fx bazel run --config=host //build/tools/gn2gone -- --fuchsia_dir "$FUCHSIA_DIR"
 
 | State | Meaning |
 |---|---|
-| `READY` | Nothing in GN references the synced targets, except test groups (`group("tests")` / `group("*_tests")`) whose tests are also run through a `bazel_test_suite()`. |
+| `READY` | Nothing in GN references the synced targets, except test groups (`group("tests")` / `group("*_tests")` / `group("*-tests")`, but not `ctf-tests`, `bootfs-tests`, `kernel-tests`, or `phys-tests`, whose entries release archives and boot images collect) whose tests are also run through a `bazel_test_suite()`, or the synced sections of the other directories of its cycle unit (see below). |
 | `BLOCKED_DUAL_TESTED` | No GN consumers, but synced tests here (run by GN test groups, or synced while their GN package is still `# @bazel2gn:skip`) test code that GN still builds: a hand-written library above the sentinel here, or a synced or hand-written target in a related directory (an ancestor directory, e.g. `//lib/foo` for `//lib/foo/tests`, or a sibling or `zircon/system/ulib/<name>` pair of a test-only directory, including via an above-sentinel forwarding `group`), or a non-test synced target in a descendant directory that the tests reach, directly or through a test helper there (e.g. `//lib/foo/cpp:impl` via `//lib/foo/cpp:unittests` for `//lib/foo`). Directories with a synced non-private library of their own aren't checked. Per the dual-run decision, GN test copies are removed together with the GN copy of the code under test, not before. |
 | `BLOCKED_TESTS_UNWIRED` | No GN consumers, but a synced test that a GN test group runs isn't run by any `bazel_test_suite()`, or a synced test group is how GN reaches hand-written GN tests (listed as `(GN-only, via :<group>)`). Unsyncing would silently drop them from CQ. |
 | `EMPTY_SENTINEL` | Nothing is synced below the sentinel (e.g. every rule is `# @bazel2gn:skip`), so there's nothing to unsync. |
 | `BLOCKED` | GN still references synced targets. `-v` or `query` lists each reference. |
+
+**Cycle units.** Synced directories that are blocked only by each other's
+synced sections (a cycle with no blocker from outside it) can't wait for each
+other. `scan` checks them as one unit: their synced sections are removed
+together, so references from them don't block, and the dual-test and wiring
+checks treat every member's synced targets as leaving GN. If every member
+passes, each is `READY` and lists the others (`unit` in `--json`); otherwise
+all stay `BLOCKED`. `unsync` only unsyncs a unit whole.
 
 A `READY` directory is unsynced in one of two ways:
 
@@ -89,10 +101,26 @@ stripped annotation or attribute.
 *   **Labels built at evaluation time.** A label written in pieces
     (`"//sdk/lib/$name"`, `"//tools/" + x`, `"//sdk/fidl/fuchsia.$x"`) blocks
     every sentinel directory whose path starts with the static text, up to 50
-    directories. If only the target name is dynamic (`"//dir:$x"`), it blocks
+    directories. All static operands at the start of a `+` chain count
+    (`"//a/" + "b/" + x` starts with `//a/b/`). The static text after the
+    last dynamic part narrows that, before the 50-directory cap: if it has a
+    `:`, the directory must end with the text before the `:` (`"//vendor/" +
+    x + "/build/testing/isolated:allowlist"` only blocks
+    `//vendor/*/build/testing/isolated`); otherwise, if it has a `/`, the
+    directory must contain it after the static start. This assumes the
+    dynamic part holds no `:`. If only the target name is dynamic
+    (`"//dir:$x"`), it blocks
     that directory. Relative labels with a dynamic part (`"sub/$x:tests"`,
     `"tests/" + name`) are handled the same way, relative to the containing
-    file. A string that starts with the dynamic part (`"$foo"`,
+    file. In those, a variable that the same file definitely assigns before
+    the use (on every file-scope path, only with `=`, not in a target,
+    template, `declare_args()`, `set_defaults()`, or loop, not with `+=`,
+    not as a `foreach` variable, with no `forward_variables_from()` outside
+    templates, and for non-`_` variables with no later `import()`) is
+    replaced by each of its values, outside templates:
+    `crashpad_buildconfig.gni`'s
+    `"../../../$_mini_chromium_source_root"` no longer blocks every
+    `//third_party` directory. Imports aren't followed. A string that starts with the dynamic part (`"$foo"`,
     `"$dir:bin"`), or that is appended to an existing value (`x += ".$suffix"`,
     `out += "." + ext`, `dir + ":tests"`; absolute labels excepted), can't be
     placed and blocks nothing; when it iterates over a
@@ -118,7 +146,9 @@ stripped annotation or attribute.
     `B` is unsynced: `gn2gone` never edits another directory's below-sentinel
     section, because bazel2gn owns it. Pass `unsync --waves` to peel waves
     repeatedly until no `READY` directories remain, or unsync `B` and run
-    `scan` again.
+    `scan` again. Cycles are handled as units (see "Directory states").
+    `--dry-run` can't preview later waves, which are planned from the
+    previous wave's edits; point `--fuchsia_dir` at a scratch copy instead.
 *   **Test wiring is approximate.** A test counts as wired if a
     `bazel_test_suite()`'s `tests` covers it, and no `exclude_tests` entry of
     the same target matches it. A recursive pattern (`//pkg/...`)
@@ -152,8 +182,8 @@ stripped annotation or attribute.
 *   [`cmd/main.go`](./cmd/main.go): CLI with `scan`, `query`, `empty-groups`,
     and `unsync`.
     Flags: `--fuchsia_dir` (default `$FUCHSIA_DIR`), `--gn_bin` (default: the
-    prebuilt under `--fuchsia_dir`), `--json`, `-v`, `--waves`, `--workers`,
-    `--batch`.
+    prebuilt under `--fuchsia_dir`), `--json`, `-o`, `-v`, `--waves`,
+    `--dry-run`, `--workers`, `--batch`.
 *   [`load.go`](./load.go): `Load()` lists GN files, parses them, and builds
     the `Index`.
 *   [`gnast.go`](./gnast.go): `ParseFiles()` runs `gn format --dump-tree=json`
@@ -165,18 +195,18 @@ stripped annotation or attribute.
     directories and targets (`Ref`, with `How` and `Tier`).
 *   [`testwiring.go`](./testwiring.go): `TestWiring` computes which Bazel
     targets `bazel_test_suite()`s run.
-*   [`scan.go`](./scan.go): `Index.Scan()`, `ScanAll()`, `Query()`;
-    `DirReport`, `Reference`, `State`, `Mode`.
+*   [`scan.go`](./scan.go): `Index.Scan()`, `ScanAll()` (with cycle units),
+    `Query()`; `DirReport`, `Reference`, `State`, `Mode`.
 *   [`emptygroups.go`](./emptygroups.go): `Index.EmptyGroups()`, `EmptyGroup`
     (read-only discovery of hand-written empty test groups and their callers).
-*   [`unsync.go`](./unsync.go): `Index.PlanUnsync()`, `Plan.Apply()`, and
-    `UnsyncWaves()`.
+*   [`unsync.go`](./unsync.go): `Index.PlanUnsync()`, `Plan.Apply()`,
+    `Plan.EditLines()`, and `UnsyncWaves()`.
 
 ## Invariants
 
 *   **No false READY over a missed reference.** When a string might name a
     synced target, it blocks. Only these are exempt: references from the
-    directory's own below-sentinel section, Bazel labels (`bazel_target`,
+    directory's own below-sentinel section (or its cycle unit's), Bazel labels (`bazel_target`,
     `bazel_targets`, `bazel_test_suite`'s `tests` / `exclude_tests` /
     `host_tests` / `target_tests`), and entries for synced tests in hand-written
     test groups (not below another sentinel) whose tests are wired.

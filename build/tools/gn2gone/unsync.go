@@ -10,6 +10,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -61,7 +62,8 @@ type Plan struct {
 }
 
 // PlanUnsync plans the edits for `reports`. Directories that are not READY
-// are skipped.
+// are skipped, and so is a cycle unit member (DirReport.Unit) unless every
+// member of its unit is in `reports` and READY.
 func (idx *Index) PlanUnsync(reports []*DirReport) *Plan {
 	p := &Plan{
 		Truncates:     map[string]int{},
@@ -69,18 +71,36 @@ func (idx *Index) PlanUnsync(reports []*DirReport) *Plan {
 		BazelEdits:    map[string]*BazelEdit{},
 		Skipped:       map[string]string{},
 	}
-	deleted := map[string]bool{}
+	ready := map[string]bool{}
 	for _, rep := range reports {
-		if rep.State == StateReady && rep.Mode == ModeDeleteBuildGN {
-			deleted[path.Join(rep.Dir, "BUILD.gn")] = true
+		if rep.State == StateReady {
+			ready[rep.Dir] = true
 		}
 	}
-	var bazelFollowUps []string
+	var planned []*DirReport
+	deleted := map[string]bool{}
 	for _, rep := range reports {
 		if rep.State != StateReady {
 			p.Skipped[rep.Dir] = string(rep.State)
 			continue
 		}
+		var missing []string
+		for _, m := range rep.Unit {
+			if !ready[m] {
+				missing = append(missing, "//"+m)
+			}
+		}
+		if len(missing) > 0 {
+			p.Skipped[rep.Dir] = fmt.Sprintf("READY only together with its cycle unit; also unsync %s", strings.Join(missing, ", "))
+			continue
+		}
+		planned = append(planned, rep)
+		if rep.Mode == ModeDeleteBuildGN {
+			deleted[path.Join(rep.Dir, "BUILD.gn")] = true
+		}
+	}
+	var bazelFollowUps []string
+	for _, rep := range planned {
 		gnFile := path.Join(rep.Dir, "BUILD.gn")
 		switch rep.Mode {
 		case ModeDeleteBuildGN:
@@ -248,7 +268,11 @@ func (idx *Index) followUps(p *Plan, deleted map[string]bool, bazelFollowUps []s
 		}
 	}
 	// Private targets above a stripped sentinel that only the stripped
-	// section used.
+	// sections used.
+	planned := map[string]bool{}
+	for _, d := range p.Dirs {
+		planned[d] = true
+	}
 	for f := range p.Truncates {
 		fi := byPath[f]
 		if fi == nil {
@@ -259,7 +283,7 @@ func (idx *Index) followUps(p *Plan, deleted map[string]bool, bazelFollowUps []s
 			if t.Region != RegionAbove || t.Name == "" || !privateTarget(fi, t) {
 				continue
 			}
-			if !idx.usedOutsideSynced(dir, fi, t) {
+			if !idx.usedOutsideSynced(dir, t, planned) {
 				out = append(out, withGen(f, fmt.Sprintf("%s:%d %s was only used by the stripped targets; remove it if nothing else needs it", f, t.Line, enclosing(t))))
 			}
 		}
@@ -578,6 +602,31 @@ func privateTarget(fi *FileIndex, t *Target) bool {
 		}
 	}
 	return n > 0
+}
+
+// EditLines describes every edit the plan makes, one per line, without
+// making it: deleted and truncated BUILD.gn files, removed list entries, and
+// BUILD.bazel strips. Line numbers are from before Apply.
+func (p *Plan) EditLines() []string {
+	var out []string
+	for _, f := range p.Deletes {
+		out = append(out, "delete "+f)
+	}
+	for _, f := range slices.Sorted(maps.Keys(p.Truncates)) {
+		out = append(out, fmt.Sprintf("truncate %s at line %d (the sentinel and everything below it)", f, p.Truncates[f]))
+	}
+	for _, f := range slices.Sorted(maps.Keys(p.RemoveEntries)) {
+		es := append([]Reference(nil), p.RemoveEntries[f]...)
+		sortRefs(es)
+		for _, e := range es {
+			out = append(out, fmt.Sprintf("remove %s:%d %q", f, e.Line, e.Literal))
+		}
+	}
+	for _, f := range slices.Sorted(maps.Keys(p.BazelEdits)) {
+		be := p.BazelEdits[f]
+		out = append(out, fmt.Sprintf("strip %s: %d lines, %d trailing comments", f, len(be.DropLines), len(be.TrimComment)))
+	}
+	return out
 }
 
 // Files returns every file the plan touches, sorted.

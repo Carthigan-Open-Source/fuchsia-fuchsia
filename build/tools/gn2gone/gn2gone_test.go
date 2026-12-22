@@ -725,7 +725,7 @@ func TestUnsync(t *testing.T) {
 	if diff := cmp.Diff([]string{"lib/opaque", "lib/ready", "lib/strip", "lib/suite"}, plan.Dirs); diff != "" {
 		t.Errorf("plan.Dirs diff (-want +got):\n%s", diff)
 	}
-	if err := plan.Apply(context.Background(), root, findGN(t)); err != nil {
+	if err := plan.Apply(t.Context(), root, findGN(t)); err != nil {
 		t.Fatalf("Apply() error: %v", err)
 	}
 
@@ -2390,5 +2390,524 @@ func TestEmptyGroupsDynamicPrefixCap(t *testing.T) {
 	// and must be kept.
 	if diff := cmp.Diff([]string{"caller/BUILD.gn:4"}, got[0].DynamicCallers); diff != "" {
 		t.Errorf("DynamicCallers diff (-want +got):\n%s", diff)
+	}
+}
+
+// scanStates returns the state of every sentinel directory.
+func scanStates(idx *Index) map[string]State {
+	got := map[string]State{}
+	for _, r := range idx.ScanAll() {
+		got[r.Dir] = r.State
+	}
+	return got
+}
+
+// Synced directories blocked only by each other's synced sections are READY
+// as a unit, checked as a whole, and planned only together.
+func TestCycleUnits(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		// A plain two-directory cycle.
+		"a/BUILD.gn": sentinel + `source_set("a") {
+  deps = [ "//b" ]
+}
+`,
+		"b/BUILD.gn": sentinel + `source_set("b") {
+  deps = [ "//a" ]
+}
+`,
+		// A cycle with an outside reference stays BLOCKED.
+		"c/BUILD.gn": sentinel + `source_set("c") {
+  deps = [ "//d" ]
+}
+`,
+		"d/BUILD.gn": sentinel + `source_set("d") {
+  deps = [ "//c" ]
+}
+`,
+		"app/BUILD.gn": `executable("app") {
+  deps = [ "//c" ]
+}
+`,
+		// A cycle whose member has an unwired test stays BLOCKED.
+		"g/BUILD.gn": `group("tests") {
+  testonly = true
+  deps = [ ":g_test" ]
+}
+
+` + sentinel + `source_set("g") {
+  deps = [ "//h" ]
+}
+
+go_test("g_test") {
+}
+`,
+		"h/BUILD.gn": sentinel + `source_set("h") {
+  deps = [ "//g" ]
+}
+`,
+		// A three-directory unit.
+		"x/BUILD.gn": sentinel + `source_set("x") {
+  deps = [
+    "//x/sub:helper",
+    "//y",
+  ]
+}
+`,
+		"x/sub/BUILD.gn": sentinel + `source_set("helper") {
+  testonly = true
+}
+
+go_test("sub_test") {
+  deps = [ "//x" ]
+}
+`,
+		"y/BUILD.gn": sentinel + `source_set("y") {
+  deps = [ "//x" ]
+}
+`,
+		// p/testing's helper uses //p, whose tests run from a GN test group.
+		// Both leave GN together, so //p isn't GN-built code under test.
+		"p/BUILD.gn": `group("tests") {
+  testonly = true
+  deps = [ ":p_test" ]
+}
+
+` + sentinel + `source_set("p") {
+}
+
+go_test("p_test") {
+  deps = [ "//p/testing:helper" ]
+}
+`,
+		"p/BUILD.bazel": `go_test(name = "p_test")
+`,
+		"p/testing/BUILD.gn": sentinel + `source_set("helper") {
+  testonly = true
+  deps = [ "//p" ]
+}
+`,
+		"tools/BUILD.gn": `bazel_test_suite("bazel_tests") {
+  tests = [ "//p:p_test" ]
+}
+`,
+		// q/tests tests its sibling q/lib, which only q/tests and w (both in
+		// the unit) use, so q/lib isn't GN-built code under test. q/lib
+		// itself waits for the next wave.
+		"q/tests/BUILD.gn": sentinel + `go_test("q_test") {
+  deps = [
+    "//q/lib",
+    "//w",
+  ]
+}
+`,
+		"q/lib/BUILD.gn": sentinel + `source_set("lib") {
+}
+`,
+		"w/BUILD.gn": sentinel + `source_set("w") {
+  deps = [
+    "//q/lib",
+    "//q/tests:q_test",
+  ]
+}
+`,
+	})
+	idx := load(t, root)
+	want := map[string]State{
+		"a": StateReady, "b": StateReady,
+		"c": StateBlocked, "d": StateBlocked,
+		"g": StateBlocked, "h": StateBlocked,
+		"x": StateReady, "x/sub": StateReady, "y": StateReady,
+		"p": StateReady, "p/testing": StateReady,
+		"q/tests": StateReady, "w": StateReady, "q/lib": StateBlocked,
+	}
+	if diff := cmp.Diff(want, scanStates(idx)); diff != "" {
+		t.Errorf("states diff (-want +got):\n%s", diff)
+	}
+	units := map[string][]string{}
+	reps := idx.ScanAll()
+	for _, r := range reps {
+		if len(r.Unit) > 0 {
+			units[r.Dir] = r.Unit
+		}
+	}
+	wantUnits := map[string][]string{
+		"a": {"b"}, "b": {"a"},
+		"x": {"x/sub", "y"}, "x/sub": {"x", "y"}, "y": {"x", "x/sub"},
+		"p": {"p/testing"}, "p/testing": {"p"},
+		"q/tests": {"w"}, "w": {"q/tests"},
+	}
+	if diff := cmp.Diff(wantUnits, units); diff != "" {
+		t.Errorf("units diff (-want +got):\n%s", diff)
+	}
+	// Without w in the unit, q/tests tests code that w's synced section
+	// builds.
+	if got := idx.scan("q/tests", map[string]bool{"q/tests": true}); got.State != StateBlocked {
+		t.Errorf("scan(q/tests, {q/tests}).State = %s, want %s", got.State, StateBlocked)
+	}
+	if got := idx.gnBuiltUnderTest("q/tests", idx.Sentinel["q/tests"], nil, map[string]bool{"q/tests": true}); !slices.Equal(got, []string{"//q/lib:lib"}) {
+		t.Errorf("gnBuiltUnderTest(q/tests, {q/tests}) = %v, want [//q/lib:lib]", got)
+	}
+
+	// Planning part of a unit skips it.
+	var partial []*DirReport
+	for _, r := range reps {
+		if r.Dir == "a" || r.Dir == "x" || r.Dir == "y" {
+			partial = append(partial, r)
+		}
+	}
+	plan := idx.PlanUnsync(partial)
+	if len(plan.Dirs) != 0 {
+		t.Errorf("PlanUnsync(a, x, y).Dirs = %v, want none", plan.Dirs)
+	}
+	if got, want := plan.Skipped["a"], "READY only together with its cycle unit; also unsync //b"; got != want {
+		t.Errorf("Skipped[a] = %q, want %q", got, want)
+	}
+
+	plan = idx.PlanUnsync(reps)
+	if diff := cmp.Diff([]string{"a", "b", "p", "p/testing", "q/tests", "w", "x", "x/sub", "y"}, plan.Dirs); diff != "" {
+		t.Errorf("plan.Dirs diff (-want +got):\n%s", diff)
+	}
+	if err := plan.Apply(t.Context(), root, findGN(t)); err != nil {
+		t.Fatalf("Apply() error: %v", err)
+	}
+	want = map[string]State{"c": StateBlocked, "d": StateBlocked, "g": StateBlocked, "h": StateBlocked, "q/lib": StateReady}
+	if diff := cmp.Diff(want, scanStates(load(t, root))); diff != "" {
+		t.Errorf("states after Apply diff (-want +got):\n%s", diff)
+	}
+}
+
+// The static text after the last dynamic part narrows the directories a
+// dynamic label may name, like `build/testing/test_spec.gni`'s
+// `"//vendor/" + x + "/build/testing/isolated:..."`.
+func TestTrailingLiterals(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"vendor/a/lib/BUILD.gn": sentinel + `source_set("lib") {
+}
+`,
+		"vendor/a/build/testing/isolated/BUILD.gn": sentinel + `group("allow") {
+}
+`,
+		"vendor/b/thing/BUILD.gn": sentinel + `source_set("thing") {
+}
+`,
+		"build/spec.gni": `template("spec") {
+  group(target_name) {
+    deps = [ "//vendor/" + split[1] + "/build/testing/isolated:allow" ]
+    data_deps = [ "//vendor/${vendor}/build/testing/isolated:allow" ]
+  }
+}
+`,
+		// "/lib" may continue (e.g. "/lib/sub"), so it matches directories
+		// containing it.
+		"build/lib.gni": `libs = [ "//vendor/" + v + "/lib" ]
+`,
+		// Static operands of a chain all count towards the prefix, and a
+		// trailing slash still matches the directory itself.
+		"build/thing.gni": `things = [
+  "//vendor/" + "b/th" + suffix,
+  "//vendor/" + "b/thing/",
+]
+`,
+		// Empty interpolation collapses "//", and a trailing "/" before ":"
+		// names the slashless directory.
+		"vendor/collapsed/BUILD.gn": sentinel + `source_set("collapsed") {
+}
+`,
+		"build/collapse.gni": `a = "//vendor/${maybe}/collapsed:t"
+b = "//vendor/" + x + "/collapsed/:t"
+`,
+		"vendor/dot/sub/BUILD.gn": sentinel + `source_set("sub") {
+}
+`,
+		"vendor/dot/x.gni": `p = ".$suffix/sub:t"
+`,
+		// A "/" inside a dynamic target name after ":" must not act as a
+		// directory tail.
+		"tgt/a/BUILD.gn": sentinel + `source_set("a") {
+}
+`,
+		"build/tgtslash.gni": `p = "//tgt/${x}:${y}/bar"
+`,
+	})
+	idx := load(t, root)
+	got := map[string][]string{}
+	for _, r := range idx.ScanAll() {
+		for _, b := range r.Blockers {
+			got[r.Dir] = append(got[r.Dir], b.File+":"+fmt.Sprint(b.Line))
+		}
+	}
+	want := map[string][]string{
+		"vendor/a/build/testing/isolated": {"build/spec.gni:3", "build/spec.gni:4"},
+		"vendor/a/lib":                    {"build/lib.gni:1"},
+		"vendor/b/thing":                  {"build/thing.gni:2", "build/thing.gni:3"},
+		"vendor/collapsed":                {"build/collapse.gni:1", "build/collapse.gni:2"},
+		"vendor/dot/sub":                  {"vendor/dot/x.gni:1"},
+		"tgt/a":                           {"build/tgtslash.gni:1"},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("blockers diff (-want +got):\n%s", diff)
+	}
+
+	for _, tc := range []struct {
+		d, static, tail string
+		want            bool
+	}{
+		{"vendor/a/build/x", "vendor/", "/build/x:t", true},
+		{"vendor/a/build/xy", "vendor/", "/build/x:t", false},
+		// Slash collapse (empty interpolation) and trailing "/" before ":".
+		{"vendor/collapsed", "vendor/", "/collapsed:t", true},
+		{"vendor/a/foo", "vendor/", "/foo/:bar", true},
+		{"vendor/a", "vendor/", "/:bar", true},
+		// The prefix and the tail can't overlap.
+		{"vendor/x", "vendor/", "/vendor/x:t", false},
+		{"vendor/a-tests", "vendor/", "-tests:t", true},
+		{"vendor/a/lib/sub", "vendor/", "/lib", true},
+		{"vendor/a/libx", "vendor/", "/lib/", false},
+		// No constraint: only a target name, no "/" or ":", or "..".
+		{"vendor/a", "vendor/", ":t", true},
+		{"vendor/a", "vendor/", "_suffix", true},
+		{"vendor/a", "vendor/", "/../b:t", true},
+	} {
+		if got := tailMatches(tc.d, tc.static, tc.tail); got != tc.want {
+			t.Errorf("tailMatches(%q, %q, %q) = %v, want %v", tc.d, tc.static, tc.tail, got, tc.want)
+		}
+	}
+}
+
+// A relative dynamic string is expanded with each value a variable is
+// assigned in the same file, like
+// `third_party/crashpad/src/build/crashpad_buildconfig.gni`'s
+// `"../../../$_mini_chromium_source_root"`, unless the file can't show every
+// value.
+func TestSameFileSubstitution(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"tp/crashpad/src/build/config.gni": `if (in_tree) {
+  import("//tp/crashpad/root.gni")
+  parent = crashpad_root + "/third_party/mc"
+} else {
+  parent = "../third_party/mc"
+}
+_root = "$parent/mc"
+if (external) {
+  import_root = "../../../$_root"
+}
+`,
+		"q/a/x.gni": `declare_args() {
+  v = "nothing"
+}
+w = "../$v"
+`,
+		"r/a/x.gni": `v = "nothing"
+foreach(v, list) {
+}
+w = "../$v"
+`,
+		"s/a/x.gni": `v = "nothing"
+v += "/more"
+w = "../$v"
+`,
+		"t/a/x.gni": `v = "nothing"
+w = "../$v"
+w2 = "../" + v + ":x"
+`,
+		"u/a/x.gni": `v = "nothing"
+template("tt") {
+  w = "../$v"
+}
+`,
+		// Toolchain suffix and trailing slash inside substituted values.
+		"tc/a/x.gni": `v = "synced:lib($host_toolchain)"
+w = "../$v"
+s = "slash/"
+w2 = "../$s"
+`,
+		// One-armed if (not definitely assigned): keep original value conservative.
+		"onearm/a/x.gni": `if (cond) {
+  v = "nothing"
+}
+w = "../$v"
+`,
+		// Read before unconditional assignment: must not substitute the later value.
+		"before/a/x.gni": `w = "../$v"
+v = "nothing"
+`,
+		// set_defaults() must not register file-scope variables.
+		"sd/a/x.gni": `set_defaults("my_rule") {
+  v = "nothing"
+}
+w = "../$v"
+`,
+		// Target-level forward_variables_from disables substitution.
+		"fwd/a/BUILD.gn": `v = "nothing"
+group("g") {
+  forward_variables_from(other, "*")
+  deps = [ "../$v" ]
+}
+`,
+		// import() between assignment and use of a non-private var disables it.
+		"imp/a/x.gni": `v = "nothing"
+import("//imp/other.gni")
+w = "../$v"
+`,
+		// Unbraced "$v" in concat and "$a" inside var must not merge with "_lib".
+		"brace/a/x.gni": `v = "real"
+v_lib = "nothing"
+a = "real2"
+a_lib = "nothing"
+holder = "$a"
+w1 = "../$v" + "_lib:lib"
+w2 = "../${holder}_lib:lib"
+`,
+		// Capturing an imported variable before a later reassignment must
+		// not substitute the later reassignment when expanding the copy.
+		"copy/a/x.gni": `sub = "$x"
+x = "nothing"
+w = "../$sub"
+`,
+		// Target-level import() can shadow a file-scope variable.
+		"timp/a/BUILD.gn": `v = "nothing"
+group("g") {
+  import("//timp/other.gni")
+  deps = [ "../$v" ]
+}
+`,
+		// Nested leading-"/" abort must abort the whole expansion rather
+		// than narrowing a relative prefix past "..".
+		"slash/a/b/x.gni": `v0 = "/../real"
+v1 = "sub$v0"
+w = "../../$v1"
+`,
+		// Hitting maxSubstDepth on a substitutable variable must abort the
+		// whole expansion rather than narrowing past "..".
+		"depth/a/b/x.gni": `v0 = "../real"
+v1 = "$v0"
+v2 = "$v1"
+v3 = "$v2"
+v4 = "sub/$v3"
+w = "../../$v4"
+`,
+		// An unsubstitutable variable at maxSubstDepth stays dynamic
+		// without aborting the outer expansion.
+		"depthok/a/x.gni": `v1 = "$imported"
+v2 = "$v1"
+v3 = "$v2"
+v4 = "sub/$v3"
+w = "../$v4"
+`,
+	}
+	for _, d := range []string{
+		"tp/half", "tp/x/third_party/mc/mc", "third_party/mc/mc",
+		"q/target", "r/target", "s/target",
+		"t/target", "t/nothing",
+		"u/target",
+		"tc/synced", "tc/slash",
+		"onearm/target", "before/target", "sd/target", "fwd/target", "imp/target",
+		"brace/real_lib", "brace/real2_lib", "brace/nothing",
+		"copy/target", "timp/target",
+		"slash/real", "depth/real", "depthok/sub/hit", "depthok/other",
+	} {
+		files[d+"/BUILD.gn"] = sentinel + `source_set("lib") {
+}
+`
+	}
+	writeTree(t, root, files)
+	want := map[string]State{
+		"tp/half":                StateReady,
+		"tp/x/third_party/mc/mc": StateBlocked,
+		"third_party/mc/mc":      StateBlocked,
+		"q/target":               StateBlocked,
+		"r/target":               StateBlocked,
+		"s/target":               StateBlocked,
+		"t/target":               StateReady,
+		"t/nothing":              StateBlocked,
+		"u/target":               StateBlocked,
+		"tc/synced":              StateBlocked,
+		"tc/slash":               StateBlocked,
+		"onearm/target":          StateBlocked,
+		"before/target":          StateBlocked,
+		"sd/target":              StateBlocked,
+		"fwd/target":             StateBlocked,
+		"imp/target":             StateBlocked,
+		"brace/real_lib":         StateBlocked,
+		"brace/real2_lib":        StateBlocked,
+		"brace/nothing":          StateReady,
+		"copy/target":            StateBlocked,
+		"timp/target":            StateBlocked,
+		"slash/real":             StateBlocked,
+		"depth/real":             StateBlocked,
+		"depthok/sub/hit":        StateBlocked,
+		"depthok/other":          StateReady,
+	}
+	if diff := cmp.Diff(want, scanStates(load(t, root))); diff != "" {
+		t.Errorf("states diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestIsTestGroupNames(t *testing.T) {
+	for name, want := range map[string]bool{
+		"tests":          true,
+		"unit_tests":     true,
+		"hermetic-tests": true,
+		"ctf-tests":      false,
+		"bootfs-tests":   false,
+		"kernel-tests":   false,
+		"phys-tests":     false,
+		"testsuite":      false,
+		"all":            false,
+	} {
+		tg := &Target{Template: "group", Name: name, TestOnly: true, Attrs: []string{"testonly", "deps"}}
+		if got := IsTestGroup(tg); got != want {
+			t.Errorf("IsTestGroup(group(%q)) = %v, want %v", name, got, want)
+		}
+	}
+
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"lib/x/BUILD.gn": sentinel + `go_test("x_test") {
+}
+`,
+		"lib/x/BUILD.bazel": `go_test(name = "x_test")
+`,
+		"lib/BUILD.gn": `group("hermetic-tests") {
+  testonly = true
+  deps = [ "x:x_test" ]
+}
+`,
+		"tools/BUILD.gn": `bazel_test_suite("bazel_tests") {
+  tests = [ "//lib/x:x_test" ]
+}
+`,
+	})
+	if got := scanStates(load(t, root))["lib/x"]; got != StateReady {
+		t.Errorf("lib/x state = %s, want %s", got, StateReady)
+	}
+}
+
+// EditLines describes the plan without applying it.
+func TestPlanEditLines(t *testing.T) {
+	root := t.TempDir()
+	tree := fixtureTree()
+	tree["lib/strip/BUILD.bazel"] = "# @bazel2gn:skip\ngo_binary(name = \"strip_bin\")\n"
+	writeTree(t, root, tree)
+	idx := load(t, root)
+	plan := idx.PlanUnsync(idx.ScanAll())
+	want := []string{
+		"delete lib/ready/BUILD.gn",
+		"delete lib/suite/BUILD.gn",
+		"truncate lib/opaque/BUILD.gn at line 8 (the sentinel and everything below it)",
+		"truncate lib/strip/BUILD.gn at line 5 (the sentinel and everything below it)",
+		`remove lib/BUILD.gn:5 "ready:tests"`,
+		`remove lib/opaque/BUILD.gn:5 ":o_test"`,
+		"strip lib/strip/BUILD.bazel: 1 lines, 0 trailing comments",
+	}
+	got := plan.EditLines()
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("EditLines() diff (-want +got):\n%s", diff)
+	}
+	if _, err := os.Stat(filepath.Join(root, "lib/ready/BUILD.gn")); err != nil {
+		t.Errorf("lib/ready/BUILD.gn changed by planning: %v", err)
 	}
 }

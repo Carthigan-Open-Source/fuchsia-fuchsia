@@ -106,6 +106,21 @@ type Literal struct {
 	// non-leftmost operand of `+` (`x += "." + ext`, `prefix + ":tests"`).
 	// Such a string can't start a label.
 	Suffix bool
+	// Expr is set on the leftmost string of a `+` chain: the whole chain
+	// rendered as one string, with identifiers as "${name}" and other
+	// operands as "${?}" (`"//a/" + x + "/b:c"` is "//a/${x}/b:c"). The
+	// Resolver reads it instead of Value; Value stays as written.
+	Expr string
+	// InTemplate is true if the string is inside a `template` definition.
+	InTemplate bool
+}
+
+// VarAssign is one file-scope `name = <expr>` assignment recorded for
+// same-file variable substitution.
+type VarAssign struct {
+	Value   string
+	Line    int
+	EndLine int
 }
 
 // FileIndex is what gn2gone extracts from one GN file.
@@ -123,6 +138,58 @@ type FileIndex struct {
 	// assignments or `if` blocks. Such statements mean BUILD.gn can't simply
 	// be deleted.
 	AboveOther int
+	// VarAssigns maps a variable assigned with `=` at file scope (at any
+	// depth of `if`/`else`, outside targets, templates, `declare_args`,
+	// `set_defaults`, loops, and scope literals) to each right-hand side,
+	// rendered like Literal.Expr.
+	VarAssigns map[string][]VarAssign
+	// DefAssignLine maps each variable definitely assigned on every
+	// file-scope path (unconditional `=` or every branch of an `if`/`else`
+	// chain ending in `else`) to the end line of that assignment or chain.
+	DefAssignLine map[string]int
+	// ImportLines are the lines of `import()` calls outside templates; an
+	// import after a non-private variable's assignment could overwrite or
+	// shadow it (including inside a target block).
+	ImportLines []int
+	// NoSubst holds variables whose value can't be enumerated from
+	// VarAssigns: also assigned with `+=`/`-=`, inside a target, template,
+	// `declare_args`, `set_defaults`, loop, or scope literal, or used as a
+	// `foreach` loop variable.
+	NoSubst map[string]bool
+	// FileScopeForward is true if `forward_variables_from` is called outside
+	// a template, which may define or shadow any variable.
+	FileScopeForward bool
+}
+
+// substitutable returns the values `name` may hold at `useLine` in this
+// file, or false if they can't all be seen (see VarAssigns, DefAssignLine).
+func (fi *FileIndex) substitutable(name string, useLine int) ([]VarAssign, bool) {
+	if fi == nil || fi.FileScopeForward || fi.NoSubst[name] {
+		return nil, false
+	}
+	assigns := fi.VarAssigns[name]
+	defLine, ok := fi.DefAssignLine[name]
+	if !ok || len(assigns) == 0 || defLine >= useLine {
+		return nil, false
+	}
+	if !strings.HasPrefix(name, "_") {
+		firstLine := assigns[0].Line
+		for _, impLine := range fi.ImportLines {
+			if firstLine <= impLine && impLine <= useLine {
+				return nil, false
+			}
+		}
+	}
+	var out []VarAssign
+	for _, a := range assigns {
+		if a.EndLine < useLine {
+			out = append(out, a)
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
 }
 
 // Dir returns the directory of the file, relative to the Fuchsia root.
@@ -182,7 +249,55 @@ func IndexFile(relPath string, sentinelLine int, tree *Node) *FileIndex {
 		}
 	}
 	w.walk(tree, walkCtx{}, "", "")
+	fi.DefAssignLine = definiteAssigns(tree)
 	return fi
+}
+
+func (n *Node) endLine() int {
+	if n == nil || n.Location == nil {
+		return 0
+	}
+	return n.Location.EndLine
+}
+
+// definiteAssigns returns the earliest line by which each variable is
+// definitely assigned on every file-scope execution path: an unconditional
+// file-scope `=`, or assignment in every branch of an `if`/`else` chain
+// ending in `else`.
+func definiteAssigns(n *Node) map[string]int {
+	if n == nil {
+		return nil
+	}
+	switch n.Type {
+	case "BLOCK":
+		out := map[string]int{}
+		for _, c := range n.Child {
+			for k, line := range definiteAssigns(c) {
+				if _, ok := out[k]; !ok {
+					out[k] = line
+				}
+			}
+		}
+		return out
+	case "BINARY":
+		if n.Value == "=" && len(n.Child) > 1 && n.Child[0].Type == "IDENTIFIER" {
+			return map[string]int{n.Child[0].Value: n.endLine()}
+		}
+	case "CONDITION":
+		if len(n.Child) >= 3 {
+			a := definiteAssigns(n.Child[1])
+			b := definiteAssigns(n.Child[2])
+			out := map[string]int{}
+			el := n.endLine()
+			for k := range a {
+				if _, ok := b[k]; ok {
+					out[k] = el
+				}
+			}
+			return out
+		}
+	}
+	return nil
 }
 
 // isLiteralList reports whether `n` is a list containing only string
@@ -240,7 +355,14 @@ type walkCtx struct {
 	inCondition bool
 	inLoop      bool
 	inTemplate  bool
-	condition   string
+	// inDeclareArgs is set inside `declare_args() { ... }`.
+	inDeclareArgs bool
+	// inSetDefaults is set inside `set_defaults(...) { ... }`.
+	inSetDefaults bool
+	condition     string
+	// concat is the rendered `+` chain (see Literal.Expr), passed down the
+	// leftmost operands only.
+	concat string
 	// suffix is set while walking an expression appended to an existing
 	// value (see Literal.Suffix). Lists reset it: their entries are separate
 	// values.
@@ -270,6 +392,72 @@ func exprText(n *Node) string {
 		return n.Value + "(...)"
 	}
 	return n.Type
+}
+
+// renderString renders a string-valued expression for substitution and
+// tail matching: a string literal as its contents (with unbraced "$name"
+// rewritten to "${name}" so concatenation or substitution can't merge it
+// with adjacent identifier characters), an identifier as "${name}", a `+`
+// chain as its rendered operands, and anything else as "${?}", which never
+// resolves.
+func renderString(n *Node) string {
+	switch {
+	case n == nil:
+		return "${?}"
+	case n.Type == "LITERAL" && len(n.Value) >= 2 && n.Value[0] == '"':
+		return braceInterpolations(n.Value[1 : len(n.Value)-1])
+	case n.Type == "IDENTIFIER":
+		return "${" + n.Value + "}"
+	case n.Type == "BINARY" && n.Value == "+":
+		var sb strings.Builder
+		for _, c := range n.Child {
+			sb.WriteString(renderString(c))
+		}
+		return sb.String()
+	}
+	return "${?}"
+}
+
+// braceInterpolations rewrites unbraced "$name" interpolations in `s` to
+// "${name}", skipping escaped "\$" and "$0x.." byte escapes.
+func braceInterpolations(s string) string {
+	if !strings.ContainsRune(s, '$') {
+		return s
+	}
+	var sb strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] != '$' {
+			sb.WriteByte(s[i])
+			i++
+			continue
+		}
+		bs := 0
+		for k := i - 1; k >= 0 && s[k] == '\\'; k-- {
+			bs++
+		}
+		if bs%2 == 1 || (i+1 < len(s) && s[i+1] == '{') {
+			sb.WriteByte('$')
+			i++
+			continue
+		}
+		name, end := interpolationAt(s, i)
+		if name != "" {
+			sb.WriteString("${")
+			sb.WriteString(name)
+			sb.WriteByte('}')
+		} else {
+			sb.WriteString(s[i:end])
+		}
+		i = end
+	}
+	return sb.String()
+}
+
+func (w *walker) noSubst(name string) {
+	if w.fi.NoSubst == nil {
+		w.fi.NoSubst = map[string]bool{}
+	}
+	w.fi.NoSubst[name] = true
 }
 
 func (w *walker) walk(n *Node, ctx walkCtx, parentType, parentValue string) {
@@ -307,6 +495,15 @@ func (w *walker) walk(n *Node, ctx walkCtx, parentType, parentValue string) {
 		if ctx.target != nil && n.Value == "foreach" {
 			ctx.target.HasInnerControlFlow = true
 		}
+		if n.Value == "foreach" && args != nil && len(args.Child) > 0 && args.Child[0].Type == "IDENTIFIER" {
+			w.noSubst(args.Child[0].Value)
+		}
+		if n.Value == "forward_variables_from" && !ctx.inTemplate {
+			w.fi.FileScopeForward = true
+		}
+		if n.Value == "import" && !ctx.inTemplate {
+			w.fi.ImportLines = append(w.fi.ImportLines, n.Line())
+		}
 		if args != nil {
 			actx := nctx
 			actx.callArgOf = n.Value
@@ -320,6 +517,10 @@ func (w *walker) walk(n *Node, ctx walkCtx, parentType, parentValue string) {
 				bctx.inLoop = true
 			case "template":
 				bctx.inTemplate = true
+			case "declare_args":
+				bctx.inDeclareArgs = true
+			case "set_defaults":
+				bctx.inSetDefaults = true
 			}
 			if newTarget != nil {
 				bctx.target = newTarget
@@ -373,6 +574,20 @@ func (w *walker) walk(n *Node, ctx walkCtx, parentType, parentValue string) {
 				nctx.attr = lhs
 				nctx.op = n.Value
 			}
+			if len(n.Child) > 1 && n.Child[0].Type == "IDENTIFIER" {
+				if n.Value == "=" && ctx.target == nil && !ctx.inScope && !ctx.inTemplate && !ctx.inDeclareArgs && !ctx.inSetDefaults && !ctx.inLoop && ctx.attr == "" {
+					if w.fi.VarAssigns == nil {
+						w.fi.VarAssigns = map[string][]VarAssign{}
+					}
+					w.fi.VarAssigns[lhs] = append(w.fi.VarAssigns[lhs], VarAssign{
+						Value:   renderString(n.Child[1]),
+						Line:    n.Line(),
+						EndLine: n.endLine(),
+					})
+				} else {
+					w.noSubst(lhs)
+				}
+			}
 			nctx.suffix = n.Value == "+="
 			for _, c := range n.Child[min(1, len(n.Child)):] {
 				w.walk(c, nctx, "BINARY", n.Value)
@@ -388,10 +603,17 @@ func (w *walker) walk(n *Node, ctx walkCtx, parentType, parentValue string) {
 		if n.Value == "+" {
 			// `a + b + c` parses as `(a + b) + c`: only the leftmost operand
 			// starts the value.
+			concat := ctx.concat
+			if parentType != "BINARY" || parentValue != "+" {
+				concat = renderString(n)
+			}
 			for i, c := range n.Child {
 				cctx := ctx
+				cctx.concat = ""
 				if i > 0 {
 					cctx.suffix = true
+				} else if c.Type == "LITERAL" || (c.Type == "BINARY" && c.Value == "+") {
+					cctx.concat = concat
 				}
 				w.walk(c, cctx, "BINARY", n.Value)
 			}
@@ -419,16 +641,18 @@ func (w *walker) walk(n *Node, ctx walkCtx, parentType, parentValue string) {
 		v := n.Value
 		if len(v) >= 2 && v[0] == '"' {
 			lit := &Literal{
-				File:      w.fi.Path,
-				Line:      n.Line(),
-				Column:    n.Column(),
-				Region:    w.region(n.Line()),
-				Value:     v[1 : len(v)-1],
-				Attr:      ctx.attr,
-				CallArgOf: ctx.callArgOf,
-				Target:    ctx.target,
-				InConcat:  parentType == "BINARY" && parentValue == "+",
-				Suffix:    ctx.suffix,
+				File:       w.fi.Path,
+				Line:       n.Line(),
+				Column:     n.Column(),
+				Region:     w.region(n.Line()),
+				Value:      v[1 : len(v)-1],
+				Attr:       ctx.attr,
+				CallArgOf:  ctx.callArgOf,
+				Target:     ctx.target,
+				InConcat:   parentType == "BINARY" && parentValue == "+",
+				Suffix:     ctx.suffix,
+				Expr:       ctx.concat,
+				InTemplate: ctx.inTemplate,
 			}
 			if ctx.inScope {
 				lit.Attr = ctx.scopeOwner

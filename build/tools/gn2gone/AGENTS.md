@@ -21,7 +21,14 @@ the tool.
     exemptions (`visibility`, `assert_no_deps`), multi-config
     `gn gen` checks, and automatic commits. The design history is in the
     `gn2gone` concept brief (Revision 4) linked from the change that added
-    this tool.
+    this tool. Later additions and the data behind them (2026-12-20 tip, 59
+    READY before them, 72 after): cycle units (9
+    directories in 4 cycles READY; `--waves` can't break a cycle), trailing
+    literals and same-file substitution (35 `//third_party` directories lost
+    a false blocker from `crashpad_buildconfig.gni`, 3 became READY, and
+    `test_spec.gni`'s 2 `//vendor/` strings are no longer unattributed),
+    `-tests` groups (see Pitfalls), and `unsync --dry-run` / `-o` (trying waves
+    needed a scratch tree, and `fx bazel run` output broke JSON parsing).
 
 ## 2. Pipeline
 
@@ -36,13 +43,22 @@ the tool.
 4.  `Resolver.Resolve` ([`resolve.go`](./resolve.go)) handles toolchain
     suffixes, absolute / relative / `:local` labels, `//.gn` variable
     substitution, and dynamic prefixes (matched by plain string prefix, so a
-    dynamic part may continue a path component). Relative and `:local` labels
+    dynamic part may continue a path component). A `+` chain is read from
+    `Literal.Expr` (the whole chain rendered on its leftmost literal), and the
+    static text after the last dynamic part narrows the directories
+    (`tailMatches`). Relative dynamic strings substitute same-file variables
+    (`FileIndex.VarAssigns` / `DefAssignLine` / `NoSubst`,
+    `expandString`). Relative and `:local` labels
     in a `.gni` are resolved against the `.gni`'s own directory: GN really
     evaluates them in the importer's directory, but that is almost always the
     same one, and the approximation can only add blockers.
-5.  `Index.Scan` ([`scan.go`](./scan.go)) classifies each reference as an
+5.  `Index.ScanAll` ([`scan.go`](./scan.go)) runs `Index.scan` per directory,
+    which classifies each reference as an
     exemption, cleanup, or blocker, checks test wiring
-    ([`testwiring.go`](./testwiring.go)), and picks the unsync `Mode`.
+    ([`testwiring.go`](./testwiring.go)), and picks the unsync `Mode`. Then
+    `cycleUnits` finds cycles of synced directories, and each is rescanned
+    with the whole unit as "own synced section" (the `unit` set threaded
+    through the dual-test helpers).
     `Index.EmptyGroups` ([`emptygroups.go`](./emptygroups.go)) separately finds
     hand-written empty `IsTestGroup` targets outside `RegionBelow` and their
     static/dynamic callers.
@@ -99,9 +115,27 @@ the tool.
     to hand-written GN test groups (or to the GN group holding a directory's
     `bazel_test_suite()`s). Those leaves block like unwired tests.
 -   **Test groups are matched strictly** (`IsTestGroup`): a `testonly` group
-    named `tests` or `*_tests` setting only `deps`, `public_deps`,
+    named `tests`, `*_tests`, or `*-tests` setting only `deps`, `public_deps`,
     `visibility`. A looser match let `group("all")` through in the prototype
-    and produced a false READY.
+    and produced a false READY. `-tests` was added for groups like
+    `hermetic-tests` (11 directories lost a blocker at the 2026-12-20 tip).
+    `collectedGroups` (`ctf-tests`, `bootfs-tests`, `kernel-tests`,
+    `phys-tests`) stay out: CTF archive manifests, bootfs images, and the
+    kernel collect their entries, which Bazel test wiring doesn't replace.
+-   **Cycle units are all or nothing.** A unit member's synced targets leave
+    GN with the unit, so the dual-test helpers treat them as not GN-built,
+    and `PlanUnsync` refuses a partial unit: unsyncing part of one leaves the
+    rest referencing deleted targets.
+-   **`Literal.Value` stays as written.** Reports, `removeEntry`, and
+    `empty-groups` read it; only the `Resolver` reads `Literal.Expr`.
+-   **Same-file substitution must see every value.** A variable is only
+    substituted when definitely assigned on every file-scope path before the
+    use (`DefAssignLine`). Any assignment GN could make outside `VarAssigns`
+    (`+=`, a target, template, `declare_args()`, `set_defaults()`, or
+    `foreach` body, a `foreach` variable, `forward_variables_from` anywhere
+    outside templates, or an `import()` after a non-`_` variable's
+    assignment) turns it off, and it never runs inside templates, where
+    `invoker` values can arrive.
 
 ## 4. Verification
 

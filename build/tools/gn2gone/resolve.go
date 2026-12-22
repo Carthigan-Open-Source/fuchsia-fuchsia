@@ -7,6 +7,7 @@ package gn2gone
 import (
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -80,6 +81,9 @@ type Resolver struct {
 	below        map[string]map[string]bool
 	above        map[string]map[string]bool
 	vars         map[string]string
+	// files indexes every file by path, for same-file variable
+	// substitution.
+	files map[string]*FileIndex
 	// unattributed holds dynamic strings that may name a sentinel directory
 	// but are not attributed to any: their static prefix is empty (e.g.
 	// "//$x") or matches more than maxDynamicDirs sentinel directories.
@@ -111,9 +115,11 @@ func NewResolver(files []*FileIndex) *Resolver {
 		below:        map[string]map[string]bool{},
 		above:        map[string]map[string]bool{},
 		vars:         map[string]string{},
+		files:        map[string]*FileIndex{},
 		unattributed: map[*Literal]bool{},
 	}
 	for _, fi := range files {
+		r.files[fi.Path] = fi
 		if fi.IsSentinelFile() && path.Base(fi.Path) == "BUILD.gn" {
 			d := fi.Dir()
 			r.sentinelDirs[d] = true
@@ -167,12 +173,17 @@ func (r *Resolver) SentinelDirs() []string { return r.sortedDirs }
 // dirsUnder returns the sentinel directories that a label starting with the
 // static text "//" + `prefix` may name. The dynamic part may continue the
 // last path component ("//sdk/fidl/fuchsia.$x"), so this matches by plain
-// string prefix, not by whole path components.
+// string prefix, not by whole path components. A trailing-slash prefix
+// ("dir/") also matches "dir" itself, since GN accepts "//dir/" and
+// "//dir/:target".
 func (r *Resolver) dirsUnder(prefix string) []string {
 	if strings.Trim(prefix, "/") == "" {
 		return nil
 	}
 	var out []string
+	if trimmed, ok := strings.CutSuffix(prefix, "/"); ok && r.sentinelDirs[trimmed] {
+		out = append(out, trimmed)
+	}
 	for i := sort.SearchStrings(r.sortedDirs, prefix); i < len(r.sortedDirs); i++ {
 		d := r.sortedDirs[i]
 		if !strings.HasPrefix(d, prefix) {
@@ -256,6 +267,9 @@ func (r *Resolver) resolve(l *Literal, target *Target, attr string, recordUnattr
 	if l.Suffix && !strings.HasPrefix(s, "//") {
 		return nil
 	}
+	if l.Expr != "" {
+		s = l.Expr
+	}
 	srcDir := path.Dir(l.File)
 	relativeOK := l.Region != RegionDotGN
 	s = stripToolchain(s)
@@ -273,34 +287,8 @@ func (r *Resolver) resolve(l *Literal, target *Target, attr string, recordUnattr
 		}
 	}
 	// Labels with a dynamic part: "$x" interpolation, or an operand of `+`.
-	if dyn := strings.IndexByte(s, '$'); dyn >= 0 || l.InConcat {
-		static := s
-		if dyn >= 0 {
-			static = s[:dyn]
-		}
-		// A string starting with the dynamic part ("$dir:bin", "$x/foo") can't
-		// be placed. When it iterates over a list of directories, the list
-		// entries themselves block those directories (see bareDirName).
-		// Counting these as unattributed would drown the signal: thousands
-		// are `${target_name}:...` in templates.
-		if !labelChars.MatchString(static) {
-			return nil
-		}
-		switch {
-		case strings.HasPrefix(static, "//"):
-			return r.dynamicPrefix(l, static[2:], recordUnattributed)
-		case !relativeOK || strings.HasPrefix(static, "/"):
-			// "/..." is a file system path, not a label.
-			return nil
-		case strings.HasPrefix(static, ":"):
-			if r.sentinelDirs[srcDir] {
-				return []Ref{r.ref(l, srcDir, HowDynamicLocal, "")}
-			}
-			return nil
-		}
-		// A relative static start ("sub/$x:tests", "tests/" + name). A string
-		// that starts with the dynamic part ("$x", "$x/foo") can't be placed.
-		return r.dynamicPrefix(l, relativeStatic(srcDir, static), recordUnattributed)
+	if strings.IndexByte(s, '$') >= 0 || l.InConcat {
+		return r.resolveDynamic(l, s, srcDir, relativeOK, recordUnattributed)
 	}
 	if !labelChars.MatchString(s) {
 		return nil
@@ -342,6 +330,215 @@ func (r *Resolver) resolve(l *Literal, target *Target, attr string, recordUnattr
 		return nil
 	}
 	return []Ref{r.ref(l, nd, HowRelative, t)}
+}
+
+// maxSubstDepth and maxExpansions bound same-file variable substitution.
+const (
+	maxSubstDepth = 4
+	maxExpansions = 16
+)
+
+// resolveDynamic resolves `s`, the value of `l` (or its rendered `+`
+// chain), which has a dynamic part.
+func (r *Resolver) resolveDynamic(l *Literal, s, srcDir string, relativeOK, recordUnattributed bool) []Ref {
+	static, tail := s, ""
+	dyn := strings.IndexByte(s, '$')
+	if dyn >= 0 {
+		static = s[:dyn]
+		tail = dynamicTail(s)
+	}
+	// A string starting with the dynamic part ("$dir:bin", "$x/foo") can't
+	// be placed. When it iterates over a list of directories, the list
+	// entries themselves block those directories (see bareDirName).
+	// Counting these as unattributed would drown the signal: thousands
+	// are `${target_name}:...` in templates.
+	if !labelChars.MatchString(static) {
+		return nil
+	}
+	switch {
+	case strings.HasPrefix(static, "//"):
+		return r.dynamicPrefix(l, static[2:], tail, recordUnattributed)
+	case !relativeOK || strings.HasPrefix(static, "/"):
+		// "/..." is a file system path, not a label.
+		return nil
+	case strings.HasPrefix(static, ":"):
+		if r.sentinelDirs[srcDir] {
+			return []Ref{r.ref(l, srcDir, HowDynamicLocal, "")}
+		}
+		return nil
+	}
+	// A relative static start ("sub/$x:tests", "tests/" + name).
+	if dyn >= 0 && !l.InTemplate {
+		budget := maxExpansions
+		if exps, expanded := expandString(r.files[l.File], s, l.Line, 0, 0, &budget); expanded {
+			var refs []Ref
+			seen := map[string]bool{}
+			for _, e := range exps {
+				e = stripToolchain(e)
+				est, etail := e, ""
+				if edyn := strings.IndexByte(e, '$'); edyn >= 0 {
+					est, etail = e[:edyn], dynamicTail(e)
+				}
+				if !labelChars.MatchString(est) {
+					continue
+				}
+				// A static expansion is still a prefix (the value may be
+				// appended to later).
+				for _, ref := range r.dynamicPrefix(l, relativeStatic(srcDir, est), etail, recordUnattributed) {
+					if !seen[ref.Dir] {
+						seen[ref.Dir] = true
+						refs = append(refs, ref)
+					}
+				}
+			}
+			return refs
+		}
+	}
+	return r.dynamicPrefix(l, relativeStatic(srcDir, static), tail, recordUnattributed)
+}
+
+// expandString expands the first substitutable variable in `s[from:]` (at
+// `useLine` in `fi`), recursing into both the variable's own RHS (at its
+// assignment line, from offset 0) and any remaining interpolations in the
+// suffix past the substituted value, bounded by maxSubstDepth and the shared
+// cumulative `budget`. It returns (exps, true) only if at least one
+// substitution happened without exceeding depth/budget or splicing a
+// "/"-leading value after a non-empty prefix.
+func expandString(fi *FileIndex, s string, useLine, from, depth int, budget *int) ([]string, bool) {
+	rel := strings.IndexByte(s[from:], '$')
+	if rel < 0 {
+		return nil, false
+	}
+	dyn := from + rel
+	name, end := interpolationAt(s, dyn)
+	if name == "" {
+		return nil, false
+	}
+	assigns, ok := fi.substitutable(name, useLine)
+	if !ok {
+		return nil, false
+	}
+	if depth >= maxSubstDepth {
+		*budget = -1
+		return nil, false
+	}
+	prefix, suffix := s[:dyn], s[end:]
+	var out []string
+	for _, a := range assigns {
+		vals := []string{a.Value}
+		if strings.IndexByte(a.Value, '$') >= 0 {
+			if sub, subOK := expandString(fi, a.Value, a.Line, 0, depth+1, budget); subOK {
+				vals = sub
+			} else if *budget < 0 {
+				return nil, false
+			}
+		}
+		for _, v := range vals {
+			if prefix != "" && strings.HasPrefix(v, "/") {
+				*budget = -1
+				return nil, false
+			}
+			combined := prefix + v + suffix
+			if strings.IndexByte(suffix, '$') >= 0 {
+				if more, moreOK := expandString(fi, combined, useLine, len(prefix)+len(v), depth+1, budget); moreOK {
+					out = append(out, more...)
+					continue
+				} else if *budget < 0 {
+					return nil, false
+				}
+			}
+			*budget--
+			if *budget < 0 {
+				return nil, false
+			}
+			out = append(out, combined)
+		}
+	}
+	return out, len(out) > 0
+}
+
+var identRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// interpolationAt parses the interpolation starting at s[i] == '$'. It
+// returns the variable name if it is a plain "$name" or "${name}" (""
+// otherwise) and the index just past it.
+func interpolationAt(s string, i int) (string, int) {
+	j := i + 1
+	if j < len(s) && s[j] == '{' {
+		k := strings.IndexByte(s[j:], '}')
+		if k < 0 {
+			return "", len(s)
+		}
+		inner := s[j+1 : j+k]
+		if identRE.MatchString(inner) {
+			return inner, j + k + 1
+		}
+		return "", j + k + 1
+	}
+	if strings.HasPrefix(s[j:], "0x") {
+		// "$0xFF" is a byte escape.
+		return "", min(len(s), j+4)
+	}
+	if j < len(s) && (s[j] == '_' || ('a' <= s[j] && s[j] <= 'z') || ('A' <= s[j] && s[j] <= 'Z')) {
+		for j < len(s) && (s[j] == '_' || ('a' <= s[j] && s[j] <= 'z') || ('A' <= s[j] && s[j] <= 'Z') || ('0' <= s[j] && s[j] <= '9')) {
+			j++
+		}
+		return s[i+1 : j], j
+	}
+	return "", j
+}
+
+// dynamicTail returns the static directory text after the last
+// interpolation before any ":" in `s` (plus ":" when `s` has one). Cutting
+// at ":" keeps target-name text after a later interpolation (such as
+// "//a/${x}:${y}/bar", since GN allows "/" in target names) from being read
+// as a directory segment.
+func dynamicTail(s string) string {
+	dirPart, _, hasColon := strings.Cut(s, ":")
+	end := 0
+	for i := 0; i < len(dirPart); i++ {
+		if dirPart[i] == '$' {
+			_, end = interpolationAt(dirPart, i)
+			i = end - 1
+		}
+	}
+	if hasColon {
+		return dirPart[end:] + ":"
+	}
+	return dirPart[end:]
+}
+
+// tailMatches reports whether sentinel directory `d`, found by static prefix
+// `static`, fits trailing static text `tail` of the same label, which is
+// `static` + (dynamic part) + `tail`. Assuming the dynamic part holds no
+// ":": if `tail` has ":", the directory ends with the part of `tail`
+// before it (minus any trailing "/"); otherwise, if `tail` has "/", the
+// directory (which may continue past `tail`) contains `tail` after `static`.
+// Other tails, and tails with "." or ".." components, don't constrain the
+// directory.
+func tailMatches(d, static, tail string) bool {
+	dirTail, _, hasColon := strings.Cut(tail, ":")
+	if hasColon {
+		dirTail = strings.TrimRight(dirTail, "/")
+	}
+	if !strings.Contains(dirTail, "/") && !(hasColon && dirTail != "") {
+		return true
+	}
+	for _, seg := range strings.Split(dirTail, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	// GN collapses "//" when an interpolation expands to "", and
+	// relativeStatic appends "/" to "." (e.g. ".$suffix/foo:bar"), so a
+	// trailing "/" on `static` and a leading "/" on `dirTail` can be one.
+	if strings.HasSuffix(static, "/") && strings.HasPrefix(dirTail, "/") {
+		static = static[:len(static)-1]
+	}
+	if hasColon {
+		return len(d) >= len(static)+len(dirTail) && strings.HasSuffix(d, dirTail)
+	}
+	return len(d) >= len(static) && strings.Contains(d[len(static):]+"/", dirTail)
 }
 
 // bareDirName returns the target name for a label without ":" ("//dir" or
@@ -387,10 +584,12 @@ func relativeStatic(srcDir, static string) string {
 }
 
 // dynamicPrefix handles a label of which only the start, "//" + `static`, is
-// known. If `static` contains ":", the directory is fully known and only the
-// target name is dynamic. Otherwise the label may name any sentinel directory
-// starting with `static`.
-func (r *Resolver) dynamicPrefix(l *Literal, static string, recordUnattributed bool) []Ref {
+// known, and possibly its end, `tail` (see tailMatches). If `static` contains
+// ":", the directory is fully known and only the target name is dynamic.
+// Otherwise the label may name any sentinel directory starting with `static`
+// that fits `tail`. A label that may name more than maxDynamicDirs such
+// directories, or whose `static` is empty, is unattributed.
+func (r *Resolver) dynamicPrefix(l *Literal, static, tail string, recordUnattributed bool) []Ref {
 	if d, _, hasColon := strings.Cut(static, ":"); hasColon {
 		d = strings.TrimSuffix(d, "/")
 		if !r.sentinelDirs[d] {
@@ -399,6 +598,9 @@ func (r *Resolver) dynamicPrefix(l *Literal, static string, recordUnattributed b
 		return []Ref{r.ref(l, d, HowDynamicPrefix, "")}
 	}
 	dirs := r.dirsUnder(static)
+	if tail != "" {
+		dirs = slices.DeleteFunc(dirs, func(d string) bool { return !tailMatches(d, static, tail) })
+	}
 	if strings.Trim(static, "/") == "" || len(dirs) > maxDynamicDirs {
 		if recordUnattributed {
 			r.unattributed[l] = true
