@@ -54,7 +54,14 @@ pub struct JournalReader {
 }
 
 impl JournalReader {
+    /// # Panics
+    ///
+    /// Panics if `checkpoint.file_offset` points into a block's trailing checksum.
     pub(super) fn new(handle: impl JournalHandle, checkpoint: &JournalCheckpoint) -> Self {
+        assert!(
+            checkpoint.file_offset % BLOCK_SIZE
+                < BLOCK_SIZE - std::mem::size_of::<Checksum>() as u64
+        );
         JournalReader {
             handle: Box::new(handle),
             buf: Vec::new(),
@@ -220,10 +227,19 @@ impl JournalReader {
                         *checksum ^= RESET_XOR;
                     }
                     self.checksums.push(stored_checksum);
-                    self.read_offset += block_size;
+                    self.read_offset =
+                        self.read_offset.checked_add(block_size.get()).ok_or_else(|| {
+                            anyhow!(FxfsError::Inconsistent).context("Journal read offset overflow")
+                        })?;
                     return Ok(());
                 }
                 ChecksumResult::Bad => {
+                    if self.first_read && !block_size.is_aligned(self.buf_file_offset) {
+                        bail!(
+                            anyhow!(FxfsError::Inconsistent)
+                                .context("Checksum mismatch on partial journal checkpoint block")
+                        );
+                    }
                     self.bad_checksum = true;
                     return Ok(());
                 }
@@ -242,7 +258,9 @@ impl JournalReader {
                 self.buf_range =
                     self.buf_range.start..self.buf.len() - std::mem::size_of::<Checksum>();
             }
-            self.read_offset += block_size;
+            self.read_offset = self.read_offset.checked_add(block_size.get()).ok_or_else(|| {
+                anyhow!(FxfsError::Inconsistent).context("Journal read offset overflow")
+            })?;
         }
         Ok(())
     }

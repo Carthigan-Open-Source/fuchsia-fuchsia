@@ -7,7 +7,7 @@ use crate::log::*;
 use crate::object_handle::{ObjectHandle, ReadObjectHandle};
 use crate::object_store::journal::JournalHandle;
 use crate::range::RangeExt;
-use anyhow::{Error, ensure};
+use anyhow::{Error, anyhow, ensure};
 use async_trait::async_trait;
 use std::cmp::min;
 use std::ops::Range;
@@ -57,6 +57,9 @@ impl BootstrapObjectHandle {
         }
     }
 
+    /// Creates a handle whose logical extents start at `start_offset`.
+    /// `start_offset` must be aligned to the device block size, and callers must only read at
+    /// offsets `>= start_offset`.
     pub fn new_with_start_offset(
         object_id: u64,
         device: Arc<dyn Device>,
@@ -97,6 +100,9 @@ impl ObjectHandle for BootstrapObjectHandle {
 
 #[async_trait]
 impl ReadObjectHandle for BootstrapObjectHandle {
+    /// # Panics
+    ///
+    /// Panics if `offset < self.start_offset`.
     async fn read_aligned(
         &self,
         mut offset: u64,
@@ -105,6 +111,7 @@ impl ReadObjectHandle for BootstrapObjectHandle {
         let block_size = self.block_size();
         ensure!(block_size.is_aligned(offset), FxfsError::InvalidArgs);
         ensure!(block_size.is_aligned(buf.len() as u64), FxfsError::InvalidArgs);
+        ensure!(block_size.is_aligned(self.start_offset), FxfsError::Inconsistent);
         assert!(offset >= self.start_offset);
         let trace = self.trace.load(Ordering::Relaxed);
         if trace {
@@ -121,7 +128,8 @@ impl ReadObjectHandle for BootstrapObjectHandle {
         for extent in extents {
             let device_range = &extent.device_range;
             ensure!(
-                block_size.is_aligned(device_range.start)
+                device_range.is_valid()
+                    && block_size.is_aligned(device_range.start)
                     && block_size.is_aligned(device_range.end)
                     && device_range.end <= self.device.size(),
                 FxfsError::Inconsistent
@@ -131,7 +139,7 @@ impl ReadObjectHandle for BootstrapObjectHandle {
                 if trace {
                     info!(device_range:?; "JH: matching extent");
                 }
-                let device_offset = device_range.start + offset - file_offset;
+                let device_offset = device_range.start + (offset - file_offset);
                 let to_read =
                     min(device_range.end - device_offset, (len - buf_offset) as u64) as usize;
                 assert!(buf_offset % self.device.block_size() as usize == 0);
@@ -162,18 +170,21 @@ impl JournalHandle for BootstrapObjectHandle {
         Some(self.end_offset)
     }
 
-    fn push_extent(&mut self, added_offset: u64, device_range: Range<u64>) {
-        if self.initial_extent.is_some() {
-            self.initial_extent = None;
-            self.end_offset = 0;
-        }
-        self.end_offset += device_range.length().unwrap();
+    fn push_extent(&mut self, added_offset: u64, device_range: Range<u64>) -> Result<(), Error> {
+        let len = device_range.length()?;
+        let base_offset = if self.initial_extent.is_some() { 0 } else { self.end_offset };
+        let new_end_offset = base_offset.checked_add(len).ok_or_else(|| {
+            anyhow!(FxfsError::Inconsistent).context("Extent end offset overflow")
+        })?;
+        self.initial_extent = None;
+        self.end_offset = new_end_offset;
         debug_assert!(
             self.extents.last().map_or(true, |e| e.added_offset <= added_offset),
             "last extent added at {}; this added at {added_offset}",
             self.extents.last().unwrap().added_offset
         );
         self.extents.push(Extent { added_offset, device_range });
+        Ok(())
     }
 
     fn discard_extents(&mut self, discard_offset: u64) {
@@ -219,9 +230,37 @@ mod tests {
         assert_eq!(handle.get_size(), 1024);
         handle.read_aligned(0, buffer.as_mut()).await.expect("read implicit extent");
         assert_eq!(buffer.to_vec(), vec![2u8; 1024]);
-        handle.push_extent(0, 0..1024);
+        handle.push_extent(0, 0..1024).expect("push_extent failed");
         handle.read_aligned(0, buffer.as_mut()).await.expect("read first explicit extent");
         assert_eq!(buffer.to_vec(), vec![1u8; 1024]);
+    }
+
+    #[fuchsia::test]
+    async fn test_push_extent_overflow() {
+        let device = Arc::new(FakeDevice::new(64, 512));
+        let mut handle = BootstrapObjectHandle::new(1, device, 0..512);
+        handle.push_extent(0, 0..u64::MAX).expect("first push_extent failed");
+        let err = handle.push_extent(0, 0..512).expect_err("overflow should fail");
+        assert!(crate::errors::FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+        assert_eq!(handle.get_size(), u64::MAX);
+    }
+
+    #[fuchsia::test]
+    async fn test_read_aligned_near_u64_max() {
+        let device = Arc::new(FakeDevice::new(64, 512));
+        let mut buffer = device.allocate_buffer(1024).await;
+        buffer.fill(7);
+        device.write(2048, buffer.as_ref()).await.unwrap();
+        buffer.fill(0);
+
+        // `start_offset + device_range.start` would overflow `u64` if added before subtracting
+        // `file_offset`.
+        let start_offset = u64::MAX - 2047; // 0xffff_ffff_ffff_f800 (512-byte aligned)
+        let mut handle =
+            BootstrapObjectHandle::new_with_start_offset(1, device.clone(), start_offset);
+        handle.push_extent(0, 2048..3072).expect("push_extent failed");
+        assert_eq!(handle.read_aligned(start_offset, buffer.as_mut()).await.unwrap(), 1024);
+        assert_eq!(buffer.to_vec(), vec![7u8; 1024]);
     }
 
     #[fuchsia::test]
@@ -236,8 +275,8 @@ mod tests {
         device.write(1024, buffer.as_ref()).await.unwrap();
         buffer.fill(0);
 
-        handle.push_extent(0, 1024..2048);
-        handle.push_extent(131072, 0..1024);
+        handle.push_extent(0, 1024..2048).expect("push_extent failed");
+        handle.push_extent(131072, 0..1024).expect("push_extent failed");
 
         assert_eq!(handle.get_size(), 2048);
         handle.read_aligned(0, buffer.as_mut()).await.unwrap();

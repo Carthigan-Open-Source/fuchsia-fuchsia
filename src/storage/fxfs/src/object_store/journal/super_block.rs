@@ -22,6 +22,7 @@
 //! of the journal code, which must hold a lock to avoid concurrent updates. However, this lock
 //! must NOT be held when saving the superblock as additional extents may need to be allocated as
 //! part of the save process.
+use crate::checksum::Checksum;
 use crate::errors::FxfsError;
 use crate::filesystem::{ApplyContext, ApplyMode, Filesystem, JournalingObject};
 use crate::log::*;
@@ -575,6 +576,7 @@ impl SuperBlockHeader {
             root_store_object_id,
             allocator_object_id,
             journal_object_id,
+            super_block_journal_file_offset: journal_checkpoint.file_offset,
             journal_checkpoint,
             earliest_version,
             ..Default::default()
@@ -678,6 +680,23 @@ impl SuperBlockHeader {
                     "Filesystem contains struct with unsupported version: {earliest_version:?}"
                 )));
             }
+
+            let checkpoint_offset = super_block_header.journal_checkpoint.file_offset;
+            ensure!(
+                checkpoint_offset % BLOCK_SIZE
+                    < BLOCK_SIZE - std::mem::size_of::<Checksum>() as u64,
+                anyhow!(FxfsError::Inconsistent).context(format!(
+                    "Invalid journal_checkpoint file_offset: {checkpoint_offset}"
+                ))
+            );
+            let super_block_offset = super_block_header.super_block_journal_file_offset;
+            ensure!(
+                super_block_offset >= checkpoint_offset,
+                anyhow!(FxfsError::Inconsistent).context(format!(
+                    "super_block_journal_file_offset ({super_block_offset}) precedes \
+                     journal_checkpoint ({checkpoint_offset})"
+                ))
+            );
 
             cursor.position() as usize
         });
@@ -811,7 +830,7 @@ impl RecordReader {
                 }
                 ReadResult::Some(SuperBlockRecord::Extent(extent)) => {
                     ensure!(extent.is_valid() && !extent.is_empty(), FxfsError::Inconsistent);
-                    self.reader.handle().push_extent(0, extent)
+                    self.reader.handle().push_extent(0, extent)?;
                 }
                 ReadResult::Some(x) => return Ok(x),
             }
@@ -826,6 +845,7 @@ mod tests {
         SuperBlockInstance, SuperBlockManager, SuperBlockRecord, UuidWrapper, compact_root_parent,
         write,
     };
+    use crate::checksum::Checksum;
     use crate::errors::FxfsError;
     use crate::filesystem::{FxFilesystem, OpenFxFilesystem, SyncOptions};
     use crate::object_handle::ReadObjectHandle;
@@ -1671,6 +1691,140 @@ mod tests {
         assert!(
             FxfsError::Inconsistent.matches(&err),
             "Expected FxfsError::Inconsistent for out-of-bounds extent, got: {err:?}"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_corrupt_super_block_checkpoint_and_extent_overflow() {
+        const BLOCK_SIZE: BlockSize = BlockSize::SIZE_4KIB;
+        let device =
+            DeviceHolder::new(FakeDevice::new(TEST_DEVICE_BLOCK_COUNT, BLOCK_SIZE.get() as u32));
+        let manager = SuperBlockManager::new();
+
+        // 1. A journal_checkpoint pointing into the trailing checksum bytes of a block must be
+        // rejected with FxfsError::Inconsistent.
+        let checksum_size = std::mem::size_of::<Checksum>() as u64;
+        for bad_offset in [BLOCK_SIZE.get() - checksum_size, BLOCK_SIZE.get() - 1] {
+            for instance in [SuperBlockInstance::A, SuperBlockInstance::B] {
+                let super_block_header = SuperBlockHeader::new(
+                    1,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    JournalCheckpoint {
+                        file_offset: bad_offset,
+                        version: LATEST_VERSION,
+                        ..Default::default()
+                    },
+                    LATEST_VERSION,
+                );
+                let mut writer = JournalWriter::new(BLOCK_SIZE, 0);
+                writer.write_all(SUPER_BLOCK_MAGIC).unwrap();
+                super_block_header.serialize_with_version(&mut writer).unwrap();
+                SuperBlockRecord::End.serialize_into(&mut writer).unwrap();
+                writer.pad_to_block().unwrap();
+                let mut buf = device.allocate_buffer(writer.flushable_bytes()).await;
+                writer.take_flushable(buf.as_mut());
+                device.write(instance.first_extent().start, buf.as_ref()).await.unwrap();
+            }
+            let err = manager
+                .load((*device).clone(), BLOCK_SIZE)
+                .await
+                .map(|_| ())
+                .expect_err("load with checkpoint in checksum trailer should fail");
+            assert!(
+                FxfsError::Inconsistent.matches(&err),
+                "Expected FxfsError::Inconsistent for offset {bad_offset}, got: {err:?}"
+            );
+        }
+
+        // 2. SuperBlockRecord::Extent entries whose cumulative length overflows u64 must fail with
+        // FxfsError::Inconsistent rather than panicking in BootstrapObjectHandle::push_extent.
+        for instance in [SuperBlockInstance::A, SuperBlockInstance::B] {
+            let super_block_header = SuperBlockHeader::new(
+                1,
+                3,
+                4,
+                5,
+                6,
+                7,
+                JournalCheckpoint { version: LATEST_VERSION, ..Default::default() },
+                LATEST_VERSION,
+            );
+            let mut writer = JournalWriter::new(BLOCK_SIZE, 0);
+            writer.write_all(SUPER_BLOCK_MAGIC).unwrap();
+            super_block_header.serialize_with_version(&mut writer).unwrap();
+            SuperBlockRecord::Extent(0..u64::MAX).serialize_into(&mut writer).unwrap();
+            SuperBlockRecord::Extent(0..BLOCK_SIZE.get()).serialize_into(&mut writer).unwrap();
+            SuperBlockRecord::End.serialize_into(&mut writer).unwrap();
+            writer.pad_to_block().unwrap();
+            let mut buf = device.allocate_buffer(writer.flushable_bytes()).await;
+            writer.take_flushable(buf.as_mut());
+            device.write(instance.first_extent().start, buf.as_ref()).await.unwrap();
+        }
+        let err = manager
+            .load((*device).clone(), BLOCK_SIZE)
+            .await
+            .map(|_| ())
+            .expect_err("load with overflowing extent lengths should fail");
+        assert!(
+            FxfsError::Inconsistent.matches(&err),
+            "Expected FxfsError::Inconsistent for overflowing extents, got: {err:?}"
+        );
+
+        // 3. A higher-generation slot with `super_block_journal_file_offset < journal_checkpoint`
+        // must fail in `read_header` so `SuperBlockManager::load` falls back to the healthy slot.
+        let write_sb = |instance: SuperBlockInstance,
+                        generation: u64,
+                        checkpoint_offset: u64,
+                        super_block_offset: u64| {
+            let device = (*device).clone();
+            async move {
+                let mut super_block_header = SuperBlockHeader::new(
+                    generation,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    JournalCheckpoint {
+                        file_offset: checkpoint_offset,
+                        version: LATEST_VERSION,
+                        ..Default::default()
+                    },
+                    LATEST_VERSION,
+                );
+                super_block_header.super_block_journal_file_offset = super_block_offset;
+                let mut writer = JournalWriter::new(BLOCK_SIZE, 0);
+                writer.write_all(SUPER_BLOCK_MAGIC).unwrap();
+                super_block_header.serialize_with_version(&mut writer).unwrap();
+                SuperBlockRecord::End.serialize_into(&mut writer).unwrap();
+                writer.pad_to_block().unwrap();
+                let mut buf = device.allocate_buffer(writer.flushable_bytes()).await;
+                writer.take_flushable(buf.as_mut());
+                device.write(instance.first_extent().start, buf.as_ref()).await.unwrap();
+            }
+        };
+        write_sb(SuperBlockInstance::A, 1, 0, 0).await;
+        write_sb(SuperBlockInstance::B, 2, BLOCK_SIZE.get(), 0).await;
+        let (header, _) = manager
+            .load((*device).clone(), BLOCK_SIZE)
+            .await
+            .expect("load should fall back to healthy superblock A");
+        assert_eq!(header.generation, 1);
+
+        // If both slots have `super_block_journal_file_offset < journal_checkpoint`, load fails.
+        write_sb(SuperBlockInstance::A, 1, BLOCK_SIZE.get(), 0).await;
+        let err = manager
+            .load((*device).clone(), BLOCK_SIZE)
+            .await
+            .map(|_| ())
+            .expect_err("load with invalid offsets in both slots should fail");
+        assert!(
+            FxfsError::Inconsistent.matches(&err),
+            "Expected FxfsError::Inconsistent for invalid superblock offsets, got: {err:?}"
         );
     }
 }
