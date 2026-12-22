@@ -275,6 +275,27 @@ impl State {
 
         Some(state.heap.bytes())
     }
+
+    /// Returns the unique link names of all registered blob properties, or
+    /// [`Error::ConcurrentTransaction`] if an `atomic_update` transaction is currently active.
+    pub(crate) fn blob_names(&self) -> Result<Vec<String>, Error> {
+        let state = self.inner.lock();
+        if state.transaction_count > 0 {
+            return Err(Error::ConcurrentTransaction(state.transaction_count));
+        }
+        Ok(state.blobs.keys().cloned().collect())
+    }
+
+    /// Looks up a registered blob property by its unique `link_name`, returning
+    /// [`Error::ConcurrentTransaction`] if an `atomic_update` transaction is currently active,
+    /// or [`Error::VmoMissing`] if no such blob exists.
+    pub(crate) fn get_blob(&self, link_name: &str) -> Result<Arc<Mutex<BlobBuffer>>, Error> {
+        let state = self.inner.lock();
+        if state.transaction_count > 0 {
+            return Err(Error::ConcurrentTransaction(state.transaction_count));
+        }
+        state.blobs.get(link_name).cloned().ok_or(Error::VmoMissing)
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +403,7 @@ impl<'a> LockedStateGuard<'a> {
     }
 
     /// Returns a reference to the blob properties map.
+    #[cfg(test)]
     pub(crate) fn blobs(&self) -> &HashMap<String, Arc<Mutex<BlobBuffer>>> {
         &self.inner_lock.blobs
     }

@@ -57,11 +57,7 @@ impl ReadableTree for Inspector {
         match self.state() {
             // A no-op inspector.
             None => Ok(vec![]),
-            Some(state) => {
-                let state = state.try_lock().map_err(ReaderError::FailedToLockState)?;
-                let names = state.blobs().keys().map(|k| k.to_string()).collect::<Vec<String>>();
-                Ok(names)
-            }
+            Some(state) => state.blob_names().map_err(ReaderError::FailedToLockState),
         }
     }
 

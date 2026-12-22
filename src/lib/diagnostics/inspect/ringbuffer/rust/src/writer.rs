@@ -53,7 +53,8 @@ impl RingBuffer {
     /// whereas `capacity = 4096` allocates two pages).
     ///
     /// Creation and `"RB01"` header initialization run inside [`Node::atomic_update`] so readers
-    /// that discover blobs through the parent Inspect VMO do not observe an uninitialized header.
+    /// (both parent-VMO readers and direct `ListBlobChildNames` / `OpenBlobChild` callers) do not
+    /// observe an uninitialized header.
     ///
     /// The content of this property type is opaque to the diagnostics and forensics systems.
     ///
@@ -80,11 +81,6 @@ impl RingBuffer {
         let blob_payload_size =
             HEADER_SIZE.checked_add(capacity).ok_or(WriteError::ArithmeticOverflow)?;
         let name = name.into();
-        // TODO(https://fxbug.dev/599490143): `Node::atomic_update` protects readers that discover
-        // blobs via the parent Inspect VMO, but direct `ListBlobChildNames` / `OpenBlobChild`
-        // callers on a separate Tree server thread can still observe the zeroed blob before
-        // `from_blob` writes the `"RB01"` header until `fuchsia-inspect` initializes or gates blob
-        // visibility atomically.
         node.atomic_update(|locked_node| {
             let blob = locked_node.create_blob_property(name, blob_payload_size);
             Self::from_blob(blob)
@@ -97,9 +93,9 @@ impl RingBuffer {
     /// Usable ring payload capacity is `blob.payload_capacity() - HEADER_SIZE`. Initialization
     /// does not zero the remaining payload bytes so fresh `BlobProperty` allocations avoid
     /// faulting untouched VMO pages; callers reusing a previously written `BlobProperty` should
-    /// zero its payload first if residual bytes must not remain. To prevent parent-VMO readers
-    /// from observing an uninitialized header, create the blob and call `from_blob` inside the
-    /// same [`Node::atomic_update`] closure.
+    /// zero its payload first if residual bytes must not remain. To prevent readers from observing
+    /// an uninitialized header, create the blob and call `from_blob` inside the same
+    /// [`Node::atomic_update`] closure.
     ///
     /// The content of this property type is opaque to the diagnostics and forensics systems.
     ///
@@ -540,6 +536,24 @@ mod tests {
         let _ring = RingBuffer::from_blob(blob).unwrap();
         let snapshot = read_blob_bytes(&inspector, "reused").await.unwrap();
         assert_eq!(&snapshot[HEADER_SIZE..], &[0x5Au8; 16]);
+    }
+
+    #[fuchsia::test]
+    async fn from_blob_inside_atomic_update_hides_uninitialized_blob_from_direct_readers() {
+        let inspector = Inspector::default();
+        let ring = inspector.root().atomic_update(|locked_node| {
+            let blob = locked_node.create_blob_property("events", HEADER_SIZE + 16);
+            assert_eq!(
+                inspector.copy_blob_vmo_data("events-0"),
+                Err(fuchsia_inspect::Error::ConcurrentTransaction(1))
+            );
+            RingBuffer::from_blob(blob).unwrap()
+        });
+
+        let snapshot = read_blob_bytes(&inspector, "events").await.unwrap();
+        let (header, records) = decode_all_records(&snapshot);
+        assert_eq!(header, *ring.header());
+        assert!(records.is_empty());
     }
 
     #[fuchsia::test]
