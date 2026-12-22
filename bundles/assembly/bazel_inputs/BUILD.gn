@@ -87,21 +87,9 @@ export_kernel_to_bazel("zircon_userdebug_kernel") {
 
 group("embeddable") {
   deps = [
-    ":embeddable.bootfs_files_package.bazel_input",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/critical-services:package",
     "//bundles/assembly/bazel_inputs/src/devices/bus/drivers/platform:package",
   ]
-}
-
-fuchsia_package("embeddable.bootfs_files_package") {
-  deps = [
-    "//build/info/bootfs",
-    "//src/bringup:bootfs",
-  ]
-}
-
-export_fuchsia_package_to_bazel("embeddable.bootfs_files_package.bazel_input") {
-  package = ":embeddable.bootfs_files_package"
 }
 
 group("component_manager") {

@@ -12,6 +12,7 @@ load("//build/bazel/rules/assembly:platform_artifacts.bzl", "platform_artifacts"
 load("//build/bazel/rules/icu:icu_assembly_input_bundle.bzl", "icu_assembly_input_bundle")
 load("//build/bazel/rules/icu:icu_names.bzl", "icu_flavored_name")
 load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_files_package")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//third_party/sbase:binaries.bzl", "sbase_binaries")
 load(
     ":platform_aibs.bzl",
@@ -111,13 +112,27 @@ assembly_input_bundle(
 # WARNING:  The only way to remove items from this AIB for a given product is to
 # move them to other AIBs that are included by all other products.
 #
+resource(
+    name = "minimum_utc_stamp",
+    src = "//build/info:minimum_utc_stamp",
+    dest = "config/build_info/minimum_utc_stamp",
+)
+
+fx_bootfs_files_package(
+    name = "embeddable.bootfs_files_package",
+    resources = [
+        ":minimum_utc_stamp",
+        "//src/bringup:bringup-config",
+    ],
+)
+
 # buildifier: leave-alone
 assembly_input_bundle(
     name = "embeddable",
     auto_include_in = [
         "everything",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:embeddable.bootfs_files_package",
+    bootfs_files_package = ":embeddable.bootfs_files_package",
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/bringup/bin/critical-services:package",
         "//src/diagnostics/archivist:package",

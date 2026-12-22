@@ -15,11 +15,6 @@ exports_files(
 )
 
 prebuilt_package(
-    name = "embeddable.bootfs_files_package",
-    archive = "@gn_targets//bundles/assembly/bazel_inputs:embeddable.bootfs_files_package",
-)
-
-prebuilt_package(
     name = "psutils.bootfs_files_package",
     archive = "@gn_targets//bundles/assembly/bazel_inputs:psutils.bootfs_files_package",
 )
