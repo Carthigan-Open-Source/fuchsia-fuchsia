@@ -1,0 +1,65 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = [
+        "src/fake_battery.rs",
+        "src/fake_cpu_ctrl.rs",
+        "src/fake_powercap.rs",
+        "src/main.rs",
+    ],
+    binary_name = "starnix_thermal_module_test",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_rust",
+        "//sdk/fidl/fuchsia.hardware.trippoint:fuchsia.hardware.trippoint_rust",
+        "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
+        "//sdk/fidl/fuchsia.power.cpu:fuchsia.power.cpu_rust",
+        "//sdk/fidl/fuchsia.power.powercap:fuchsia.power.powercap_rust",
+        "//sdk/fidl/fuchsia.thermal:fuchsia.thermal_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-sync",
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_binary(
+    name = "thermal_client_bin_bin",
+    testonly = True,
+    srcs = ["src/thermal_client.rs"],
+    crate_root = "src/thermal_client.rs",
+    disable_instrumentation = True,
+    edition = "2024",
+    tags = ["manual"],
+    deps = [
+        "//src/starnix/lib/linux_uapi",
+        "//src/starnix/lib/third_party/rust_netlink/netlink_packet_core",
+        "//src/starnix/lib/third_party/rust_netlink/netlink_packet_generic",
+        "//src/starnix/modules/thermal:thermal-netlink",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:nix",
+    ],
+)
+
+linux_resource(
+    name = "thermal_client_bin",
+    testonly = True,
+    src = ":thermal_client_bin_bin",
+    dest = "data/tests/thermal_client_bin",
+)
