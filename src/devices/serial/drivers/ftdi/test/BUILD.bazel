@@ -57,7 +57,6 @@ fx_cc_test_binary(
     copts = ["-Isrc/devices/serial/drivers/ftdi"],
     tags = ["manual"],
     deps = [
-        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
         "//sdk/fidl/fuchsia.hardware.ftdi:fuchsia.hardware.ftdi_cpp",
         "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
         "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
@@ -68,7 +67,6 @@ fx_cc_test_binary(
         "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
         "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
         "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-        "//sdk/lib/driver/compat/cpp",
         "//sdk/lib/driver/metadata/cpp",
         "//sdk/lib/driver/testing/cpp",
         "//sdk/lib/fit",

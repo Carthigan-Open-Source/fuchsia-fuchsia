@@ -311,8 +311,6 @@ if (is_fuchsia) {
       "//src/camera/drivers/usb_video/tests:*",
       "//src/connectivity/bluetooth/hci/transport/usb:*",
       "//src/connectivity/ethernet/drivers/asix-88179:*",
-      "//src/devices/serial/drivers/ftdi:*",
-      "//src/devices/serial/drivers/ftdi/test:*",
       "//src/devices/usb/drivers/usb-bus:*",
       "//src/devices/usb/drivers/usb-composite:*",
       "//src/devices/usb/drivers/usb-virtual-bus:*",

@@ -10,8 +10,6 @@
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
-#include <fuchsia/hardware/usb/cpp/banjo.h>
-#include <lib/driver/compat/cpp/banjo_client.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/devfs/cpp/connector.h>
 #include <lib/fit/function.h>
@@ -36,7 +34,6 @@
 #include <fbl/mutex.h>
 #include <usb-endpoint/usb-endpoint-client.h>
 #include <usb/request-fidl.h>
-#include <usb/usb.h>
 
 namespace ftdi_mpsse {
 class FtdiI2c;
@@ -373,10 +370,12 @@ class FtdiDevice : public fdf::DriverBase2,
     stale_out_malformed_count_ = 0;
   }
 
+  zx::result<> ControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index);
   zx_status_t SetBitMode(uint8_t line_mask, uint8_t mode);
 
-  // Kept for EP0 control transfers and descriptor enumeration.
-  ddk::UsbProtocolClient usb_client_ = {};
+  // Kept for EP0 control transfers, descriptor enumeration, endpoint resets, and endpoint
+  // connections.
+  fidl::ClientEnd<fuchsia_hardware_usb::Usb> usb_client_;
 
   uint16_t ftditype_ = 0;
   uint32_t baudrate_ = 0;
