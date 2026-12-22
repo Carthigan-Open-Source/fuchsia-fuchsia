@@ -50,7 +50,6 @@ use starnix_uapi::{
 };
 use std::cell::RefCell;
 use std::collections::btree_map::{BTreeMap, Entry};
-use std::ops::Sub;
 use std::sync::{Arc, Weak};
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -130,8 +129,12 @@ const MAX_DM_IOCTL_DATA_SIZE: usize = 1024 * 1024;
 // (64 MiB covers up to 8 GiB of 4 KiB SHA-256 blocks or 4 GiB of 4 KiB SHA-512 blocks).
 const MAX_VERITY_LEAF_NODES_SIZE: usize = 64 * 1024 * 1024;
 // The value of the data_size field in the output dm_ioctl struct when no data is returned as per
-// Linux 6.6.15.
+// Linux 6.6.15 (the offset of `dm_ioctl.data`).
 const DATA_SIZE: u32 = std::mem::offset_of!(uapi::dm_ioctl, data) as u32;
+const DM_IOCTL_SIZE: u32 = std::mem::size_of::<uapi::dm_ioctl>() as u32;
+const _: () = {
+    assert!(std::mem::size_of::<uapi::dm_ioctl>() <= u32::MAX as usize);
+};
 // Observed version values for the dm-verity target as per Linux 6.6.15.
 const DM_VERITY_VERSION_MAJOR: u32 = 1;
 const DM_VERITY_VERSION_MINOR: u32 = 9;
@@ -775,6 +778,237 @@ impl DeviceMapper {
     pub fn new(registry: Arc<DeviceMapperRegistry>) -> Self {
         Self { registry: registry }
     }
+
+    fn collect_device_list_payload(&self, space_for_data: usize) -> Result<Option<Vec<u8>>, Errno> {
+        const DM_NAME_LIST_NAME_OFFSET: usize = std::mem::offset_of!(uapi::dm_name_list, name);
+        let mut payload = Vec::new();
+        let devices = self.registry.devices.lock();
+        let num_devices = devices.len();
+        for (idx, device) in devices.values().enumerate() {
+            let state = device.state.lock();
+            let name_c_str = std::ffi::CStr::from_bytes_until_nul(state.name.as_bytes())
+                .map_err(|_| errno!(EINVAL))?;
+            let name_with_nul = name_c_str.to_bytes_with_nul();
+            // Reserve 8 bytes for event_nr and flags after the aligned name.
+            let entry_len =
+                (DM_NAME_LIST_NAME_OFFSET + name_with_nul.len()).next_multiple_of(8) + 8;
+            if payload.len().checked_add(entry_len).is_none_or(|end| end > space_for_data) {
+                return Ok(None);
+            }
+            let next = if idx + 1 == num_devices {
+                0
+            } else {
+                u32::try_from(entry_len).map_err(|_| errno!(EINVAL))?
+            };
+            let header =
+                uapi::dm_name_list { dev: device.number.bits(), next, ..Default::default() };
+            let entry_start = payload.len();
+            payload.resize(entry_start + entry_len, 0);
+            payload[entry_start..entry_start + DM_NAME_LIST_NAME_OFFSET]
+                .copy_from_slice(&header.as_bytes()[..DM_NAME_LIST_NAME_OFFSET]);
+            payload[entry_start + DM_NAME_LIST_NAME_OFFSET
+                ..entry_start + DM_NAME_LIST_NAME_OFFSET + name_with_nul.len()]
+                .copy_from_slice(name_with_nul);
+        }
+        Ok(Some(payload))
+    }
+
+    fn list_devices(
+        &self,
+        current_task: &CurrentTask,
+        user_info: UserRef<uapi::dm_ioctl>,
+        info: &uapi::dm_ioctl,
+        flags: DeviceMapperFlags,
+    ) -> Result<SyscallResult, Errno> {
+        if flags.contains(DeviceMapperFlags::DM_NAME_LIST_HAS_UUID)
+            || flags.contains(DeviceMapperFlags::DM_NAME_LIST_NO_UUID)
+        {
+            return error!(ENOTSUP);
+        }
+        // Require `data_size >= DM_IOCTL_SIZE` via `checked_sub` so `DM_LIST_DEVICES` sets
+        // `DM_BUFFER_FULL_FLAG` even when empty (never reporting `data_size < data_start` without
+        // `DM_BUFFER_FULL_FLAG`), unlike `DM_TABLE_STATUS` which uses `saturating_sub` and returns
+        // `DATA_SIZE` cleanly on an inactive table.
+        let maybe_payload = if let Some(space_for_data) =
+            (info.data_size as usize).checked_sub(DM_IOCTL_SIZE as usize)
+        {
+            self.collect_device_list_payload(space_for_data)?
+        } else {
+            None
+        };
+        let (payload, data_size, out_flags) = if let Some(payload) = maybe_payload {
+            let out_data_size = DM_IOCTL_SIZE
+                .checked_add(u32::try_from(payload.len()).map_err(|_| errno!(EINVAL))?)
+                .ok_or_else(|| errno!(EINVAL))?;
+            (payload, out_data_size, 0)
+        } else {
+            (Vec::new(), DATA_SIZE, DeviceMapperFlags::BUFFER_FULL.bits())
+        };
+        // Populate `version` in all responses (including `DM_BUFFER_FULL_FLAG` overflow) so
+        // callers can reuse the returned header directly on retry.
+        let i = uapi::dm_ioctl {
+            version: [DM_VERSION_MAJOR, DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL],
+            data_size,
+            data_start: DM_IOCTL_SIZE,
+            flags: out_flags,
+            ..Default::default()
+        };
+        write_dm_ioctl_response(current_task, user_info, "DM_LIST_DEVICES", &payload, &i)
+    }
+
+    fn list_versions(
+        &self,
+        current_task: &CurrentTask,
+        user_info: UserRef<uapi::dm_ioctl>,
+        info: &uapi::dm_ioctl,
+    ) -> Result<SyscallResult, Errno> {
+        const DM_TARGET_VERSIONS_SIZE: usize = std::mem::size_of::<uapi::dm_target_versions>();
+        const VERITY_VERSION_NAME: &[u8] = b"verity\0";
+        const VERITY_VERSION_ENTRY_SIZE: usize =
+            (DM_TARGET_VERSIONS_SIZE + VERITY_VERSION_NAME.len()).next_multiple_of(8);
+        const VERITY_VERSION_TOTAL_SIZE: u32 = DM_IOCTL_SIZE + VERITY_VERSION_ENTRY_SIZE as u32;
+        const {
+            assert!(matches!(
+                (DM_IOCTL_SIZE as usize).checked_add(VERITY_VERSION_ENTRY_SIZE),
+                Some(n) if n <= u32::MAX as usize
+            ));
+        }
+        let space_for_data = (info.data_size as usize).saturating_sub(DM_IOCTL_SIZE as usize);
+        let version_entry;
+        let (payload, data_size, out_flags): (&[u8], u32, u32) =
+            if space_for_data < VERITY_VERSION_ENTRY_SIZE {
+                (&[], DATA_SIZE, DeviceMapperFlags::BUFFER_FULL.bits())
+            } else {
+                let target_versions = uapi::dm_target_versions {
+                    next: 0,
+                    version: [
+                        DM_VERITY_VERSION_MAJOR,
+                        DM_VERITY_VERSION_MINOR,
+                        DM_VERITY_VERSION_PATCHLEVEL,
+                    ],
+                    ..Default::default()
+                };
+                let mut entry = [0u8; VERITY_VERSION_ENTRY_SIZE];
+                entry[..DM_TARGET_VERSIONS_SIZE].copy_from_slice(target_versions.as_bytes());
+                entry[DM_TARGET_VERSIONS_SIZE..DM_TARGET_VERSIONS_SIZE + VERITY_VERSION_NAME.len()]
+                    .copy_from_slice(VERITY_VERSION_NAME);
+                version_entry = entry;
+                (&version_entry, VERITY_VERSION_TOTAL_SIZE, 0)
+            };
+        // Populate `version` in all responses (including `DM_BUFFER_FULL_FLAG` overflow) so
+        // callers can reuse the returned header directly on retry.
+        let i = uapi::dm_ioctl {
+            version: [DM_VERSION_MAJOR, DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL],
+            data_size,
+            data_start: DM_IOCTL_SIZE,
+            flags: out_flags,
+            ..Default::default()
+        };
+        write_dm_ioctl_response(current_task, user_info, "DM_LIST_VERSIONS", payload, &i)
+    }
+
+    fn table_status(
+        &self,
+        current_task: &CurrentTask,
+        user_info: UserRef<uapi::dm_ioctl>,
+        info: &uapi::dm_ioctl,
+        flags: DeviceMapperFlags,
+    ) -> Result<SyscallResult, Errno> {
+        let space_for_data = (info.data_size as usize).saturating_sub(DM_IOCTL_SIZE as usize);
+        let dm_device = self.registry.get(info)?;
+        let (payload, i) = {
+            let state = dm_device.state.lock();
+            if state.k_device.is_none() {
+                return error!(ENXIO);
+            }
+            let (payload, total_size, out_flags) = if let Some(active_table) = &state.active_table {
+                build_table_status_payload(active_table, flags, space_for_data)?
+            } else {
+                (Vec::new(), DATA_SIZE, DeviceMapperFlags::empty())
+            };
+            let i = state.to_ioctl(dm_device.number, total_size, DM_IOCTL_SIZE, out_flags);
+            (payload, i)
+        };
+        write_dm_ioctl_response(current_task, user_info, "DM_TABLE_STATUS", &payload, &i)
+    }
+}
+
+fn encode_target_status_payload(
+    target: &TargetType,
+    flags: DeviceMapperFlags,
+) -> Result<std::borrow::Cow<'static, [u8]>, Errno> {
+    match target {
+        TargetType::Error => Ok(std::borrow::Cow::Borrowed(b"\0")),
+        TargetType::Verity(args) if flags.contains(DeviceMapperFlags::STATUS_TABLE) => {
+            let param_cstring =
+                std::ffi::CString::new(args.parameter_string()).map_err(|_| errno!(EINVAL))?;
+            Ok(std::borrow::Cow::Owned(param_cstring.into_bytes_with_nul()))
+        }
+        TargetType::Verity(args) => {
+            Ok(std::borrow::Cow::Borrowed(if args.corrupted { b"C\0" } else { b"V\0" }))
+        }
+    }
+}
+
+fn build_table_status_payload(
+    active_table: &DmDeviceTable,
+    flags: DeviceMapperFlags,
+    space_for_data: usize,
+) -> Result<(Vec<u8>, u32, DeviceMapperFlags), Errno> {
+    if !flags.contains(DeviceMapperFlags::STATUS_TABLE)
+        && flags.contains(DeviceMapperFlags::IMA_MEASUREMENT)
+    {
+        // Linux 6.6.15 does not currently support IMA for dm-verity.
+        return error!(ENOTSUP);
+    }
+    let mut payload = Vec::new();
+    let mut unpadded_payload_len = 0usize;
+    let num_targets = active_table.targets.len();
+    let spec_size = std::mem::size_of::<uapi::dm_target_spec>();
+    for (idx, target) in active_table.targets.iter().enumerate() {
+        let is_last = idx + 1 == num_targets;
+        let raw_payload = encode_target_status_payload(&target.target_type, flags)?;
+        let unpadded_len = raw_payload.len();
+        let padded_len = unpadded_len.next_multiple_of(8);
+        let base_end = payload.len().checked_add(spec_size).ok_or_else(|| errno!(EINVAL))?;
+        let unpadded_end = base_end.checked_add(unpadded_len).ok_or_else(|| errno!(EINVAL))?;
+        let padded_end = base_end.checked_add(padded_len).ok_or_else(|| errno!(EINVAL))?;
+        // Non-final targets require 8-byte alignment so the following `dm_target_spec` is
+        // 8-byte aligned; the final target only needs its unpadded payload to fit (allowing an
+        // unpadded final-target fit, which diverges from Linux). Unlike `dm_name_list.next`
+        // (which is a 0-terminated per-entry relative offset), `dm_target_spec.next` is a
+        // cumulative byte offset from `data_start`.
+        let min_end = if is_last { unpadded_end } else { padded_end };
+        if min_end > space_for_data {
+            return Ok((Vec::new(), DATA_SIZE, DeviceMapperFlags::BUFFER_FULL));
+        }
+        let next_total =
+            if !is_last || padded_end <= space_for_data { padded_end } else { unpadded_end };
+        unpadded_payload_len = unpadded_end;
+        let next = u32::try_from(next_total).map_err(|_| errno!(EINVAL))?;
+        let target_spec = uapi::dm_target_spec {
+            sector_start: target.sector_start,
+            length: target.length,
+            status: target.status,
+            target_type: target.name,
+            next,
+        };
+        let entry_start = payload.len();
+        payload.resize(next_total, 0);
+        payload[entry_start..entry_start + spec_size].copy_from_slice(target_spec.as_bytes());
+        payload[entry_start + spec_size..entry_start + spec_size + unpadded_len]
+            .copy_from_slice(&raw_payload);
+    }
+    // Linux removes the size of the data padding when calculating the data size field returned.
+    let total_size = if payload.is_empty() {
+        DATA_SIZE
+    } else {
+        let unpadded = unpadded_payload_len
+            .checked_add(DM_IOCTL_SIZE as usize)
+            .ok_or_else(|| errno!(EINVAL))?;
+        u32::try_from(unpadded).map_err(|_| errno!(EINVAL))?
+    };
+    Ok((payload, total_size, DeviceMapperFlags::empty()))
 }
 
 #[derive(Debug, Clone)]
@@ -1213,6 +1447,25 @@ fn write_dm_ioctl_header(
     Ok(())
 }
 
+// Callers must snapshot payloads and drop DM locks before calling this helper; it copies out
+// any payload before writing the `DATA_SIZE`-byte header so a faulting payload copy cannot
+// publish an updated header.
+fn write_dm_ioctl_response(
+    current_task: &CurrentTask,
+    user_info: UserRef<uapi::dm_ioctl>,
+    op_name: &str,
+    payload: &[u8],
+    io: &uapi::dm_ioctl,
+) -> Result<SyscallResult, Errno> {
+    if !payload.is_empty() {
+        let payload_addr = user_info.next()?.addr();
+        current_task.write_memory(payload_addr, payload)?;
+    }
+    write_dm_ioctl_header(current_task, user_info.addr(), io)?;
+    log_trace!("{} returned dm_ioctl: {:?}", op_name, io);
+    Ok(SUCCESS)
+}
+
 impl FileOps for DeviceMapper {
     fileops_impl_seekless!();
     fileops_impl_dataless!();
@@ -1231,7 +1484,14 @@ impl FileOps for DeviceMapper {
         let info = current_task.read_object_partial(user_info, DATA_SIZE as usize)?;
         if matches!(
             request,
-            DM_DEV_CREATE | DM_TABLE_LOAD | DM_DEV_SUSPEND | DM_DEV_STATUS | DM_DEV_REMOVE
+            DM_DEV_CREATE
+                | DM_TABLE_LOAD
+                | DM_DEV_SUSPEND
+                | DM_DEV_STATUS
+                | DM_DEV_REMOVE
+                | DM_LIST_DEVICES
+                | DM_LIST_VERSIONS
+                | DM_TABLE_STATUS
         ) {
             if info.data_size < DATA_SIZE {
                 return error!(EINVAL);
@@ -1369,231 +1629,9 @@ impl FileOps for DeviceMapper {
                 log_trace!("DM_DEV_REMOVE returned dm_ioctl: {:?}", i);
                 Ok(SUCCESS)
             }
-            DM_LIST_DEVICES => {
-                if flags.contains(DeviceMapperFlags::DM_NAME_LIST_HAS_UUID)
-                    || flags.contains(DeviceMapperFlags::DM_NAME_LIST_NO_UUID)
-                {
-                    return error!(ENOTSUP);
-                }
-                let mut name_list_addr = user_info.next()?.addr();
-                let mut total_size = std::mem::size_of::<uapi::dm_ioctl>() as u32;
-                for (_, device) in self.registry.devices.lock().iter() {
-                    let state = device.state.lock();
-                    let dm_name_list = UserRef::<uapi::dm_name_list>::new(name_list_addr);
-                    let name = state.name.iter().map(|v| *v as u8).collect::<Vec<u8>>();
-                    let name_c_str = std::ffi::CStr::from_bytes_until_nul(name.as_slice())
-                        .map_err(|_| errno!(EINVAL))?;
-                    let mut name_vec_with_nul = name_c_str.to_bytes_with_nul().to_vec();
-                    let mut size = (std::mem::size_of::<uapi::dm_name_list>() - 4
-                        + name_vec_with_nul.len()) as u32;
-                    let mut padding = 0;
-                    if size % 8 != 0 {
-                        padding = 8 - (size % 8);
-                        size += padding;
-                    };
-                    // For the event_nr and flags.
-                    size += 8;
-                    let name_list = uapi::dm_name_list {
-                        dev: device.number.bits(),
-                        next: size,
-                        ..Default::default()
-                    };
-                    if total_size + size > info.data_size {
-                        let i = uapi::dm_ioctl {
-                            data_size: DATA_SIZE,
-                            data_start: std::mem::size_of::<uapi::dm_ioctl>() as u32,
-                            flags: DeviceMapperFlags::BUFFER_FULL.bits(),
-                            ..Default::default()
-                        };
-                        log_trace!("DM_LIST_DEVICES returned dm_ioctl: {:?}", i);
-                        current_task.write_object(user_info, &i)?;
-                        return Ok(SUCCESS);
-                    }
-                    total_size += size;
-                    let mut name_addr = dm_name_list.next()?.addr();
-                    name_addr = name_addr.sub(4 as usize)?;
-                    current_task.write_object(dm_name_list, &name_list)?;
-                    name_vec_with_nul.extend(vec![0; padding as usize + 8]);
-                    current_task.write_memory(name_addr, name_vec_with_nul.as_slice())?;
-                    name_list_addr =
-                        name_list_addr.checked_add(size as usize).ok_or_else(|| errno!(EINVAL))?;
-                }
-                let i = uapi::dm_ioctl {
-                    data_size: total_size,
-                    data_start: std::mem::size_of::<uapi::dm_ioctl>() as u32,
-                    ..Default::default()
-                };
-                log_trace!("DM_LIST_DEVICE returned dm_ioctl: {:?}", i);
-                current_task.write_object(user_info, &i)?;
-                Ok(SUCCESS)
-            }
-            DM_LIST_VERSIONS => {
-                let version_list_addr = user_info.next()?.addr();
-                let dm_versions_list = UserRef::<uapi::dm_target_versions>::new(version_list_addr);
-                let name_c_str =
-                    std::ffi::CString::new(String::from("verity")).map_err(|_| errno!(EINVAL))?;
-                let mut name_vec_with_nul = name_c_str.as_bytes_with_nul().to_vec();
-                let mut size = (std::mem::size_of::<uapi::dm_target_versions>()
-                    + name_vec_with_nul.len()) as u32;
-                let mut padding = 0;
-                if size % 8 != 0 {
-                    padding = 8 - (size % 8);
-                    size += padding;
-                };
-                name_vec_with_nul.extend(vec![0; padding as usize]);
-                if std::mem::size_of::<uapi::dm_ioctl>() as u32 + size > info.data_size {
-                    let i = uapi::dm_ioctl {
-                        data_size: DATA_SIZE,
-                        data_start: 0,
-                        flags: DeviceMapperFlags::BUFFER_FULL.bits(),
-                        ..Default::default()
-                    };
-                    log_trace!("DM_LIST_VERSIONS returned dm_ioctl: {:?}", i);
-                    current_task.write_object(user_info, &i)?;
-                    return Ok(SUCCESS);
-                }
-                let target_versions = uapi::dm_target_versions {
-                    next: size,
-                    version: [
-                        DM_VERITY_VERSION_MAJOR,
-                        DM_VERITY_VERSION_MINOR,
-                        DM_VERITY_VERSION_PATCHLEVEL,
-                    ],
-                    ..Default::default()
-                };
-                let name_addr = dm_versions_list.next()?.addr();
-                current_task.write_object(dm_versions_list, &target_versions)?;
-                current_task.write_memory(name_addr, name_vec_with_nul.as_slice())?;
-
-                let i = uapi::dm_ioctl {
-                    data_size: std::mem::size_of::<uapi::dm_ioctl>() as u32 + size,
-                    data_start: std::mem::size_of::<uapi::dm_ioctl>() as u32,
-                    ..Default::default()
-                };
-                log_trace!("DM_LIST_VERSIONS returned dm_ioctl: {:?}", i);
-                current_task.write_object(user_info, &i)?;
-                Ok(SUCCESS)
-            }
-            DM_TABLE_STATUS => {
-                let dm_device = self.registry.get(&info)?;
-                let state = dm_device.state.lock();
-                let mut total_data_size = 0;
-                let mut data_padding = 0;
-                let mut target_spec_addr = user_info.next()?.addr();
-                let mut out_flags = DeviceMapperFlags::empty();
-                let space_for_data = info.data_size as usize
-                    - std::cmp::min(info.data_size as usize, std::mem::size_of::<uapi::dm_ioctl>());
-                if let Some(active_table) = &state.active_table {
-                    for target in &active_table.targets {
-                        let target_spec_info =
-                            UserRef::<uapi::dm_target_spec>::new(target_spec_addr);
-                        let mut data_size = std::mem::size_of::<uapi::dm_target_spec>();
-                        if total_data_size + data_size - data_padding >= space_for_data {
-                            out_flags |= DeviceMapperFlags::BUFFER_FULL;
-                            break;
-                        }
-                        let data_addr = target_spec_info.next()?.addr();
-                        if flags.contains(DeviceMapperFlags::STATUS_TABLE) {
-                            match &target.target_type {
-                                TargetType::Verity(args) => {
-                                    let param_str = std::ffi::CString::new(args.parameter_string())
-                                        .map_err(|_| errno!(EINVAL))?;
-                                    let mut args_bytes = param_str.into_bytes_with_nul();
-                                    if args_bytes.len() % 8 != 0 {
-                                        data_padding = 8 - args_bytes.len() % 8;
-                                        args_bytes.extend(vec![0 as u8; data_padding]);
-                                    }
-                                    data_size += args_bytes.len();
-                                    if total_data_size + data_size - data_padding >= space_for_data
-                                    {
-                                        out_flags |= DeviceMapperFlags::BUFFER_FULL;
-                                        break;
-                                    }
-                                    current_task.write_memory(data_addr, args_bytes.as_slice())?;
-                                }
-                                TargetType::Error => {
-                                    // Error target has no parameters.
-                                }
-                            }
-                        } else if flags.contains(DeviceMapperFlags::IMA_MEASUREMENT) {
-                            // Linux 6.6.15 does not currently support IMA for dm-verity.
-                            return error!(ENOTSUP);
-                        } else {
-                            match &target.target_type {
-                                TargetType::Verity(args) => {
-                                    let status = if args.corrupted { "C" } else { "V" };
-                                    let status_c_str = std::ffi::CString::new(String::from(status))
-                                        .map_err(|_| errno!(EINVAL))?;
-                                    let mut status_bytes = status_c_str.into_bytes_with_nul();
-                                    if status_bytes.len() % 8 != 0 {
-                                        data_padding = 8 - status_bytes.len() % 8;
-                                        status_bytes.extend(vec![0 as u8; data_padding]);
-                                    }
-                                    data_size += status_bytes.len();
-                                    if total_data_size + data_size - data_padding >= space_for_data
-                                    {
-                                        out_flags |= DeviceMapperFlags::BUFFER_FULL;
-                                        break;
-                                    }
-                                    current_task
-                                        .write_memory(data_addr, status_bytes.as_slice())?;
-                                }
-                                TargetType::Error => {
-                                    // Status for error target is not used much but we can provide something.
-                                }
-                            }
-                        }
-                        total_data_size += data_size;
-                        let target_spec = uapi::dm_target_spec {
-                            sector_start: target.sector_start,
-                            length: target.length,
-                            status: target.status,
-                            target_type: target.name,
-                            next: total_data_size as u32,
-                        };
-                        current_task.write_object(target_spec_info, &target_spec)?;
-                        target_spec_addr = target_spec_addr
-                            .checked_add(data_size)
-                            .ok_or_else(|| errno!(EINVAL))?;
-                    }
-                } else {
-                    let i = uapi::dm_ioctl {
-                        name: state.name,
-                        version: state.version,
-                        uuid: state.uuid,
-                        dev: dm_device.number.bits(),
-                        data_size: DATA_SIZE,
-                        data_start: std::mem::size_of::<uapi::dm_ioctl>() as u32,
-                        flags: state.get_flags().bits(),
-                        ..Default::default()
-                    };
-                    log_trace!("DM_TABLE_STATUS returned dm_ioctl: {:?}", i);
-                    current_task.write_object(user_info, &i)?;
-                    return Ok(SUCCESS);
-                }
-                // Linux removes the size of the data padding when calculating the data size field
-                // returned.
-                let total_size = if out_flags.contains(DeviceMapperFlags::BUFFER_FULL) {
-                    DATA_SIZE
-                } else {
-                    (total_data_size + std::mem::size_of::<uapi::dm_ioctl>() - data_padding) as u32
-                };
-                out_flags |= state.get_flags();
-
-                let i = uapi::dm_ioctl {
-                    name: state.name,
-                    version: state.version,
-                    uuid: state.uuid,
-                    dev: dm_device.number.bits(),
-                    data_size: total_size,
-                    data_start: std::mem::size_of::<uapi::dm_ioctl>() as u32,
-                    flags: out_flags.bits(),
-                    ..Default::default()
-                };
-                log_trace!("DM_TABLE_STATUS returned dm_ioctl: {:?}", i);
-                current_task.write_object(user_info, &i)?;
-                Ok(SUCCESS)
-            }
+            DM_LIST_DEVICES => self.list_devices(current_task, user_info, &info, flags),
+            DM_LIST_VERSIONS => self.list_versions(current_task, user_info, &info),
+            DM_TABLE_STATUS => self.table_status(current_task, user_info, &info, flags),
             // These dm ioctls are not used by Android
             DM_VERSION
             | DM_DEV_RENAME
@@ -5128,6 +5166,17 @@ mod tests {
                 error!(ENXIO)
             );
             assert!(missing_kdev.state.lock().inactive_table.is_none());
+            let mut missing_table_status = init_dm_ioctl("");
+            missing_table_status.dev = missing_kdev.number.bits();
+            assert_eq!(
+                dm_ioctl_call(
+                    current_task,
+                    &dm_control,
+                    DM_TABLE_STATUS,
+                    missing_table_status.as_mut_bytes(),
+                ),
+                error!(ENXIO)
+            );
 
             // Removing a stale `Arc<DmDevice>` after another device replaced the same minor
             // must fail with ENXIO, keep `stale_dev.state.k_device` intact, and leave the
@@ -5170,6 +5219,538 @@ mod tests {
             assert!(stale_dev.state.lock().inactive_table.is_none());
             assert!(stale_dev.state.lock().k_device.is_none());
             assert!(!registry.devices.lock().contains_key(&minor));
+        })
+        .await;
+    }
+
+    fn call_dm_ioctl_sized(
+        current_task: &CurrentTask,
+        dm_control: &FileHandle,
+        request: u32,
+        name: &str,
+        flags: u32,
+        data_size: u32,
+    ) -> Result<(uapi::dm_ioctl, Vec<u8>), Errno> {
+        let mut io = init_dm_ioctl(name);
+        io.flags = flags;
+        io.data_start = DM_IOCTL_SIZE;
+        io.data_size = data_size;
+        let mut buf = vec![0xaau8; std::cmp::max(data_size as usize, DM_IOCTL_SIZE as usize)];
+        let io_bytes = io.as_bytes();
+        buf[..io_bytes.len()].copy_from_slice(io_bytes);
+        dm_ioctl_call(current_task, dm_control, request, &mut buf)?;
+        let out_io = uapi::dm_ioctl::read_from_bytes(&buf[..DM_IOCTL_SIZE as usize])
+            .expect("parse dm_ioctl");
+        Ok((out_io, buf))
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_table_status_boundary_sizing() {
+        fn with_trailing_guard_page<F: FnOnce(UserAddress, u64)>(current_task: &CurrentTask, f: F) {
+            let page_size = *PAGE_SIZE;
+            let base = map_memory_anywhere(current_task, 2 * page_size);
+            let guard_addr = (base + page_size).expect("guard addr");
+            current_task
+                .mm()
+                .expect("mm")
+                .unmap(guard_addr, page_size as usize)
+                .expect("unmap guard page");
+            f(base, page_size);
+            unmap_page(current_task, base);
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let block_size = 4096usize;
+            let data = vec![0x55u8; block_size * 2];
+            let salt = b"\xaa\xbb";
+            let (tree, root_hex) = build_sha256_merkle_tree(&data, block_size, salt);
+            install_test_block_devices(current_task, vec![(0, data), (1, tree)]);
+            let (registry, dm_control) = create_test_dm_control(current_task);
+
+            let dev_name = "dm-status-bounds";
+            let mut create_buf = init_dm_ioctl(dev_name).as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, &mut create_buf)
+                .expect("DM_DEV_CREATE");
+
+            let (empty_io, _) = call_dm_ioctl_sized(
+                current_task,
+                &dm_control,
+                DM_TABLE_STATUS,
+                dev_name,
+                0,
+                DATA_SIZE,
+            )
+            .expect("empty DM_TABLE_STATUS");
+            assert_eq!(empty_io.flags & DM_BUFFER_FULL_FLAG, 0);
+            assert_eq!(empty_io.data_size, DATA_SIZE);
+            assert_eq!(empty_io.data_start, DM_IOCTL_SIZE);
+            assert_eq!(empty_io.target_count, 0);
+
+            let spec_size = std::mem::size_of::<uapi::dm_target_spec>() as u32;
+            let params = format!("1 7:0 7:1 4096 4096 2 0 sha256 {root_hex} aabb");
+            let payload = build_single_target_payload(0, 16, b"verity", params.as_bytes(), None);
+            let mut load_buf =
+                build_table_load_buf(dev_name, DM_READONLY_FLAG, 1, DM_IOCTL_SIZE, None, &payload);
+            dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut load_buf)
+                .expect("DM_TABLE_LOAD");
+            let mut resume_buf = init_dm_ioctl(dev_name).as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_SUSPEND, &mut resume_buf)
+                .expect("DM_DEV_SUSPEND");
+
+            // DM_IMA_MEASUREMENT_FLAG (without DM_STATUS_TABLE_FLAG) must return ENOTSUP even on
+            // a header-only `DATA_SIZE` buffer rather than setting DM_BUFFER_FULL_FLAG.
+            assert_eq!(
+                call_dm_ioctl_sized(
+                    current_task,
+                    &dm_control,
+                    DM_TABLE_STATUS,
+                    dev_name,
+                    DM_IMA_MEASUREMENT_FLAG,
+                    DATA_SIZE,
+                )
+                .unwrap_err(),
+                errno!(ENOTSUP)
+            );
+
+            // Status (`"V\0"`): unpadded fit requires `DM_IOCTL_SIZE + spec_size + 2` bytes;
+            // `min_status_size - 1` (and header-only `DATA_SIZE`/`DM_IOCTL_SIZE`) sets BUFFER_FULL.
+            let min_status_size = DM_IOCTL_SIZE + spec_size + 2;
+            for too_small in
+                [DATA_SIZE, DM_IOCTL_SIZE, DM_IOCTL_SIZE + spec_size, min_status_size - 1]
+            {
+                let (out_io, buf) = call_dm_ioctl_sized(
+                    current_task,
+                    &dm_control,
+                    DM_TABLE_STATUS,
+                    dev_name,
+                    0,
+                    too_small,
+                )
+                .expect("DM_TABLE_STATUS too small");
+                assert_ne!(
+                    out_io.flags & DM_BUFFER_FULL_FLAG,
+                    0,
+                    "expected DM_BUFFER_FULL_FLAG for data_size={too_small}"
+                );
+                assert_eq!(out_io.data_size, DATA_SIZE);
+                assert_eq!(out_io.data_start, DM_IOCTL_SIZE);
+                assert_eq!(out_io.target_count, 1);
+                assert!(buf[DM_IOCTL_SIZE as usize..].iter().all(|&b| b == 0xaa));
+            }
+            for exact_or_padded in [min_status_size, DM_IOCTL_SIZE + spec_size + 8] {
+                let (out_io, buf) = call_dm_ioctl_sized(
+                    current_task,
+                    &dm_control,
+                    DM_TABLE_STATUS,
+                    dev_name,
+                    0,
+                    exact_or_padded,
+                )
+                .expect("DM_TABLE_STATUS fit");
+                assert_eq!(out_io.flags & DM_BUFFER_FULL_FLAG, 0);
+                assert_eq!(out_io.target_count, 1);
+                assert_eq!(out_io.data_size, min_status_size);
+                assert_eq!(out_io.data_start, DM_IOCTL_SIZE);
+                assert_eq!(
+                    &buf[(DM_IOCTL_SIZE + spec_size) as usize..min_status_size as usize],
+                    b"V\0"
+                );
+            }
+
+            // Verify an unpadded `DM_TABLE_STATUS` fit (`min_status_size`) placed immediately
+            // before an unmapped guard page, and with trailing sentinel bytes, never reads or
+            // writes past `data_size`.
+            with_trailing_guard_page(current_task, |base, page_size| {
+                let boundary_addr = (base + (page_size as usize - min_status_size as usize))
+                    .expect("boundary addr");
+                let mut io = init_dm_ioctl(dev_name);
+                io.data_start = DM_IOCTL_SIZE;
+                io.data_size = min_status_size;
+                current_task
+                    .write_memory(boundary_addr, &io.as_bytes()[..DATA_SIZE as usize])
+                    .expect("write boundary ioctl");
+                dm_control
+                    .ops()
+                    .ioctl(&dm_control, current_task, DM_TABLE_STATUS, boundary_addr.into())
+                    .expect("page-boundary unpadded DM_TABLE_STATUS");
+                let mut out_buf = vec![0u8; min_status_size as usize];
+                current_task
+                    .read_memory_to_slice(boundary_addr, &mut out_buf)
+                    .expect("read boundary status");
+                let out_io = uapi::dm_ioctl::read_from_bytes(&out_buf[..DM_IOCTL_SIZE as usize])
+                    .expect("parse boundary dm_ioctl");
+                assert_eq!(out_io.flags & DM_BUFFER_FULL_FLAG, 0);
+                assert_eq!(out_io.data_size, min_status_size);
+                assert_eq!(out_io.data_start, DM_IOCTL_SIZE);
+                assert_eq!(
+                    &out_buf[(DM_IOCTL_SIZE + spec_size) as usize..min_status_size as usize],
+                    b"V\0"
+                );
+
+                // Sentinel bytes immediately after `min_status_size` must remain untouched.
+                current_task
+                    .write_memory(base, io.as_bytes())
+                    .expect("write sentinel status ioctl");
+                let tail_addr = (base + min_status_size as usize).expect("tail addr");
+                current_task.write_memory(tail_addr, &[0xaau8; 6]).expect("write tail");
+                dm_control
+                    .ops()
+                    .ioctl(&dm_control, current_task, DM_TABLE_STATUS, base.into())
+                    .expect("sentinel unpadded DM_TABLE_STATUS");
+                let mut tail = [0u8; 6];
+                current_task.read_memory_to_slice(tail_addr, &mut tail).expect("read tail");
+                assert_eq!(tail, [0xaau8; 6]);
+            });
+
+            // Table string (`DM_STATUS_TABLE_FLAG`) exact-1-byte-short vs unpadded vs padded fit.
+            let unpadded_table_len = (params.len() + 1) as u32;
+            let padded_param_len = unpadded_table_len.next_multiple_of(8);
+            let min_table_size = DM_IOCTL_SIZE + spec_size + unpadded_table_len;
+            for (size, expect_full) in [
+                (min_table_size - 1, true),
+                (min_table_size, false),
+                (DM_IOCTL_SIZE + spec_size + padded_param_len, false),
+            ] {
+                let (out_io, buf) = call_dm_ioctl_sized(
+                    current_task,
+                    &dm_control,
+                    DM_TABLE_STATUS,
+                    dev_name,
+                    DM_STATUS_TABLE_FLAG,
+                    size,
+                )
+                .expect("DM_TABLE_STATUS table");
+                assert_eq!((out_io.flags & DM_BUFFER_FULL_FLAG) != 0, expect_full, "size={size}");
+                assert_eq!(out_io.data_start, DM_IOCTL_SIZE);
+                if !expect_full {
+                    assert_eq!(out_io.data_size, min_table_size);
+                    assert_eq!(
+                        std::ffi::CStr::from_bytes_until_nul(
+                            &buf[(DM_IOCTL_SIZE + spec_size) as usize..min_table_size as usize],
+                        )
+                        .expect("table params")
+                        .to_str()
+                        .expect("utf8"),
+                        params
+                    );
+                } else {
+                    assert_eq!(out_io.data_size, DATA_SIZE);
+                    assert!(buf[DM_IOCTL_SIZE as usize..].iter().all(|&b| b == 0xaa));
+                }
+            }
+
+            // Error target emits `"\0"` (1 unpadded byte) in both status and DM_STATUS_TABLE_FLAG
+            // modes, so `DM_IOCTL_SIZE + spec_size` sets DM_BUFFER_FULL_FLAG and
+            // `DM_IOCTL_SIZE + spec_size + 1` (as well as `+ 8`) fits cleanly without writing
+            // trailing padding when only the unpadded output fits.
+            let err_name = "dm-err-status-bounds";
+            let mut err_create = init_dm_ioctl(err_name).as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, &mut err_create)
+                .expect("DM_DEV_CREATE error bounds");
+            let err_payload = build_single_target_payload(0, 8, b"error", b"", None);
+            let mut err_load = build_table_load_buf(
+                err_name,
+                DM_READONLY_FLAG,
+                1,
+                DM_IOCTL_SIZE,
+                None,
+                &err_payload,
+            );
+            dm_ioctl_call(current_task, &dm_control, DM_TABLE_LOAD, &mut err_load)
+                .expect("DM_TABLE_LOAD error");
+            let mut err_resume = init_dm_ioctl(err_name).as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_SUSPEND, &mut err_resume)
+                .expect("DM_DEV_SUSPEND error");
+            for mode_flags in [0u32, DM_STATUS_TABLE_FLAG] {
+                for (size, expect_full) in [
+                    (DM_IOCTL_SIZE + spec_size, true),
+                    (DM_IOCTL_SIZE + spec_size + 1, false),
+                    (DM_IOCTL_SIZE + spec_size + 8, false),
+                ] {
+                    let (out_io, buf) = call_dm_ioctl_sized(
+                        current_task,
+                        &dm_control,
+                        DM_TABLE_STATUS,
+                        err_name,
+                        mode_flags,
+                        size,
+                    )
+                    .expect("DM_TABLE_STATUS error");
+                    assert_eq!(
+                        (out_io.flags & DM_BUFFER_FULL_FLAG) != 0,
+                        expect_full,
+                        "mode_flags={mode_flags:#x}, size={size}"
+                    );
+                    assert_eq!(out_io.data_start, DM_IOCTL_SIZE);
+                    if !expect_full {
+                        assert_eq!(out_io.data_size, DM_IOCTL_SIZE + spec_size + 1);
+                        assert_eq!(buf[(DM_IOCTL_SIZE + spec_size) as usize], 0);
+                    } else {
+                        assert_eq!(out_io.data_size, DATA_SIZE);
+                        assert!(
+                            buf[DM_IOCTL_SIZE as usize..].iter().all(|&b| b == 0xaa),
+                            "overflow modified payload for mode_flags={mode_flags:#x}, size={size}"
+                        );
+                    }
+                }
+            }
+
+            // Multi-target table: target 1 requires full 8-byte alignment so target 2's
+            // `dm_target_spec` is aligned, while target 2 (final) fits with 1 unpadded byte;
+            // overflowing on target 2 sets DM_BUFFER_FULL_FLAG with zero bytes written.
+            {
+                let multi_name = "dm-multi-status-bounds";
+                let mut multi_create = init_dm_ioctl(multi_name).as_bytes().to_vec();
+                dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, &mut multi_create)
+                    .expect("DM_DEV_CREATE multi bounds");
+                let multi_minor = DeviceId::from_bits(
+                    uapi::dm_ioctl::read_from_bytes(&multi_create).expect("parse create").dev,
+                )
+                .minor();
+                let multi_dm = registry.devices.lock().get(&multi_minor).expect("multi dm").clone();
+                let first_target = new_error_target();
+                let target_len = first_target.length;
+                let mut second_target = new_error_target();
+                second_target.sector_start = target_len;
+                resume_with_table(
+                    &multi_dm,
+                    DmDeviceTable { targets: vec![first_target, second_target], readonly: true },
+                );
+
+                let entry_size = spec_size + 8;
+                let two_targets_min = DM_IOCTL_SIZE + entry_size + spec_size + 1;
+                for overflow_size in [DM_IOCTL_SIZE + entry_size, two_targets_min - 1] {
+                    let (out_io, buf) = call_dm_ioctl_sized(
+                        current_task,
+                        &dm_control,
+                        DM_TABLE_STATUS,
+                        multi_name,
+                        0,
+                        overflow_size,
+                    )
+                    .expect("DM_TABLE_STATUS multi overflow");
+                    assert_ne!(out_io.flags & DM_BUFFER_FULL_FLAG, 0);
+                    assert_eq!(out_io.data_size, DATA_SIZE);
+                    assert_eq!(out_io.data_start, DM_IOCTL_SIZE);
+                    assert_eq!(out_io.target_count, 2);
+                    assert!(
+                        buf[DM_IOCTL_SIZE as usize..].iter().all(|&b| b == 0xaa),
+                        "multi-target DM_TABLE_STATUS overflow must not write partial targets"
+                    );
+                }
+
+                for (fit_size, expected_second_next) in [
+                    (two_targets_min, entry_size + spec_size + 1),
+                    (DM_IOCTL_SIZE + 2 * entry_size, 2 * entry_size),
+                ] {
+                    let (out_fit, buf) = call_dm_ioctl_sized(
+                        current_task,
+                        &dm_control,
+                        DM_TABLE_STATUS,
+                        multi_name,
+                        0,
+                        fit_size,
+                    )
+                    .expect("DM_TABLE_STATUS multi fit");
+                    assert_eq!(out_fit.flags & DM_BUFFER_FULL_FLAG, 0);
+                    assert_eq!(out_fit.target_count, 2);
+                    assert_eq!(out_fit.data_size, two_targets_min);
+                    assert_eq!(out_fit.data_start, DM_IOCTL_SIZE);
+
+                    let spec1_off = DM_IOCTL_SIZE as usize;
+                    let spec1 = uapi::dm_target_spec::read_from_bytes(
+                        &buf[spec1_off..spec1_off + spec_size as usize],
+                    )
+                    .expect("parse target 1 spec");
+                    assert_eq!(spec1.sector_start, 0);
+                    assert_eq!(spec1.length, target_len);
+                    assert_eq!(spec1.next, entry_size);
+                    assert_eq!(buf[spec1_off + spec_size as usize], 0);
+
+                    let spec2_off = DM_IOCTL_SIZE as usize + spec1.next as usize;
+                    let spec2 = uapi::dm_target_spec::read_from_bytes(
+                        &buf[spec2_off..spec2_off + spec_size as usize],
+                    )
+                    .expect("parse target 2 spec");
+                    assert_eq!(spec2.sector_start, target_len);
+                    assert_eq!(spec2.length, target_len);
+                    assert_eq!(spec2.next, expected_second_next);
+                    assert_eq!(buf[spec2_off + spec_size as usize], 0);
+                }
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_dm_list_devices_and_versions_boundary_sizing() {
+        spawn_kernel_and_run(async |current_task| {
+            let (_registry, dm_control) = create_test_dm_control(current_task);
+
+            // Empty device list flags `DM_BUFFER_FULL_FLAG` when `data_size < DM_IOCTL_SIZE`
+            // (never returning `data_size < data_start`), and returns `DM_IOCTL_SIZE` (312)
+            // when `data_size >= DM_IOCTL_SIZE`, preserving header version.
+            let expected_version = [DM_VERSION_MAJOR, DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL];
+
+            for (size, expect_full, expected_out_size) in [
+                (DATA_SIZE, true, DATA_SIZE),
+                (DM_IOCTL_SIZE - 1, true, DATA_SIZE),
+                (DM_IOCTL_SIZE, false, DM_IOCTL_SIZE),
+                (DM_IOCTL_SIZE + 64, false, DM_IOCTL_SIZE),
+            ] {
+                let (out_io, _) =
+                    call_dm_ioctl_sized(current_task, &dm_control, DM_LIST_DEVICES, "", 0, size)
+                        .expect("DM_LIST_DEVICES empty");
+                assert_eq!(out_io.version, expected_version);
+                assert_eq!(
+                    (out_io.flags & DM_BUFFER_FULL_FLAG) != 0,
+                    expect_full,
+                    "DM_LIST_DEVICES empty size={size}"
+                );
+                assert_eq!(out_io.data_size, expected_out_size);
+                assert_eq!(out_io.data_start, DM_IOCTL_SIZE);
+            }
+
+            // DM_LIST_VERSIONS: "verity\0" (7 bytes) after dm_target_versions (16 bytes) -> 24,
+            // with `next == 0` on the final (only) entry.
+            let version_entry_size = (std::mem::size_of::<uapi::dm_target_versions>()
+                + b"verity\0".len())
+            .next_multiple_of(8) as u32;
+            for (size, expect_full) in [
+                (DATA_SIZE, true),
+                (DM_IOCTL_SIZE, true),
+                (DM_IOCTL_SIZE + version_entry_size - 1, true),
+                (DM_IOCTL_SIZE + version_entry_size, false),
+            ] {
+                let (out_io, buf) =
+                    call_dm_ioctl_sized(current_task, &dm_control, DM_LIST_VERSIONS, "", 0, size)
+                        .expect("DM_LIST_VERSIONS");
+                assert_eq!(out_io.version, expected_version);
+                assert_eq!(
+                    (out_io.flags & DM_BUFFER_FULL_FLAG) != 0,
+                    expect_full,
+                    "DM_LIST_VERSIONS size={size}"
+                );
+                assert_eq!(out_io.data_start, DM_IOCTL_SIZE);
+                if expect_full {
+                    assert_eq!(out_io.data_size, DATA_SIZE);
+                    assert!(buf[DM_IOCTL_SIZE as usize..].iter().all(|&b| b == 0xaa));
+                } else {
+                    assert_eq!(out_io.data_size, DM_IOCTL_SIZE + version_entry_size);
+                    let tv = uapi::dm_target_versions::read_from_bytes(
+                        &buf[DM_IOCTL_SIZE as usize
+                            ..DM_IOCTL_SIZE as usize
+                                + std::mem::size_of::<uapi::dm_target_versions>()],
+                    )
+                    .expect("parse dm_target_versions");
+                    assert_eq!(tv.next, 0);
+                    let name = std::ffi::CStr::from_bytes_until_nul(
+                        &buf[DM_IOCTL_SIZE as usize
+                            + std::mem::size_of::<uapi::dm_target_versions>()..],
+                    )
+                    .expect("version name");
+                    assert_eq!(name.to_str().expect("utf8"), "verity");
+                }
+            }
+
+            let name_offset = std::mem::offset_of!(uapi::dm_name_list, name);
+            let dm_list_entry_size =
+                |name: &str| ((name_offset + name.len() + 1).next_multiple_of(8) + 8) as u32;
+            let assert_dm_list_devices_bounds =
+                |sizes: &[(u32, bool)], expected: &[(&str, u64)]| {
+                    let total_entries_size: u32 =
+                        expected.iter().map(|&(name, _)| dm_list_entry_size(name)).sum();
+                    let last_idx = expected.len().saturating_sub(1);
+                    for &(size, expect_full) in sizes {
+                        let (out_io, buf) = call_dm_ioctl_sized(
+                            current_task,
+                            &dm_control,
+                            DM_LIST_DEVICES,
+                            "",
+                            0,
+                            size,
+                        )
+                        .expect("DM_LIST_DEVICES");
+                        assert_eq!(out_io.version, expected_version);
+                        assert_eq!(
+                            (out_io.flags & DM_BUFFER_FULL_FLAG) != 0,
+                            expect_full,
+                            "DM_LIST_DEVICES size={size}, devices={}",
+                            expected.len()
+                        );
+                        assert_eq!(out_io.data_start, DM_IOCTL_SIZE);
+                        if expect_full {
+                            assert_eq!(out_io.data_size, DATA_SIZE);
+                            assert!(
+                                buf[DM_IOCTL_SIZE as usize..].iter().all(|&b| b == 0xaa),
+                                "DM_LIST_DEVICES overflow modified buffer for size={size}"
+                            );
+                        } else {
+                            assert_eq!(out_io.data_size, DM_IOCTL_SIZE + total_entries_size);
+                            let mut parsed = Vec::new();
+                            let mut cursor = DM_IOCTL_SIZE as usize;
+                            for (idx, &(expected_name, _)) in expected.iter().enumerate() {
+                                let nl = uapi::dm_name_list::read_from_bytes(
+                                    &buf[cursor
+                                        ..cursor + std::mem::size_of::<uapi::dm_name_list>()],
+                                )
+                                .expect("parse dm_name_list");
+                                let name = std::ffi::CStr::from_bytes_until_nul(
+                                    &buf[cursor + name_offset..],
+                                )
+                                .expect("device name")
+                                .to_str()
+                                .expect("utf8")
+                                .to_string();
+                                parsed.push((name, nl.dev));
+                                if idx < last_idx {
+                                    assert_eq!(nl.next, dm_list_entry_size(expected_name));
+                                    assert_ne!(nl.next, 0);
+                                    cursor += nl.next as usize;
+                                } else {
+                                    assert_eq!(nl.next, 0);
+                                }
+                            }
+                            let expected_owned: Vec<(String, u64)> =
+                                expected.iter().map(|&(n, d)| (n.to_string(), d)).collect();
+                            assert_eq!(parsed, expected_owned);
+                        }
+                    }
+                };
+
+            // DM_LIST_DEVICES single-device exact fit (`next == 0` on final entry) vs overflow.
+            let mut create_a = init_dm_ioctl("dm-a").as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, &mut create_a)
+                .expect("create dm-a");
+            let created_a = uapi::dm_ioctl::read_from_bytes(&create_a[..DM_IOCTL_SIZE as usize])
+                .expect("parse create dm-a");
+            let entry_a_size = dm_list_entry_size("dm-a");
+            assert_dm_list_devices_bounds(
+                &[
+                    (DATA_SIZE, true),
+                    (DM_IOCTL_SIZE, true),
+                    (DM_IOCTL_SIZE + entry_a_size - 1, true),
+                    (DM_IOCTL_SIZE + entry_a_size, false),
+                ],
+                &[("dm-a", created_a.dev)],
+            );
+
+            // Multi-device DM_LIST_DEVICES: overflows without modifying user payload when not all
+            // devices fit; sets non-zero `next` on intermediate entries and `next == 0` on final.
+            let mut create_b = init_dm_ioctl("dm-bb").as_bytes().to_vec();
+            dm_ioctl_call(current_task, &dm_control, DM_DEV_CREATE, &mut create_b)
+                .expect("create dm-bb");
+            let created_b = uapi::dm_ioctl::read_from_bytes(&create_b[..DM_IOCTL_SIZE as usize])
+                .expect("parse create dm-bb");
+            let total_entries_size = entry_a_size + dm_list_entry_size("dm-bb");
+            assert_dm_list_devices_bounds(
+                &[
+                    (DM_IOCTL_SIZE + entry_a_size, true),
+                    (DM_IOCTL_SIZE + total_entries_size - 1, true),
+                    (DM_IOCTL_SIZE + total_entries_size, false),
+                ],
+                &[("dm-a", created_a.dev), ("dm-bb", created_b.dev)],
+            );
         })
         .await;
     }

@@ -1360,16 +1360,37 @@ mod device_mapper_test {
 
         let mut observed_devs: HashSet<(String, [u32; 3])> = HashSet::new();
 
-        let mut io: dm_ioctl = linux_uapi::dm_ioctl { ..Default::default() };
-        init_io(&mut io, vec![]);
-        io.data_start = std::mem::size_of::<linux_uapi::dm_ioctl>() as u32;
+        let ioctl_size = std::mem::size_of::<linux_uapi::dm_ioctl>() as u32;
+        let mut overflow_io: dm_ioctl = linux_uapi::dm_ioctl { ..Default::default() };
+        init_io(&mut overflow_io, vec![]);
+        overflow_io.data_start = ioctl_size;
+        overflow_io.data_size = DM_IOCTL_DATA_SIZE_MIN;
+        let mut overflow_buf = vec![0u8; ioctl_size as usize];
+        overflow_buf.copy_from_slice(overflow_io.as_bytes());
+        let overflow_ret = unsafe {
+            libc::ioctl(
+                dm_control.as_raw_fd(),
+                DM_LIST_VERSIONS.try_into().unwrap(),
+                overflow_buf.as_mut_ptr(),
+            )
+        };
+        assert_eq!(
+            overflow_ret,
+            0,
+            "dm list versions overflow failed: {:?}",
+            std::io::Error::last_os_error()
+        );
+        let full_io = linux_uapi::dm_ioctl::read_from_bytes(&overflow_buf).unwrap();
+        assert_ne!(full_io.flags & DM_BUFFER_FULL_FLAG, 0);
+        assert_eq!(full_io.data_size, DM_IOCTL_DATA_SIZE_MIN);
+
+        let mut io: dm_ioctl = full_io;
         let per_device_metadata_size =
             std::mem::size_of::<linux_uapi::dm_target_versions>() as u32 + DM_MAX_TYPE_NAME;
         let per_device_aligned_metadata_size =
             per_device_metadata_size + (8 - per_device_metadata_size % 8);
         // 4 because Linux returns versions for 4 different target types.
-        io.data_size = std::mem::size_of::<linux_uapi::dm_ioctl>() as u32
-            + 4 * per_device_aligned_metadata_size;
+        io.data_size = ioctl_size + 4 * per_device_aligned_metadata_size;
 
         let mut io_vec = io.as_bytes().to_vec();
         io_vec.extend(vec![0; 4 * per_device_aligned_metadata_size as usize]);
@@ -1385,6 +1406,8 @@ mod device_mapper_test {
         let (io_struct_bytes, data_bytes) =
             io_vec.split_at(std::mem::size_of::<linux_uapi::dm_ioctl>());
         let io_struct = linux_uapi::dm_ioctl::read_from_bytes(io_struct_bytes).unwrap();
+        assert_eq!(io_struct.flags & DM_BUFFER_FULL_FLAG, 0);
+        assert_eq!(io_struct.data_start, ioctl_size);
         let mut next = 0;
         let mut data_size = io_struct.data_size as usize
             - std::cmp::min(
@@ -3035,5 +3058,336 @@ mod device_mapper_test {
         init_io(&mut valid_dm_dev, vec![]);
         valid_dm_dev.dev = status.dev;
         assert_eq!(dm_ioctl_req(&dm_control, DM_DEV_STATUS, &mut valid_dm_dev), Ok(()));
+    }
+
+    #[test]
+    #[serial]
+    fn dm_table_status_and_list_devices_boundary_behavior() {
+        let dm_control = open_dm_control();
+        let (name, _guard) = create_dm_device_with_name(&dm_control, "dm-test-status-bounds");
+        let ioctl_size = std::mem::size_of::<linux_uapi::dm_ioctl>() as u32;
+        let spec_size = std::mem::size_of::<linux_uapi::dm_target_spec>() as u32;
+
+        let call_ioctl_sized = |req: u32,
+                                dev_name: &[std::ffi::c_char],
+                                flags: u32,
+                                data_start: u32,
+                                data_size: u32|
+         -> Result<(linux_uapi::dm_ioctl, Vec<u8>), i32> {
+            let mut io = linux_uapi::dm_ioctl { ..Default::default() };
+            init_io(&mut io, vec![]);
+            assert!(dev_name.len() <= io.name.len());
+            io.name[..dev_name.len()].copy_from_slice(dev_name);
+            io.flags = flags;
+            io.data_start = data_start;
+            io.data_size = data_size;
+            let mut buf = vec![0xaau8; std::cmp::max(data_size as usize, ioctl_size as usize)];
+            buf[..ioctl_size as usize].copy_from_slice(io.as_bytes());
+            // SAFETY: `dm_control` is a valid open file descriptor and `buf` holds at least
+            // `max(data_size, sizeof(dm_ioctl))` writable bytes.
+            let ret = unsafe {
+                libc::ioctl(dm_control.as_raw_fd(), req.try_into().unwrap(), buf.as_mut_ptr())
+            };
+            if ret != 0 {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap());
+            }
+            let out_io =
+                linux_uapi::dm_ioctl::read_from_bytes(&buf[..ioctl_size as usize]).unwrap();
+            Ok((out_io, buf))
+        };
+
+        // Incompatible header versions (including high minor versions) must fail with EINVAL
+        // across DM_TABLE_STATUS (before device lookup on a missing device), DM_LIST_DEVICES, and
+        // DM_LIST_VERSIONS.
+        let missing_name = make_c_name("dm-test-status-missing-bounds");
+        for (req, target_name) in [
+            (DM_TABLE_STATUS, name.as_slice()),
+            (DM_TABLE_STATUS, missing_name.as_slice()),
+            (DM_LIST_DEVICES, &[][..]),
+            (DM_LIST_VERSIONS, &[][..]),
+        ] {
+            for bad_version in [[0, 0, 0], [DM_VERSION0 + 1, 0, 0], [DM_VERSION0, u32::MAX, 0]] {
+                let mut bad_io = linux_uapi::dm_ioctl { ..Default::default() };
+                init_io(&mut bad_io, target_name.to_vec());
+                bad_io.version = bad_version;
+                assert_eq!(
+                    dm_ioctl_req(&dm_control, req, &mut bad_io),
+                    Err(libc::EINVAL),
+                    "expected EINVAL for req={req:#x} version={bad_version:?}"
+                );
+            }
+        }
+
+        // `data_size < DM_IOCTL_DATA_SIZE_MIN` must fail with EINVAL before device lookup for
+        // DM_TABLE_STATUS (existing and missing device), DM_LIST_DEVICES, and DM_LIST_VERSIONS;
+        // missing-device DM_TABLE_STATUS with `DM_IOCTL_DATA_SIZE_MIN` returns ENXIO.
+        for (req, target_name) in [
+            (DM_TABLE_STATUS, name.as_slice()),
+            (DM_TABLE_STATUS, missing_name.as_slice()),
+            (DM_LIST_DEVICES, &[][..]),
+            (DM_LIST_VERSIONS, &[][..]),
+        ] {
+            assert_eq!(
+                call_ioctl_sized(req, target_name, 0, 0, DM_IOCTL_DATA_SIZE_MIN - 1).unwrap_err(),
+                libc::EINVAL,
+                "expected EINVAL for data_size < DM_IOCTL_DATA_SIZE_MIN on req={req:#x}"
+            );
+        }
+        assert_eq!(
+            call_ioctl_sized(DM_TABLE_STATUS, &missing_name, 0, 0, DM_IOCTL_DATA_SIZE_MIN)
+                .unwrap_err(),
+            libc::ENXIO
+        );
+
+        // Using `data_size == DM_IOCTL_DATA_SIZE_MIN` (305) immediately before a `PROT_NONE` guard
+        // page must succeed without reading or writing past 305 bytes across DM_TABLE_STATUS,
+        // DM_LIST_DEVICES, and DM_LIST_VERSIONS.
+        {
+            struct MmapGuard {
+                ptr: *mut libc::c_void,
+                len: usize,
+            }
+            impl Drop for MmapGuard {
+                fn drop(&mut self) {
+                    // SAFETY: `self.ptr` and `self.len` were returned by a successful `mmap`.
+                    unsafe {
+                        libc::munmap(self.ptr, self.len);
+                    }
+                }
+            }
+
+            // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let total_len = 2 * page_size;
+            // SAFETY: Anonymous private mapping with valid length and protection flags.
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    total_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(
+                base,
+                libc::MAP_FAILED,
+                "mmap failed: {:?}",
+                std::io::Error::last_os_error()
+            );
+            let _mmap_guard = MmapGuard { ptr: base, len: total_len };
+            // SAFETY: Second page lies inside the mapping just created.
+            let guard_page = unsafe { (base as *mut u8).add(page_size) };
+            // SAFETY: Protecting the trailing page as PROT_NONE detects any out-of-bounds access.
+            let mprotect_ret = unsafe {
+                libc::mprotect(guard_page as *mut libc::c_void, page_size, libc::PROT_NONE)
+            };
+            assert_eq!(mprotect_ret, 0, "mprotect failed: {:?}", std::io::Error::last_os_error());
+            // SAFETY: `boundary_ptr` lies `DM_IOCTL_DATA_SIZE_MIN` bytes before `guard_page`.
+            let boundary_ptr = unsafe { guard_page.sub(DM_IOCTL_DATA_SIZE_MIN as usize) };
+
+            for (req, target_name, expect_full) in [
+                (DM_TABLE_STATUS, name.as_slice(), false),
+                (DM_LIST_DEVICES, &[][..], true),
+                (DM_LIST_VERSIONS, &[][..], true),
+            ] {
+                let mut io = linux_uapi::dm_ioctl { ..Default::default() };
+                init_io(&mut io, target_name.to_vec());
+                io.data_size = DM_IOCTL_DATA_SIZE_MIN;
+                // SAFETY: `boundary_ptr` points to `DM_IOCTL_DATA_SIZE_MIN` writable bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        io.as_bytes().as_ptr(),
+                        boundary_ptr,
+                        DM_IOCTL_DATA_SIZE_MIN as usize,
+                    );
+                }
+                // SAFETY: `dm_control` is valid and `boundary_ptr` holds `DM_IOCTL_DATA_SIZE_MIN`
+                // bytes before a `PROT_NONE` guard page.
+                let ret = unsafe {
+                    libc::ioctl(dm_control.as_raw_fd(), req.try_into().unwrap(), boundary_ptr)
+                };
+                assert_eq!(
+                    ret,
+                    0,
+                    "guard-page DM_IOCTL_DATA_SIZE_MIN failed on req={req:#x}: {:?}",
+                    std::io::Error::last_os_error()
+                );
+                let mut out_bytes = [0u8; std::mem::size_of::<linux_uapi::dm_ioctl>()];
+                // SAFETY: `boundary_ptr` contains `DM_IOCTL_DATA_SIZE_MIN` readable bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        boundary_ptr,
+                        out_bytes.as_mut_ptr(),
+                        DM_IOCTL_DATA_SIZE_MIN as usize,
+                    );
+                }
+                let out_io = linux_uapi::dm_ioctl::read_from_bytes(&out_bytes).unwrap();
+                assert_eq!((out_io.flags & DM_BUFFER_FULL_FLAG) != 0, expect_full, "req={req:#x}");
+                assert_eq!(out_io.data_size, DM_IOCTL_DATA_SIZE_MIN, "req={req:#x}");
+                if req == DM_TABLE_STATUS {
+                    assert_eq!(out_io.target_count, 0);
+                }
+            }
+        }
+
+        // Load and resume a single "error" target, then verify BUFFER_FULL vs fitting boundary on
+        // DM_TABLE_STATUS in both normal status mode and DM_STATUS_TABLE_FLAG mode.
+        let payload = build_target_payload(0, 8, "error", "", None);
+        let mut load_buf =
+            build_table_load_buf(&name, DM_READONLY_FLAG, 1, ioctl_size, None, &payload);
+        assert_eq!(dm_table_load(&dm_control, &mut load_buf), Ok(()));
+
+        call_ioctl_sized(DM_DEV_SUSPEND, &name, 0, 0, ioctl_size).unwrap();
+
+        let (small_io, _) =
+            call_ioctl_sized(DM_TABLE_STATUS, &name, 0, 0, DM_IOCTL_DATA_SIZE_MIN).unwrap();
+        assert_ne!(small_io.flags & DM_BUFFER_FULL_FLAG, 0);
+        assert_eq!(small_io.target_count, 1);
+
+        for mode_flags in [0u32, DM_STATUS_TABLE_FLAG] {
+            // `data_size == ioctl_size` and `data_size == ioctl_size + spec_size` leave insufficient
+            // space for the `"error"` target NUL status -> DM_BUFFER_FULL_FLAG.
+            for small_size in [ioctl_size, ioctl_size + spec_size] {
+                let (out_io, _) =
+                    call_ioctl_sized(DM_TABLE_STATUS, &name, mode_flags, ioctl_size, small_size)
+                        .unwrap();
+                assert_ne!(
+                    out_io.flags & DM_BUFFER_FULL_FLAG,
+                    0,
+                    "mode_flags={mode_flags:#x}, data_size={small_size}"
+                );
+                assert_eq!(out_io.target_count, 1);
+            }
+
+            // `data_size == ioctl_size + spec_size + 8` provides space with 8-byte alignment room
+            // and fits the `"error"` target NUL status without DM_BUFFER_FULL_FLAG on both Linux
+            // and Starnix.
+            let fit_size = ioctl_size + spec_size + 8;
+            let (out_io, buf) =
+                call_ioctl_sized(DM_TABLE_STATUS, &name, mode_flags, ioctl_size, fit_size).unwrap();
+            assert_eq!(
+                out_io.flags & DM_BUFFER_FULL_FLAG,
+                0,
+                "mode_flags={mode_flags:#x}, data_size={fit_size}"
+            );
+            assert_eq!(out_io.target_count, 1);
+            assert_eq!(out_io.data_size, ioctl_size + spec_size + 1);
+            assert_eq!(buf[(ioctl_size + spec_size) as usize], 0);
+        }
+
+        // Verify DM_LIST_DEVICES and DM_LIST_VERSIONS overflow (`DM_BUFFER_FULL_FLAG`, reusable
+        // `version`, and `data_size == DM_IOCTL_DATA_SIZE_MIN`) followed by header-reuse retry.
+        let dev_a = dm_dev_status_by_name(&dm_control, &name).dev;
+        let (name_b, _guard_b) = create_dm_device_with_name(&dm_control, "dm-test-list-bounds-2");
+        let dev_b = dm_dev_status_by_name(&dm_control, &name_b).dev;
+        let name_a_str = "dm-test-status-bounds";
+        let name_b_str = "dm-test-list-bounds-2";
+
+        let overflow_and_retry_list =
+            |req: u32, small_size: u32| -> (linux_uapi::dm_ioctl, Vec<u8>) {
+                let (full_io, _) = call_ioctl_sized(req, &[], 0, ioctl_size, small_size)
+                    .expect("list overflow call");
+                assert_ne!(
+                    full_io.flags & DM_BUFFER_FULL_FLAG,
+                    0,
+                    "expected DM_BUFFER_FULL_FLAG for req={req:#x} small_size={small_size}"
+                );
+                assert_eq!(full_io.data_size, DM_IOCTL_DATA_SIZE_MIN);
+                assert_eq!(full_io.version[0], DM_VERSION0);
+
+                let mut retry_size = ioctl_size * 2;
+                loop {
+                    let mut retry_io = full_io;
+                    retry_io.data_size = retry_size;
+                    let mut retry_buf = vec![0xaau8; retry_size as usize];
+                    retry_buf[..ioctl_size as usize].copy_from_slice(retry_io.as_bytes());
+                    // SAFETY: `dm_control` is valid and `retry_buf` has `retry_size` writable bytes.
+                    let ret = unsafe {
+                        libc::ioctl(
+                            dm_control.as_raw_fd(),
+                            req.try_into().unwrap(),
+                            retry_buf.as_mut_ptr(),
+                        )
+                    };
+                    assert_eq!(
+                        ret,
+                        0,
+                        "list retry failed for req={req:#x} retry_size={retry_size}: {:?}",
+                        std::io::Error::last_os_error()
+                    );
+                    let out_io =
+                        linux_uapi::dm_ioctl::read_from_bytes(&retry_buf[..ioctl_size as usize])
+                            .unwrap();
+                    if (out_io.flags & DM_BUFFER_FULL_FLAG) == 0 {
+                        assert_eq!(out_io.version, full_io.version);
+                        assert_eq!(out_io.data_start, ioctl_size);
+                        assert!(out_io.data_size <= retry_size);
+                        return (out_io, retry_buf);
+                    }
+                    assert!(retry_size < 64 * 1024, "retry loop exceeded max buffer size");
+                    retry_size *= 2;
+                }
+            };
+
+        let dm_name_offset = std::mem::offset_of!(linux_uapi::dm_name_list, name);
+        let dm_target_versions_size = std::mem::size_of::<linux_uapi::dm_target_versions>();
+        for small_size in [DM_IOCTL_DATA_SIZE_MIN, ioctl_size] {
+            let (devices_io, devices_buf) = overflow_and_retry_list(DM_LIST_DEVICES, small_size);
+            let mut observed_devs = HashSet::new();
+            let mut cursor = devices_io.data_start as usize;
+            let end = devices_io.data_size as usize;
+            assert!(cursor < end, "expected non-empty DM_LIST_DEVICES payload");
+            loop {
+                let nl = linux_uapi::dm_name_list::read_from_bytes(
+                    &devices_buf[cursor..cursor + std::mem::size_of::<linux_uapi::dm_name_list>()],
+                )
+                .unwrap();
+                let dev_name = std::ffi::CStr::from_bytes_until_nul(
+                    &devices_buf[cursor + dm_name_offset..end],
+                )
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+                observed_devs.insert((dev_name, nl.dev));
+                if nl.next == 0 {
+                    break;
+                }
+                cursor += nl.next as usize;
+                assert!(cursor < end);
+            }
+            assert!(observed_devs.contains(&(name_a_str.to_string(), dev_a)));
+            assert!(observed_devs.contains(&(name_b_str.to_string(), dev_b)));
+
+            let (versions_io, versions_buf) = overflow_and_retry_list(DM_LIST_VERSIONS, small_size);
+            let mut version_names = Vec::new();
+            let mut cursor = versions_io.data_start as usize;
+            let end = versions_io.data_size as usize;
+            assert!(cursor < end, "expected non-empty DM_LIST_VERSIONS payload");
+            loop {
+                let tv = linux_uapi::dm_target_versions::read_from_bytes(
+                    &versions_buf[cursor..cursor + dm_target_versions_size],
+                )
+                .unwrap();
+                let target_name = std::ffi::CStr::from_bytes_until_nul(
+                    &versions_buf[cursor + dm_target_versions_size..end],
+                )
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+                assert!(!target_name.is_empty());
+                assert!(target_name.len() <= DM_MAX_TYPE_NAME as usize);
+                version_names.push(target_name);
+                if tv.next == 0 {
+                    break;
+                }
+                cursor += tv.next as usize;
+                assert!(cursor < end);
+            }
+            assert!(!version_names.is_empty());
+        }
     }
 }
