@@ -146,6 +146,23 @@ TEST_F(EngineListenerFidlAdapterTest, OnCaptureComplete) {
   completion.Wait();
 }
 
+TEST_F(EngineListenerFidlAdapterTest, OnDisplayVsync2AndConfigLatchedIgnored) {
+  static constexpr display::DisplayId kDisplayId(1);
+  static constexpr zx::time_monotonic kTimestamp(1234);
+  static constexpr display::DriverConfigStamp kStamp(5);
+
+  libsync::Completion completion;
+  mock_engine_listener_.ExpectOnCaptureComplete([&]() {
+    ASSERT_EQ(fdf::Dispatcher::GetCurrent()->get(), dispatcher_->get());
+    completion.Signal();
+  });
+
+  events_.OnDisplayVsync2(kDisplayId, kTimestamp);
+  events_.OnDisplayConfigLatched(kDisplayId, kTimestamp, kStamp);
+  events_.OnCaptureComplete();
+  completion.Wait();
+}
+
 }  // namespace
 
 }  // namespace display_coordinator

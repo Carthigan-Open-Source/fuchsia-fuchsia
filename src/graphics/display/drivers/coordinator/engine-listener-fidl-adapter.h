@@ -37,6 +37,12 @@ class EngineListenerFidlAdapter
   void OnDisplayVsync(
       fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayVsyncRequest* request,
       fdf::Arena& arena, OnDisplayVsyncCompleter::Sync& completer) override;
+  void OnDisplayVsync2(
+      fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayVsync2Request* request,
+      fdf::Arena& arena, OnDisplayVsync2Completer::Sync& completer) override;
+  void OnDisplayConfigLatched(
+      fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayConfigLatchedRequest* request,
+      fdf::Arena& arena, OnDisplayConfigLatchedCompleter::Sync& completer) override;
   void OnCaptureComplete(fdf::Arena& arena, OnCaptureCompleteCompleter::Sync& completer) override;
   void handle_unknown_method(
       fidl::UnknownMethodMetadata<fuchsia_hardware_display_engine::EngineListener> metadata,

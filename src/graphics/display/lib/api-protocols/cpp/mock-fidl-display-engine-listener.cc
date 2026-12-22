@@ -17,6 +17,8 @@ struct MockFidlDisplayEngineListener::Expectation {
   OnDisplayAddedChecker on_display_added_checker;
   OnDisplayRemovedChecker on_display_removed_checker;
   OnDisplayVsyncChecker on_display_vsync_checker;
+  OnDisplayVsync2Checker on_display_vsync2_checker;
+  OnDisplayConfigLatchedChecker on_display_config_latched_checker;
   OnCaptureCompleteChecker on_capture_complete_checker;
 };
 
@@ -39,6 +41,17 @@ void MockFidlDisplayEngineListener::ExpectOnDisplayRemoved(OnDisplayRemovedCheck
 void MockFidlDisplayEngineListener::ExpectOnDisplayVsync(OnDisplayVsyncChecker checker) {
   std::lock_guard<std::mutex> lock(mutex_);
   expectations_.push_back(Expectation{.on_display_vsync_checker = std::move(checker)});
+}
+
+void MockFidlDisplayEngineListener::ExpectOnDisplayVsync2(OnDisplayVsync2Checker checker) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  expectations_.push_back(Expectation{.on_display_vsync2_checker = std::move(checker)});
+}
+
+void MockFidlDisplayEngineListener::ExpectOnDisplayConfigLatched(
+    OnDisplayConfigLatchedChecker checker) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  expectations_.push_back(Expectation{.on_display_config_latched_checker = std::move(checker)});
 }
 
 void MockFidlDisplayEngineListener::ExpectOnCaptureComplete(OnCaptureCompleteChecker checker) {
@@ -95,6 +108,32 @@ void MockFidlDisplayEngineListener::OnDisplayVsync(
   ZX_ASSERT_MSG(call_expectation.on_display_vsync_checker != nullptr,
                 "Received call type does not match expected call type");
   call_expectation.on_display_vsync_checker(request, arena, completer);
+}
+
+void MockFidlDisplayEngineListener::OnDisplayVsync2(
+    fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayVsync2Request* request,
+    fdf::Arena& arena, OnDisplayVsync2Completer::Sync& completer) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ZX_ASSERT_MSG(call_index_ < expectations_.size(), "All expected calls were already received");
+  Expectation& call_expectation = expectations_[call_index_];
+  ++call_index_;
+
+  ZX_ASSERT_MSG(call_expectation.on_display_vsync2_checker != nullptr,
+                "Received call type does not match expected call type");
+  call_expectation.on_display_vsync2_checker(request, arena, completer);
+}
+
+void MockFidlDisplayEngineListener::OnDisplayConfigLatched(
+    fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayConfigLatchedRequest* request,
+    fdf::Arena& arena, OnDisplayConfigLatchedCompleter::Sync& completer) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ZX_ASSERT_MSG(call_index_ < expectations_.size(), "All expected calls were already received");
+  Expectation& call_expectation = expectations_[call_index_];
+  ++call_index_;
+
+  ZX_ASSERT_MSG(call_expectation.on_display_config_latched_checker != nullptr,
+                "Received call type does not match expected call type");
+  call_expectation.on_display_config_latched_checker(request, arena, completer);
 }
 
 void MockFidlDisplayEngineListener::OnCaptureComplete(fdf::Arena& arena,

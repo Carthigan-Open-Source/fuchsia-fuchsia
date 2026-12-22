@@ -718,9 +718,17 @@ zx::result<> Controller::Initialize() {
 
   engine_info_ =
       engine_driver_client_->CompleteCoordinatorConnection(std::move(fidl_listener_client));
-  fdf::info("Engine capabilities - max layers: {}, max displays: {}, display capture: {}",
-            engine_info_->max_layer_count(), engine_info_->max_connected_display_count(),
-            engine_info_->is_capture_supported() ? "yes" : "no");
+  fdf::info(
+      "Engine capabilities - max layers: {}, max displays: {}, display capture: {}, split vsync: "
+      "{}",
+      engine_info_->max_layer_count(), engine_info_->max_connected_display_count(),
+      engine_info_->is_capture_supported() ? "yes" : "no",
+      engine_info_->is_split_vsync_supported() ? "yes" : "no");
+  // TODO(https://fxbug.dev/589034029): Support split-VSync engine drivers.
+  if (engine_info_->is_split_vsync_supported()) {
+    fdf::error("Split-VSync engine drivers are not yet supported by the coordinator");
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
 
   return zx::ok();
 }

@@ -92,6 +92,7 @@ TEST_F(DisplayEngineFidlAdapterTest, CompleteCoordinatorConnection) {
       .max_layer_count = 4,
       .max_connected_display_count = 1,
       .is_capture_supported = false,
+      .is_split_vsync_supported = true,
   });
 
   mock_.ExpectCompleteCoordinatorConnection([&] { return kEngineInfo; });
@@ -332,10 +333,10 @@ constexpr display::DriverLayer CreateValidLayerWithSeed(int seed) {
       .image_metadata = display::ImageMetadata({.width = 2000 + seed,
                                                 .height = 1000 + seed,
                                                 .tiling_type = display::ImageTilingType::kLinear}),
-      .fallback_color = display::Color(
-          {.format = display::PixelFormat::kB8G8R8A8,
-           .bytes = std::initializer_list<uint8_t>{color_blue, color_green, color_red, color_alpha,
-                                                   0, 0, 0, 0}}),
+      .fallback_color =
+          display::Color({.format = display::PixelFormat::kB8G8R8A8,
+                          .bytes = std::initializer_list<uint8_t>{
+                              color_blue, color_green, color_red, color_alpha, 0, 0, 0, 0}}),
       .image_source_transformation = display::CoordinateTransformation::kIdentity,
   });
 }
@@ -346,12 +347,11 @@ TEST_F(DisplayEngineFidlAdapterTest, CheckConfigurationSingleLayerSuccess) {
   const display::ColorConversion kColorConversion = {
       {
           .preoffsets = {1.0f, 2.0f, 3.0f},
-          .coefficients =
-              {
-                  std::array<float, 3>{4.0f, 5.0f, 6.0f},
-                  std::array<float, 3>{7.0f, 8.0f, 9.0f},
-                  std::array<float, 3>{10.0f, 11.0f, 12.0f},
-              },
+          .coefficients = {
+              std::array<float, 3>{4.0f, 5.0f, 6.0f},
+              std::array<float, 3>{7.0f, 8.0f, 9.0f},
+              std::array<float, 3>{10.0f, 11.0f, 12.0f},
+          },
           .postoffsets = {13.0f, 14.0f, 15.0f},
       },
   };
@@ -462,12 +462,11 @@ TEST_F(DisplayEngineFidlAdapterTest, CheckConfigurationEngineError) {
   const display::ColorConversion kColorConversion = {
       {
           .preoffsets = {1.0f, 2.0f, 3.0f},
-          .coefficients =
-              {
-                  std::array<float, 3>{4.0f, 5.0f, 6.0f},
-                  std::array<float, 3>{7.0f, 8.0f, 9.0f},
-                  std::array<float, 3>{10.0f, 11.0f, 12.0f},
-              },
+          .coefficients = {
+              std::array<float, 3>{4.0f, 5.0f, 6.0f},
+              std::array<float, 3>{7.0f, 8.0f, 9.0f},
+              std::array<float, 3>{10.0f, 11.0f, 12.0f},
+          },
           .postoffsets = {13.0f, 14.0f, 15.0f},
       },
   };
@@ -536,17 +535,15 @@ TEST_F(DisplayEngineFidlAdapterTest, CheckConfigurationAdapterErrorInvalidColorC
   const fuchsia_hardware_display_engine::wire::DisplayConfig fidl_display_config = {
       .display_id = kDisplayId.ToFidl(),
       .mode_id = kModeId.ToFidl(),
-      .color_conversion =
-          {
-              .preoffsets = {std::nanf("1"), 2.0f, 3.0f},
-              .coefficients =
-                  {
-                      fidl::Array<float, 3>{1.0f, 2.0f, 3.0f},
-                      fidl::Array<float, 3>{4.0f, 5.0f, 6.0f},
-                      fidl::Array<float, 3>{7.0f, 8.0f, 9.0f},
-                  },
-              .postoffsets = {1.0f, 2.0f, 3.0f},
+      .color_conversion = {
+          .preoffsets = {std::nanf("1"), 2.0f, 3.0f},
+          .coefficients = {
+              fidl::Array<float, 3>{1.0f, 2.0f, 3.0f},
+              fidl::Array<float, 3>{4.0f, 5.0f, 6.0f},
+              fidl::Array<float, 3>{7.0f, 8.0f, 9.0f},
           },
+          .postoffsets = {1.0f, 2.0f, 3.0f},
+      },
       .layers =
           fidl::VectorView<fuchsia_hardware_display_engine::wire::Layer>::FromExternal(fidl_layers),
   };
@@ -572,12 +569,11 @@ TEST_F(DisplayEngineFidlAdapterTest, SubmitConfigurationSingleLayer) {
   const display::ColorConversion kColorConversion = {
       {
           .preoffsets = {1.0f, 2.0f, 3.0f},
-          .coefficients =
-              {
-                  std::array<float, 3>{4.0f, 5.0f, 6.0f},
-                  std::array<float, 3>{7.0f, 8.0f, 9.0f},
-                  std::array<float, 3>{10.0f, 11.0f, 12.0f},
-              },
+          .coefficients = {
+              std::array<float, 3>{4.0f, 5.0f, 6.0f},
+              std::array<float, 3>{7.0f, 8.0f, 9.0f},
+              std::array<float, 3>{10.0f, 11.0f, 12.0f},
+          },
           .postoffsets = {13.0f, 14.0f, 15.0f},
       },
   };
@@ -847,6 +843,35 @@ TEST_F(DisplayEngineFidlAdapterTest, NotifyExpectedPresentSuccess) {
   ASSERT_TRUE(fidl_transport_status.ok()) << fidl_transport_status.FormatDescription();
 
   notify_expected_present_called.Wait();
+}
+
+TEST_F(DisplayEngineFidlAdapterTest, SetVsyncEnabledSuccess) {
+  static constexpr display::DisplayId kDisplayId(42);
+
+  libsync::Completion enable_called;
+  mock_.ExpectSetVsyncEnabled([&](display::DisplayId display_id, bool enabled) {
+    EXPECT_EQ(kDisplayId, display_id);
+    EXPECT_TRUE(enabled);
+    enable_called.Signal();
+  });
+
+  fdf::Arena arena('TEST');
+  fidl::OneWayStatus enable_status =
+      fidl_client_.buffer(arena)->SetVsyncEnabled(kDisplayId.ToFidl(), /*enabled=*/true);
+  ASSERT_TRUE(enable_status.ok()) << enable_status.FormatDescription();
+  enable_called.Wait();
+
+  libsync::Completion disable_called;
+  mock_.ExpectSetVsyncEnabled([&](display::DisplayId display_id, bool enabled) {
+    EXPECT_EQ(kDisplayId, display_id);
+    EXPECT_FALSE(enabled);
+    disable_called.Signal();
+  });
+
+  fidl::OneWayStatus disable_status =
+      fidl_client_.buffer(arena)->SetVsyncEnabled(kDisplayId.ToFidl(), /*enabled=*/false);
+  ASSERT_TRUE(disable_status.ok()) << disable_status.FormatDescription();
+  disable_called.Wait();
 }
 
 }  // namespace

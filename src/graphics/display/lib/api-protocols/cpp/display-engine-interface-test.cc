@@ -227,10 +227,10 @@ constexpr display::DriverLayer CreateValidLayerWithSeed(int seed) {
       .image_metadata = display::ImageMetadata({.width = 2000 + seed,
                                                 .height = 1000 + seed,
                                                 .tiling_type = display::ImageTilingType::kLinear}),
-      .fallback_color = display::Color(
-          {.format = display::PixelFormat::kB8G8R8A8,
-           .bytes = std::initializer_list<uint8_t>{color_blue, color_green, color_red, color_alpha,
-                                                   0, 0, 0, 0}}),
+      .fallback_color =
+          display::Color({.format = display::PixelFormat::kB8G8R8A8,
+                          .bytes = std::initializer_list<uint8_t>{
+                              color_blue, color_green, color_red, color_alpha, 0, 0, 0, 0}}),
       .image_source_transformation = display::CoordinateTransformation::kIdentity,
   });
 }
@@ -261,12 +261,11 @@ TEST_F(DisplayEngineInterfaceTest, CheckConfigurationNonIdentityColorConversionE
   const display::ColorConversion kColorConversion = {
       {
           .preoffsets = {1.0f, 2.0f, 3.0f},
-          .coefficients =
-              {
-                  std::array<float, 3>{4.0f, 5.0f, 6.0f},
-                  std::array<float, 3>{7.0f, 8.0f, 9.0f},
-                  std::array<float, 3>{10.0f, 11.0f, 12.0f},
-              },
+          .coefficients = {
+              std::array<float, 3>{4.0f, 5.0f, 6.0f},
+              std::array<float, 3>{7.0f, 8.0f, 9.0f},
+              std::array<float, 3>{10.0f, 11.0f, 12.0f},
+          },
           .postoffsets = {13.0f, 14.0f, 15.0f},
       },
   };
@@ -299,6 +298,13 @@ TEST_F(DisplayEngineInterfaceTest, SubmitConfigurationIdentityColorConversion) {
   DisplayEngineInterface& display_engine = mock_display_engine_;
   display_engine.SubmitConfiguration(kDisplayId, kModeId, display::ColorConversion::kIdentity,
                                      kLayers, kConfigStamp);
+}
+
+TEST_F(DisplayEngineInterfaceTest, SetVsyncEnabledDefaultIsNoOp) {
+  static constexpr display::DisplayId kDisplayId(1);
+  DisplayEngineInterface& display_engine = mock_display_engine_;
+  display_engine.SetVsyncEnabled(kDisplayId, /*enabled=*/true);
+  display_engine.SetVsyncEnabled(kDisplayId, /*enabled=*/false);
 }
 
 }  // namespace

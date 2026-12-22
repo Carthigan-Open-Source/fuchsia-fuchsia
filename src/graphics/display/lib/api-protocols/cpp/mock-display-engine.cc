@@ -42,6 +42,7 @@ struct MockDisplayEngine::Expectation {
   ReleaseCaptureChecker release_capture_checker;
   SetMinimumRgbChecker set_minimum_rgb_checker;
   NotifyExpectedPresentChecker notify_expected_present_checker;
+  SetVsyncEnabledChecker set_vsync_enabled_checker;
 };
 
 MockDisplayEngine::MockDisplayEngine() = default;
@@ -125,6 +126,11 @@ void MockDisplayEngine::ExpectSetMinimumRgb(SetMinimumRgbChecker checker) {
 void MockDisplayEngine::ExpectNotifyExpectedPresent(NotifyExpectedPresentChecker checker) {
   std::lock_guard<std::mutex> lock(mutex_);
   expectations_.push_back({.notify_expected_present_checker = std::move(checker)});
+}
+
+void MockDisplayEngine::ExpectSetVsyncEnabled(SetVsyncEnabledChecker checker) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  expectations_.push_back({.set_vsync_enabled_checker = std::move(checker)});
 }
 
 void MockDisplayEngine::CheckAllCallsReplayed() {
@@ -308,6 +314,17 @@ void MockDisplayEngine::NotifyExpectedPresent(display::DisplayId display_id,
                 "Received call type does not match expected call type");
   call_expectation.notify_expected_present_checker(display_id, expected_present_time,
                                                    frame_interval);
+}
+
+void MockDisplayEngine::SetVsyncEnabled(display::DisplayId display_id, bool enabled) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ZX_ASSERT_MSG(call_index_ < expectations_.size(), "All expected calls were already received");
+  Expectation& call_expectation = expectations_[call_index_];
+  ++call_index_;
+
+  ZX_ASSERT_MSG(call_expectation.set_vsync_enabled_checker != nullptr,
+                "Received call type does not match expected call type");
+  call_expectation.set_vsync_enabled_checker(display_id, enabled);
 }
 
 }  // namespace display::testing

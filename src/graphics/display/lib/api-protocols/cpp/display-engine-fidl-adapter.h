@@ -77,6 +77,8 @@ class DisplayEngineFidlAdapter : public fdf::WireServer<fuchsia_hardware_display
   void NotifyExpectedPresent(
       fuchsia_hardware_display_engine::wire::EngineNotifyExpectedPresentRequest* request,
       fdf::Arena& arena, NotifyExpectedPresentCompleter::Sync& completer) override;
+  void SetVsyncEnabled(fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request,
+                       fdf::Arena& arena, SetVsyncEnabledCompleter::Sync& completer) override;
   void handle_unknown_method(
       fidl::UnknownMethodMetadata<fuchsia_hardware_display_engine::Engine> metadata,
       fidl::UnknownMethodCompleter::Sync& completer) override;

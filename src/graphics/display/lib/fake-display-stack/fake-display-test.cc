@@ -90,6 +90,9 @@ class TestDisplayEngineListener : public display::DisplayEngineEventsInterface {
                       display::DriverConfigStamp config_stamp) override {
     // VSync signals are ignored for now.
   }
+  void OnDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp) override {}
+  void OnDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
+                              display::DriverConfigStamp config_stamp) override {}
   void OnCaptureComplete() override { capture_completed_.Signal(); }
 
   // Signaled when the driver signals that a display was added.

@@ -494,6 +494,9 @@ class FakeDisplayEngineEvents final : public display::DisplayEngineEventsInterfa
     vsync_count_.fetch_add(1, std::memory_order_relaxed);
     first_vsync_.Signal();
   }
+  void OnDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp) override {}
+  void OnDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
+                              display::DriverConfigStamp config_stamp) override {}
   void OnCaptureComplete() override {}
 
   void WaitForFirstVsync() { first_vsync_.Wait(); }

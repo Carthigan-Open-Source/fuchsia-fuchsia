@@ -58,6 +58,28 @@ void EngineListenerFidlAdapter::OnDisplayVsync(
                                   display::DriverConfigStamp(request->config_stamp.value));
 }
 
+void EngineListenerFidlAdapter::OnDisplayVsync2(
+    fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayVsync2Request* request,
+    fdf::Arena& arena, OnDisplayVsync2Completer::Sync& completer) {
+  ZX_DEBUG_ASSERT(fdf::Dispatcher::GetCurrent()->get() == dispatcher_->get());
+  // TODO(https://fxbug.dev/589034029): Forward split VSync events once
+  // Coordinator split-VSync support lands.
+  fdf::error("Ignoring OnDisplayVsync2(display_id={}): Coordinator split-VSync not yet supported",
+             request->display_id.value);
+}
+
+void EngineListenerFidlAdapter::OnDisplayConfigLatched(
+    fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayConfigLatchedRequest* request,
+    fdf::Arena& arena, OnDisplayConfigLatchedCompleter::Sync& completer) {
+  ZX_DEBUG_ASSERT(fdf::Dispatcher::GetCurrent()->get() == dispatcher_->get());
+  // TODO(https://fxbug.dev/589034029): Forward split config-latch events once
+  // Coordinator split-VSync support lands.
+  fdf::error(
+      "Ignoring OnDisplayConfigLatched(display_id={}, stamp={}): Coordinator split-VSync not yet "
+      "supported",
+      request->display_id.value, request->config_stamp.value);
+}
+
 void EngineListenerFidlAdapter::OnCaptureComplete(fdf::Arena& arena,
                                                   OnCaptureCompleteCompleter::Sync& completer) {
   ZX_DEBUG_ASSERT(fdf::Dispatcher::GetCurrent()->get() == dispatcher_->get());

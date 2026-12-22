@@ -103,6 +103,7 @@ TEST_F(EngineDriverClientFidlTest, CompleteCoordinatorConnection) {
       .max_layer_count = 3,
       .max_connected_display_count = 1,
       .is_capture_supported = true,
+      .is_split_vsync_supported = true,
   });
 
   mock_.ExpectCompleteCoordinatorConnection(
@@ -118,9 +119,7 @@ TEST_F(EngineDriverClientFidlTest, CompleteCoordinatorConnection) {
       fdf::Endpoints<fuchsia_hardware_display_engine::EngineListener>::Create();
   display::EngineInfo result =
       fidl_client_.CompleteCoordinatorConnection(std::move(listener_client));
-  EXPECT_EQ(result.max_layer_count(), kEngineInfo.max_layer_count());
-  EXPECT_EQ(result.max_connected_display_count(), kEngineInfo.max_connected_display_count());
-  EXPECT_EQ(result.is_capture_supported(), kEngineInfo.is_capture_supported());
+  EXPECT_EQ(result, kEngineInfo);
 }
 
 TEST_F(EngineDriverClientFidlTest, DestroyAfterDispatcherShutdown) {

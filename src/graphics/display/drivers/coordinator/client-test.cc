@@ -2456,6 +2456,43 @@ TEST_F(ClientTest, ImportImageWithCaptureTilingReportsEngineCanceledAsInternal) 
   ExpectEngineReleaseBufferCollection();
 }
 
+TEST(ControllerCreateTest, RejectsSplitVsyncEngine) {
+  fdf_testing::ScopedGlobalLogger logger;
+  fdf_testing::DriverRuntime driver_runtime;
+  fdf::UnownedSynchronizedDispatcher driver_dispatcher = driver_runtime.GetForegroundDispatcher();
+  fdf::UnownedSynchronizedDispatcher engine_dispatcher = driver_runtime.StartBackgroundDispatcher();
+  testing::MockEngineFidl mock_engine;
+
+  auto [engine_client_end, engine_server_end] =
+      fdf::Endpoints<fuchsia_hardware_display_engine::Engine>::Create();
+  fdf::BindServer(engine_dispatcher->get(), std::move(engine_server_end), &mock_engine);
+  mock_engine.ExpectCompleteCoordinatorConnection(
+      [](fuchsia_hardware_display_engine::wire::EngineCompleteCoordinatorConnectionRequest* request,
+         fdf::Arena& arena,
+         testing::MockEngineFidl::CompleteCoordinatorConnectionCompleter::Sync& completer) {
+        static constexpr display::EngineInfo kEngineInfo({
+            .max_layer_count = 1,
+            .max_connected_display_count = 2,
+            .is_capture_supported = false,
+            .is_split_vsync_supported = true,
+        });
+        completer.buffer(arena).Reply(kEngineInfo.ToFidl());
+      });
+
+  std::unique_ptr<EngineDriverClient> engine_driver_client =
+      std::make_unique<EngineDriverClientFidl>(std::move(engine_client_end),
+                                               driver_dispatcher->borrow());
+
+  zx::result<std::unique_ptr<Controller>> controller_result = Controller::Create(
+      std::move(engine_driver_client), driver_dispatcher->borrow(), inspect::Inspector{},
+      /*fallback_horizontal_size_mm=*/0, /*fallback_vertical_size_mm=*/0);
+  EXPECT_STATUS(controller_result.status_value(), ZX_ERR_NOT_SUPPORTED);
+
+  driver_runtime.RunUntilIdle();
+  driver_runtime.ShutdownAllDispatchers(/*dut_initial_dispatcher=*/nullptr);
+  mock_engine.CheckAllCallsReplayed();
+}
+
 }  // namespace
 
 }  // namespace display_coordinator
