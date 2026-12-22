@@ -937,7 +937,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/block/drivers/ufs:ufs-pdev-package",
+            "package_target": "//src/devices/block/drivers/ufs:ufs-pdev-package",
             "driver_components": ["meta/ufs-pdev.cm"],
         },
     ],

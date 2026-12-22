@@ -298,7 +298,7 @@ group("ufs_pci_driver") {
 }
 
 group("ufs_pdev_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/block/drivers/ufs:ufs-pdev-package" ]
+  deps = []
 }
 
 group("interconnect_driver") {

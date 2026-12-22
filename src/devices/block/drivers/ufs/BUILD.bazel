@@ -273,6 +273,17 @@ fx_package(
 )
 
 fx_package(
+    name = "ufs-pdev-package",
+    package_name = "ufs-pdev",
+    components = [":ufs-pdev"],
+    package_repository_name = "fuchsia.com",
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+fx_package(
     name = "ufs-rust-pci-package",
     package_name = "ufs-rust-pci",
     components = [":ufs-rust-pci"],
