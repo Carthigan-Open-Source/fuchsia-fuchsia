@@ -40,14 +40,14 @@ void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
   EarlyBootZbi early_zbi{&early_zbi_bytes};
   SetBootOptions(boot_options, early_zbi, chosen.cmdline().value_or(""));
   gPhysStdout.set_uart(boot_options.serial);
-  ArchInitFromZbi(early_zbi);
+  const ArchInitInfo init_info = ArchInitFromZbi(early_zbi);
 
   // Early boot may have filled the screen with logs. Add a newline to
   // terminate any previous line, and another newline to leave a blank.
   printf("\n\n");
 
   // Run the test.
-  int status = TestMain(flat_devicetree_blob, {}, ticks, gArchInitInfo);
+  int status = TestMain(flat_devicetree_blob, {}, ticks, init_info);
   if (status == 0) {
     printf("\n*** Test succeeded ***\n%s\n\n", BOOT_TEST_SUCCESS_STRING);
   } else {
