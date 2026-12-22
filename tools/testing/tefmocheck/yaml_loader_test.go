@@ -942,6 +942,30 @@ func TestCasDownloadChecks(t *testing.T) {
 		wantDomain   runtests.InfraDomain
 	}{
 		{
+			name:         "cas_no_space_left_on_device matches download ENOSPC on BOT_DIED",
+			log:          "cas: failed to download files: write /b/s/w/ir/out/not-default/host_x64/rust-sysroot/bin/lib/rustlib/aarch64-unknown-linux-gnu/lib/libgimli-46c954fa569b58be.rmeta: no space left on device\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_no_space_left_on_device",
+			wantCategory: runtests.CategoryInfra,
+			wantDomain:   runtests.InfraDomainEnvironment,
+		},
+		{
+			name:         "cas_no_space_left_on_device precedes cas_symlink_conflict on symlink ENOSPC",
+			log:          "cas: failed to create symlink: symlink ../../../foo /b/s/w/ir/bar: no space left on device\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_no_space_left_on_device",
+			wantCategory: runtests.CategoryInfra,
+			wantDomain:   runtests.InfraDomainEnvironment,
+		},
+		{
+			name:         "cas_no_space_left_on_device matches after earlier non-matching cas lines",
+			log:          "replicas: 3\ncas: starting download\ncas: failed to write stats json: write /tmp/stats.json: no space left on device\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_no_space_left_on_device",
+			wantCategory: runtests.CategoryInfra,
+			wantDomain:   runtests.InfraDomainEnvironment,
+		},
+		{
 			name:         "cas_symlink_conflict matches on BOT_DIED",
 			log:          "cas: failed to create symlink: symlink ../../../../../../tools /b/s/w/ir/out/not-default/gen/build/bazel/workspace/tools: file exists\n",
 			state:        "BOT_DIED",
@@ -966,8 +990,20 @@ func TestCasDownloadChecks(t *testing.T) {
 		},
 		{
 			name:     "cas checks do not match on COMPLETED",
-			log:      "cas: failed to create symlink: file exists\ncas: failed to download files: rpc error: code = Unavailable\ninternal failure: timedout after 3000 seconds (cmd=/b/s/w/cas download)\n",
+			log:      "cas: failed to download files: write /b/s/w/ir/foo: no space left on device\ncas: failed to create symlink: file exists\ncas: failed to download files: rpc error: code = Unavailable\ninternal failure: timedout after 3000 seconds (cmd=/b/s/w/cas download)\n",
 			state:    "COMPLETED",
+			wantName: "",
+		},
+		{
+			name:     "cas_no_space_left_on_device does not match non-cas or mid-line ENOSPC on BOT_DIED",
+			log:      "write /tmp/foo: no space left on device\nreplicas: write /tmp/bar: no space left on device\nfoo cas: write /tmp/baz: no space left on device\n",
+			state:    "BOT_DIED",
+			wantName: "",
+		},
+		{
+			name:     "cas_no_space_left_on_device does not match across newlines on BOT_DIED",
+			log:      "cas: failed to download files: context canceled\nwrite /tmp/foo: no space left on device\n",
+			state:    "BOT_DIED",
 			wantName: "",
 		},
 		{
@@ -999,8 +1035,8 @@ func TestCasDownloadChecks(t *testing.T) {
 				}
 				return
 			}
-			if len(got) == 0 || got[0].Name != tc.wantName {
-				t.Fatalf("RunChecks = %+v, want first check %q", got, tc.wantName)
+			if len(got) != 1 || got[0].Name != tc.wantName {
+				t.Fatalf("RunChecks = %+v, want single check %q", got, tc.wantName)
 			}
 			if fm.Category != tc.wantCategory {
 				t.Errorf("failure_mode.Category = %q, want %q", fm.Category, tc.wantCategory)

@@ -48,6 +48,21 @@ failure_mode_checks:
   emit_top_level_test: true
 
 # For https://fxbug.dev/519274961.
+# Placed before cas_symlink_conflict so an ENOSPC failure during os.Symlink
+# is classified as infra disk exhaustion rather than a system_or_test symlink
+# conflict.
+- kind: "string_in_log"
+  name: "cas_no_space_left_on_device"
+  string: '(?m)^cas: [^\n]*no space left on device'
+  is_regex: true
+  prefilter_prefix: "cas: "
+  log_types: ["swarmingOutputType"]
+  category: "infra"
+  infra_domain: "environment"
+  only_on_states: ["BOT_DIED"]
+  emit_top_level_test: true
+
+# For https://fxbug.dev/519274961.
 - kind: "string_in_log"
   name: "cas_symlink_conflict"
   string: "cas: failed to create symlink:"
