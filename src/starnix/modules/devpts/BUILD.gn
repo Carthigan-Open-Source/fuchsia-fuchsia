@@ -65,6 +65,7 @@ rustc_test("starnix_modules_devpts_lib_test") {
            "//src/starnix/lib/starnix_uapi",
          ] +
          [
+           "//sdk/rust/zx",
            "//src/lib/fuchsia",
            "//src/starnix/lib/fs_args",
            "//third_party/rust_crates:zerocopy",

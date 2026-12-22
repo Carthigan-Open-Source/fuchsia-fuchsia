@@ -28,9 +28,12 @@ struct ForwardTask {
 }
 
 impl ForwardTask {
-    fn new(terminal: Arc<Terminal>, serial_proxy: Arc<fserial::DeviceSynchronousProxy>) -> Self {
-        terminal.main_open();
-        Self { terminal, serial_proxy }
+    fn new(
+        terminal: Arc<Terminal>,
+        serial_proxy: Arc<fserial::DeviceSynchronousProxy>,
+    ) -> Result<Self, Errno> {
+        terminal.try_main_open()?;
+        Ok(Self { terminal, serial_proxy })
     }
 
     fn spawn_reader(&self, kernel: &Kernel) {
@@ -126,7 +129,7 @@ impl SerialDevice {
         let terminal = state.get_next_terminal(fs.root().clone(), creds)?;
 
         let serial_proxy = Arc::new(serial_device.into_sync_proxy());
-        let forward_task = ForwardTask::new(terminal.clone(), serial_proxy);
+        let forward_task = ForwardTask::new(terminal.clone(), serial_proxy)?;
         forward_task.spawn_reader(kernel);
         forward_task.spawn_writer(kernel);
 
@@ -142,7 +145,7 @@ impl DeviceOps for SerialDevice {
         _node: &NamespaceNode,
         _flags: OpenFlags,
     ) -> Result<Box<dyn FileOps>, Errno> {
-        Ok(Box::new(TtyFile::new(self.terminal.clone())))
+        Ok(Box::new(TtyFile::new(self.terminal.clone())?))
     }
 }
 

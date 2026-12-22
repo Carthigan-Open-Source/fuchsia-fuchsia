@@ -1717,6 +1717,10 @@ impl ThreadGroup {
             let mut state = self.write();
             let mut terminal_state = terminal.write();
 
+            if terminal_state.is_main_closed() {
+                return error!(EIO);
+            }
+
             // "The calling process must be a session leader and not have a
             // controlling terminal already." - tty_ioctl(4)
             if state.session != self.leader {
