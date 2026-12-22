@@ -21,16 +21,17 @@ const BLOB_HEADER_SIZE: usize = 32;
 pub const HEADER_MAGIC: [u8; 4] = *b"RB01";
 
 /// Size in bytes of [`RingBufferHeader`].
-pub const HEADER_SIZE: usize = 32;
+pub const RING_BUFFER_HEADER_SIZE_BYTES: usize = 32;
 
 /// Maximum usable ring payload capacity in bytes.
 ///
-/// The backing `"BLOB"` VMO stores its logical size (`32 + HEADER_SIZE + capacity`) in a `u32`,
+/// The backing `"BLOB"` VMO stores its logical size (`32 + RING_BUFFER_HEADER_SIZE_BYTES + capacity`) in a `u32`,
 /// leaving at most `u32::MAX - 64` bytes for the usable ring data payload. This bound is
 /// intentionally coupled to `BLOB_HEADER_SIZE` because `BlobProperty` is currently the only
 /// planned backing implementation, and header validation enforces it to reject malformed or
 /// malicious headers declaring impossible capacities.
-pub const MAX_CAPACITY: usize = (u32::MAX as usize) - BLOB_HEADER_SIZE - HEADER_SIZE;
+pub const MAX_CAPACITY: usize =
+    (u32::MAX as usize) - BLOB_HEADER_SIZE - RING_BUFFER_HEADER_SIZE_BYTES;
 
 /// Raw 32-byte little-endian wire representation of the `"RB01"` framing header.
 ///
@@ -59,7 +60,7 @@ struct RawHeader {
 // These assertions run at compile time, leaving zero runtime code or overhead while serving as a
 // check of our wire-layout invariants.
 const _: () = {
-    assert!(size_of::<RawHeader>() == HEADER_SIZE);
+    assert!(size_of::<RawHeader>() == RING_BUFFER_HEADER_SIZE_BYTES);
     assert!(offset_of!(RawHeader, magic) == 0);
     assert!(offset_of!(RawHeader, capacity) == 4);
     assert!(offset_of!(RawHeader, read_head) == 8);
@@ -309,8 +310,9 @@ impl RingBufferHeader {
     // TODO(https://fxbug.dev/573704688): Remove once the reader module is added.
     #[allow(dead_code)]
     pub(crate) fn parse_from_prefix(bytes: &[u8]) -> Result<(Self, &[u8], u32), ReadError> {
-        let (raw, payload) = RawHeader::read_from_prefix(bytes)
-            .map_err(|_| ReadError::BufferTooSmall { actual: bytes.len(), min: HEADER_SIZE })?;
+        let (raw, payload) = RawHeader::read_from_prefix(bytes).map_err(|_| {
+            ReadError::BufferTooSmall { actual: bytes.len(), min: RING_BUFFER_HEADER_SIZE_BYTES }
+        })?;
         let header = Self(raw);
         let used_bytes = header.validate(payload.len())?;
         Ok((header, payload, used_bytes))
@@ -422,7 +424,7 @@ mod tests {
             reserved: U32::new(0xDEAD_BEEF),
         });
         let bytes = header.as_bytes();
-        assert_eq!(bytes.len(), HEADER_SIZE);
+        assert_eq!(bytes.len(), RING_BUFFER_HEADER_SIZE_BYTES);
         assert_eq!(&bytes[0..4], b"RB01");
         assert_eq!(&bytes[4..8], &[0x04, 0x03, 0x02, 0x01]);
         assert_eq!(&bytes[8..12], &0x10u32.to_le_bytes());
@@ -446,9 +448,9 @@ mod tests {
     fn parse_from_prefix_unaligned_slice() {
         let header = RingBufferHeader::new(16);
         // Place the buffer at an unaligned offset (+1) to confirm unaligned parsing works.
-        let mut backing = [0xFFu8; 1 + HEADER_SIZE + 16];
-        backing[1..1 + HEADER_SIZE].copy_from_slice(header.as_bytes());
-        backing[1 + HEADER_SIZE..].fill(0x5A);
+        let mut backing = [0xFFu8; 1 + RING_BUFFER_HEADER_SIZE_BYTES + 16];
+        backing[1..1 + RING_BUFFER_HEADER_SIZE_BYTES].copy_from_slice(header.as_bytes());
+        backing[1 + RING_BUFFER_HEADER_SIZE_BYTES..].fill(0x5A);
 
         let (parsed, payload, used_bytes) = RingBufferHeader::parse_from_prefix(&backing[1..])
             .expect("valid empty ring buffer header");
@@ -478,8 +480,8 @@ mod tests {
             write_head_wraparounds: U32::new(1),
             ..RingBufferHeader::new(16).0
         });
-        let mut bytes = [0xA5u8; HEADER_SIZE + 16];
-        bytes[..HEADER_SIZE].copy_from_slice(header.as_bytes());
+        let mut bytes = [0xA5u8; RING_BUFFER_HEADER_SIZE_BYTES + 16];
+        bytes[..RING_BUFFER_HEADER_SIZE_BYTES].copy_from_slice(header.as_bytes());
 
         let (parsed, payload, used_bytes) =
             RingBufferHeader::parse_from_prefix(&bytes).expect("valid non-empty ring buffer");
@@ -492,16 +494,16 @@ mod tests {
     fn parse_from_prefix_validates_header() {
         let bad_magic =
             RingBufferHeader(RawHeader { magic: *b"RB02", ..RingBufferHeader::new(16).0 });
-        let mut bad_magic_bytes = [0u8; HEADER_SIZE + 16];
-        bad_magic_bytes[..HEADER_SIZE].copy_from_slice(bad_magic.as_bytes());
+        let mut bad_magic_bytes = [0u8; RING_BUFFER_HEADER_SIZE_BYTES + 16];
+        bad_magic_bytes[..RING_BUFFER_HEADER_SIZE_BYTES].copy_from_slice(bad_magic.as_bytes());
         assert_eq!(
             RingBufferHeader::parse_from_prefix(&bad_magic_bytes),
             Err(ReadError::InvalidMagic { actual: *b"RB02" })
         );
 
         let header = RingBufferHeader::new(16);
-        let mut short_payload = [0u8; HEADER_SIZE + 15];
-        short_payload[..HEADER_SIZE].copy_from_slice(header.as_bytes());
+        let mut short_payload = [0u8; RING_BUFFER_HEADER_SIZE_BYTES + 15];
+        short_payload[..RING_BUFFER_HEADER_SIZE_BYTES].copy_from_slice(header.as_bytes());
         assert_eq!(
             RingBufferHeader::parse_from_prefix(&short_payload),
             Err(ReadError::PayloadLengthMismatch { expected: 16, actual: 15 })
@@ -511,8 +513,8 @@ mod tests {
     #[fuchsia::test]
     fn parse_from_prefix_rejects_capacity_exceeding_max() {
         let oversized = RingBufferHeader::new(u32::MAX);
-        let mut bytes = [0u8; HEADER_SIZE + 16];
-        bytes[..HEADER_SIZE].copy_from_slice(oversized.as_bytes());
+        let mut bytes = [0u8; RING_BUFFER_HEADER_SIZE_BYTES + 16];
+        bytes[..RING_BUFFER_HEADER_SIZE_BYTES].copy_from_slice(oversized.as_bytes());
         assert_eq!(
             RingBufferHeader::parse_from_prefix(&bytes),
             Err(ReadError::CapacityExceedsMax { capacity: u32::MAX, max: MAX_CAPACITY })

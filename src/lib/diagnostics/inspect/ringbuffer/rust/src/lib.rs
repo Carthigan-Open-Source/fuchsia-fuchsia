@@ -35,7 +35,7 @@ pub(crate) mod varint;
 mod writer;
 
 pub use error::{ReadError, WriteError};
-pub use format::{HEADER_MAGIC, HEADER_SIZE, MAX_CAPACITY, RingBufferHeader};
+pub use format::{HEADER_MAGIC, MAX_CAPACITY, RING_BUFFER_HEADER_SIZE_BYTES, RingBufferHeader};
 pub use varint::{MAX_RECORD_SIZE, MAX_VARINT_BYTES};
 pub use writer::RingBuffer;
 
