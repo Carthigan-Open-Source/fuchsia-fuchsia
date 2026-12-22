@@ -85,20 +85,21 @@ class LockDependencySet {
 
   // Iterator type to traverse the set of populated lock classes. Entries
   // added after the iterator is created may or may not be returned, depending
-  // on where they land in the hash set relative to the index member.
+  // on where they land in the hash set relative to the index member. Each
+  // slot is loaded once on advance and cached in |current|, so concurrent
+  // clear() calls cannot cause operator*() to reload kInvalidLockClassId.
   struct Iterator {
     const LockDependencySet* set;
     size_t index;
+    LockClassId current;
 
-    LockClassId operator*() const {
-      // TODO(eieio): See if it makes sense to add a memory order param
-      // to the iterator.
-      return set->list_[index].load(std::memory_order_relaxed);
-    }
+    LockClassId operator*() const { return current; }
 
-    Iterator operator++() {
+    Iterator& operator++() {
+      current = kInvalidLockClassId;
       while (++index < kMaxLockDependencies) {
-        if (**this != kInvalidLockClassId)
+        current = set->list_[index].load(std::memory_order_relaxed);
+        if (current != kInvalidLockClassId)
           break;
       }
       return *this;
@@ -111,13 +112,17 @@ class LockDependencySet {
 
   // Iterator accessors.
   Iterator begin() const {
-    Iterator iter{this, 0};
-    if (*iter == kInvalidLockClassId)
+    static_assert(kMaxLockDependencies > 0);
+    const LockClassId first = list_[0].load(std::memory_order_relaxed);
+    Iterator iter{.set = this, .index = 0, .current = first};
+    if (first == kInvalidLockClassId)
       ++iter;
     return iter;
   }
 
-  Iterator end() const { return {this, kMaxLockDependencies}; }
+  Iterator end() const {
+    return {.set = this, .index = kMaxLockDependencies, .current = kInvalidLockClassId};
+  }
 
   // Clears the dependency set. This method is not used by the main algorithm
   // but may be useful for unit tests and benchmarking. Until lock sequence
