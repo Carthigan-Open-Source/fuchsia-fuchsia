@@ -14,13 +14,13 @@ load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Note: Don't move this to bazel until bazel supports code coverage.
-# Kept dual-built with GN via bazel2gn until Bazel supports code coverage and
-# board_input_bundles cut over from fuchsia_prebuilt_package.
+# Kept dual-built with GN via bazel2gn until downstream board input bundles and
+# //src/devices/usb:drivers cut over from fuchsia_prebuilt_package and GN.
 dml_outputs(
     name = "dwc3-dml",
     dml = "meta/dwc3.dml",
@@ -139,6 +139,14 @@ driver_component(
 fuchsia_structured_config_cpp_elf_lib(
     name = "dwc3-config",
     cm_label = ":dwc3-dml_manifest",
+)
+
+fx_package(
+    name = "package",
+    package_name = "dwc3",
+    components = [":dwc3-component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 # Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
