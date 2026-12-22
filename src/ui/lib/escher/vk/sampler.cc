@@ -6,6 +6,8 @@
 
 #include <zircon/compiler.h>
 
+#include <algorithm>
+
 #include "src/ui/lib/escher/impl/vulkan_utils.h"
 #include "src/ui/lib/escher/resources/resource_recycler.h"
 #include "src/ui/lib/escher/util/image_utils.h"
@@ -144,6 +146,37 @@ Sampler::Sampler(ResourceRecycler* resource_recycler, vk::Format format, vk::Fil
       TRACE_DURATION("gfx", "vkCreateSamplerYcbcrConversionKHR");
       ycbcr_conversion_ = ESCHER_CHECKED_VK_RESULT(device.createSamplerYcbcrConversionKHR(
           ycbcr_create_info, nullptr, resource_recycler->vulkan_context().loader));
+    }
+
+    // Take the max across optimal and linear tiling so the descriptor pool covers both, and
+    // include the device-wide maintenance6 upper bound when active because Vulkan validation layers
+    // scale immutable YCbCr bindings by `maxCombinedImageSamplerDescriptorCount` rather than the
+    // per-format count.
+    combined_image_sampler_descriptor_count_ =
+        std::max(combined_image_sampler_descriptor_count_,
+                 resource_recycler->caps().max_combined_image_sampler_descriptor_count);
+    for (vk::ImageTiling tiling : {vk::ImageTiling::eOptimal, vk::ImageTiling::eLinear}) {
+      vk::PhysicalDeviceImageFormatInfo2 format_info;
+      format_info.format = format;
+      format_info.type = vk::ImageType::e2D;
+      format_info.tiling = tiling;
+      format_info.usage = vk::ImageUsageFlagBits::eSampled;
+      vk::StructureChain<vk::ImageFormatProperties2,
+                         vk::SamplerYcbcrConversionImageFormatProperties>
+          image_format_properties;
+      vk::Result result;
+      {
+        TRACE_DURATION("gfx", "vkGetPhysicalDeviceImageFormatProperties2KHR");
+        result = physical_device.getImageFormatProperties2KHR(
+            &format_info, &image_format_properties.get<vk::ImageFormatProperties2>(),
+            resource_recycler->vulkan_context().loader);
+      }
+      if (result == vk::Result::eSuccess) {
+        combined_image_sampler_descriptor_count_ =
+            std::max(combined_image_sampler_descriptor_count_,
+                     image_format_properties.get<vk::SamplerYcbcrConversionImageFormatProperties>()
+                         .combinedImageSamplerDescriptorCount);
+      }
     }
 
     is_immutable_ = true;

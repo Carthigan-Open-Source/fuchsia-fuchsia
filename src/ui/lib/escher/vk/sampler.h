@@ -5,6 +5,8 @@
 #ifndef SRC_UI_LIB_ESCHER_VK_SAMPLER_H_
 #define SRC_UI_LIB_ESCHER_VK_SAMPLER_H_
 
+#include <cstdint>
+
 #include "src/ui/lib/escher/forward_declarations.h"
 #include "src/ui/lib/escher/resources/resource.h"
 #include "src/ui/lib/escher/vk/color_space.h"
@@ -29,6 +31,15 @@ class Sampler : public Resource {
   // set/pipeline that has been pre-configured with this sampler.
   bool is_immutable() const { return is_immutable_; }
 
+  // Minimum number of `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` descriptors to reserve per
+  // binding when this sampler is bound as an immutable sampler. Returns 1 for non-YCbCr samplers;
+  // for YCbCr samplers, returns the max of `combinedImageSamplerDescriptorCount` across optimal
+  // and linear tiling (and `maxCombinedImageSamplerDescriptorCount` when `VK_KHR_maintenance6` /
+  // Vulkan 1.4 is active).
+  uint32_t combined_image_sampler_descriptor_count() const {
+    return combined_image_sampler_descriptor_count_;
+  }
+
   // If this sampler has extension data, then any ImageViews that use this
   // sampler must be initialized with the same extension data.
   void* GetExtensionData() { return is_immutable_ ? &ycbcr_conversion_ : nullptr; }
@@ -36,6 +47,7 @@ class Sampler : public Resource {
  private:
   vk::Sampler sampler_;
   vk::SamplerYcbcrConversionInfo ycbcr_conversion_;
+  uint32_t combined_image_sampler_descriptor_count_ = 1;
   bool is_immutable_;
 
   FXL_DISALLOW_COPY_AND_ASSIGN(Sampler);

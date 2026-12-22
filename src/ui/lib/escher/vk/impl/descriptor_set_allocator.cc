@@ -4,6 +4,8 @@
 
 #include "src/ui/lib/escher/vk/impl/descriptor_set_allocator.h"
 
+#include <limits>
+
 #include "src/ui/lib/escher/escher.h"
 #include "src/ui/lib/escher/impl/command_buffer_sequencer.h"
 #include "src/ui/lib/escher/impl/vulkan_utils.h"
@@ -21,6 +23,29 @@ DescriptorSetAllocator::DescriptorSetAllocator(vk::Device device, DescriptorSetL
                                                EscherWeakPtr escher,
                                                const SamplerPtr& immutable_sampler)
     : cache_(device, layout, immutable_sampler), escher_(std::move(escher)) {}
+
+vk::DescriptorPoolCreateInfo DescriptorSetAllocator::BuildDescriptorPoolCreateInfo(
+    size_t num_objects, uint32_t combined_image_sampler_multiplier,
+    std::vector<vk::DescriptorPoolSize>* pool_sizes) {
+  FX_CHECK(pool_sizes);
+  FX_CHECK(combined_image_sampler_multiplier >= 1u);
+  FX_CHECK(num_objects <= std::numeric_limits<uint32_t>::max());
+  for (auto& sz : *pool_sizes) {
+    const uint32_t multiplier = sz.type == vk::DescriptorType::eCombinedImageSampler
+                                    ? combined_image_sampler_multiplier
+                                    : 1u;
+    FX_CHECK(num_objects <= std::numeric_limits<uint32_t>::max() / multiplier);
+    sz.descriptorCount = static_cast<uint32_t>(num_objects * multiplier);
+  }
+
+  vk::DescriptorPoolCreateInfo info;
+  info.maxSets = static_cast<uint32_t>(num_objects);
+  if (!pool_sizes->empty()) {
+    info.poolSizeCount = static_cast<uint32_t>(pool_sizes->size());
+    info.pPoolSizes = pool_sizes->data();
+  }
+  return info;
+}
 
 void DescriptorSetAllocator::ReclaimUnretiredSets() {
   TRACE_DURATION("gfx", "escher::impl::DescriptorSetAllocator::ReclaimUnretiredSets");
@@ -155,16 +180,10 @@ void DescriptorSetAllocator::PoolPolicy::InitializePoolObjectBlock(CacheItem* ob
 vk::DescriptorPool DescriptorSetAllocator::PoolPolicy::CreatePool(size_t block_index,
                                                                   size_t num_objects) {
   FX_DCHECK(!pools_[block_index]);
-  for (auto& sz : pool_sizes_) {
-    sz.descriptorCount = static_cast<uint32_t>(num_objects);
-  }
-
-  vk::DescriptorPoolCreateInfo info;
-  info.maxSets = static_cast<uint32_t>(num_objects);
-  if (!pool_sizes_.empty()) {
-    info.poolSizeCount = static_cast<uint32_t>(pool_sizes_.size());
-    info.pPoolSizes = pool_sizes_.data();
-  }
+  const uint32_t combined_image_sampler_multiplier =
+      immutable_sampler_ ? immutable_sampler_->combined_image_sampler_descriptor_count() : 1u;
+  const vk::DescriptorPoolCreateInfo info =
+      BuildDescriptorPoolCreateInfo(num_objects, combined_image_sampler_multiplier, &pool_sizes_);
   auto pool = ESCHER_CHECKED_VK_RESULT(vk_device_.createDescriptorPool(info));
   pools_[block_index] = pool;
   return pool;

@@ -6,6 +6,7 @@
 
 #include <lib/syslog/cpp/macros.h>
 
+#include <algorithm>
 #include <iterator>
 #include <set>
 
@@ -472,6 +473,18 @@ fxl::RefPtr<VulkanDeviceQueues> VulkanDeviceQueues::New(VulkanInstancePtr instan
   caps.allow_ycbcr =
       sampler_ycbcr_conversion_features.samplerYcbcrConversion &&
       caps.extensions.find(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME) != caps.extensions.end();
+
+  const bool has_maintenance6 = max_api_version >= VK_API_VERSION_1_4 ||
+                                (max_api_version >= VK_API_VERSION_1_1 &&
+                                 caps.extensions.contains(VK_KHR_MAINTENANCE_6_EXTENSION_NAME));
+  if (caps.allow_ycbcr && has_maintenance6) {
+    vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceMaintenance6Properties>
+        props;
+    physical_device.getProperties2(&props.get<vk::PhysicalDeviceProperties2>());
+    caps.max_combined_image_sampler_descriptor_count =
+        std::max(1u, props.get<vk::PhysicalDeviceMaintenance6Properties>()
+                         .maxCombinedImageSamplerDescriptorCount);
+  }
 
   // Specify the required physical device features, and verify that they are all
   // supported.

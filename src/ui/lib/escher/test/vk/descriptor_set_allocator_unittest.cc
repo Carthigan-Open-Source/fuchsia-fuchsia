@@ -7,6 +7,8 @@
 #include <lib/fit/defer.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "src/ui/lib/escher/defaults/default_shader_program_factory.h"
@@ -15,16 +17,20 @@
 #include "src/ui/lib/escher/impl/command_buffer.h"
 #include "src/ui/lib/escher/impl/command_buffer_pool.h"
 #include "src/ui/lib/escher/impl/command_buffer_sequencer.h"
+#include "src/ui/lib/escher/impl/vulkan_utils.h"
 #include "src/ui/lib/escher/renderer/batch_gpu_uploader.h"
 #include "src/ui/lib/escher/renderer/frame.h"
 #include "src/ui/lib/escher/renderer/render_funcs.h"
+#include "src/ui/lib/escher/renderer/sampler_cache.h"
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
 #include "src/ui/lib/escher/third_party/granite/vk/pipeline_layout.h"
 #include "src/ui/lib/escher/util/image_utils.h"
+#include "src/ui/lib/escher/vk/color_space.h"
 #include "src/ui/lib/escher/vk/image_view.h"
 #include "src/ui/lib/escher/vk/impl/framebuffer.h"
 #include "src/ui/lib/escher/vk/shader_program.h"
 #include "src/ui/lib/escher/vk/texture.h"
+#include "src/ui/lib/escher/vk/vulkan_device_queues.h"
 
 namespace {
 using namespace escher;
@@ -682,6 +688,184 @@ VK_TEST_F(DescriptorSetAllocatorTest, EndToEndFrameAndCommandBufferFlushRetainIn
   ASSERT_EQ(vk::Result::eSuccess, escher->vk_device().waitIdle());
   EXPECT_TRUE(escher->Cleanup());
   EXPECT_NO_VULKAN_VALIDATION_ERRORS();
+}
+
+TEST(DescriptorSetAllocatorPoolSizing, ScalesCombinedImageSamplerDescriptorCounts) {
+  // Multiplier 1 (null or non-YCbCr sampler): all bindings stay unscaled.
+  {
+    std::vector<vk::DescriptorPoolSize> pool_sizes = {
+        {vk::DescriptorType::eCombinedImageSampler, 0},
+        {vk::DescriptorType::eUniformBufferDynamic, 0},
+        {vk::DescriptorType::eStorageImage, 0},
+    };
+    const vk::DescriptorPoolCreateInfo info =
+        impl::DescriptorSetAllocator::BuildDescriptorPoolCreateInfo(
+            /*num_objects=*/64, /*combined_image_sampler_multiplier=*/1u, &pool_sizes);
+    EXPECT_EQ(info.maxSets, 64u);
+    EXPECT_EQ(info.poolSizeCount, 3u);
+    EXPECT_EQ(info.pPoolSizes, pool_sizes.data());
+    EXPECT_EQ(pool_sizes[0].descriptorCount, 64u);
+    EXPECT_EQ(pool_sizes[1].descriptorCount, 64u);
+    EXPECT_EQ(pool_sizes[2].descriptorCount, 64u);
+  }
+
+  // Multiplier 3 with multiple `eCombinedImageSampler` and non-sampler entries across 64- and
+  // 128-object blocks: only `eCombinedImageSampler` entries scale while `maxSets` stays unscaled.
+  {
+    std::vector<vk::DescriptorPoolSize> pool_sizes = {
+        {vk::DescriptorType::eCombinedImageSampler, 0},
+        {vk::DescriptorType::eUniformBufferDynamic, 0},
+        {vk::DescriptorType::eCombinedImageSampler, 0},
+        {vk::DescriptorType::eStorageImage, 0},
+    };
+    const vk::DescriptorPoolCreateInfo block0_info =
+        impl::DescriptorSetAllocator::BuildDescriptorPoolCreateInfo(
+            /*num_objects=*/64, /*combined_image_sampler_multiplier=*/3u, &pool_sizes);
+    EXPECT_EQ(block0_info.maxSets, 64u);
+    EXPECT_EQ(block0_info.poolSizeCount, 4u);
+    EXPECT_EQ(block0_info.pPoolSizes, pool_sizes.data());
+    EXPECT_EQ(pool_sizes[0].descriptorCount, 192u);
+    EXPECT_EQ(pool_sizes[1].descriptorCount, 64u);
+    EXPECT_EQ(pool_sizes[2].descriptorCount, 192u);
+    EXPECT_EQ(pool_sizes[3].descriptorCount, 64u);
+
+    const vk::DescriptorPoolCreateInfo block1_info =
+        impl::DescriptorSetAllocator::BuildDescriptorPoolCreateInfo(
+            /*num_objects=*/128, /*combined_image_sampler_multiplier=*/3u, &pool_sizes);
+    EXPECT_EQ(block1_info.maxSets, 128u);
+    EXPECT_EQ(block1_info.poolSizeCount, 4u);
+    EXPECT_EQ(block1_info.pPoolSizes, pool_sizes.data());
+    EXPECT_EQ(pool_sizes[0].descriptorCount, 384u);
+    EXPECT_EQ(pool_sizes[1].descriptorCount, 128u);
+    EXPECT_EQ(pool_sizes[2].descriptorCount, 384u);
+    EXPECT_EQ(pool_sizes[3].descriptorCount, 128u);
+  }
+
+  // `sampled_image_mask == 0`: non-sampler entries stay unscaled, and empty layouts keep null
+  // `pPoolSizes` with unscaled `maxSets`.
+  {
+    std::vector<vk::DescriptorPoolSize> non_sampler_sizes = {
+        {vk::DescriptorType::eUniformBufferDynamic, 0},
+        {vk::DescriptorType::eStorageBuffer, 0},
+    };
+    const vk::DescriptorPoolCreateInfo info =
+        impl::DescriptorSetAllocator::BuildDescriptorPoolCreateInfo(
+            /*num_objects=*/64, /*combined_image_sampler_multiplier=*/3u, &non_sampler_sizes);
+    EXPECT_EQ(info.maxSets, 64u);
+    EXPECT_EQ(info.poolSizeCount, 2u);
+    EXPECT_EQ(info.pPoolSizes, non_sampler_sizes.data());
+    EXPECT_EQ(non_sampler_sizes[0].descriptorCount, 64u);
+    EXPECT_EQ(non_sampler_sizes[1].descriptorCount, 64u);
+
+    std::vector<vk::DescriptorPoolSize> empty_sizes;
+    const vk::DescriptorPoolCreateInfo empty_info =
+        impl::DescriptorSetAllocator::BuildDescriptorPoolCreateInfo(
+            /*num_objects=*/128, /*combined_image_sampler_multiplier=*/3u, &empty_sizes);
+    EXPECT_EQ(empty_info.maxSets, 128u);
+    EXPECT_EQ(empty_info.poolSizeCount, 0u);
+    EXPECT_EQ(empty_info.pPoolSizes, nullptr);
+  }
+}
+
+VK_TEST_F(DescriptorSetAllocatorTest, YcbcrImmutableSamplerPoolSizing) {
+  Escher* escher = test::GetEscher();
+  if (!escher->allow_ycbcr()) {
+    GTEST_SKIP() << "YCbCr conversion is not enabled.";
+  }
+
+  // Layout with two `eCombinedImageSampler` bindings and one non-sampler binding.
+  impl::DescriptorSetLayout layout = {};
+  layout.sampled_image_mask = 0x5;
+  layout.uniform_buffer_mask = 0x2;
+  layout.stages = vk::ShaderStageFlagBits::eFragment;
+
+  SamplerPtr non_yuv_sampler = escher->sampler_cache()->ObtainSampler(vk::Filter::eNearest);
+  ASSERT_TRUE(non_yuv_sampler);
+  EXPECT_EQ(non_yuv_sampler->combined_image_sampler_descriptor_count(), 1u);
+  {
+    impl::DescriptorSetAllocator allocator(escher->vk_device(), layout, escher->GetWeakPtr(),
+                                           non_yuv_sampler);
+    allocator.BeginFrame(/*last_finished_sequence_number=*/0);
+    auto [set, hit] = allocator.Get({1}, /*sequence_number=*/0);
+    EXPECT_FALSE(hit);
+    EXPECT_TRUE(set);
+  }
+
+  const vk::PhysicalDevice physical_device = escher->vk_physical_device();
+  const uint32_t max_api_version = std::min(
+      physical_device.getProperties().apiVersion,
+      test::EscherEnvironment::GetGlobalTestEnvironment()->GetVulkanInstance()->api_version());
+  const bool has_maintenance6 =
+      max_api_version >= VK_API_VERSION_1_4 ||
+      (max_api_version >= VK_API_VERSION_1_1 &&
+       escher->device()->caps().extensions.contains(VK_KHR_MAINTENANCE_6_EXTENSION_NAME));
+  uint32_t expected_device_max_count = 1u;
+  if (has_maintenance6) {
+    vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceMaintenance6Properties>
+        props;
+    physical_device.getProperties2(&props.get<vk::PhysicalDeviceProperties2>());
+    expected_device_max_count = std::max(1u, props.get<vk::PhysicalDeviceMaintenance6Properties>()
+                                                 .maxCombinedImageSamplerDescriptorCount);
+  }
+  EXPECT_EQ(escher->device()->caps().max_combined_image_sampler_descriptor_count,
+            expected_device_max_count);
+
+  constexpr vk::Format kFormats[] = {
+      vk::Format::eG8B8G8R8422Unorm,
+      vk::Format::eG8B8R82Plane420Unorm,
+      vk::Format::eG8B8R83Plane420Unorm,
+  };
+
+  size_t tested_formats = 0;
+  for (vk::Format format : kFormats) {
+    if (!impl::IsYuvConversionSupported(physical_device, format)) {
+      continue;
+    }
+    SCOPED_TRACE(vk::to_string(format));
+    ++tested_formats;
+
+    uint32_t expected_format_count = expected_device_max_count;
+    for (vk::ImageTiling tiling : {vk::ImageTiling::eOptimal, vk::ImageTiling::eLinear}) {
+      vk::PhysicalDeviceImageFormatInfo2 format_info;
+      format_info.format = format;
+      format_info.type = vk::ImageType::e2D;
+      format_info.tiling = tiling;
+      format_info.usage = vk::ImageUsageFlagBits::eSampled;
+      vk::StructureChain<vk::ImageFormatProperties2,
+                         vk::SamplerYcbcrConversionImageFormatProperties>
+          image_format_properties;
+      const vk::Result result = physical_device.getImageFormatProperties2KHR(
+          &format_info, &image_format_properties.get<vk::ImageFormatProperties2>(),
+          escher->vulkan_context().loader);
+      if (result == vk::Result::eSuccess) {
+        expected_format_count =
+            std::max(expected_format_count,
+                     image_format_properties.get<vk::SamplerYcbcrConversionImageFormatProperties>()
+                         .combinedImageSamplerDescriptorCount);
+      }
+    }
+
+    SamplerPtr sampler =
+        escher->sampler_cache()->ObtainYuvSampler(format, vk::Filter::eNearest, ColorSpace::kRec709,
+                                                  /*use_unnormalized_coordinates=*/false);
+    ASSERT_TRUE(sampler);
+    EXPECT_EQ(sampler->combined_image_sampler_descriptor_count(), expected_format_count);
+
+    // Exercises the scaled pool path (including 1- and 2-plane formats whose per-format count may
+    // be below `maxCombinedImageSamplerDescriptorCount`). Without pool scaling, this only fails on
+    // drivers that enforce pool sizes with count > 1 or when VK_KHR_maintenance6 / Vulkan 1.4
+    // validation is active. `TestWithVkValidationLayer::TearDown()` asserts zero errors/warnings.
+    impl::DescriptorSetAllocator allocator(escher->vk_device(), layout, escher->GetWeakPtr(),
+                                           sampler);
+    allocator.BeginFrame(/*last_finished_sequence_number=*/0);
+    auto [set, hit] = allocator.Get({1}, /*sequence_number=*/0);
+    EXPECT_FALSE(hit);
+    EXPECT_TRUE(set);
+  }
+
+  if (tested_formats == 0) {
+    GTEST_SKIP() << "No tested YCbCr format is supported.";
+  }
 }
 
 }  // namespace
