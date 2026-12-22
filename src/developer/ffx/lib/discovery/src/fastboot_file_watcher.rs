@@ -151,6 +151,7 @@ impl FastbootWatcher {
         context: EnvironmentContext,
         instance_root: PathBuf,
         sender: UnboundedSender<TargetEvent>,
+        initial_scan_done: Option<futures::channel::oneshot::Sender<()>>,
     ) -> Result<Self, Error> {
         let existing = get_fastboot_devices(&instance_root)
             .map_err(|err| Error::FastbootDiscovery { path: instance_root.clone(), err })?;
@@ -172,6 +173,9 @@ impl FastbootWatcher {
                 }
             });
             futures::future::join_all(futures).await;
+            if let Some(done) = initial_scan_done {
+                let _ = done.send(());
+            }
         });
 
         // The async FastbootFileHandler processes subsequent file events natively.
@@ -404,5 +408,29 @@ mod tests {
             }
             _ => panic!("wrong event form"),
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_fastboot_watcher_signals_initial_scan_done() {
+        let test_env = ffx_config::test_init().unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        std::fs::write(tmp.path(), format!("tcp:{closed_addr}\n")).unwrap();
+
+        let (sender, mut receiver) = futures::channel::mpsc::unbounded();
+        let (done_tx, done_rx) = futures::channel::oneshot::channel();
+        let _watcher = FastbootWatcher::new(
+            test_env.context.clone(),
+            tmp.path().to_path_buf(),
+            sender,
+            Some(done_tx),
+        )
+        .unwrap();
+
+        done_rx.await.expect("initial_scan_done should fire");
+        let event = receiver.try_recv().expect("initial device event should be queued before done");
+        assert!(matches!(event, TargetEvent::Added(_)));
     }
 }

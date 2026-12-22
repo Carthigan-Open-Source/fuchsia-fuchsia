@@ -18,16 +18,19 @@ use crate::usb_vsock_watcher::UsbVsockWatcher;
 use bitflags::bitflags;
 use ffx_config::EnvironmentContext;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use futures::channel::oneshot;
 use futures::{FutureExt, Stream, StreamExt};
 use manual_targets::watcher::{
     ManualTargetEvent, ManualTargetEventHandler, ManualTargetWatcher,
     recommended_watcher as manual_recommended_watcher,
+    recommended_watcher_with_initial_scan_done as manual_recommended_watcher_with_initial_scan_done,
 };
 pub use mdns_discovery::{
     FastbootInterface, MdnsBindEvent, MdnsEventHandler, MdnsEventType, MdnsTargetInfo, MdnsWatcher,
     TargetAddrInfo, TargetIp, TargetIpPort, recommended_watcher,
 };
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -36,6 +39,7 @@ use std::time::Duration;
 use usb_fastboot_discovery::{
     FastbootEvent, FastbootEventHandler, FastbootUsbWatcher,
     recommended_watcher as fastboot_watcher,
+    recommended_watcher_with_initial_scan_done as fastboot_watcher_with_initial_scan_done,
 };
 
 pub mod desc;
@@ -52,6 +56,12 @@ pub mod uart_watcher;
 pub mod usb_vsock_watcher;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
+
+enum InitialScanState {
+    Disabled,
+    Pending(oneshot::Receiver<()>),
+    Complete,
+}
 
 #[allow(dead_code)]
 /// A stream of new devices as they appear on the bus. See [`wait_for_devices`].
@@ -82,6 +92,14 @@ pub struct TargetStream {
 
     /// This is where results from the various watchers are published.
     queue: UnboundedReceiver<TargetEvent>,
+
+    /// Tracks initial-scan completion for snapshot discovery without mDNS. Once `Pending`
+    /// resolves, transitions to `Complete` so the oneshot future is never polled again.
+    initial_scan: InitialScanState,
+
+    /// Coordinator task that completes `initial_scan` after all async watchers finish their
+    /// initial enumeration pass.
+    _initial_scan_task: Option<fuchsia_async::Task<()>>,
 }
 
 pub struct TargetStreamConfig<Mdns, Fusb, Man>
@@ -208,6 +226,8 @@ impl TargetStream {
             gce_watcher: config.gce_watcher,
             uart_watcher: config.uart_watcher,
             queue,
+            initial_scan: InitialScanState::Disabled,
+            _initial_scan_task: None,
         }
     }
 }
@@ -223,6 +243,7 @@ pub struct DiscoveryBuilder {
     state_filter: TargetStateFilter,
     short_circuit: bool,
     short_circuit_on_first: bool,
+    stop_on_initial_scan: bool,
 }
 
 impl DiscoveryBuilder {
@@ -323,6 +344,15 @@ impl DiscoveryBuilder {
         self
     }
 
+    /// Control whether non-mDNS bounded discovery ends as soon as all active watchers finish their
+    /// initial snapshot scan instead of waiting for the full timeout.
+    /// By default (`false`), bounded discovery waits up to `timeout` so callers expecting to wait
+    /// for a target to appear are unaffected.
+    pub fn with_stop_on_initial_scan(mut self, stop_on_initial_scan: bool) -> Self {
+        self.stop_on_initial_scan = stop_on_initial_scan;
+        self
+    }
+
     pub fn build(self, context: &EnvironmentContext) -> Discovery {
         Discovery {
             emulator_instance_root: self.emulator_instance_root,
@@ -335,6 +365,7 @@ impl DiscoveryBuilder {
             state_filter: self.state_filter,
             short_circuit: self.short_circuit,
             short_circuit_on_first: self.short_circuit_on_first,
+            stop_on_initial_scan: self.stop_on_initial_scan,
             stream: Mutex::new(None),
             context: context.clone(),
         }
@@ -376,6 +407,7 @@ impl Default for DiscoveryBuilder {
             state_filter: TargetStateFilter::default(),
             short_circuit: true,
             short_circuit_on_first: false,
+            stop_on_initial_scan: false,
         }
     }
 }
@@ -418,6 +450,7 @@ pub struct Discovery {
     state_filter: TargetStateFilter,
     short_circuit: bool,
     short_circuit_on_first: bool,
+    stop_on_initial_scan: bool,
     // For testing purposes, we can provide an arbitrary stream.
     // For example, in the testing module `setup_test()` uses this to store
     // a `Vec<_>` stream iterator.
@@ -444,6 +477,9 @@ impl Discovery {
             // In tests, we'll just use the provided stream
             return Ok(Box::pin(stream));
         }
+        let stop_on_initial_scan = self.stop_on_initial_scan
+            && self.timeout.is_some()
+            && !self.sources.contains(DiscoverySources::MDNS);
         let stream = wait_for_devices(
             &self.context,
             self.emulator_instance_root.clone(),
@@ -452,6 +488,7 @@ impl Discovery {
             self.gce_instance_root.clone(),
             self.uart_driver_socket_dir.clone(),
             self.sources,
+            stop_on_initial_scan,
         )?;
         if let Some(timeout) = self.timeout {
             let timer = fuchsia_async::Timer::new(timeout);
@@ -561,86 +598,191 @@ fn wait_for_devices(
     gce_instance_root: Option<PathBuf>,
     uart_driver_socket_dir: Option<PathBuf>,
     sources: DiscoverySources,
+    stop_on_initial_scan: bool,
 ) -> Result<TargetStream> {
-    let mut config = TargetStreamConfig::new();
     let (sender, queue) = unbounded();
-    if sources.contains(DiscoverySources::MDNS) {
+    let mut pending_initial_scans: Vec<oneshot::Receiver<()>> = Vec::new();
+
+    let mdns_watcher = if sources.contains(DiscoverySources::MDNS) {
         let mdns_sender = sender.clone();
-        config.set_mdns_event_handler(move |res: mdns_discovery::MdnsEventType| {
-            // Translate the result to a TargetEvent
-            let event = TargetEvent::try_from(res);
-            if let Ok(event) = event {
-                let _ = mdns_sender.unbounded_send(event);
-            }
-        })
-    }
+        Some(recommended_watcher(
+            move |res: mdns_discovery::MdnsEventType| {
+                let event = TargetEvent::try_from(res);
+                if let Ok(event) = event {
+                    let _ = mdns_sender.unbounded_send(event);
+                }
+            },
+            mdns_allowed_interfaces(context),
+        ))
+    } else {
+        None
+    };
 
     // USB Fastboot watcher
-    if sources.contains(DiscoverySources::USB_FASTBOOT) {
+    let fastboot_usb_watcher = if sources.contains(DiscoverySources::USB_FASTBOOT) {
         let fastboot_sender = sender.clone();
-        config.set_fastboot_event_handler(move |res: FastbootEvent| {
-            // Translate the result to a TargetEvent
+        let handler = move |res: FastbootEvent| {
             log::debug!("discovery watcher got fastboot event: {:#?}", res);
             let event = res.into();
             let _ = fastboot_sender.unbounded_send(event);
-        })
-    }
+        };
+        if stop_on_initial_scan {
+            let (tx, rx) = oneshot::channel();
+            pending_initial_scans.push(rx);
+            Some(fastboot_watcher_with_initial_scan_done(handler, move || {
+                let _ = tx.send(());
+            }))
+        } else {
+            Some(fastboot_watcher(handler))
+        }
+    } else {
+        None
+    };
 
     // USB VSOCK watcher
-    if let Some(socket_path) = usb_vsock_driver_socket_path
+    let usb_vsock_watcher = if let Some(socket_path) = usb_vsock_driver_socket_path
         && sources.contains(DiscoverySources::USB_VSOCK)
     {
         let usb_vsock_sender = sender.clone();
-        config.set_usb_vsock_watcher(UsbVsockWatcher::new(socket_path, usb_vsock_sender));
-    }
+        if stop_on_initial_scan {
+            let (tx, rx) = oneshot::channel();
+            pending_initial_scans.push(rx);
+            Some(UsbVsockWatcher::new_with_initial_scan_done(
+                socket_path,
+                usb_vsock_sender,
+                Some(tx),
+            ))
+        } else {
+            Some(UsbVsockWatcher::new(socket_path, usb_vsock_sender))
+        }
+    } else {
+        None
+    };
 
-    if sources.contains(DiscoverySources::MANUAL) {
+    let manual_targets_watcher = if sources.contains(DiscoverySources::MANUAL) {
         let manual_targets_sender = sender.clone();
-        config.set_manual_event_handler(move |res: ManualTargetEvent| {
-            // Translate the result to a TargetEvent
+        let handler = move |res: ManualTargetEvent| {
             log::trace!("discovery watcher got manual target event: {:#?}", res);
             let event = res.into();
             let _ = manual_targets_sender.unbounded_send(event);
-        })
-    }
-
-    if sources.contains(DiscoverySources::EMULATOR) {
-        if let Some(instance_root) = emulator_instance_root {
-            config.set_emulator_watcher(EmulatorWatcher::new(instance_root, sender.clone())?)
+        };
+        if stop_on_initial_scan {
+            let (tx, rx) = oneshot::channel();
+            pending_initial_scans.push(rx);
+            Some(manual_recommended_watcher_with_initial_scan_done(context, handler, move || {
+                let _ = tx.send(());
+            }))
+        } else {
+            Some(manual_recommended_watcher(context, handler))
         }
-    }
+    } else {
+        None
+    };
 
-    if sources.contains(DiscoverySources::FASTBOOT_FILE) {
+    let emulator_watcher = if sources.contains(DiscoverySources::EMULATOR) {
+        if let Some(instance_root) = emulator_instance_root {
+            Some(EmulatorWatcher::new(instance_root, sender.clone())?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let fastboot_file_watcher = if sources.contains(DiscoverySources::FASTBOOT_FILE) {
         if let Some(fastboot_devices_file) = fastboot_devices_file_path {
-            config.set_fastboot_file_watcher(FastbootWatcher::new(
+            let initial_scan_done = if stop_on_initial_scan {
+                let (tx, rx) = oneshot::channel();
+                pending_initial_scans.push(rx);
+                Some(tx)
+            } else {
+                None
+            };
+            Some(FastbootWatcher::new(
                 context.clone(),
                 fastboot_devices_file,
                 sender.clone(),
+                initial_scan_done,
             )?)
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
 
-    if sources.contains(DiscoverySources::GCE) {
+    let gce_watcher = if sources.contains(DiscoverySources::GCE) {
         if let Some(instance_root) = gce_instance_root {
-            config.set_gce_watcher(GceWatcher::new(instance_root, sender.clone())?)
+            Some(GceWatcher::new(instance_root, sender.clone())?)
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
 
     // UART watcher
-    if let Some(socket_dir) = uart_driver_socket_dir
+    let uart_watcher = if let Some(socket_dir) = uart_driver_socket_dir
         && sources.contains(DiscoverySources::UART)
     {
-        config.set_uart_watcher(UartWatcher::new(socket_dir, sender)?);
-    }
+        Some(UartWatcher::new(socket_dir, sender)?)
+    } else {
+        None
+    };
 
-    Ok(TargetStream::new(context, config, queue))
+    let (initial_scan, initial_scan_task) = if stop_on_initial_scan {
+        if pending_initial_scans.is_empty() {
+            (InitialScanState::Complete, None)
+        } else {
+            let (done_tx, done_rx) = oneshot::channel();
+            let task = fuchsia_async::Task::local(async move {
+                futures::future::join_all(pending_initial_scans).await;
+                let _ = done_tx.send(());
+            });
+            (InitialScanState::Pending(done_rx), Some(task))
+        }
+    } else {
+        (InitialScanState::Disabled, None)
+    };
+
+    Ok(TargetStream {
+        mdns_watcher,
+        fastboot_usb_watcher,
+        usb_vsock_watcher,
+        manual_targets_watcher,
+        emulator_watcher,
+        fastboot_file_watcher,
+        gce_watcher,
+        uart_watcher,
+        queue,
+        initial_scan,
+        _initial_scan_task: initial_scan_task,
+    })
 }
 
 impl Stream for TargetStream {
     type Item = TargetEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.queue).poll_next(cx)
+        if let Poll::Ready(item) = Pin::new(&mut self.queue).poll_next(cx) {
+            return Poll::Ready(item);
+        }
+        match &mut self.initial_scan {
+            InitialScanState::Disabled => Poll::Pending,
+            InitialScanState::Complete => Poll::Ready(None),
+            InitialScanState::Pending(done) => {
+                if Pin::new(done).poll(cx).is_ready() {
+                    self.initial_scan = InitialScanState::Complete;
+                    // Every watcher sends all initial events before completing its scan token, so
+                    // drain any event queued strictly before `done` fired before ending the stream.
+                    if let Ok(item) = self.queue.try_recv() {
+                        return Poll::Ready(Some(item));
+                    }
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            }
+        }
     }
 }
 
@@ -758,6 +900,8 @@ pub mod test {
             gce_watcher: None,
             uart_watcher: None,
             queue,
+            initial_scan: InitialScanState::Disabled,
+            _initial_scan_task: None,
         };
 
         // Send a few events
@@ -793,6 +937,133 @@ pub mod test {
                 state: TargetState::Zedboot,
                 manual: false,
             })
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_target_stream_stops_after_initial_scan_draining_queued_events() {
+        let (sender, queue) = unbounded();
+        let (done_tx, done_rx) = oneshot::channel();
+
+        let stream = TargetStream {
+            mdns_watcher: None,
+            fastboot_usb_watcher: None,
+            manual_targets_watcher: None,
+            usb_vsock_watcher: None,
+            emulator_watcher: None,
+            fastboot_file_watcher: None,
+            gce_watcher: None,
+            uart_watcher: None,
+            queue,
+            initial_scan: InitialScanState::Pending(done_rx),
+            _initial_scan_task: None,
+        };
+
+        let handle1 = TargetHandle {
+            node_name: Some("usb-dev-1".to_string()),
+            state: TargetState::Unknown,
+            manual: false,
+        };
+        let handle2 = TargetHandle {
+            node_name: Some("usb-dev-2".to_string()),
+            state: TargetState::Unknown,
+            manual: false,
+        };
+
+        // Queue events and signal initial scan complete even while `sender` remains alive.
+        sender.unbounded_send(TargetEvent::Added(handle1.clone())).unwrap();
+        sender.unbounded_send(TargetEvent::Added(handle2.clone())).unwrap();
+        done_tx.send(()).unwrap();
+
+        let events: Vec<TargetEvent> = stream.collect().await;
+        assert_eq!(events, vec![TargetEvent::Added(handle1), TargetEvent::Added(handle2)]);
+        // Keep sender alive until after collection completes to prove the stream did not close
+        // merely because senders dropped.
+        drop(sender);
+    }
+
+    #[fuchsia::test]
+    async fn test_target_stream_transitions_to_complete_without_repolling_oneshot() {
+        let (sender, queue) = unbounded();
+        let (done_tx, done_rx) = oneshot::channel();
+        let mut stream = TargetStream {
+            mdns_watcher: None,
+            fastboot_usb_watcher: None,
+            manual_targets_watcher: None,
+            usb_vsock_watcher: None,
+            emulator_watcher: None,
+            fastboot_file_watcher: None,
+            gce_watcher: None,
+            uart_watcher: None,
+            queue,
+            initial_scan: InitialScanState::Pending(done_rx),
+            _initial_scan_task: None,
+        };
+
+        // First poll observes Pending (registers waker on `done_rx`), then enqueue an item and
+        // fire `done_tx` before the second poll so `done_rx` completes with a queued item.
+        let handle = TargetHandle {
+            node_name: Some("queued-before-done".to_string()),
+            state: TargetState::Unknown,
+            manual: false,
+        };
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+
+        done_tx.send(()).unwrap();
+        sender.unbounded_send(TargetEvent::Added(handle.clone())).unwrap();
+
+        // Drain the item and verify the stream ends cleanly without re-polling `done_rx`.
+        assert_eq!(stream.next().await, Some(TargetEvent::Added(handle)));
+        assert_eq!(stream.next().await, None);
+        assert!(matches!(stream.initial_scan, InitialScanState::Complete));
+        drop(sender);
+    }
+
+    #[fuchsia::test]
+    async fn test_local_only_discovery_requires_opt_in_and_finishes_after_async_initial_scan() {
+        let env = ffx_config::test_env().build().unwrap();
+        let emu_dir = tempfile::tempdir().unwrap();
+        let fastboot_file = tempfile::NamedTempFile::new().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        std::fs::write(fastboot_file.path(), format!("tcp:{closed_addr}\n")).unwrap();
+
+        // Without explicit `with_stop_on_initial_scan(true)`, a bounded non-mDNS discovery must
+        // wait for its configured timeout instead of exiting early.
+        let bounded_wait = DiscoveryBuilder::default()
+            .set_source(DiscoverySources::EMULATOR)
+            .with_emulator_instance_root(Some(vec![emu_dir.path().to_path_buf()]))
+            .with_timeout_msecs(Some(120))
+            .build(&env.context);
+        let wait_start = std::time::Instant::now();
+        let wait_targets = bounded_wait.discover_devices(TargetInfoQuery::First).await.unwrap();
+        assert!(wait_targets.is_empty());
+        assert!(
+            wait_start.elapsed() >= Duration::from_millis(80),
+            "expected bounded discovery without opt-in to wait for timeout, elapsed={:?}",
+            wait_start.elapsed()
+        );
+
+        // With `with_stop_on_initial_scan(true)`, non-empty async watchers (FastbootWatcher via
+        // `initial_scan_task`) emit their initial target and close well before the 5s timeout.
+        let snapshot = DiscoveryBuilder::default()
+            .set_source(DiscoverySources::EMULATOR | DiscoverySources::FASTBOOT_FILE)
+            .with_emulator_instance_root(Some(vec![emu_dir.path().to_path_buf()]))
+            .with_fastboot_devices_file_path(Some(fastboot_file.path().to_path_buf()))
+            .with_timeout_msecs(Some(5_000))
+            .with_stop_on_initial_scan(true)
+            .build(&env.context);
+
+        let start = std::time::Instant::now();
+        let targets = snapshot.discover_devices(TargetInfoQuery::First).await.unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(targets.len(), 1);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected local-only snapshot discovery to finish well before 5s timeout, took {elapsed:?}"
         );
     }
 
@@ -1051,6 +1322,7 @@ pub mod test {
             None,
             None,
             DiscoverySources::EMULATOR,
+            false,
         )
         .unwrap();
 

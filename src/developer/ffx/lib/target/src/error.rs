@@ -129,6 +129,7 @@ impl FfxTargetCrateError {
             Self::AgentLock(err) => err.into_command_error(),
             Self::Resolution(
                 err @ (TargetResolutionError::IdentityMismatch { .. }
+                | TargetResolutionError::NonNetworkTarget
                 | TargetResolutionError::NetworkDisabled
                 | TargetResolutionError::UsbDisabled
                 | TargetResolutionError::VsockDisabled),
@@ -245,9 +246,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_into_command_error_from_other_variants() {
+    #[fuchsia::test]
+    fn test_into_command_error_from_non_network_target() {
         let crate_err = FfxTargetCrateError::Resolution(TargetResolutionError::NonNetworkTarget);
+        let cmd_err = crate_err.into_command_error();
+        assert!(matches!(cmd_err, ffx_command_error::Error::User(_)));
+    }
+
+    #[fuchsia::test]
+    fn test_into_command_error_from_other_variants() {
+        let crate_err =
+            FfxTargetCrateError::Resolution(TargetResolutionError::ConnectionTerminated);
         let cmd_err = crate_err.into_command_error();
         assert!(matches!(cmd_err, ffx_command_error::Error::Unexpected(_)));
     }

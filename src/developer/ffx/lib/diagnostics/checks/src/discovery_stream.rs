@@ -196,7 +196,7 @@ pub(crate) fn build_discovery_stream(
         && let Some(fastboot_devices_file) = paths.fastboot_file_path.clone()
     {
         config.set_fastboot_file_watcher(
-            FastbootWatcher::new(ctx.clone(), fastboot_devices_file, sender.clone()).bug()?,
+            FastbootWatcher::new(ctx.clone(), fastboot_devices_file, sender.clone(), None).bug()?,
         )
     }
 

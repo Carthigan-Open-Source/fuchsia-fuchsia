@@ -698,7 +698,7 @@ pub fn build_discovery(sources: DiscoverySources, ctx: &EnvironmentContext) -> D
 }
 
 pub fn build_discovery_from_config(ctx: &EnvironmentContext) -> Discovery {
-    build_discovery_builder_common(ctx).build(ctx)
+    build_discovery_builder_common(ctx).with_stop_on_initial_scan(true).build(ctx)
 }
 
 pub fn build_discovery_builder_common(ctx: &EnvironmentContext) -> DiscoveryBuilder {
@@ -711,7 +711,7 @@ pub fn build_discovery_builder_common(ctx: &EnvironmentContext) -> DiscoveryBuil
         sources.remove(DiscoverySources::USB_VSOCK);
     }
     if !transport.network {
-        sources.remove(DiscoverySources::MDNS);
+        sources.remove(DiscoverySources::MDNS | DiscoverySources::MANUAL | DiscoverySources::GCE);
     }
     if !transport.uart_discovery_enabled() {
         sources.remove(DiscoverySources::UART);
@@ -813,6 +813,7 @@ fn get_discovery_stream_with_sources(
     let paths = DiscoveryPaths::from_context(sources, ctx);
     let discovery = build_discovery_builder_with_paths(sources, &paths, ctx)
         .with_short_circuit(false)
+        .with_stop_on_initial_scan(true)
         .build(ctx);
     let stream = discovery.discovery_stream(query.clone())?;
     let vsock_enabled = TransportConfig::from_context(ctx).vsock;
@@ -828,7 +829,8 @@ async fn get_discovered_targets_with_sources(
     sources: DiscoverySources,
     ctx: &EnvironmentContext,
 ) -> Result<Vec<TargetHandle>> {
-    let discovery = build_discovery(sources, ctx);
+    let discovery =
+        build_discovery_builder(sources, ctx).with_stop_on_initial_scan(true).build(ctx);
     discovery.discover_devices(query.clone()).await.map_err(|e| anyhow::anyhow!(e))
 }
 
@@ -889,6 +891,11 @@ fn discovery_sources_for_flags(
     }
     if mdns && transport.network {
         sources = sources | DiscoverySources::MDNS;
+    }
+    if !transport.network {
+        sources.remove(
+            DiscoverySources::MANUAL | DiscoverySources::FASTBOOT_FILE | DiscoverySources::GCE,
+        );
     }
     if transport.uart_discovery_enabled() {
         sources = sources | DiscoverySources::UART;
@@ -1926,6 +1933,16 @@ pub(crate) mod test {
         assert!(!sources.contains(DiscoverySources::USB_FASTBOOT));
         assert!(!sources.contains(DiscoverySources::FASTBOOT_FILE));
         assert_eq!(discovery.timeout(), Some(Duration::from_millis(2500)));
+
+        let no_net_env = ffx_config::test_env()
+            .runtime_config(keys::NETWORK_ENABLED, serde_json::json!(false))
+            .build()
+            .unwrap();
+        let no_net_sources = build_discovery_from_config(&no_net_env.context).sources();
+        assert!(!no_net_sources.contains(DiscoverySources::MDNS));
+        assert!(!no_net_sources.contains(DiscoverySources::MANUAL));
+        assert!(!no_net_sources.contains(DiscoverySources::GCE));
+        assert!(no_net_sources.contains(DiscoverySources::USB_VSOCK));
     }
 
     // Tests that `build_discovery_from_config_with_timeout` overrides any timeout configured
