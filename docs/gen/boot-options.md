@@ -115,7 +115,7 @@ Selecting `none` effectively disables compression.
 
 ### kernel.compression.threshold=\<u32>
 
-**Default:** `0x46`
+**Default:** `0x50`
 
 This option controls the compression threshold that must be achieved for a compressed page
 to be stored. Pages that do not achieve this threshold will continue to be stored
