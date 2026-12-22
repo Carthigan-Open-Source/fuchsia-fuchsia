@@ -34,7 +34,12 @@ const OTHER_PERM_ATTR: &str = "other-perm";
 const OWNER_ATTR: &str = "owner";
 const GROUP_ATTR: &str = "group";
 const TYPE_ATTR: &str = "type";
+const LANG_ATTR: &str = "lang";
 const XML_LANG_ATTR: &str = "xml:lang";
+
+fn is_unqualified_element(name: &OwnedName, expected: &str) -> bool {
+    name.prefix.is_none() && name.namespace.is_none() && name.local_name == expected
+}
 
 bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -64,15 +69,14 @@ impl FromStr for Permission {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut perm = Permission::empty();
-        s.chars().try_for_each(|c| {
-            match c {
-                'R' => perm = perm | Permission::READ,
-                'W' => perm = perm | Permission::WRITE,
-                'D' => perm = perm | Permission::DELETE,
+        for c in s.chars() {
+            match c.to_ascii_uppercase() {
+                'R' => perm |= Permission::READ,
+                'W' => perm |= Permission::WRITE,
+                'D' => perm |= Permission::DELETE,
                 _ => return Err(Error::InvalidData(s.to_string())),
-            };
-            Ok(())
-        })?;
+            }
+        }
         Ok(perm)
     }
 }
@@ -95,18 +99,28 @@ impl FormattedDateTimeObj {
     fn new_utc(dt: NaiveDateTime) -> Self {
         Self(dt, Self::ISO_8601_UTC_TIME_FORMAT.to_string())
     }
+}
 
-    fn parse_datetime(dt: String) -> Result<Self, Error> {
-        let Ok(datetime) =
-            NaiveDateTime::parse_from_str(dt.as_str(), Self::ISO_8601_UTC_TIME_FORMAT)
-        else {
-            return NaiveDateTime::parse_from_str(dt.as_str(), Self::ISO_8601_TIME_FORMAT)
-                .map(|t| Self::new(t))
-                .map_err(|_| Error::InvalidData(dt));
+impl FromStr for FormattedDateTimeObj {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (raw, is_utc) = match s.strip_suffix('Z') {
+            Some(raw) => (raw, true),
+            None => (s, false),
         };
-
-        // UTC timestamp.
-        Ok(Self::new_utc(datetime))
+        let is_canonical = raw.len() == 15
+            && raw
+                .as_bytes()
+                .iter()
+                .enumerate()
+                .all(|(i, b)| if i == 8 { *b == b'T' } else { b.is_ascii_digit() });
+        if !is_canonical {
+            return Err(Error::InvalidData(s.to_string()));
+        }
+        let dt = NaiveDateTime::parse_from_str(raw, Self::ISO_8601_TIME_FORMAT)
+            .map_err(|_| Error::InvalidData(s.to_string()))?;
+        Ok(if is_utc { Self::new_utc(dt) } else { Self::new(dt) })
     }
 }
 
@@ -137,20 +151,19 @@ pub(crate) type Attributes = BTreeMap<&'static str, FolderListingAttribute>;
 impl FolderListingAttribute {
     fn try_from_xml_attribute(a: &OwnedAttribute) -> Result<Self, Error> {
         let v = a.value.clone();
-        // For now ignore all attributes that aren't recognized.
-        Ok(match a.name.local_name.as_str() {
-            NAME_ATTR => Self::Name(v),
-            SIZE_ATTR => Self::Size(v),
-            MODIFIED_ATTR => Self::Modified(FormattedDateTimeObj::parse_datetime(v)?),
-            CREATED_ATTR => Self::Created(FormattedDateTimeObj::parse_datetime(v)?),
-            ACCESSED_ATTR => Self::Accessed(FormattedDateTimeObj::parse_datetime(v)?),
-            USER_PERM_ATTR => Self::UserPerm(str::parse(v.as_str())?),
-            GROUP_PERM_ATTR => Self::GroupPerm(str::parse(v.as_str())?),
-            OTHER_PERM_ATTR => Self::OtherPerm(str::parse(v.as_str())?),
-            OWNER_ATTR => Self::Owner(v),
-            GROUP_ATTR => Self::Group(v),
-            XML_LANG_ATTR => Self::XmlLang(v),
-            TYPE_ATTR => Self::Type(v),
+        Ok(match (a.name.prefix.as_deref(), a.name.local_name.as_str()) {
+            (None, NAME_ATTR) => Self::Name(v),
+            (None, SIZE_ATTR) => Self::Size(v),
+            (None, MODIFIED_ATTR) => Self::Modified(v.parse()?),
+            (None, CREATED_ATTR) => Self::Created(v.parse()?),
+            (None, ACCESSED_ATTR) => Self::Accessed(v.parse()?),
+            (None, USER_PERM_ATTR) => Self::UserPerm(v.parse()?),
+            (None, GROUP_PERM_ATTR) => Self::GroupPerm(v.parse()?),
+            (None, OTHER_PERM_ATTR) => Self::OtherPerm(v.parse()?),
+            (None, OWNER_ATTR) => Self::Owner(v),
+            (None, GROUP_ATTR) => Self::Group(v),
+            (Some("xml"), LANG_ATTR) => Self::XmlLang(v),
+            (None, TYPE_ATTR) => Self::Type(v),
             _ => return Err(Error::InvalidData(format!("{a:?}"))),
         })
     }
@@ -241,8 +254,8 @@ impl TryFrom<XmlEvent> for File {
         let XmlEvent::StartElement { ref name, ref attributes, .. } = src else {
             return Err(Error::InvalidData(format!("{:?}", src)));
         };
-        if name.local_name.as_str() != FILE_ELEM {
-            return Err(Error::InvalidData(name.local_name.clone()));
+        if !is_unqualified_element(name, FILE_ELEM) {
+            return Err(Error::InvalidData(name.to_string()));
         }
 
         let file = File { data: None, attributes: parse_attributes(attributes)? };
@@ -299,8 +312,8 @@ impl TryFrom<XmlEvent> for Folder {
         let XmlEvent::StartElement { ref name, ref attributes, .. } = src else {
             return Err(Error::InvalidData(format!("{:?}", src)));
         };
-        if name.local_name.as_str() != FOLDER_ELEM {
-            return Err(Error::InvalidData(name.local_name.clone()));
+        if !is_unqualified_element(name, FOLDER_ELEM) {
+            return Err(Error::InvalidData(name.to_string()));
         }
 
         let folder = Folder { data: None, attributes: parse_attributes(attributes)? };
@@ -342,20 +355,18 @@ impl FolderListing {
             return Err(Error::InvalidData(format!("{:?}", element)));
         };
 
-        if name.local_name != FOLDER_LISTING_ELEM {
-            return Err(Error::InvalidData(name.local_name.clone()));
+        if !is_unqualified_element(name, FOLDER_LISTING_ELEM) {
+            return Err(Error::InvalidData(name.to_string()));
         }
-        let default_version: OwnedAttribute = OwnedAttribute::new(
-            OwnedName { local_name: VERSION_ATTR.to_string(), namespace: None, prefix: None },
-            FolderListing::DEFAULT_VERSION,
-        );
-        // If the version attribute was missing, assume 1.0.
-        let version = &attributes
-            .iter()
-            .find(|a| a.name.local_name == VERSION_ATTR)
-            .unwrap_or(&default_version)
-            .value;
-        if version != FolderListing::DEFAULT_VERSION {
+        // If the version attribute is missing, assume 1.0.
+        let mut version = Self::DEFAULT_VERSION;
+        for a in attributes {
+            match (a.name.prefix.as_deref(), a.name.local_name.as_str()) {
+                (None, VERSION_ATTR) => version = a.value.as_str(),
+                _ => return Err(Error::InvalidData(format!("{a:?}"))),
+            }
+        }
+        if version != Self::DEFAULT_VERSION {
             return Err(Error::UnsupportedVersion);
         }
         Ok(())
@@ -403,11 +414,21 @@ impl Parser for FolderListing {
             let invalid_elem_err = Err(Error::InvalidData(format!("{:?}", e)));
             match e {
                 XmlEvent::StartElement { ref name, .. } => {
-                    match name.local_name.as_str() {
-                        PARENT_FOLDER_ELEM => prev.push(ParsedXmlEvent::ParentFolderElement),
-                        FOLDER_ELEM => prev.push(ParsedXmlEvent::FolderElement(e.try_into()?)),
-                        FILE_ELEM => prev.push(ParsedXmlEvent::FileElement(e.try_into()?)),
-                        other_value => return Err(Error::InvalidData(other_value.to_string())),
+                    match (
+                        name.prefix.as_deref(),
+                        name.namespace.as_deref(),
+                        name.local_name.as_str(),
+                    ) {
+                        (None, None, PARENT_FOLDER_ELEM) => {
+                            prev.push(ParsedXmlEvent::ParentFolderElement)
+                        }
+                        (None, None, FOLDER_ELEM) => {
+                            prev.push(ParsedXmlEvent::FolderElement(e.try_into()?))
+                        }
+                        (None, None, FILE_ELEM) => {
+                            prev.push(ParsedXmlEvent::FileElement(e.try_into()?))
+                        }
+                        _ => return Err(Error::InvalidData(name.to_string())),
                     };
                 }
                 XmlEvent::EndElement { ref name } => {
@@ -802,8 +823,8 @@ mod tests {
     #[test]
     fn parse_attributes_rejects_duplicate_and_build_order_is_deterministic() {
         let dup_attrs = [
-            OwnedAttribute::new(OwnedName::local(NAME_ATTR), "a"),
-            OwnedAttribute::new(OwnedName::local(NAME_ATTR), "b"),
+            OwnedAttribute::new(xml::name::OwnedName::local(NAME_ATTR), "a"),
+            OwnedAttribute::new(xml::name::OwnedName::local(NAME_ATTR), "b"),
         ];
         assert!(matches!(parse_attributes(&dup_attrs), Err(Error::InvalidData(_))));
 
@@ -819,5 +840,92 @@ mod tests {
         a.build(&mut buf_a).expect("build a");
         b.build(&mut buf_b).expect("build b");
         assert_eq!(buf_a, buf_b);
+    }
+
+    #[test]
+    fn parse_xml_lang_and_case_insensitive_permissions_success() {
+        let listing = FolderListing::parse(Cursor::new(
+            br#"<folder-listing version="1.0"><folder name="Inbox" xml:lang="en" user-perm="rwd" group-perm="Rw" other-perm="d"/></folder-listing>"#,
+        ))
+        .expect("should parse");
+        assert_eq!(
+            listing,
+            FolderListing {
+                parent_folder: false,
+                files: vec![],
+                folders: vec![Folder {
+                    data: None,
+                    attributes: attrs([
+                        FolderListingAttribute::Name("Inbox".to_string()),
+                        FolderListingAttribute::XmlLang("en".to_string()),
+                        FolderListingAttribute::UserPerm(
+                            Permission::READ | Permission::WRITE | Permission::DELETE
+                        ),
+                        FolderListingAttribute::GroupPerm(Permission::READ | Permission::WRITE),
+                        FolderListingAttribute::OtherPerm(Permission::DELETE),
+                    ]),
+                }],
+            }
+        );
+
+        let mut buf = Vec::new();
+        listing.build(&mut buf).expect("should build");
+        assert_eq!(listing, FolderListing::parse(Cursor::new(buf)).expect("should roundtrip"));
+    }
+
+    #[test]
+    fn parse_rejects_unknown_prefix_and_invalid_datetime() {
+        for bad_xml in [
+            br#"<folder-listing xmlns:foo="urn:test" version="1.0"><folder foo:name="Inbox"/></folder-listing>"#.as_slice(),
+            br#"<folder-listing xmlns:foo="urn:test" version="1.0"><foo:folder name="Inbox"/></folder-listing>"#.as_slice(),
+            br#"<folder-listing xmlns:foo="urn:test" version="1.0"><foo:parent-folder/></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><folder name="Inbox" lang="en"/></folder-listing>"#.as_slice(),
+            br#"<folder-listing xmlns:foo="urn:test" version="1.0" foo:version="2.0"/>"#.as_slice(),
+            br#"<folder-listing xmlns:foo="urn:test" foo:version="1.0"/>"#.as_slice(),
+            br#"<folder-listing version="1.0" unknown="1"/>"#.as_slice(),
+            br#"<foo:folder-listing xmlns:foo="urn:test" version="1.0"/>"#.as_slice(),
+            br#"<folder-listing xmlns="urn:test" version="1.0"/>"#.as_slice(),
+            br#"<folder-listing version="1.0"><folder xmlns="urn:test" name="a"/></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><file xmlns="urn:test" name="a"/></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><parent-folder xmlns="urn:test"/></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><file name="a" created="19971209t090300"/></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><file name="a" modified="19971209T090300z"/></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><file name="a" accessed="+19971209T090300"/></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><file name="a" created="19971209T090300Z "/></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><file name="a" created=" 19971209T090300"/></folder-listing>"#.as_slice(),
+            br#"<folder-listing version="1.0"><file name="a" modified="1997129T090300"/></folder-listing>"#.as_slice(),
+        ] {
+            let err = FolderListing::parse(Cursor::new(bad_xml)).expect_err("should fail");
+            assert!(matches!(err, Error::InvalidData(_)), "unexpected error {err:?}");
+        }
+        assert!(matches!(
+            FolderListing::parse(Cursor::new(br#"<folder-listing version="2.0"/>"#)),
+            Err(Error::UnsupportedVersion)
+        ));
+        assert!(FormattedDateTimeObj::from_str("19971209T090300").is_ok());
+        assert!(FormattedDateTimeObj::from_str("19971209T090300Z").is_ok());
+        assert!(FormattedDateTimeObj::from_str("19971209T090300z").is_err());
+        assert!(FormattedDateTimeObj::from_str("-00011209T090300").is_err());
+        // Inputs chrono's `%Y%m%dT%H%M%S` parser accepts, which strict canonical validation rejects.
+        for non_canonical in [
+            " 19971209T090300",
+            "1997 12 09T09 03 00",
+            "1997\t12\t09T090300",
+            "1997129T090300",
+            "19971209T09030Z",
+            "+1997 1209T090300",
+            "-0001 1209T090300",
+        ] {
+            let raw = non_canonical.strip_suffix('Z').unwrap_or(non_canonical);
+            assert!(
+                NaiveDateTime::parse_from_str(raw, FormattedDateTimeObj::ISO_8601_TIME_FORMAT)
+                    .is_ok(),
+                "expected chrono to accept {non_canonical:?}"
+            );
+            assert!(
+                FormattedDateTimeObj::from_str(non_canonical).is_err(),
+                "expected canonical check to reject {non_canonical:?}"
+            );
+        }
     }
 }
