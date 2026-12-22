@@ -9,6 +9,8 @@ load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+# TODO(https://fxbug.dev/597018763): Delete Go fx-set once the Python fx_cli
+# `set` built-in bake is complete and the Go implementation is retired.
 go_library(
     name = "main",
     srcs = [
@@ -29,12 +31,15 @@ go_library(
     ],
 )
 
+# TODO(https://fxbug.dev/597018763): Delete once Go fx-set is retired.
 go_binary_host_tool(
     name = "fx-set",
     embed = [":main"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/devshell/fx_cli:__pkg__"],
 )
 
+# TODO(https://fxbug.dev/597018763): Delete once Go fx-set is retired.
 host_go_test(
     name = "fx_set_tests",
     srcs = [
