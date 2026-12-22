@@ -28,6 +28,29 @@ pub const IS_TS_OPT_LOCALLY_ENABLED: bool = true;
 ///   segment SHOULD set the TSecr field to zero.
 pub(super) const TS_ECHO_REPLY_FOR_NON_ACKS: Timestamp<Unitless> = Timestamp::new(0);
 
+/// The idle duration after which `TS.Recent` is considered outdated and
+/// bypassed by PAWS (`2147` seconds, ~35.8 minutes).
+///
+/// Deviates from RFC 7323 Section 5.5's 24-day threshold (inspired by Linux's
+/// `TCP_PAWS_WRAP = INT_MAX / USEC_PER_SEC`) so idle connections against 1 MHz
+/// microsecond-timestamp peers do not stall when their 31-bit half-space wraps.
+pub(super) const PAWS_IDLE_THRESHOLD: Duration = Duration::from_secs(i32::MAX as u64 / 1_000_000);
+
+/// A peer's most recently recorded timestamp (`TS.Recent`, RFC 7323 Section
+/// 4.3) paired with the local instant when it was last updated for PAWS idle
+/// invalidation (RFC 7323 Section 5.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RecentTimestamp<I> {
+    pub(super) value: Timestamp<Unitless>,
+    pub(super) updated_at: I,
+}
+
+impl<I: Instant> RecentTimestamp<I> {
+    pub(super) fn is_outdated(&self, now: I) -> bool {
+        now.saturating_duration_since(self.updated_at) > PAWS_IDLE_THRESHOLD
+    }
+}
+
 /// State used to calculate the `ts_val` to populate in timestamp options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TimestampValueState<I> {
@@ -115,9 +138,10 @@ pub(super) enum TimestampOptionState<I> {
     Disabled,
     /// The timestamp option is in use for this connection.
     Enabled {
-        /// A recent timestamp value received from the peer. This corresponds to
-        /// `TS.Recent` as defined in RFC 7323 section 4.3.
-        ts_recent: Timestamp<Unitless>,
+        /// A recent timestamp value received from the peer and when it was last
+        /// updated. This corresponds to `TS.Recent` as defined in RFC 7323
+        /// section 4.3.
+        ts_recent: RecentTimestamp<I>,
         /// The most recent ACK we've sent. This corresponds to `Last.ACK.sent`
         /// as defined in RFC 7323 section 4.3.
         last_ack_sent: SeqNum,
@@ -141,6 +165,7 @@ impl<I> TimestampOptionState<I> {
         locally_enabled: TimestampOptionNegotiationState<I>,
         received_option: Option<RxTimestampOption>,
         initial_ack_sent: SeqNum,
+        now: I,
     ) -> Self {
         match (locally_enabled, received_option) {
             // Disabled by us.
@@ -156,7 +181,7 @@ impl<I> TimestampOptionState<I> {
                 //   TSopt has been successfully negotiated, that is both <SYN>
                 //   and <SYN,ACK> contain TSopt.
                 TimestampOptionState::Enabled {
-                    ts_recent: their_ts_val,
+                    ts_recent: RecentTimestamp { value: their_ts_val, updated_at: now },
                     last_ack_sent: initial_ack_sent,
                     ts_val: our_ts_val,
                 }
@@ -164,34 +189,9 @@ impl<I> TimestampOptionState<I> {
         }
     }
 
-    /// On reception of a new segment, update our internal cached `ts_recent`.
-    pub(super) fn update_recent_timestamp(
-        &mut self,
-        seq: SeqNum,
-        received_option: Option<RxTimestampOption>,
-    ) {
-        match (self, received_option) {
-            // Either TS options are disabled, or the peer choose not to include
-            // the option on this segment (i.e. it's a RST segment).
-            (TimestampOptionState::Disabled, _) | (_, None) => {}
-            (
-                TimestampOptionState::Enabled { ts_recent, last_ack_sent, ts_val: _ },
-                Some(RxTimestampOption { ts_val, ts_echo_reply: _ }),
-            ) => {
-                // Per RFC 7323 section 4.3:
-                //   If SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent,
-                //   then SEG.TSval is copied to TS.Recent; otherwise, it is
-                //   ignored.
-                if ts_val >= *ts_recent && seq.before_or_eq(*last_ack_sent) {
-                    *ts_recent = ts_val;
-                }
-            }
-        }
-    }
-
     /// Updates internal state based on a sent ACK.
     ///
-    /// Note: `seq` is the sequence number being ACKed, NOT the sequence
+    /// Note: `ack` is the sequence number being ACKed, NOT the sequence
     /// number of the segment.
     pub(super) fn process_tx_ack(&mut self, ack: SeqNum) {
         match self {
@@ -208,12 +208,45 @@ impl<I> TimestampOptionState<I> {
 }
 
 impl<I: Instant> TimestampOptionState<I> {
+    /// On reception of a new in-window non-`<RST>` segment, update our internal
+    /// cached `ts_recent` and its update instant.
+    pub(super) fn update_recent_timestamp(
+        &mut self,
+        now: I,
+        seq: SeqNum,
+        received_option: Option<RxTimestampOption>,
+    ) {
+        match (self, received_option) {
+            // Either TS options are disabled, or the peer chose not to include
+            // the option on this segment.
+            (TimestampOptionState::Disabled, _) | (_, None) => {}
+            (
+                TimestampOptionState::Enabled { ts_recent, last_ack_sent, ts_val: _ },
+                Some(RxTimestampOption { ts_val, ts_echo_reply: _ }),
+            ) => {
+                // Per RFC 7323 section 4.3:
+                //   If SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent,
+                //   then SEG.TSval is copied to TS.Recent; otherwise, it is
+                //   ignored.
+                //
+                // Per RFC 7323 section 5.5, if `TS.Recent` is outdated after an
+                // idle period, refresh it even when `SEG.TSval < TS.Recent`
+                // (still gated on `SEG.SEQ <= Last.ACK.sent`).
+                if (ts_val >= ts_recent.value || ts_recent.is_outdated(now))
+                    && seq.before_or_eq(*last_ack_sent)
+                {
+                    *ts_recent = RecentTimestamp { value: ts_val, updated_at: now };
+                }
+            }
+        }
+    }
+
     /// Constructs the [`TimestampOption`] to send as part of an ACK segment.
     pub(super) fn make_option_for_ack(&self, now: I) -> Option<TxTimestampOption> {
         match self {
             TimestampOptionState::Disabled => None,
             TimestampOptionState::Enabled { ts_recent, last_ack_sent: _, ts_val } => {
-                let ts_echo_reply = *ts_recent;
+                let ts_echo_reply = ts_recent.value;
                 let ts_val = ts_val.ts_val(now);
                 Some(TxTimestampOption { ts_val, ts_echo_reply })
             }
@@ -281,11 +314,12 @@ mod test {
     }
 
     const INITIAL_ACK: SeqNum = SeqNum::new(1);
-    const TS_VAL: TimestampValueState<FakeInstant> = TimestampValueState {
-        offset: Timestamp::new(2),
-        initialized_at: FakeInstant { offset: Duration::from_secs(3) },
-    };
+    const INITIAL_NOW: FakeInstant = FakeInstant { offset: Duration::from_secs(3) };
+    const TS_VAL: TimestampValueState<FakeInstant> =
+        TimestampValueState { offset: Timestamp::new(2), initialized_at: INITIAL_NOW };
     const THEIR_TS_VAL: Timestamp<Unitless> = Timestamp::new(4);
+    const THEIR_RECENT_TS: RecentTimestamp<FakeInstant> =
+        RecentTimestamp { value: THEIR_TS_VAL, updated_at: INITIAL_NOW };
 
     #[test_case(
         TimestampOptionNegotiationState::Disabled,
@@ -309,7 +343,7 @@ mod test {
         TimestampOptionNegotiationState::Negotiating(TS_VAL),
         Some(RxTimestampOption {ts_val: THEIR_TS_VAL, ts_echo_reply: Timestamp::new(0)})
         => TimestampOptionState::Enabled {
-            ts_recent: THEIR_TS_VAL,
+            ts_recent: THEIR_RECENT_TS,
             last_ack_sent: INITIAL_ACK,
             ts_val: TS_VAL
         };
@@ -319,25 +353,107 @@ mod test {
         locally_enabled: TimestampOptionNegotiationState<FakeInstant>,
         received_option: Option<RxTimestampOption>,
     ) -> TimestampOptionState<FakeInstant> {
-        TimestampOptionState::negotiate(locally_enabled, received_option, INITIAL_ACK)
+        TimestampOptionState::negotiate(locally_enabled, received_option, INITIAL_ACK, INITIAL_NOW)
     }
 
-    #[test_case(SeqNum::new(1), SeqNum::new(2), Timestamp::new(1), Timestamp::new(2)
-        => Timestamp::new(1); "ignore_update_if_seq_num_is_greater")]
-    #[test_case(SeqNum::new(1), SeqNum::new(0), Timestamp::new(1), Timestamp::new(0)
-        => Timestamp::new(1); "ignore_update_if_timestamp_is_earlier")]
-    #[test_case(SeqNum::new(1), SeqNum::new(0), Timestamp::new(1), Timestamp::new(2)
-        => Timestamp::new(2); "update_if_seq_num_is_less_than")]
-    #[test_case(SeqNum::new(1), SeqNum::new(1), Timestamp::new(1), Timestamp::new(2)
-        => Timestamp::new(2); "update_if_seq_num_is_equal")]
+    #[test_case(
+        SeqNum::new(1),
+        SeqNum::new(2),
+        Timestamp::new(1),
+        Timestamp::new(2),
+        Duration::from_secs(1)
+        => RecentTimestamp { value: Timestamp::new(1), updated_at: INITIAL_NOW };
+        "ignore_update_if_seq_num_is_greater"
+    )]
+    #[test_case(
+        SeqNum::new(1),
+        SeqNum::new(0),
+        Timestamp::new(1),
+        Timestamp::new(0),
+        Duration::from_secs(1)
+        => RecentTimestamp { value: Timestamp::new(1), updated_at: INITIAL_NOW };
+        "ignore_update_if_timestamp_is_earlier"
+    )]
+    #[test_case(
+        SeqNum::new(1),
+        SeqNum::new(0),
+        Timestamp::new(1),
+        Timestamp::new(0),
+        PAWS_IDLE_THRESHOLD
+        => RecentTimestamp { value: Timestamp::new(1), updated_at: INITIAL_NOW };
+        "ignore_update_if_timestamp_is_earlier_at_idle_boundary"
+    )]
+    #[test_case(
+        SeqNum::new(1),
+        SeqNum::new(0),
+        Timestamp::new(10),
+        Timestamp::new(2),
+        PAWS_IDLE_THRESHOLD + Duration::from_millis(1)
+        => RecentTimestamp {
+            value: Timestamp::new(2),
+            updated_at: INITIAL_NOW + PAWS_IDLE_THRESHOLD + Duration::from_millis(1),
+        };
+        "refresh_outdated_ts_recent_when_seq_le_last_ack_sent"
+    )]
+    #[test_case(
+        SeqNum::new(1),
+        SeqNum::new(2),
+        Timestamp::new(10),
+        Timestamp::new(2),
+        PAWS_IDLE_THRESHOLD + Duration::from_millis(1)
+        => RecentTimestamp { value: Timestamp::new(10), updated_at: INITIAL_NOW };
+        "do_not_refresh_outdated_ts_recent_when_out_of_order"
+    )]
+    #[test_case(
+        SeqNum::new(1),
+        SeqNum::new(0),
+        Timestamp::new(1),
+        Timestamp::new(1),
+        Duration::from_secs(5)
+        => RecentTimestamp {
+            value: Timestamp::new(1),
+            updated_at: INITIAL_NOW + Duration::from_secs(5),
+        };
+        "refresh_updated_at_when_timestamp_is_equal"
+    )]
+    #[test_case(
+        SeqNum::new(1),
+        SeqNum::new(0),
+        Timestamp::new(1),
+        Timestamp::new(2),
+        Duration::from_secs(5)
+        => RecentTimestamp {
+            value: Timestamp::new(2),
+            updated_at: INITIAL_NOW + Duration::from_secs(5),
+        };
+        "update_if_seq_num_is_less_than"
+    )]
+    #[test_case(
+        SeqNum::new(1),
+        SeqNum::new(1),
+        Timestamp::new(1),
+        Timestamp::new(2),
+        Duration::from_secs(5)
+        => RecentTimestamp {
+            value: Timestamp::new(2),
+            updated_at: INITIAL_NOW + Duration::from_secs(5),
+        };
+        "update_if_seq_num_is_equal"
+    )]
     fn update_ts_recent(
         last_ack_sent: SeqNum,
         new_seq: SeqNum,
         ts_recent: Timestamp<Unitless>,
         new_ts: Timestamp<Unitless>,
-    ) -> Timestamp<Unitless> {
-        let mut state = TimestampOptionState::Enabled { last_ack_sent, ts_recent, ts_val: TS_VAL };
+        elapsed: Duration,
+    ) -> RecentTimestamp<FakeInstant> {
+        let mut state = TimestampOptionState::Enabled {
+            last_ack_sent,
+            ts_recent: RecentTimestamp { value: ts_recent, updated_at: INITIAL_NOW },
+            ts_val: TS_VAL,
+        };
         state.update_recent_timestamp(
+            INITIAL_NOW + elapsed,
             new_seq,
             Some(RxTimestampOption { ts_val: new_ts, ts_echo_reply: Timestamp::new(0) }),
         );
@@ -380,7 +496,7 @@ mod test {
         );
 
         let state = TimestampOptionState::Enabled {
-            ts_recent: THEIR_TS_VAL,
+            ts_recent: THEIR_RECENT_TS,
             last_ack_sent: SeqNum::new(0),
             ts_val: ts_val,
         };
@@ -402,7 +518,7 @@ mod test {
         let t0 = FakeInstant { offset: Duration::from_secs(1) };
         let ts_val = TimestampValueState { offset: Timestamp::new(1000), initialized_at: t0 };
         let enabled = TimestampOptionState::Enabled {
-            ts_recent: THEIR_TS_VAL,
+            ts_recent: THEIR_RECENT_TS,
             last_ack_sent: SeqNum::new(1),
             ts_val: ts_val.clone(),
         };
@@ -459,7 +575,7 @@ mod test {
 
         // Zero TSecr is valid when TSval has wrapped through 0 (modular u32).
         let wrapping = TimestampOptionState::Enabled {
-            ts_recent: THEIR_TS_VAL,
+            ts_recent: THEIR_RECENT_TS,
             last_ack_sent: SeqNum::new(1),
             ts_val: TimestampValueState {
                 offset: Timestamp::new(u32::MAX - 50),
