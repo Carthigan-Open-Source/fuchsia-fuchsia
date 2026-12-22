@@ -221,24 +221,7 @@ export_fuchsia_package_to_bazel("psutils.bootfs_files_package.bazel_input") {
 }
 
 group("bootstrap_userdebug") {
-  deps = [ ":bootstrap_userdebug.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("bootstrap_userdebug.bootfs_files_package") {
-  deps = [
-    "//src/connectivity/network/bin/ping:bootfs",
-    "//src/devices/block/bin/fvm-check:bootfs",
-    "//src/storage/bin/dd:bootfs",
-    "//src/storage/bin/df:bootfs",
-    "//src/zircon/bin/kstress:bootfs",
-    "//src/zircon/bin/ktrace:bootfs",
-    "//src/zircon/bin/loadgen:bootfs",
-  ]
-}
-
-export_fuchsia_package_to_bazel(
-    "bootstrap_userdebug.bootfs_files_package.bazel_input") {
-  package = ":bootstrap_userdebug.bootfs_files_package"
+  deps = []
 }
 
 group("embeddable_eng") {

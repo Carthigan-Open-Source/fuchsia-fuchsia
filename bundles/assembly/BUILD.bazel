@@ -691,6 +691,19 @@ assembly_input_bundle(
     bootfs_files_package = "//bundles/assembly/bazel_inputs:psutils.bootfs_files_package",
 )
 
+fx_bootfs_files_package(
+    name = "bootstrap_userdebug.bootfs_files_package",
+    resources = [
+        "//src/connectivity/network/bin/ping:ping_packaged",
+        "//src/devices/block/bin/fvm-check:fvm-check_packaged",
+        "//src/storage/bin/dd:dd_packaged",
+        "//src/storage/bin/df:df_packaged",
+        "//src/zircon/bin/kstress:kstress_packaged",
+        "//src/zircon/bin/ktrace:ktrace_packaged",
+        "//src/zircon/bin/loadgen:loadgen_packaged",
+    ],
+)
+
 # The most minimal AIB that is included in userdebug and eng assembled systems
 # that are meant to be standalone.
 #
@@ -705,7 +718,7 @@ assembly_input_bundle(
         "utility::userdebug",
         "utility::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:bootstrap_userdebug.bootfs_files_package",
+    bootfs_files_package = ":bootstrap_userdebug.bootfs_files_package",
 )
 
 # The most-common, most-basic, AIB that is included in all eng systems.

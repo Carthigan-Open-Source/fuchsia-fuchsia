@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -15,4 +16,11 @@ fx_cc_binary(
         "//sdk/lib/fdio-caller",
         "//zircon/system/ulib/fbl",
     ],
+)
+
+fx_packaged_binary(
+    name = "df_packaged",
+    binary = ":df",
+    binary_name = "df",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
