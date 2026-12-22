@@ -34,7 +34,10 @@ use fxfs_crypto::{Crypt, KeyPurpose, ObjectType, key_to_cipher};
 use fxfs_insecure_crypto::new_insecure_crypt;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::ops::Bound;
+use std::sync::atomic::AtomicUsize;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 use storage_device::DeviceHolder;
 use storage_device::fake_device::{FakeDevice, Op};
@@ -549,8 +552,7 @@ async fn test_node_cache_placeholder_contention() {
 
     let handle =
         ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
-    let vmo = RemoteVmo::new(handle);
-    p2.commit(&vmo);
+    let vmo = p2.commit(RemoteVmo::new(handle)).unwrap();
 
     // Committing `p2` wakes `waiter_b` with a handle to the committed `RemoteVmo`.
     let vmo_b = match waiter_b.await.unwrap() {
@@ -610,8 +612,7 @@ async fn test_node_cache_evicts_key_unless_superseded() {
     };
     let handle0 =
         ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
-    let vmo0 = RemoteVmo::new(handle0);
-    p0.commit(&vmo0);
+    let vmo0 = p0.commit(RemoteVmo::new(handle0)).unwrap();
     let _ = vmo0.paged_handle().unwrap().uncached_handle().get_key(None).await.unwrap();
     assert!(store.key_manager().get(file_id).await.unwrap().is_some());
     drop(vmo0);
@@ -644,8 +645,7 @@ async fn test_node_cache_evicts_key_unless_superseded() {
     let stale_vmo = RemoteVmo::new(stale_handle);
     let live_handle =
         ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
-    let live_vmo = RemoteVmo::new(live_handle);
-    p1.commit(&live_vmo);
+    let live_vmo = p1.commit(RemoteVmo::new(live_handle)).unwrap();
     let _ = live_vmo.paged_handle().unwrap().uncached_handle().get_key(None).await.unwrap();
     assert!(store.key_manager().get(file_id).await.unwrap().is_some());
 
@@ -671,8 +671,7 @@ async fn test_node_cache_evicts_key_unless_superseded() {
     };
     let after_lock_handle =
         ObjectStore::open_object(&remote_vol, file_id, HandleOptions::default()).await.unwrap();
-    let after_lock_vmo = RemoteVmo::new(after_lock_handle);
-    p2.commit(&after_lock_vmo);
+    let after_lock_vmo = p2.commit(RemoteVmo::new(after_lock_handle)).unwrap();
     let _ = after_lock_vmo.paged_handle().unwrap().uncached_handle().get_key(None).await.unwrap();
     let after_lock_arc = (*after_lock_vmo).clone();
     drop(after_lock_vmo);
@@ -764,7 +763,7 @@ fn borrowed_tx(mutations: Vec<Mutation>) -> WireTransaction {
 async fn wait_until<F, Fut>(mut predicate: F)
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
+    Fut: Future<Output = bool>,
 {
     let deadline = fasync::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(30));
     while !predicate().await {
@@ -870,6 +869,18 @@ impl RemoteVolumeClient {
 
     pub(crate) fn write_tx(&self, tx: &WireTransaction) -> Result<CommitResult, FifoError> {
         self.write_cmd(&WireCommand::Transaction(tx.clone()))
+    }
+
+    fn write_purge(&self, object_id: u64) -> Result<CommitResult, FifoError> {
+        self.write_cmd(&WireCommand::Purge { object_id, attribute_id: None })
+    }
+
+    fn write_purge_attr(
+        &self,
+        object_id: u64,
+        attribute_id: AttributeId,
+    ) -> Result<CommitResult, FifoError> {
+        self.write_cmd(&WireCommand::Purge { object_id, attribute_id: Some(attribute_id) })
     }
 
     pub(crate) async fn get_vmo(
@@ -989,6 +1000,19 @@ impl RemoteVolumeClient {
                     object_id: file_id,
                     object_descriptor: ObjectDescriptor::File,
                 }),
+            ),
+        ])
+    }
+
+    fn make_unlink_file_tx(&self, file_id: u64, name: &str) -> WireTransaction {
+        borrowed_tx(vec![
+            Mutation::replace_or_insert_object(
+                ObjectKey::child(self.root_dir_id, name, DirType::Normal),
+                ObjectValue::None,
+            ),
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_entry(self.graveyard_dir_id, file_id),
+                ObjectValue::Some,
             ),
         ])
     }
@@ -1337,16 +1361,15 @@ impl TestEnv {
         .await;
     }
 
-    /// Submits `bad_tx`, verifies the FIFO closes and rejects further writes, then terminates
-    /// the closed `FxRemoteVolume` and attaches a fresh FIFO on `self.store`.
-    async fn reject_tx(&mut self, label: &str, bad_tx: WireTransaction) {
-        self.client.write_tx(&bad_tx).unwrap_or_else(|e| panic!("{label}: write_tx: {e:?}"));
-        self.client.wait_for_closed_signal().await;
-        assert!(self.remote_vol.is_closed(), "{label}: expected FIFO closed");
-        assert!(self.client.writer.lock().is_closed(), "{label}: expected writer closed");
-        assert_eq!(self.client.alloc_object_ids(1).await, Err(zx::Status::BAD_STATE), "{label}");
-        let after = self.client.make_create_file_tx(1, "after_close");
-        assert_eq!(self.client.write_tx(&after), Err(FifoError::BadState), "{label}");
+    async fn wait_object_missing(&self, id: u64) {
+        wait_until(|| async {
+            self.store.tree().find(&ObjectKey::object(id)).await.unwrap().is_none()
+        })
+        .await;
+    }
+
+    /// Terminates the current `FxRemoteVolume` and attaches a fresh FIFO on `self.store`.
+    async fn reattach(&mut self) {
         self.remote_vol.terminate().await;
         (self.remote_vol, self.client) = attach_remote_volume(
             self.store.clone(),
@@ -1356,6 +1379,23 @@ impl TestEnv {
         )
         .await;
         self.proxy = self.client.proxy.clone();
+    }
+
+    /// Submits `bad_cmd`, verifies the FIFO closes and rejects further writes, then terminates
+    /// the closed `FxRemoteVolume` and attaches a fresh FIFO on `self.store`.
+    async fn reject_cmd(&mut self, label: &str, bad_cmd: &WireCommand) {
+        self.client.write_cmd(bad_cmd).unwrap_or_else(|e| panic!("{label}: write_cmd: {e:?}"));
+        self.client.wait_for_closed_signal().await;
+        assert!(self.remote_vol.is_closed(), "{label}: expected FIFO closed");
+        assert!(self.client.writer.lock().is_closed(), "{label}: expected writer closed");
+        assert_eq!(self.client.alloc_object_ids(1).await, Err(zx::Status::BAD_STATE), "{label}");
+        let after = self.client.make_create_file_tx(1, "after_close");
+        assert_eq!(self.client.write_tx(&after), Err(FifoError::BadState), "{label}");
+        self.reattach().await;
+    }
+
+    async fn reject_tx(&mut self, label: &str, bad_tx: WireTransaction) {
+        self.reject_cmd(label, &WireCommand::Transaction(bad_tx)).await;
     }
 
     async fn close(self) {
@@ -2703,8 +2743,11 @@ async fn test_remote_volume_page_fault_and_refault_metrics() {
     assert_eq!(page_fault_counter.read_refaults(Ordering::SeqCst), 0);
 
     // Simulate kernel eviction and resupply of chunk 0 via `PagerBacked::page_in`.
-    let TryOpenResult::Opened(cached_remote_vmo) =
-        remote_volume.node_cache.get_if_cached(object_id).expect("expected cached RemoteVmo")
+    let TryOpenResult::Opened(cached_remote_vmo) = remote_volume
+        .node_cache
+        .get_if_cached(object_id)
+        .expect("unexpected purging status")
+        .expect("expected cached RemoteVmo")
     else {
         panic!("expected opened RemoteVmo");
     };
@@ -4927,4 +4970,977 @@ async fn test_remote_volume_wait_for_verity_transition_commit_and_rollback() {
     remote_vol.wait().await;
     fs.close().await.expect("close failed");
     mapper.close().await;
+}
+
+async fn allocated_size_of(store: &ObjectStore, object_id: u64) -> u64 {
+    match store.tree().find_value(&ObjectKey::object(object_id)).await.unwrap() {
+        Some(ObjectValue::Object { legacy_allocated_size, .. }) => {
+            store.get_allocated_size(object_id, legacy_allocated_size).await.unwrap()
+        }
+        _ => 0,
+    }
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_purge_object_immediate_and_deferred_while_open() {
+    let env = TestEnv::new().await;
+
+    // 1. Clean unlinked objects (`Directory` and `Symlink`) purge immediately.
+    let dir_id = env.create_dir("clean_dir").await;
+    let sym_id = env.create_symlink("clean_sym", b"target").await;
+    let mut unlink_dir_tx = env.client.make_unlink_file_tx(dir_id, "clean_dir");
+    unlink_dir_tx.mutations.push(Mutation::replace_or_insert_object(
+        ObjectKey::object(env.client.root_dir_id),
+        ObjectValue::Object {
+            kind: ObjectKind::Directory { sub_dirs: 0, dir_type: DirType::Normal },
+            attributes: ObjectAttributes::default(),
+            legacy_allocated_size: 0,
+        },
+    ));
+    for (oid, tx) in
+        [(dir_id, unlink_dir_tx), (sym_id, env.client.make_unlink_file_tx(sym_id, "clean_sym"))]
+    {
+        env.client.write_tx(&tx).unwrap();
+        env.client.write_purge(oid).unwrap();
+        env.wait_object_missing(oid).await;
+    }
+
+    // 2. Retained dirty VMO (`open_count == 0`, `dirty: Some`) discards dirty pages cleanly.
+    let retained_id = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(retained_id, "retained")).unwrap();
+    env.write_file_bytes(retained_id, &[0x44; 32768]).await;
+    wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(retained_id) }).await;
+    env.client.write_tx(&env.client.make_unlink_file_tx(retained_id, "retained")).unwrap();
+    env.client.write_purge(retained_id).unwrap();
+    assert_eq!(env.sync(retained_id).await, Err(zx::Status::NOT_FOUND));
+    assert_eq!(env.remote_vol.pager_dirty_byte_count.load(Ordering::Relaxed), 0);
+    env.fs.graveyard().flush().await;
+    assert!(env.store.tree().find(&ObjectKey::object(retained_id)).await.unwrap().is_none());
+    assert!(!env.remote_vol.node_cache.is_purging(retained_id));
+
+    // 3. Open dirty child VMO defers tombstoning, blocks RPCs and periodic flushes, and reaps
+    // once dropped.
+    let deferred_id = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(deferred_id, "deferred")).unwrap();
+    let xattr_id = env.write_xattr(deferred_id, &[0x9c; 512]).await.unwrap();
+    let child_vmo =
+        env.get_vmo(deferred_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+    stream_write(&child_vmo, 0, &[0xee; 8192]).await;
+    wait_until(|| async { env.remote_vol.node_cache.contains_key(deferred_id) }).await;
+
+    let pre_purge_alloc = allocated_size_of(&env.store, deferred_id).await;
+    assert_eq!(pre_purge_alloc, 4096);
+
+    env.client.write_tx(&env.client.make_unlink_file_tx(deferred_id, "deferred")).unwrap();
+    env.client.write_purge(deferred_id).unwrap();
+    assert_eq!(env.sync(deferred_id).await, Err(zx::Status::NOT_FOUND));
+    assert!(env.remote_vol.node_cache.is_purging(deferred_id));
+    assert_eq!(env.get_vmo(deferred_id, fio::VmoFlags::READ).await, Err(zx::Status::NOT_FOUND));
+    assert_eq!(env.write_xattr(deferred_id, &[0x11; 300]).await, Err(zx::Status::NOT_FOUND));
+    assert_eq!(env.read_attr(deferred_id, xattr_id).await, Err(zx::Status::NOT_FOUND));
+    assert!(
+        !env.remote_vol.node_cache.open_cached_vmos().iter().any(|n| n.object_id() == deferred_id)
+    );
+
+    env.fs.graveyard().flush().await;
+    assert!(env.store.tree().find(&ObjectKey::object(deferred_id)).await.unwrap().is_some());
+    BackgroundFlushTarget::flush_periodic(env.remote_vol.as_ref()).await;
+    stream_write(&child_vmo, 8192, &[0xab; 4096]).await;
+    BackgroundFlushTarget::flush_periodic(env.remote_vol.as_ref()).await;
+    assert_eq!(allocated_size_of(&env.store, deferred_id).await, pre_purge_alloc);
+
+    drop(child_vmo);
+    env.wait_object_missing(deferred_id).await;
+    env.fs.graveyard().flush().await;
+    assert_eq!(allocated_size_of(&env.store, deferred_id).await, 0);
+    assert!(!env.remote_vol.node_cache.is_purging(deferred_id));
+
+    // 4. `Placeholder::commit` racing with `mark_purging` aborts with `NOT_FOUND` and queues reap.
+    let race_id = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(race_id, "race_commit")).unwrap();
+    env.client.write_tx(&env.client.make_unlink_file_tx(race_id, "race_commit")).unwrap();
+    env.sync(env.client.root_dir_id).await.unwrap();
+    let placeholder = match env.remote_vol.node_cache.get_or_reserve(race_id).await.unwrap() {
+        NodeGetResult::Placeholder(p) => p,
+        NodeGetResult::Vmo(_) | NodeGetResult::VerityTransition(_) => {
+            panic!("expected placeholder")
+        }
+    };
+    let handle =
+        ObjectStore::open_object(&env.remote_vol, race_id, HandleOptions::default()).await.unwrap();
+    env.remote_vol.node_cache.mark_purging(race_id);
+    assert!(env.remote_vol.node_cache.is_purging(race_id));
+    assert_eq!(placeholder.commit(RemoteVmo::new(handle)).err(), Some(zx::Status::NOT_FOUND));
+    env.wait_object_missing(race_id).await;
+
+    // 5. Dropping an uncommitted `Placeholder` after `mark_purging` wakes parked waiters with
+    // `NOT_FOUND` and transitions `PurgeState::Deferred -> Queued` to reap the object.
+    {
+        let drop_race_id = env.client.alloc_object_id().await;
+        env.client.write_tx(&env.client.make_create_file_tx(drop_race_id, "race_drop")).unwrap();
+        env.client.write_tx(&env.client.make_unlink_file_tx(drop_race_id, "race_drop")).unwrap();
+        env.sync(env.client.root_dir_id).await.unwrap();
+        let placeholder =
+            match env.remote_vol.node_cache.get_or_reserve(drop_race_id).await.unwrap() {
+                NodeGetResult::Placeholder(p) => p,
+                NodeGetResult::Vmo(_) | NodeGetResult::VerityTransition(_) => {
+                    panic!("expected placeholder")
+                }
+            };
+        struct WakeCounter(AtomicUsize);
+        impl Wake for WakeCounter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let wakes = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut waiter = pin!(env.remote_vol.node_cache.get_or_reserve(drop_race_id));
+        assert!(Future::poll(waiter.as_mut(), &mut Context::from_waker(&waker)).is_pending());
+        assert!(env.remote_vol.has_placeholder_waiter_for_test(drop_race_id));
+        env.remote_vol.node_cache.mark_purging(drop_race_id);
+        assert!(env.remote_vol.node_cache.is_purging(drop_race_id));
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        assert!(env.remote_vol.has_placeholder_waiter_for_test(drop_race_id));
+        assert!(env.store.tree().exists(&ObjectKey::object(drop_race_id)).await.unwrap());
+        drop(placeholder);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            Future::poll(waiter.as_mut(), &mut Context::from_waker(&waker)),
+            Poll::Ready(Err(zx::Status::NOT_FOUND))
+        ));
+        env.wait_object_missing(drop_race_id).await;
+        assert!(!env.remote_vol.node_cache.is_purging(drop_race_id));
+    }
+
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test]
+async fn test_purge_xattr_reclaims_via_graveyard() {
+    let payload = vec![0x7a_u8; MAX_INLINE_XATTR_SIZE + 4096];
+    let name = b"user.big_xattr".to_vec();
+
+    // 1. Out-of-line xattr purge queues asynchronous graveyard reaping off `drain_state`, so
+    // draining a `Purge(oid, Some(attr_id))` cannot AB-BA deadlock with a foreground RPC holding
+    // `LockKey::object(store_id, oid)`.
+    let (device, crash_oid, crash_attr) = {
+        let mut env = TestEnv::new().await;
+        let oid = env.client.alloc_object_id().await;
+        env.client.write_tx(&env.client.make_create_file_tx(oid, "xattr_file")).unwrap();
+        let attr_id = env.write_xattr(oid, &payload).await.unwrap();
+        env.client
+            .write_tx(&wire_tx(vec![
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extended_attribute(oid, name.clone()),
+                    ObjectValue::extended_attribute(attr_id),
+                ),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::graveyard_attribute_entry(env.client.graveyard_dir_id, oid, attr_id),
+                    ObjectValue::None,
+                ),
+            ]))
+            .unwrap();
+        env.sync(oid).await.unwrap();
+        let before_alloc = allocated_size_of(&env.store, oid).await;
+        assert!(before_alloc > 0);
+
+        env.client
+            .write_tx(&borrowed_tx(vec![
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extended_attribute(oid, name.clone()),
+                    ObjectValue::None,
+                ),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::graveyard_attribute_entry(env.client.graveyard_dir_id, oid, attr_id),
+                    ObjectValue::Some,
+                ),
+            ]))
+            .unwrap();
+        // Hold `LockKey::object(store_id, oid)` across `Purge` drain to prove `handle_wire_purge`
+        // does not acquire the object lock under `drain_state`.
+        let obj_lock = env
+            .fs
+            .lock_manager()
+            .write_lock(lock_keys![LockKey::object(env.store.store_object_id(), oid)])
+            .await;
+        env.client.write_purge_attr(oid, attr_id).unwrap();
+        env.remote_vol.drain_all_pending().await.unwrap();
+        assert!(env.remote_vol.node_cache.is_attribute_purging(oid, attr_id));
+
+        // While the attribute purge is queued behind `obj_lock`, duplicate `Purge` rejects and
+        // closes the FIFO without blocking on `obj_lock`. Release `obj_lock` before `terminate()`
+        // (which flushes the graveyard).
+        env.client
+            .write_cmd(&WireCommand::Purge { object_id: oid, attribute_id: Some(attr_id) })
+            .unwrap();
+        env.client.wait_for_closed_signal().await;
+        assert!(env.remote_vol.is_closed());
+        drop(obj_lock);
+        env.reattach().await;
+        env.fs.graveyard().flush().await;
+        assert!(!env.remote_vol.node_cache.is_attribute_purging(oid, attr_id));
+
+        assert_eq!(allocated_size_of(&env.store, oid).await, 0);
+        assert!(
+            env.store
+                .tree()
+                .find_value(&ObjectKey::attribute(oid, attr_id, AttributeKey::Attribute))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            env.store
+                .tree()
+                .find_value(&ObjectKey::graveyard_attribute_entry(
+                    env.client.graveyard_dir_id,
+                    oid,
+                    attr_id,
+                ))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Also verify a FIFO transaction trying to re-link a queued purging attribute is rejected.
+        let attr_id2 = env.write_xattr(oid, &payload).await.unwrap();
+        let obj_lock2 = env
+            .fs
+            .lock_manager()
+            .write_lock(lock_keys![LockKey::object(env.store.store_object_id(), oid)])
+            .await;
+        env.client.write_purge_attr(oid, attr_id2).unwrap();
+        env.remote_vol.drain_all_pending().await.unwrap();
+        assert!(env.remote_vol.node_cache.is_attribute_purging(oid, attr_id2));
+        env.client
+            .write_tx(&wire_tx(vec![Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(oid, name),
+                ObjectValue::extended_attribute(attr_id2),
+            )]))
+            .unwrap();
+        env.client.wait_for_closed_signal().await;
+        assert!(env.remote_vol.is_closed());
+        drop(obj_lock2);
+        env.reattach().await;
+        env.fs.graveyard().flush().await;
+        assert_eq!(allocated_size_of(&env.store, oid).await, 0);
+
+        // 2. Abandoned staged xattr left in graveyard is reaped by `initial_reap` on remount.
+        let crash_attr = env.write_xattr(oid, &payload).await.unwrap();
+        assert!(allocated_size_of(&env.store, oid).await > 0);
+        let (device, _, _) = env.close_and_take_device().await;
+        (device, oid, crash_attr)
+    };
+
+    device.reopen(false);
+    let fs = fxfs::filesystem::FxFilesystem::open(device).await.unwrap();
+    let store = root_volume(fs.clone())
+        .await
+        .unwrap()
+        .volume("remote_test_vol", StoreOptions::default())
+        .await
+        .unwrap();
+    fs.graveyard().flush().await;
+    assert_eq!(allocated_size_of(&store, crash_oid).await, 0);
+    assert!(
+        store
+            .tree()
+            .find_value(&ObjectKey::attribute(crash_oid, crash_attr, AttributeKey::Attribute))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fsck::fsck_with_options(
+        fs.clone(),
+        &fsck::FsckOptions { fail_on_warning: true, ..Default::default() },
+    )
+    .await
+    .unwrap();
+    drop(store);
+    fs.close().await.unwrap();
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_purge_full_disk_replenishes_credits() {
+    let env = TestEnv::new().await;
+
+    // File with data extents to free via `Purge(oid, None)`.
+    let victim_id = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(victim_id, "victim")).unwrap();
+    env.write_file_bytes_and_sync(victim_id, &[0xcd; 256 * 1024]).await;
+
+    // Out-of-line xattrs are capped below `TRANSACTION_METADATA_MAX_AMOUNT`, so allocate three
+    // 60 KiB xattrs whose combined reclamation exceeds one transaction credit unit.
+    let xattr_host = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(xattr_host, "xattr_host")).unwrap();
+    let mut xattrs = Vec::new();
+    let mut link_mutations = Vec::new();
+    for idx in 0..3 {
+        let name = format!("user.big_{idx}").into_bytes();
+        let attr_id = env.write_xattr(xattr_host, &[0xb0; 60 * 1024]).await.unwrap();
+        link_mutations.push(Mutation::replace_or_insert_object(
+            ObjectKey::extended_attribute(xattr_host, name.clone()),
+            ObjectValue::extended_attribute(attr_id),
+        ));
+        link_mutations.push(Mutation::replace_or_insert_object(
+            ObjectKey::graveyard_attribute_entry(env.client.graveyard_dir_id, xattr_host, attr_id),
+            ObjectValue::None,
+        ));
+        xattrs.push((name, attr_id));
+    }
+    env.client.write_tx(&wire_tx(link_mutations)).unwrap();
+    env.sync(xattr_host).await.unwrap();
+
+    // Reattach with 0 free space so FIFO starts with 0 credits.
+    env.client.proxy.close().await.unwrap().unwrap();
+    env.remote_vol.wait().await;
+    let hold = env.fs.allocator().reserve_with(None, |avail| avail);
+    let (remote_vol, client) = attach_remote_volume(env.store.clone(), None, None, true).await;
+    assert_eq!(client.writer.lock().available_metadata_space(), 0);
+
+    let new_id1 = client.alloc_object_id().await;
+    assert_eq!(
+        client.write_tx(&client.make_create_file_tx(new_id1, "rec1")),
+        Err(FifoError::NoSpace)
+    );
+
+    // Asynchronous xattr purges replenish credits via `did_tombstone_attribute` while `hold` is
+    // active.
+    let mut unlink_mutations = Vec::new();
+    for (name, attr_id) in &xattrs {
+        unlink_mutations.push(Mutation::replace_or_insert_object(
+            ObjectKey::extended_attribute(xattr_host, name.clone()),
+            ObjectValue::None,
+        ));
+        unlink_mutations.push(Mutation::replace_or_insert_object(
+            ObjectKey::graveyard_attribute_entry(client.graveyard_dir_id, xattr_host, *attr_id),
+            ObjectValue::Some,
+        ));
+    }
+    client.write_tx(&borrowed_tx(unlink_mutations)).unwrap();
+    for (_, attr_id) in &xattrs {
+        client.write_purge_attr(xattr_host, *attr_id).unwrap();
+    }
+    wait_until(|| async {
+        client.writer.lock().available_metadata_space() >= TRANSACTION_METADATA_MAX_AMOUNT
+    })
+    .await;
+    client.write_tx(&client.make_create_file_tx(new_id1, "rec1")).unwrap();
+
+    // Drain credits again, then unlink `victim_id` via `BORROW_METADATA` + `Purge` and verify
+    // `did_tombstone_object` replenishes credits automatically.
+    client.sync(new_id1).await.unwrap();
+    let leftover = client.writer.lock().available_metadata_space();
+    assert!(leftover > 0);
+    {
+        let drain = remote_vol.drain_state.lock().await;
+        let amt = drain.credit_reservation.amount();
+        drain.credit_reservation.give_back(amt);
+        remote_vol.state.lock().reader.set_available_metadata_space(0);
+    }
+    let _hold2 = env.fs.allocator().reserve_with(None, |avail| avail);
+    let new_id2 = client.alloc_object_id().await;
+    assert_eq!(
+        client.write_tx(&client.make_create_file_tx(new_id2, "rec2")),
+        Err(FifoError::NoSpace)
+    );
+
+    client.write_tx(&client.make_unlink_file_tx(victim_id, "victim")).unwrap();
+    client.write_purge(victim_id).unwrap();
+    wait_until(|| async {
+        client.writer.lock().available_metadata_space() >= TRANSACTION_METADATA_MAX_AMOUNT
+    })
+    .await;
+    client.write_tx(&client.make_create_file_tx(new_id2, "rec2")).unwrap();
+
+    client.proxy.close().await.unwrap().unwrap();
+    remote_vol.wait().await;
+    drop((_hold2, hold));
+    let store_id = env.store.store_object_id();
+    drop((env.proxy, env.client, env.remote_vol, env.root_dir, env.store));
+    fsck::fsck_volume_with_options(
+        &env.fs,
+        &fsck::FsckOptions { fail_on_warning: true, ..Default::default() },
+        store_id,
+        None,
+    )
+    .await
+    .unwrap();
+    env.fs.close().await.unwrap();
+}
+
+#[fuchsia::test]
+async fn test_purge_rejects_invalid_duplicate_and_purging_mutations() {
+    let mut env = TestEnv::new().await;
+    let live_id = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(live_id, "live")).unwrap();
+    let live_xattr = env.write_xattr(live_id, &[0x24; 512]).await.unwrap();
+    env.client
+        .write_tx(&wire_tx(vec![
+            Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(live_id, b"user.live".to_vec()),
+                ObjectValue::extended_attribute(live_xattr),
+            ),
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_attribute_entry(
+                    env.client.graveyard_dir_id,
+                    live_id,
+                    live_xattr,
+                ),
+                ObjectValue::None,
+            ),
+        ]))
+        .unwrap();
+    env.sync(live_id).await.unwrap();
+
+    // Reserved, live, and non-xattr purges close the FIFO.
+    let bad_cmds = [
+        ("invalid oid", WireCommand::Purge { object_id: INVALID_OBJECT_ID, attribute_id: None }),
+        ("root dir", WireCommand::Purge { object_id: env.client.root_dir_id, attribute_id: None }),
+        (
+            "graveyard dir",
+            WireCommand::Purge { object_id: env.client.graveyard_dir_id, attribute_id: None },
+        ),
+        (
+            "internal dir",
+            WireCommand::Purge {
+                object_id: env.store.internal_directory_object_id(),
+                attribute_id: None,
+            },
+        ),
+        ("live object", WireCommand::Purge { object_id: live_id, attribute_id: None }),
+        ("live xattr", WireCommand::Purge { object_id: live_id, attribute_id: Some(live_xattr) }),
+        (
+            "non-xattr id",
+            WireCommand::Purge { object_id: live_id, attribute_id: Some(AttributeId::DATA) },
+        ),
+    ];
+    for (label, cmd) in bad_cmds {
+        env.reject_cmd(label, &cmd).await;
+    }
+
+    // Duplicate `Purge(oid)` while deferred and FIFO mutations targeting purging objects both
+    // close the FIFO without panicking.
+    async fn stage_purging_file(env: &TestEnv, idx: usize) -> (u64, zx::Vmo) {
+        let name = format!("purging_{idx}");
+        let oid = env.client.alloc_object_id().await;
+        env.client.write_tx(&env.client.make_create_file_tx(oid, &name)).unwrap();
+        let pinned = env.get_vmo(oid, fio::VmoFlags::READ).await.unwrap();
+        env.client.write_tx(&env.client.make_unlink_file_tx(oid, &name)).unwrap();
+        env.client.write_purge(oid).unwrap();
+        wait_until(|| async { env.remote_vol.node_cache.is_purging(oid) }).await;
+        (oid, pinned)
+    }
+
+    let (oid0, pinned0) = stage_purging_file(&env, 0).await;
+    env.reject_tx(
+        "mutate purging object",
+        wire_tx(vec![Mutation::replace_or_insert_object(
+            ObjectKey::object(oid0),
+            ObjectValue::Object {
+                kind: ObjectKind::File { refs: 1 },
+                attributes: ObjectAttributes::default(),
+                legacy_allocated_size: 0,
+            },
+        )]),
+    )
+    .await;
+    drop(pinned0);
+
+    let (oid1, pinned1) = stage_purging_file(&env, 1).await;
+    env.reject_tx(
+        "child referencing purging object",
+        wire_tx(vec![Mutation::replace_or_insert_object(
+            ObjectKey::child(env.client.root_dir_id, "resurrect", DirType::Normal),
+            ObjectValue::Child(ChildValue {
+                object_id: oid1,
+                object_descriptor: ObjectDescriptor::File,
+            }),
+        )]),
+    )
+    .await;
+    drop(pinned1);
+
+    let (oid2, pinned2) = stage_purging_file(&env, 2).await;
+    env.reject_tx(
+        "graveyard mutation on purging object",
+        wire_tx(vec![Mutation::replace_or_insert_object(
+            ObjectKey::graveyard_entry(env.client.graveyard_dir_id, oid2),
+            ObjectValue::None,
+        )]),
+    )
+    .await;
+    drop(pinned2);
+
+    let (oid3, _pinned3) = stage_purging_file(&env, 3).await;
+    env.reject_cmd(
+        "dup purge while deferred",
+        &WireCommand::Purge { object_id: oid3, attribute_id: None },
+    )
+    .await;
+
+    // `oid3` has already been reaped during teardown; duplicate post-reap `Purge` also closes.
+    env.wait_object_missing(oid3).await;
+    env.reject_cmd(
+        "dup purge after reap",
+        &WireCommand::Purge { object_id: oid3, attribute_id: None },
+    )
+    .await;
+
+    // Duplicate `Purge(oid, Some(attr_id))` after asynchronous xattr reap also closes the FIFO.
+    let xattr_oid = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(xattr_oid, "xattr_dup_reap")).unwrap();
+    let xattr_id =
+        env.write_xattr(xattr_oid, &vec![0x5a_u8; MAX_INLINE_XATTR_SIZE + 4096]).await.unwrap();
+    env.client.write_purge_attr(xattr_oid, xattr_id).unwrap();
+    env.sync(xattr_oid).await.unwrap();
+    env.fs.graveyard().flush().await;
+    env.reject_cmd(
+        "dup xattr purge after reap",
+        &WireCommand::Purge { object_id: xattr_oid, attribute_id: Some(xattr_id) },
+    )
+    .await;
+
+    // `Purge(oid, Some(attr_id))` targeting an object in `PurgeState::Deferred` closes the FIFO.
+    let oid4 = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(oid4, "purging_xattr")).unwrap();
+    let oid4_xattr =
+        env.write_xattr(oid4, &vec![0x5b_u8; MAX_INLINE_XATTR_SIZE + 4096]).await.unwrap();
+    let pinned4 = env.get_vmo(oid4, fio::VmoFlags::READ).await.unwrap();
+    env.client.write_tx(&env.client.make_unlink_file_tx(oid4, "purging_xattr")).unwrap();
+    env.client.write_purge(oid4).unwrap();
+    wait_until(|| async { env.remote_vol.node_cache.is_purging(oid4) }).await;
+    env.reject_cmd(
+        "xattr purge on deferred purging object",
+        &WireCommand::Purge { object_id: oid4, attribute_id: Some(oid4_xattr) },
+    )
+    .await;
+    drop(pinned4);
+    env.wait_object_missing(oid4).await;
+
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_unmount_with_deferred_purging_vmo_completes_cleanly() {
+    let env = TestEnv::new().await;
+    let fid = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(fid, "unmount_purging")).unwrap();
+    let vmo = env.get_vmo(fid, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+    stream_write(&vmo, 0, &[0xfe; 8192]).await;
+
+    env.client.write_tx(&env.client.make_unlink_file_tx(fid, "unmount_purging")).unwrap();
+    env.client.write_purge(fid).unwrap();
+    wait_until(|| async { env.remote_vol.node_cache.is_purging(fid) }).await;
+
+    // Unmount and fsck while the client still holds `vmo`; `terminate_storage` must break the
+    // watch, discard dirty pages, and flush the graveyard cleanly.
+    env.client.proxy.close().await.unwrap().unwrap();
+    env.remote_vol.wait().await;
+    assert_eq!(env.remote_vol.pager_dirty_byte_count.load(Ordering::Relaxed), 0);
+    assert!(env.store.tree().find(&ObjectKey::object(fid)).await.unwrap().is_none());
+
+    let opts = fsck::FsckOptions { fail_on_warning: true, ..Default::default() };
+    fsck::fsck_with_options(env.fs.clone(), &opts).await.expect("fsck failed");
+    fsck::fsck_volume_with_options(
+        &env.fs,
+        &opts,
+        env.store.store_object_id(),
+        env.crypt.map(|c| c as Arc<dyn Crypt>),
+    )
+    .await
+    .expect("fsck_volume failed");
+    env.fs.close().await.unwrap();
+    if let Some(mapper) = env.mapper {
+        mapper.close().await;
+    }
+    drop(vmo);
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_concurrent_rpc_racing_with_purge() {
+    let env = TestEnv::new().await;
+    for i in 0..8usize {
+        let fid = env.client.alloc_object_id().await;
+        let name = format!("race_{i}");
+        env.client.write_tx(&env.client.make_create_file_tx(fid, &name)).unwrap();
+        env.write_file_bytes_and_sync(fid, &[0x55; 16384]).await;
+        let attr_id = env.write_xattr(fid, &[0x66; 512]).await.unwrap();
+
+        let proxy = env.proxy.clone();
+        let client = &env.client;
+        let unlink_tx = client.make_unlink_file_tx(fid, &name);
+        let rpc_fut = async {
+            let (trunc, sync, write_attr, read_attr) = futures::join!(
+                proxy.truncate(fid, 0),
+                proxy.sync(fid),
+                proxy.write_attribute(
+                    fid,
+                    ffxfs::AttributeTarget::NewExtendedAttribute,
+                    &[0x77; 300],
+                ),
+                proxy.read_attribute(fid, attr_id.raw()),
+            );
+            for res in [
+                trunc.unwrap(),
+                sync.unwrap(),
+                write_attr.unwrap().map(|_| ()),
+                read_attr.unwrap().map(|_| ()),
+            ] {
+                assert!(res == Ok(()) || res == Err(zx::Status::NOT_FOUND.into_raw()));
+            }
+        };
+        let fifo_fut = async {
+            client.write_tx(&unlink_tx).unwrap();
+            client.write_purge(fid).unwrap();
+        };
+        futures::future::join(rpc_fut, fifo_fut).await;
+        env.wait_object_missing(fid).await;
+    }
+    env.fs.graveyard().flush().await;
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_purge_during_enable_verity_commit_and_rollback() {
+    let device = DeviceHolder::new(FakeDevice::new(32768, 512));
+    let mapper = DeviceMapper::new((*device).clone()).expect("DeviceMapper::new");
+    let driver_pager =
+        Arc::new(DriverPagerImpl::new(mapper.proxy()).await.expect("DriverPagerImpl::new"));
+    let (mut hooks, fs_hooks) = Hooks::new();
+    let fs = FxFilesystemBuilder::new()
+        .driver_pager(Some(driver_pager))
+        .hooks(fs_hooks)
+        .format(device)
+        .await
+        .unwrap();
+    let root_vol = root_volume(fs.clone()).await.unwrap();
+    let store =
+        root_vol.new_volume("test_purge_verity", NewChildStoreOptions::default()).await.unwrap();
+    let mut env = TestEnv::from_store_with_config(
+        fs,
+        store,
+        None,
+        Some((16, 16 * TRANSACTION_METADATA_MAX_AMOUNT)),
+        true,
+    )
+    .await;
+    env.mapper = Some(mapper);
+
+    let verity_options = fio::VerificationOptions {
+        hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+        salt: Some(vec![7, 6, 5, 4]),
+        ..Default::default()
+    };
+
+    // Helper to create, populate, flush, and obtain the cached `Arc<RemoteVmo>` at open_count 0.
+    let prepare_cached_file = |oid: u64, name: &str, data: &[u8]| {
+        let env = &env;
+        let name = name.to_string();
+        let data = data.to_vec();
+        async move {
+            env.client.write_tx(&env.client.make_create_file_tx(oid, &name)).unwrap();
+            let write_vmo =
+                env.get_vmo(oid, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+            stream_write(&write_vmo, 0, &data).await;
+            env.sync(oid).await.unwrap();
+            let vmo_arc = env
+                .remote_vol
+                .node_cache
+                .open_cached_vmos()
+                .into_iter()
+                .find(|v| v.object_id() == oid)
+                .map(|v| (*v).clone())
+                .expect("expected cached RemoteVmo");
+            drop(write_vmo);
+            wait_until(|| async { vmo_arc.open_count() == 0 }).await;
+            vmo_arc
+        }
+    };
+
+    // Part 1: Purge arrives while `enable_verity` is parked in Transitioning and commits.
+    // Tombstoning must wait until both `old` (`pre_commit_ref`) and `replacement` close.
+    let commit_oid = env.client.alloc_object_id().await;
+    let commit_vmo =
+        prepare_cached_file(commit_oid, "verity_purge_commit", b"commit payload").await;
+    env.client
+        .write_tx(&env.client.make_unlink_file_tx(commit_oid, "verity_purge_commit"))
+        .unwrap();
+    env.sync(env.client.root_dir_id).await.unwrap();
+
+    {
+        let commit_guard = env.fs.lock_commits().await;
+        let proxy = env.proxy.clone();
+        let opts = verity_options.clone();
+        let enable_task = fasync::Task::spawn(async move {
+            proxy.enable_verity(commit_oid, &opts).await.unwrap().map_err(zx::Status::err_from_raw)
+        });
+
+        wait_until(|| async { commit_vmo.is_verity_transition() }).await;
+
+        let pre_commit_ref =
+            commit_vmo.clone().try_keep_open().ok().expect("pre-commit try_keep_open should work");
+        let mut get_read_fut = pin!(env.proxy.get_backing_memory(commit_oid, fio::VmoFlags::READ));
+        let mut write_attr_fut = pin!(env.proxy.write_attribute(
+            commit_oid,
+            ffxfs::AttributeTarget::NewExtendedAttribute,
+            &[0x42; 32],
+        ));
+        let mut sync_fut = pin!(env.proxy.sync(commit_oid));
+        assert!(futures::poll!(&mut get_read_fut).is_pending());
+        assert!(futures::poll!(&mut write_attr_fut).is_pending());
+        assert!(futures::poll!(&mut sync_fut).is_pending());
+        fasync::Timer::new(Duration::from_millis(20)).await;
+        assert!(futures::poll!(&mut get_read_fut).is_pending());
+        assert!(futures::poll!(&mut write_attr_fut).is_pending());
+        assert!(futures::poll!(&mut sync_fut).is_pending());
+
+        env.client.write_purge(commit_oid).unwrap();
+        wait_until(|| async { env.remote_vol.node_cache.is_purging(commit_oid) }).await;
+
+        assert_eq!(
+            get_read_fut.await.unwrap().map_err(zx::Status::err_from_raw),
+            Err(zx::Status::NOT_FOUND)
+        );
+        assert_eq!(
+            write_attr_fut.await.unwrap().map_err(zx::Status::err_from_raw),
+            Err(zx::Status::NOT_FOUND)
+        );
+        assert_eq!(
+            sync_fut.await.unwrap().map_err(zx::Status::err_from_raw),
+            Err(zx::Status::NOT_FOUND)
+        );
+
+        drop(commit_guard);
+        enable_task.await.expect("enable_verity commit should succeed");
+
+        // While `pre_commit_ref` is held on the old VMO, purge remains deferred across the
+        // replacement verity VMO.
+        env.fs.graveyard().flush().await;
+        assert!(env.remote_vol.node_cache.is_purging(commit_oid));
+        assert!(
+            env.store.tree().find_value(&ObjectKey::object(commit_oid)).await.unwrap().is_some()
+        );
+
+        drop(pre_commit_ref);
+        drop(commit_vmo);
+        env.wait_object_missing(commit_oid).await;
+        assert!(!env.remote_vol.node_cache.is_purging(commit_oid));
+    }
+
+    // Part 2: Purge arrives while `enable_verity` is parked and rolls back on pre-commit error.
+    // `to_be_purged` must be preserved across rollback and reap once `extra_ref` drops.
+    let rollback_oid = env.client.alloc_object_id().await;
+    let rollback_vmo =
+        prepare_cached_file(rollback_oid, "verity_purge_rollback", b"rollback payload").await;
+    env.client
+        .write_tx(&env.client.make_unlink_file_tx(rollback_oid, "verity_purge_rollback"))
+        .unwrap();
+    env.sync(env.client.root_dir_id).await.unwrap();
+
+    {
+        let fail_next_commit = Arc::new(AtomicBool::new(true));
+        let fail_flag = fail_next_commit.clone();
+        hooks.set_pre_commit(move |_| {
+            if fail_flag.swap(false, Ordering::Relaxed) {
+                return Err(anyhow!(FxfsError::NoSpace));
+            }
+            Ok(())
+        });
+
+        let lock_txn = env
+            .store
+            .new_transaction(
+                lock_keys![LockKey::object(env.store.store_object_id(), rollback_oid)],
+                Options::default(),
+            )
+            .await
+            .unwrap();
+        let proxy = env.proxy.clone();
+        let opts = verity_options.clone();
+        let enable_task = fasync::Task::spawn(async move {
+            proxy
+                .enable_verity(rollback_oid, &opts)
+                .await
+                .unwrap()
+                .map_err(zx::Status::err_from_raw)
+        });
+
+        wait_until(|| async { rollback_vmo.is_verity_transition() }).await;
+        let extra_ref = rollback_vmo
+            .clone()
+            .try_keep_open()
+            .ok()
+            .expect("pre-commit try_keep_open should work");
+
+        env.client.write_purge(rollback_oid).unwrap();
+        wait_until(|| async { env.remote_vol.node_cache.is_purging(rollback_oid) }).await;
+
+        drop(lock_txn);
+        assert_eq!(enable_task.await, Err(zx::Status::NO_SPACE));
+        assert!(!fail_next_commit.load(Ordering::Relaxed));
+        assert!(!rollback_vmo.is_verity_transition());
+        assert!(env.remote_vol.node_cache.is_purging(rollback_oid));
+        assert_eq!(
+            env.proxy
+                .enable_verity(rollback_oid, &verity_options)
+                .await
+                .unwrap()
+                .map_err(zx::Status::err_from_raw),
+            Err(zx::Status::NOT_FOUND)
+        );
+
+        drop(extra_ref);
+        drop(rollback_vmo);
+        env.wait_object_missing(rollback_oid).await;
+        assert!(!env.remote_vol.node_cache.is_purging(rollback_oid));
+    }
+
+    // Part 3: Purge arrives after `replace_for_verity` commits while `old` still holds
+    // `Replaced(Some(keepalive))` and a client holds a child VMO on `replacement`. Verify
+    // tombstoning stays deferred until both drop (covering both drop orders).
+    for drop_old_first in [true, false] {
+        let post_oid = env.client.alloc_object_id().await;
+        let name = if drop_old_first { "verity_post_old_first" } else { "verity_post_repl_first" };
+        let old_vmo = prepare_cached_file(post_oid, name, b"post replace payload").await;
+
+        let commit_guard = env.fs.lock_commits().await;
+        let proxy = env.proxy.clone();
+        let opts = verity_options.clone();
+        let enable_task = fasync::Task::spawn(async move {
+            proxy.enable_verity(post_oid, &opts).await.unwrap().map_err(zx::Status::err_from_raw)
+        });
+        wait_until(|| async { old_vmo.is_verity_transition() }).await;
+        let old_ref =
+            old_vmo.clone().try_keep_open().ok().expect("pre-commit try_keep_open should work");
+        drop(commit_guard);
+        enable_task.await.expect("enable_verity commit should succeed");
+
+        let repl_child = env.get_vmo(post_oid, fio::VmoFlags::READ).await.unwrap();
+        env.client.write_tx(&env.client.make_unlink_file_tx(post_oid, name)).unwrap();
+        env.client.write_purge(post_oid).unwrap();
+        wait_until(|| async { env.remote_vol.node_cache.is_purging(post_oid) }).await;
+
+        if drop_old_first {
+            drop(old_ref);
+            drop(old_vmo);
+            env.fs.graveyard().flush().await;
+            assert!(env.remote_vol.node_cache.is_purging(post_oid));
+            assert!(
+                env.store.tree().find_value(&ObjectKey::object(post_oid)).await.unwrap().is_some()
+            );
+            drop(repl_child);
+        } else {
+            let repl_vmo = env
+                .remote_vol
+                .node_cache
+                .get_cached_vmo_arc_for_test(post_oid)
+                .expect("expected replacement RemoteVmo in cache");
+            assert!(!Arc::ptr_eq(&old_vmo, &repl_vmo));
+            drop(repl_child);
+            wait_until(|| async { repl_vmo.open_count() == 1 }).await;
+            env.fs.graveyard().flush().await;
+            assert!(env.remote_vol.node_cache.is_purging(post_oid));
+            assert!(
+                env.store.tree().find_value(&ObjectKey::object(post_oid)).await.unwrap().is_some()
+            );
+            drop(repl_vmo);
+            drop(old_ref);
+            drop(old_vmo);
+        }
+        env.wait_object_missing(post_oid).await;
+        assert!(!env.remote_vol.node_cache.is_purging(post_oid));
+    }
+
+    // Part 4: Regression test for preempted stale `on_open_count_zero(old)` after
+    // `replace_for_verity` + `mark_purging` + keepalive consumption (`Replaced(None)` while
+    // `replacement` is still open). `on_open_count_zero(old)` must NOT queue `purge_async`
+    // while `replacement` remains open.
+    {
+        let stale_oid = env.client.alloc_object_id().await;
+        let old_vmo =
+            prepare_cached_file(stale_oid, "verity_stale_zero_race", b"stale race payload").await;
+        env.client
+            .write_tx(&env.client.make_unlink_file_tx(stale_oid, "verity_stale_zero_race"))
+            .unwrap();
+        env.sync(env.client.root_dir_id).await.unwrap();
+
+        let commit_guard = env.fs.lock_commits().await;
+        let proxy = env.proxy.clone();
+        let opts = verity_options.clone();
+        let enable_task = fasync::Task::spawn(async move {
+            proxy.enable_verity(stale_oid, &opts).await.unwrap().map_err(zx::Status::err_from_raw)
+        });
+        wait_until(|| async { old_vmo.is_verity_transition() }).await;
+        let old_ref =
+            old_vmo.clone().try_keep_open().ok().expect("pre-commit try_keep_open should work");
+
+        // Mark purging before `replace_for_verity` commits so both `old_vmo` and `replacement`
+        // carry `to_be_purged = true`.
+        env.client.write_purge(stale_oid).unwrap();
+        wait_until(|| async { env.remote_vol.node_cache.is_purging(stale_oid) }).await;
+
+        drop(commit_guard);
+        enable_task.await.expect("enable_verity commit should succeed");
+
+        // Pin `replacement` open via `try_keep_open` while `old_ref` still holds the keepalive,
+        // then drop `old_ref` so `old_vmo` transitions to `open_count == 0`,
+        // `to_be_purged == true`, and `VerityTransitionState::Replaced(None)` while `replacement`
+        // stays open.
+        let repl_vmo = env
+            .remote_vol
+            .node_cache
+            .get_cached_vmo_arc_for_test(stale_oid)
+            .expect("expected replacement RemoteVmo in cache");
+        assert!(!Arc::ptr_eq(&old_vmo, &repl_vmo));
+        let repl_ref =
+            repl_vmo.clone().try_keep_open().ok().expect("replacement keepalive should keep open");
+        drop(old_ref);
+        assert_eq!(old_vmo.open_count(), 0);
+
+        // Simulate a preempted earlier `on_open_count_zero(old_vmo)` resuming now: `old_vmo`
+        // observes `open_count == 0`, `to_be_purged == true`, and `Replaced(None)`, yet must NOT
+        // queue `purge_async` because `is_replaced` is true and `replacement` is still open.
+        env.remote_vol.node_cache.on_open_count_zero_for_test(old_vmo.clone());
+        env.fs.graveyard().flush().await;
+        assert!(env.remote_vol.node_cache.is_purging(stale_oid));
+        assert!(env.store.tree().exists(&ObjectKey::object(stale_oid)).await.unwrap());
+
+        drop(repl_ref);
+        drop(repl_vmo);
+        drop(old_vmo);
+        env.wait_object_missing(stale_oid).await;
+        assert!(!env.remote_vol.node_cache.is_purging(stale_oid));
+    }
+
+    // Part 5: Calling `enable_verity` on an already-purging object returns `NOT_FOUND`.
+    let purging_oid = env.client.alloc_object_id().await;
+    env.client
+        .write_tx(&env.client.make_create_file_tx(purging_oid, "verity_already_purging"))
+        .unwrap();
+    let hold_vmo =
+        env.get_vmo(purging_oid, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+    stream_write(&hold_vmo, 0, b"purging payload").await;
+    env.sync(purging_oid).await.unwrap();
+    env.client
+        .write_tx(&env.client.make_unlink_file_tx(purging_oid, "verity_already_purging"))
+        .unwrap();
+    env.sync(env.client.root_dir_id).await.unwrap();
+    env.client.write_purge(purging_oid).unwrap();
+    wait_until(|| async { env.remote_vol.node_cache.is_purging(purging_oid) }).await;
+
+    assert_eq!(
+        env.proxy
+            .enable_verity(purging_oid, &verity_options)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw),
+        Err(zx::Status::NOT_FOUND)
+    );
+    drop(hold_vmo);
+    env.wait_object_missing(purging_oid).await;
+
+    env.fs.graveyard().flush().await;
+    env.close_and_fsck().await;
 }

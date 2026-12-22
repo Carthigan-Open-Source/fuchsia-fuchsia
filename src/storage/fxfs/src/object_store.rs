@@ -899,6 +899,12 @@ pub trait RemoteStoreHooks: Send + Sync {
         txn_options: Options<'_>,
     ) -> Result<(), Error>;
 
+    /// Called after an object in this store has been tombstoned.
+    async fn did_tombstone_object(&self, _object_id: u64) {}
+
+    /// Called after an object's attribute in this store has been tombstoned.
+    async fn did_tombstone_attribute(&self, _object_id: u64, _attribute_id: AttributeId) {}
+
     /// Returns `true` if there are pending remote transactions that need to be flushed.
     fn has_pending_transactions(&self) -> bool {
         false
@@ -1784,17 +1790,22 @@ impl ObjectStore {
             "Tombstoning object not in graveyard"
         );
         self.key_manager.remove(object_id).await;
-        let _fs;
-        let _guard;
-        let truncate_guard = match truncate_guard {
-            Some(guard) => guard,
-            None => {
-                _fs = self.filesystem();
-                _guard = _fs.truncate_guard(self.store_object_id, object_id).await;
-                &_guard
-            }
-        };
-        self.trim_or_tombstone(object_id, true, txn_options, truncate_guard).await?;
+        {
+            let _fs;
+            let _guard;
+            let truncate_guard = match truncate_guard {
+                Some(guard) => guard,
+                None => {
+                    _fs = self.filesystem();
+                    _guard = _fs.truncate_guard(self.store_object_id, object_id).await;
+                    &_guard
+                }
+            };
+            self.trim_or_tombstone(object_id, true, txn_options, truncate_guard).await?;
+        }
+        if let Some(hooks) = self.remote_store_hooks() {
+            hooks.did_tombstone_object(object_id).await;
+        }
         Ok(())
     }
 
@@ -1957,6 +1968,9 @@ impl ObjectStore {
             if !transaction.mutations().is_empty() {
                 transaction.commit().await?;
             }
+        }
+        if let Some(hooks) = self.remote_store_hooks() {
+            hooks.did_tombstone_attribute(object_id, attribute_id).await;
         }
         Ok(())
     }
@@ -4042,6 +4056,15 @@ impl ObjectStore {
     /// Purges an object that is in the graveyard asynchronously.
     pub fn purge_async(&self, object_id: u64) {
         self.filesystem().queue_tombstone_object(self.store_object_id, object_id);
+    }
+
+    /// Purges an object's attribute that is in the graveyard asynchronously.
+    pub fn purge_attribute_async(&self, object_id: u64, attribute_id: AttributeId) {
+        self.filesystem().ensure_local().graveyard().queue_tombstone_attribute(
+            self.store_object_id,
+            object_id,
+            attribute_id,
+        );
     }
 }
 
