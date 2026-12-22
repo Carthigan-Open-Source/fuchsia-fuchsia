@@ -129,7 +129,6 @@ bool ImagePipeSurfaceDisplay::InitWithProviders(
   display_coordinator_listener_ = std::make_unique<DisplayCoordinatorListener>(
       std::move(listener_server),
       fit::bind_member(this, &ImagePipeSurfaceDisplay::ControllerOnDisplaysChanged),
-      fit::bind_member(this, &ImagePipeSurfaceDisplay::ControllerOnVsync),
       fit::bind_member(this, &ImagePipeSurfaceDisplay::ControllerOnVsync2),
       fit::bind_member(this, &ImagePipeSurfaceDisplay::ControllerOnConfigLatched),
       /* on_client_ownership_change= */ nullptr, *listener_loop_.dispatcher());
@@ -138,13 +137,6 @@ bool ImagePipeSurfaceDisplay::InitWithProviders(
     listener_loop_.Run(zx::time::infinite(), true);
     if (display_connection_exited_)
       return false;
-  }
-  // Opt into split-event `OnConfigLatched` delivery without `OnVsync2` ticks.
-  OneWayResult set_vsync_status =
-      display_coordinator_->SetVsyncEnabled({{.display_id = display_id_, .enabled = false}});
-  if (set_vsync_status.is_error()) {
-    fprintf(stderr, "%s: SetVsyncEnabled failed: %s\n", kTag,
-            set_vsync_status.error_value().FormatDescription().c_str());
   }
   listener_loop_.StartThread("ImagePipeSurfaceDisplay-coordinator-listener", nullptr);
 
@@ -209,14 +201,6 @@ void ImagePipeSurfaceDisplay::AcknowledgeVsyncCookie(
               result.error_value().FormatDescription().c_str());
     }
   }
-}
-
-void ImagePipeSurfaceDisplay::ControllerOnVsync(
-    fuchsia_hardware_display_types::DisplayId, zx::time timestamp,
-    fuchsia_hardware_display::ConfigStamp displayed_config_stamp,
-    fuchsia_hardware_display::VsyncAckCookie cookie) {
-  // Remains only to acknowledge pre-switch buffered legacy `OnVsync` cookies.
-  AcknowledgeVsyncCookie(cookie);
 }
 
 void ImagePipeSurfaceDisplay::ControllerOnVsync2(fuchsia_hardware_display_types::DisplayId,

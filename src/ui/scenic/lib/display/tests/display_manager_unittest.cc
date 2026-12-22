@@ -2122,31 +2122,6 @@ TEST_F(DisplayManagerMockTest, MultiDisplayHeterogeneousVrrAndFixedRateTickModes
               testing::ElementsAre(testing::Pair(1u, false), testing::Pair(2u, true)));
 }
 
-TEST_F(DisplayManagerMockTest, LegacyOnVsyncIsAckedAndIgnored) {
-  static constexpr display::WireDisplayId kDisplayId = {.value = 1};
-  ASSERT_NE(BindDefaultDisplayForTests(kDisplayId), nullptr);
-
-  int tick_calls = 0;
-  int latch_calls = 0;
-  display()->AddVsyncCallback([&](display::DisplayId, zx::time_monotonic) { ++tick_calls; });
-  display()->AddConfigLatchedCallback(
-      [&](display::DisplayId, zx::time_monotonic, WireConfigStamp) { ++latch_calls; });
-  RunLoopUntilIdle();
-
-  const zx::time_monotonic initial_vsync_time = display()->vsync_timing()->last_vsync_time();
-  ASSERT_TRUE(mock_coordinator()
-                  ->listener()
-                  .sync()
-                  ->OnVsync(kDisplayId, zx::time_monotonic(50'000'000), {9u}, {5u})
-                  .ok());
-  EXPECT_TRUE(RunLoopUntilIdle());
-
-  EXPECT_EQ(mock_coordinator()->acknowledge_vsync_count(), 1u);
-  EXPECT_EQ(tick_calls, 0);
-  EXPECT_EQ(latch_calls, 0);
-  EXPECT_EQ(display()->vsync_timing()->last_vsync_time(), initial_vsync_time);
-}
-
 TEST_F(DisplayManagerMockTest, OnConfigLatchedNotifiesLatchCallbacksAndEdgeCallback) {
   static constexpr display::WireDisplayId kDisplayId = {.value = 1};
   ASSERT_NE(BindDefaultDisplayForTests(kDisplayId, /*is_vrr=*/true), nullptr);

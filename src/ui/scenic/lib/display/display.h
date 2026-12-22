@@ -76,8 +76,7 @@ class Display {
   void RemoveConfigLatchedCallback(CallbackId id);
 
   // Installed by `DisplayManager`. Setting a non-null requester immediately invokes it once with
-  // the current demand (this is Scenic's split-mode opt-in). Later invocations happen only when
-  // demand changes (deduped).
+  // the current demand. Later invocations happen only when demand changes (deduped).
   using VsyncEnabledRequester = fit::function<void(bool enabled)>;
   void SetVsyncEnabledRequester(VsyncEnabledRequester requester);
 
@@ -186,7 +185,7 @@ class Display {
   VsyncEnabledRequester vsync_enabled_requester_;
   // Last value sent to `vsync_enabled_requester_` (distinct from `vsync_ticks_requested_` so
   // `SetVsyncEnabledRequester()` resets this to `std::nullopt` and always emits the initial
-  // split-mode opt-in call, including `SetVsyncEnabled(false)` in `kOnDemand` mode where
+  // demand state, including `SetVsyncEnabled(false)` in `kOnDemand` mode where
   // `vsync_ticks_requested_` is already `false`).
   std::optional<bool> last_requested_vsync_enabled_;
   // Separate baselines for VRR `VrrVsyncEstimator` so a small hardware phase offset between

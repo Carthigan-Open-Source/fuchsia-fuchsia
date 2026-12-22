@@ -99,12 +99,6 @@ class CoordinatorListener final
       displays_.erase(display::DisplayId(display_id));
     }
   }
-  // Remains only to acknowledge pre-switch buffered legacy `OnVsync` cookies.
-  void OnVsync(OnVsyncRequestView request, OnVsyncCompleter::Sync& completer) override {
-    if (display::VsyncAckCookie(request->cookie) != display::kInvalidVsyncAckCookie) {
-      pending_vsync_cookie_ = display::VsyncAckCookie(request->cookie);
-    }
-  }
   void OnVsync2(OnVsync2RequestView request, OnVsync2Completer::Sync& completer) override {
     vsync_count_++;
     if (display::VsyncAckCookie(request->cookie) != display::kInvalidVsyncAckCookie) {

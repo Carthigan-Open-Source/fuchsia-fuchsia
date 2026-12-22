@@ -1364,8 +1364,8 @@ void Client::SubmitConfig() {
 
       // This is subtle. Compute the config stamp for this config as the *earliest* stamp of any
       // `Image` that appears on a `Layer` in this config. The goal is to satisfy the contract of
-      // the `displayed_config_stamp` field of `CoordinatorListener.OnVsync()`, which returns the
-      // config stamp of the latest *fully applied* config. For example, a config is not fully
+      // the `latched_config_stamp` field of `CoordinatorListener.OnConfigLatched()`, which returns
+      // the config stamp of the latest *fully applied* config. For example, a config is not fully
       // applied if one of the images in the config is still waiting on a fence, even if the other
       // images in the config have appeared on-screen.
       //

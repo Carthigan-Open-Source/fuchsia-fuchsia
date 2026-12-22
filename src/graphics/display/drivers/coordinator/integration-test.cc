@@ -113,7 +113,6 @@ TestDisplayInfo TestDisplayInfo::From(
 class TestClientState {
  public:
   enum class EventKind : uint8_t {
-    kLegacyVsync,
     kVsync2,
     kConfigLatched,
   };
@@ -125,7 +124,6 @@ class TestClientState {
 
   // The returned count is guaranteed to be monotonically increasing across the
   // instance's lifetime.
-  uint64_t vsync_count() const;
   uint64_t vsync2_count() const;
   uint64_t config_latched_count() const;
 
@@ -155,9 +153,6 @@ class TestClientState {
   void OnDisplaysChanged(std::span<const fuchsia_hardware_display::wire::Info> added_displays,
                          std::span<const display::DisplayId> removed_display_ids);
   void OnClientOwnershipChange(bool has_ownership);
-  void OnVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
-               display::ConfigStamp displayed_config_stamp,
-               display::VsyncAckCookie vsync_ack_cookie);
   void OnVsync2(display::DisplayId display_id, zx::time_monotonic timestamp,
                 display::VsyncAckCookie vsync_ack_cookie);
   void OnConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
@@ -169,7 +164,6 @@ class TestClientState {
 
   std::vector<TestDisplayInfo> connected_displays_ __TA_GUARDED(mutex_);
   bool has_display_ownership_ __TA_GUARDED(mutex_) = false;
-  uint64_t vsync_count_ TA_GUARDED(mutex_) = 0;
   uint64_t vsync2_count_ __TA_GUARDED(mutex_) = 0;
   uint64_t config_latched_count_ __TA_GUARDED(mutex_) = 0;
   display::VsyncAckCookie last_vsync2_ack_cookie_ __TA_GUARDED(mutex_) =
@@ -177,11 +171,6 @@ class TestClientState {
   display::ConfigStamp last_latched_config_stamp_ __TA_GUARDED(mutex_);
   std::vector<EventKind> event_log_ __TA_GUARDED(mutex_);
 };
-
-uint64_t TestClientState::vsync_count() const {
-  std::lock_guard lock(mutex_);
-  return vsync_count_;
-}
 
 uint64_t TestClientState::vsync2_count() const {
   std::lock_guard lock(mutex_);
@@ -250,14 +239,6 @@ void TestClientState::OnDisplaysChanged(
 void TestClientState::OnClientOwnershipChange(bool has_ownership) {
   std::lock_guard lock(mutex_);
   has_display_ownership_ = has_ownership;
-}
-
-void TestClientState::OnVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
-                              display::ConfigStamp displayed_config_stamp,
-                              display::VsyncAckCookie vsync_ack_cookie) {
-  std::lock_guard lock(mutex_);
-  ++vsync_count_;
-  event_log_.push_back(EventKind::kLegacyVsync);
 }
 
 void TestClientState::OnVsync2(display::DisplayId display_id, zx::time_monotonic timestamp,
@@ -432,7 +413,6 @@ class TestFidlClient {
   // Must outlive `coordinator_listener_binding_`.
   MockCoordinatorListener coordinator_listener_{
       fit::bind_member<&TestClientState::OnDisplaysChanged>(&state_),
-      fit::bind_member<&TestClientState::OnVsync>(&state_),
       fit::bind_member<&TestClientState::OnClientOwnershipChange>(&state_),
       fit::bind_member<&TestClientState::OnVsync2>(&state_),
       fit::bind_member<&TestClientState::OnConfigLatched>(&state_)};
@@ -454,13 +434,14 @@ TestFidlClient::~TestFidlClient() {
     coordinator_listener_binding_->Unbind();
     // The Unbind() above will prevent starting any new dispatches, but previously-started
     // dispatches can still be in-flight. For this reason we must fence the Bind's dispatcher thread
-    // before we delete stuff used during dispatch such as on_vsync_callback_.
+    // before we delete stuff used during dispatch such as on_vsync2_callback_ and
+    // on_config_latched_callback_.
     libsync::Completion done;
     zx::result<> post_task_result = display::PostTask<display_coordinator::kDisplayTaskTargetSize>(
         *coordinator_listener_dispatcher_, [&done] { done.Signal(); });
     ZX_ASSERT(post_task_result.is_ok());
     done.Wait();
-    // Now it's safe to delete on_vsync_callback_ (for example).
+    // Now it's safe to delete on_vsync2_callback_ and on_config_latched_callback_.
   }
 }
 
@@ -2795,7 +2776,7 @@ TEST_F(IntegrationTest, SetLayerPrimaryAlphaOnUnconfiguredLayerDisconnects) {
   EXPECT_STATUS(zx::error(ZX_ERR_PEER_CLOSED), get_stamp_result);
 }
 
-TEST_F(IntegrationTest, SplitClientReceivesConfigLatchedOnceAndNoLegacyVsync) {
+TEST_F(IntegrationTest, VsyncDisabledClientReceivesConfigLatchedOnceAndNoVsync2) {
   std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
       &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
   WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
@@ -2838,11 +2819,10 @@ TEST_F(IntegrationTest, SplitClientReceivesConfigLatchedOnceAndNoLegacyVsync) {
 
   EXPECT_EQ(2u, primary_client->state().config_latched_count());
   EXPECT_EQ(kStamp2, primary_client->state().last_latched_config_stamp());
-  EXPECT_EQ(0u, primary_client->state().vsync_count());
   EXPECT_EQ(0u, primary_client->state().vsync2_count());
 }
 
-TEST_F(IntegrationTest, SplitClientVsyncEnabledReceivesVsync2) {
+TEST_F(IntegrationTest, ClientVsyncEnabledReceivesVsync2) {
   std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
       &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
   WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
@@ -2868,7 +2848,6 @@ TEST_F(IntegrationTest, SplitClientVsyncEnabledReceivesVsync2) {
   EXPECT_EQ(1u, primary_client->state().config_latched_count());
   EXPECT_EQ(kStamp1, primary_client->state().last_latched_config_stamp());
   EXPECT_EQ(kNumTicks, primary_client->state().vsync2_count());
-  EXPECT_EQ(0u, primary_client->state().vsync_count());
 
   // Latch must precede the first OnVsync2 of the coinciding edge.
   std::vector<TestClientState::EventKind> events = primary_client->state().event_log();
@@ -2893,7 +2872,6 @@ TEST_F(IntegrationTest, SplitClientVsyncEnabledReceivesVsync2) {
   WaitUntil([&]() { return primary_client->state().config_latched_count() >= 2; });
 
   EXPECT_EQ(kNumTicks, primary_client->state().vsync2_count());
-  EXPECT_EQ(0u, primary_client->state().vsync_count());
 }
 
 TEST_F(IntegrationTest, SetVsyncEnabledUnknownDisplayIgnored) {
@@ -2914,7 +2892,6 @@ TEST_F(IntegrationTest, SetVsyncEnabledUnknownDisplayIgnored) {
       [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
   TriggerDisplayEngineVsync();
   WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
-
   // Commit and latch a second configuration to fence any `OnVsync2` that could
   // have been queued after `kStamp1`'s `OnConfigLatched` on the first tick.
   const display::DriverConfigStamp stamp1_driver = DisplayEngineSubmittedConfigStamp();
@@ -2926,7 +2903,6 @@ TEST_F(IntegrationTest, SetVsyncEnabledUnknownDisplayIgnored) {
   WaitUntil([&]() { return primary_client->state().config_latched_count() >= 2; });
   EXPECT_EQ(2u, primary_client->state().config_latched_count());
   EXPECT_EQ(kStamp2, primary_client->state().last_latched_config_stamp());
-  EXPECT_EQ(0u, primary_client->state().vsync_count());
   EXPECT_EQ(0u, primary_client->state().vsync2_count());
 }
 
@@ -2964,7 +2940,6 @@ TEST_F(IntegrationTest, SetVsyncEnabledByNonOwnerAppliesOnOwnershipGain) {
   WaitUntil([&]() { return virtcon_client->state().vsync2_count() >= 1; });
   EXPECT_EQ(1u, virtcon_client->state().vsync2_count());
   EXPECT_EQ(0u, virtcon_client->state().config_latched_count());
-  EXPECT_EQ(0u, virtcon_client->state().vsync_count());
 
   // Virtcon now commits a config and receives OnConfigLatched + OnVsync2.
   zx::result<display::LayerId> virtcon_layer =
@@ -2982,10 +2957,9 @@ TEST_F(IntegrationTest, SetVsyncEnabledByNonOwnerAppliesOnOwnershipGain) {
   });
   EXPECT_EQ(kVirtconStamp, virtcon_client->state().last_latched_config_stamp());
   EXPECT_EQ(2u, virtcon_client->state().vsync2_count());
-  EXPECT_EQ(0u, virtcon_client->state().vsync_count());
 }
 
-TEST_F(IntegrationTest, SplitClientReceivesConfigLatchedAfterLosingOwnership) {
+TEST_F(IntegrationTest, ClientReceivesConfigLatchedAfterLosingOwnership) {
   std::unique_ptr<TestFidlClient> virtcon_client = OpenCoordinatorTestFidlClient(
       &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kVirtcon);
   WaitUntil([&]() { return virtcon_client->state().has_display_ownership(); });
@@ -3014,7 +2988,6 @@ TEST_F(IntegrationTest, SplitClientReceivesConfigLatchedAfterLosingOwnership) {
   EXPECT_EQ(1u, virtcon_client->state().config_latched_count());
   EXPECT_EQ(kVirtconStamp, virtcon_client->state().last_latched_config_stamp());
   EXPECT_EQ(0u, virtcon_client->state().vsync2_count());
-  EXPECT_EQ(0u, virtcon_client->state().vsync_count());
 }
 
 TEST_F(IntegrationTest, ImagesRetiredOnlyOnLatch) {
@@ -3116,7 +3089,6 @@ TEST_F(IntegrationTest, Vsync2AckThrottling) {
   WaitUntil([&]() {
     return primary_client->state().vsync2_count() >= kThrottleWatermark + kThrottleBufferSize;
   });
-  EXPECT_EQ(0u, primary_client->state().vsync_count());
 }
 
 }  // namespace

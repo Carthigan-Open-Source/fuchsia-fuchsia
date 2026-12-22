@@ -12,11 +12,10 @@ namespace display {
 
 DisplayCoordinatorListener::DisplayCoordinatorListener(
     fidl::ServerEnd<fuchsia_hardware_display::CoordinatorListener> coordinator_listener_server,
-    OnDisplaysChangedCallback on_displays_changed, OnVsyncCallback on_vsync,
+    OnDisplaysChangedCallback on_displays_changed,
     OnClientOwnershipChangeCallback on_client_ownership_change, OnVsync2Callback on_vsync2,
     OnConfigLatchedCallback on_config_latched)
     : on_displays_changed_(std::move(on_displays_changed)),
-      on_vsync_(std::move(on_vsync)),
       on_client_ownership_change_(std::move(on_client_ownership_change)),
       on_vsync2_(std::move(on_vsync2)),
       on_config_latched_(std::move(on_config_latched)),
@@ -29,14 +28,6 @@ void DisplayCoordinatorListener::OnDisplaysChanged(OnDisplaysChangedRequestView 
                                                    OnDisplaysChangedCompleter::Sync& completer) {
   if (on_displays_changed_) {
     on_displays_changed_(request->added, request->removed);
-  }
-}
-
-void DisplayCoordinatorListener::OnVsync(OnVsyncRequestView request,
-                                         OnVsyncCompleter::Sync& completer) {
-  if (on_vsync_) {
-    on_vsync_(request->display_id, zx::time_monotonic(request->timestamp),
-              request->displayed_config_stamp, request->cookie);
   }
 }
 

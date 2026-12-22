@@ -677,8 +677,7 @@ impl App {
                 self.strategy.handle_new_display_coordinator(provider).await;
             }
             MessageInternal::DisplayCoordinatorListenerRequest(request) => match request {
-                CoordinatorListenerRequest::OnVsync { display_id, .. }
-                | CoordinatorListenerRequest::OnVsync2 { display_id, .. }
+                CoordinatorListenerRequest::OnVsync2 { display_id, .. }
                 | CoordinatorListenerRequest::OnConfigLatched { display_id, .. } => {
                     if let Some(view_key) =
                         self.strategy.get_visible_view_key_for_display(display_id.into())
@@ -691,15 +690,10 @@ impl App {
                         // Log it to help run down why that is.
                         eprintln!("vsync for display {:?} with no view", display_id);
                     }
-                    match request {
-                        CoordinatorListenerRequest::OnVsync { cookie, .. }
-                        | CoordinatorListenerRequest::OnVsync2 { cookie, .. }
-                            if cookie.value
-                                != fidl_fuchsia_hardware_display_types::INVALID_DISP_ID =>
-                        {
-                            self.strategy.acknowledge_vsync(cookie.value);
-                        }
-                        _ => {}
+                    if let CoordinatorListenerRequest::OnVsync2 { cookie, .. } = request
+                        && cookie.value != fidl_fuchsia_hardware_display_types::INVALID_DISP_ID
+                    {
+                        self.strategy.acknowledge_vsync(cookie.value);
                     }
                 }
 
@@ -1564,7 +1558,6 @@ mod tests {
     #[fasync::run_singlethreaded(test)]
     async fn test_handle_message_no_visible_view_acks_only_nonzero_cookies() {
         const TEST_DISPLAY_ID: DisplayId = DisplayId(42);
-        const LEGACY_COOKIE: u64 = 55;
         const VSYNC2_COOKIE: u64 = 88;
 
         let (sender, mut receiver) = unbounded::<MessageInternal>();
@@ -1581,23 +1574,6 @@ mod tests {
 
         let (_listener_proxy, listener_stream) =
             create_proxy_and_stream::<CoordinatorListenerMarker>();
-
-        // Legacy `OnVsync` with a non-zero cookie is acknowledged even with no visible view.
-        app.handle_message(MessageInternal::DisplayCoordinatorListenerRequest(
-            CoordinatorListenerRequest::OnVsync {
-                display_id: TEST_DISPLAY_ID.into(),
-                timestamp: zx::MonotonicInstant::from_nanos(1_000_000),
-                displayed_config_stamp: ConfigStamp { value: 1 },
-                cookie: VsyncAckCookie { value: LEGACY_COOKIE },
-                control_handle: listener_stream.control_handle(),
-            },
-        ))
-        .await
-        .expect("handle OnVsync");
-        assert!(matches!(
-            coordinator_stream.next().await,
-            Some(Ok(CoordinatorRequest::AcknowledgeVsync { cookie: LEGACY_COOKIE, .. }))
-        ));
 
         // `OnVsync2` with `INVALID_DISP_ID` (0) and `OnConfigLatched` send no `AcknowledgeVsync`.
         app.handle_message(MessageInternal::DisplayCoordinatorListenerRequest(

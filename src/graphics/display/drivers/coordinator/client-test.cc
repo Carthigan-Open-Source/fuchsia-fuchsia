@@ -78,7 +78,6 @@ class MockCoordinatorListener
     }
   }
 
-  void OnVsync(OnVsyncRequestView request, OnVsyncCompleter::Sync& completer) override {}
   void OnVsync2(OnVsync2RequestView request, OnVsync2Completer::Sync& completer) override {
     latest_vsync_display_id_ = display::DisplayId(request->display_id);
     latest_vsync_timestamp_ = zx::time_monotonic(request->timestamp);
@@ -1347,8 +1346,9 @@ TEST_F(MultiDisplayClientTest, SubmitConfigStalledDisplay1AndReadyDisplay2Record
   }
   CommitConfig(display::ConfigStamp(2));
 
-  // Route VSyncs through Controller::OnDisplayVsync() and ClientSet::DispatchOnDisplayConfigLatched():
-  // display 1 should report stamp 1 (stalled on old image), display 2 should report stamp 2.
+  // Route VSyncs through Controller::OnDisplayVsync() and
+  // ClientSet::DispatchOnDisplayConfigLatched(): display 1 should report stamp 1 (stalled on old
+  // image), display 2 should report stamp 2.
   controller_->OnDisplayVsync(kDisplay1, zx::time_monotonic(100), d1_driver_stamp);
   controller_->OnDisplayVsync(kDisplay2, zx::time_monotonic(200), d2_driver_stamp);
   driver_runtime_.RunUntilIdle();

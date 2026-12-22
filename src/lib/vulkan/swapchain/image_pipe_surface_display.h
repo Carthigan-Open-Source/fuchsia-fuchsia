@@ -72,9 +72,6 @@ class ImagePipeSurfaceDisplay final
   void AcknowledgeVsyncCookie(fuchsia_hardware_display::VsyncAckCookie cookie);
   void ControllerOnDisplaysChanged(std::vector<fuchsia_hardware_display::Info>,
                                    std::vector<fuchsia_hardware_display_types::DisplayId>);
-  void ControllerOnVsync(fuchsia_hardware_display_types::DisplayId, zx::time timestamp,
-                         fuchsia_hardware_display::ConfigStamp displayed_config_stamp,
-                         fuchsia_hardware_display::VsyncAckCookie cookie);
   void ControllerOnVsync2(fuchsia_hardware_display_types::DisplayId, zx::time timestamp,
                           fuchsia_hardware_display::VsyncAckCookie cookie);
   void ControllerOnConfigLatched(fuchsia_hardware_display_types::DisplayId, zx::time timestamp,
