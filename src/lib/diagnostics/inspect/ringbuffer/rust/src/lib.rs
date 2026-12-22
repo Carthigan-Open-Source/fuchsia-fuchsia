@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Wire format, framing, and circular-buffer primitives for the Inspect `"RB01"` binary ring
-//! buffer stored inside an Inspect `BlobProperty`.
+//! Writer ([`RingBuffer`]) and wire-format primitives for the Inspect `"RB01"` binary ring buffer
+//! stored inside an Inspect `BlobProperty`.
 //!
 //! # Layout
 //!
@@ -37,6 +37,7 @@ mod writer;
 pub use error::{ReadError, WriteError};
 pub use format::{HEADER_MAGIC, HEADER_SIZE, MAX_CAPACITY, RingBufferHeader};
 pub use varint::{MAX_RECORD_SIZE, MAX_VARINT_BYTES};
+pub use writer::RingBuffer;
 
 /// Internal helpers exposed solely for benchmarks (not part of the public API).
 #[doc(hidden)]

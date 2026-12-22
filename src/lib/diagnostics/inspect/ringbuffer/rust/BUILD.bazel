@@ -34,6 +34,7 @@ rustc_library(
     # Keep intra-package visibility explicit so bazel2gn emits `visibility = [ ":*" ]`.
     visibility = [":__pkg__"],
     deps = [
+        "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
         "//third_party/rust_crates/vendor:thiserror",
         "//third_party/rust_crates/vendor:zerocopy",
     ],

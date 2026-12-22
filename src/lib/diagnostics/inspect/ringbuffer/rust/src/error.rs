@@ -68,7 +68,7 @@ pub enum ReadError {
 
 /// Errors returned when initializing or writing to an `"RB01"` ring buffer.
 #[non_exhaustive]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum WriteError {
     /// Checked offset, length, or index arithmetic overflowed.
     #[error("arithmetic overflow while computing circular write bounds")]
@@ -94,6 +94,10 @@ pub enum WriteError {
     #[error("evicted record length {evicted_bytes} exceeds used bytes {used_bytes}")]
     EvictionExceedsUsedBytes { evicted_bytes: u32, used_bytes: u32 },
 
+    /// The underlying Inspect `BlobProperty` operation failed.
+    #[error("inspect blob operation failed: {0}")]
+    Inspect(#[source] fuchsia_inspect::Error),
+
     /// A record's varint length prefix encountered during eviction was invalid.
     #[error("invalid record length prefix during eviction: {0}")]
     InvalidRecordLengthPrefix(#[source] ReadError),
@@ -102,6 +106,11 @@ pub enum WriteError {
     #[error("internal ring buffer invariant failed")]
     InvariantFailed,
 
+    /// The backing `BlobProperty` was a no-op (for example, from a no-op `Inspector` or failed
+    /// allocation).
+    #[error("backing blob property is a no-op")]
+    NoOp,
+
     /// The encoded record frame (varint length prefix plus payload) exceeded `capacity`.
     #[error("encoded record length {encoded_length} exceeds capacity {capacity}")]
     RecordExceedsCapacity { encoded_length: usize, capacity: u32 },
@@ -109,6 +118,10 @@ pub enum WriteError {
     /// The record payload length exceeded [`crate::MAX_RECORD_SIZE`].
     #[error("record length {length} exceeds maximum record size {max_record_size}")]
     RecordTooLarge { length: usize, max_record_size: usize },
+
+    /// The requested usable payload capacity was zero bytes.
+    #[error("ring buffer capacity must be non-zero")]
+    ZeroCapacity,
 }
 
 /// Internal errors returned by `pub(crate)` header-transition and circular-slice write helpers.
