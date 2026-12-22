@@ -31,7 +31,7 @@ group("bootfs-tests") {
     "//src/bringup:bazel_bootfs_tests",
     "//src/bringup/bin/critical-services/crashsvc:crashsvc-test-bootfs-test",
     "//src/devices:bazel_bootfs_tests",
-    "//src/lib/elf-search/test:elf-search-bootfs-test",
+    "//src/lib:bazel_bootfs_tests",
     "//src/sysmem:bazel_bootfs_tests",
     "//src/zircon:bazel_bootfs_tests",
     "//src/zircon/tests/job-policy:policy-bootfs-test",

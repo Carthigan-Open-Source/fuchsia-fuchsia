@@ -2,48 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/test.gni")
-import("//build/testing/bootfs_test.gni")
-
 group("test") {
   testonly = true
   deps = [ ":elf-search-test-pkg" ]
-}
-
-test("elf-search") {
-  if (is_fuchsia) {
-    fdio_config = [ "//build/config/fuchsia:fdio_config" ]
-    if (configs + fdio_config - fdio_config != configs) {
-      configs -= fdio_config
-    }
-  }
-  sources = [ "elf-search-test.cc" ]
-  deps = [
-    "..",
-    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
-    "//sdk/lib/component/incoming/cpp",
-    "//sdk/lib/fdio",
-    "//src/lib/elfldltl",
-    "//src/zircon/testing/maybe-standalone-test",
-    "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/test-utils",
-    "//zircon/system/ulib/zx",
-    "//zircon/system/ulib/zxtest",
-  ]
-  data_deps = [ ":elf-search-test-helper" ]
-}
-
-bootfs_test("elf-search-bootfs-test") {
-  name = "elf-search"
-  deps = [ ":elf-search" ]
-}
-
-fuchsia_unittest_package("elf-search-test-pkg") {
-  package_name = "elf-search-test"
-  manifest = "meta/elf-search-test.cml"
-  test_type = "system"
-  deps = [ ":elf-search" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -72,6 +33,7 @@ fuchsia_unittest_package("elf-search-test-pkg") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 executable("elf-search-test-helper") {
+  testonly = true
   sources = [ "helper.cc" ]
   if (is_fuchsia) {
     configs -= [ "//build/config/fuchsia:fdio_config" ]
@@ -79,4 +41,54 @@ executable("elf-search-test-helper") {
     configs -= []
   }
   visibility = [ ":*" ]
+}
+
+cc_test_executable("elf-search") {
+  sources = [ "elf-search-test.cc" ]
+  if (is_fuchsia) {
+    configs -= [ "//build/config/fuchsia:fdio_config" ]
+  } else {
+    configs -= []
+  }
+  deps = [
+    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/fdio",
+    "//src/lib/elf-search",
+    "//src/lib/elfldltl",
+    "//src/zircon/testing/maybe-standalone-test",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/test-utils",
+    "//zircon/system/ulib/zx",
+    "//zircon/system/ulib/zxtest",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+renamed_binary("elf-search_packaged") {
+  testonly = true
+  source = "$root_out_dir/elf-search"
+  source_deps = [ ":elf-search" ]
+  dest = "test/elf-search"
+}
+
+fuchsia_component_manifest("elf-search-test_manifest") {
+  testonly = true
+  component_name = "elf-search-test"
+  manifest = "meta/elf-search-test.cml"
+}
+
+fuchsia_test_component("elf-search-test-component") {
+  cm_label = ":elf-search-test_manifest"
+  test_type = "system"
+  deps = [
+    ":elf-search-test-helper",
+    ":elf-search_packaged",
+  ]
+}
+
+fuchsia_test_package("elf-search-test-pkg") {
+  package_name = "elf-search-test-gn"
+  test_components = [ ":elf-search-test-component" ]
 }

@@ -3,15 +3,103 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
 fx_cc_binary(
     name = "elf-search-test-helper",
+    testonly = True,
     srcs = ["helper.cc"],
     disable_build_flags = select({
         "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
         "//conditions:default": [],
     }),
     visibility = ["//visibility:private"],
+)
+
+fx_packaged_binary(
+    name = "elf-search-test-helper_packaged",
+    testonly = True,
+    binary = ":elf-search-test-helper",
+    binary_name = "elf-search-test-helper",
+    install_root = "bin/",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "elf-search",
+    srcs = ["elf-search-test.cc"],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//src/lib/elf-search",
+        "//src/lib/elfldltl",
+        "//src/zircon/testing/maybe-standalone-test",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/test-utils",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "elf-search_packaged",
+    testonly = True,
+    binary = ":elf-search",
+    binary_name = "elf-search",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "elf-search-test_manifest",
+    testonly = True,
+    component_name = "elf-search-test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/elf:create_raw_processes.shard.cml",
+    ],
+    manifest = "meta/elf-search-test.cml",
+)
+
+fx_test_component(
+    name = "elf-search-test-component",
+    compiled_manifest = ":elf-search-test_manifest",
+    test_type = "system",
+    deps = [
+        ":elf-search-test-helper_packaged",
+        ":elf-search_packaged",
+    ],
+)
+
+fx_package(
+    name = "elf-search-test-pkg",
+    package_name = "elf-search-test",
+    test_components = [":elf-search-test-component"],
+)
+
+fx_test(
+    name = "elf-search-test",
+    package = ":elf-search-test-pkg",
+)
+
+fx_bootfs_test(
+    name = "elf-search-bootfs-test",
+    binary = ":elf-search",
+    test_name = "elf-search",
+    visibility = ["//src/bringup/tests:__pkg__"],
 )

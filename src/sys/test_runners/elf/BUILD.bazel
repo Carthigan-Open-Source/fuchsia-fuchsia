@@ -21,6 +21,7 @@ exports_files(
     ["create_raw_processes.shard.cml"],
     visibility = [
         "//sdk/rust/zx:__pkg__",
+        "//src/lib/elf-search/test:__pkg__",
         "//src/memory/stacktrack/collector:__pkg__",
         "//src/sys/lib/elf_runner:__pkg__",
         "//zircon/system/ulib/zx/test:__pkg__",
