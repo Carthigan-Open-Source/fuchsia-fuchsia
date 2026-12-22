@@ -4272,6 +4272,101 @@ TEST(GetsockoptTruncationTest, RcvTimeo) {
   VerifyGetsockoptTruncation(fd.get(), SOL_SOCKET, SO_RCVTIMEO, sizeof(struct timeval));
 }
 
+void VerifyDefaultPeerCred(int fd) {
+  struct ucred cred = {.pid = 123, .uid = 456, .gid = 789};
+  socklen_t cred_len = sizeof(cred);
+  ASSERT_THAT(getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len), SyscallSucceeds());
+  EXPECT_EQ(cred_len, sizeof(cred));
+  EXPECT_EQ(cred.pid, 0);
+  EXPECT_EQ(cred.uid, std::numeric_limits<uid_t>::max());
+  EXPECT_EQ(cred.gid, std::numeric_limits<gid_t>::max());
+
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyGetsockoptTruncation(fd, SOL_SOCKET, SO_PEERCRED, sizeof(struct ucred)));
+
+  socklen_t neg_len = static_cast<socklen_t>(-1);
+  EXPECT_THAT(getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &neg_len),
+              SyscallFailsWithErrno(EINVAL));
+
+  socklen_t zero_len = 0;
+  EXPECT_THAT(getsockopt(fd, SOL_SOCKET, SO_PEERCRED, nullptr, &zero_len), SyscallSucceeds());
+  EXPECT_EQ(zero_len, 0u);
+
+  socklen_t null_len = sizeof(cred);
+  EXPECT_THAT(getsockopt(fd, SOL_SOCKET, SO_PEERCRED, nullptr, &null_len),
+              SyscallFailsWithErrno(EFAULT));
+
+  EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, sizeof(cred)),
+              SyscallFailsWithErrno(ENOPROTOOPT));
+}
+
+TEST(InetSocket, GetPeerCred) {
+  for (int domain : {AF_INET, AF_INET6}) {
+    struct sockaddr_storage loopback = {};
+    socklen_t loopback_len = 0;
+    if (domain == AF_INET) {
+      auto* addr = reinterpret_cast<struct sockaddr_in*>(&loopback);
+      addr->sin_family = AF_INET;
+      addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      loopback_len = sizeof(*addr);
+    } else {
+      auto* addr = reinterpret_cast<struct sockaddr_in6*>(&loopback);
+      addr->sin6_family = AF_INET6;
+      addr->sin6_addr = in6addr_loopback;
+      loopback_len = sizeof(*addr);
+    }
+
+    for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+      SCOPED_TRACE(testing::Message()
+                   << "domain=" << (domain == AF_INET ? "AF_INET" : "AF_INET6")
+                   << " type=" << (type == SOCK_STREAM ? "SOCK_STREAM" : "SOCK_DGRAM"));
+
+      // Unconnected socket.
+      fbl::unique_fd server(socket(domain, type, 0));
+      ASSERT_TRUE(server.is_valid()) << strerror(errno);
+      ASSERT_NO_FATAL_FAILURE(VerifyDefaultPeerCred(server.get()));
+
+      // Bound and connected loopback pair (plus accepted peer for TCP).
+      struct sockaddr_storage addr = loopback;
+      socklen_t addr_len = loopback_len;
+      ASSERT_THAT(bind(server.get(), reinterpret_cast<const struct sockaddr*>(&addr), addr_len),
+                  SyscallSucceeds());
+      ASSERT_THAT(getsockname(server.get(), reinterpret_cast<struct sockaddr*>(&addr), &addr_len),
+                  SyscallSucceeds());
+      if (type == SOCK_STREAM) {
+        ASSERT_THAT(listen(server.get(), 1), SyscallSucceeds());
+      }
+
+      fbl::unique_fd client(socket(domain, type, 0));
+      ASSERT_TRUE(client.is_valid()) << strerror(errno);
+      ASSERT_THAT(connect(client.get(), reinterpret_cast<const struct sockaddr*>(&addr), addr_len),
+                  SyscallSucceeds());
+
+      ASSERT_NO_FATAL_FAILURE(VerifyDefaultPeerCred(server.get()));
+      ASSERT_NO_FATAL_FAILURE(VerifyDefaultPeerCred(client.get()));
+
+      if (type == SOCK_STREAM) {
+        fbl::unique_fd accepted(accept(server.get(), nullptr, nullptr));
+        ASSERT_TRUE(accepted.is_valid()) << strerror(errno);
+        ASSERT_NO_FATAL_FAILURE(VerifyDefaultPeerCred(accepted.get()));
+      }
+    }
+  }
+}
+
+TEST(PacketSocket, GetPeerCred) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_NET_RAW}));
+  fbl::unique_fd packet(socket(AF_PACKET, SOCK_RAW, 0));
+  ASSERT_TRUE(packet.is_valid()) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(VerifyDefaultPeerCred(packet.get()));
+}
+
+TEST(NetlinkSocket, GetPeerCred) {
+  fbl::unique_fd netlink(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE));
+  ASSERT_TRUE(netlink.is_valid()) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(VerifyDefaultPeerCred(netlink.get()));
+}
+
 class ScmCredentialsTest : public testing::Test {
  protected:
   void SetUp() override {
