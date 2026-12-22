@@ -6,11 +6,15 @@
 
 #include <lib/async/cpp/time.h>
 #include <lib/async/default.h>
+#include <lib/fpromise/single_threaded_executor.h>
+#include <lib/inspect/cpp/inspect.h>
+#include <lib/inspect/cpp/reader.h>
 #include <lib/syslog/cpp/log_level.h>
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
 
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -4857,6 +4861,218 @@ TEST_F(FrameSchedulerTest, SetVsyncTimingSwitchesSchedulingModeBetweenVrrAndFixe
   local_scheduler.NotifyExpectedPresent(kSessionId, Now() + zx::msec(10), zx::usec(8334),
                                         /*schedule_asap=*/true);
   EXPECT_EQ(expected_present_count, 2u);
+}
+
+TEST_F(FrameSchedulerTest, ReportsLazyInspectProperties) {
+  inspect::Inspector inspector;
+  std::optional<DefaultFrameScheduler> local_scheduler;
+  local_scheduler.emplace(
+      std::make_unique<WindowedFramePredictor>(DefaultFrameScheduler::kMinPredictedFrameDuration,
+                                               DefaultFrameScheduler::kInitialRenderDuration,
+                                               DefaultFrameScheduler::kInitialUpdateDuration),
+      inspector.GetRoot().CreateChild("FrameScheduler"));
+
+  std::optional<zx::time> last_target_presentation_time;
+  std::optional<FramePresentedCallback> pending_present_cb;
+  local_scheduler->Initialize(
+      vsync_timing_,
+      /*update_sessions*/ [](auto&, auto) {},
+      /*on_cpu_work_done*/ [] {},
+      /*on_frame_presented*/ [](const auto&, auto) {},
+      /*render_scheduled_frame*/
+      [&](uint64_t frame_number, zx::time presentation_time, FramePresentedCallback callback) {
+        ASSERT_FALSE(pending_present_cb.has_value());
+        last_target_presentation_time = presentation_time;
+        pending_present_cb = std::move(callback);
+      },
+      SchedulingMode::kFixedRate);
+
+  auto read_inspector = [&] -> std::optional<inspect::Hierarchy> {
+    auto result = fpromise::run_single_threaded(inspect::ReadFromInspector(inspector));
+    if (!result.is_ok()) {
+      ADD_FAILURE() << "ReadFromInspector failed";
+      return std::nullopt;
+    }
+    return result.take_value();
+  };
+  auto read_vmo = [&] -> std::optional<inspect::Hierarchy> {
+    auto result = inspect::ReadFromVmo(inspector.DuplicateVmo());
+    if (!result.is_ok()) {
+      ADD_FAILURE() << "ReadFromVmo failed";
+      return std::nullopt;
+    }
+    return result.take_value();
+  };
+  auto get_uint = [](const inspect::Hierarchy* node,
+                     const std::string& name) -> std::optional<uint64_t> {
+    if (!node) {
+      return std::nullopt;
+    }
+    const auto* prop = node->node().get_property<inspect::UintPropertyValue>(name);
+    if (!prop) {
+      return std::nullopt;
+    }
+    return prop->value();
+  };
+
+  // Initially: `most_recent_frame_number` is in the VMO, while the three lazy properties are
+  // absent from the VMO and reported as 0 directly on `FrameScheduler` in `ReadFromInspector()`
+  // with no `FrameSchedulerStats` child node.
+  {
+    const std::optional<inspect::Hierarchy> vmo = read_vmo();
+    ASSERT_TRUE(vmo.has_value());
+    const inspect::Hierarchy* vmo_node = vmo->GetByPath({"FrameScheduler"});
+    ASSERT_NE(vmo_node, nullptr);
+    EXPECT_EQ(get_uint(vmo_node, "most_recent_frame_number"), 1u);
+    EXPECT_EQ(get_uint(vmo_node, "wakeups_without_rendering"), std::nullopt);
+    EXPECT_EQ(get_uint(vmo_node, "last_successful_update_start_time"), std::nullopt);
+    EXPECT_EQ(get_uint(vmo_node, "last_successful_target_presentation_time"), std::nullopt);
+    EXPECT_EQ(vmo_node->GetByPath({"FrameSchedulerStats"}), nullptr);
+
+    const std::optional<inspect::Hierarchy> full = read_inspector();
+    ASSERT_TRUE(full.has_value());
+    const inspect::Hierarchy* full_node = full->GetByPath({"FrameScheduler"});
+    ASSERT_NE(full_node, nullptr);
+    EXPECT_EQ(get_uint(full_node, "most_recent_frame_number"), 1u);
+    EXPECT_EQ(get_uint(full_node, "wakeups_without_rendering"), 0u);
+    EXPECT_EQ(get_uint(full_node, "last_successful_update_start_time"), 0u);
+    EXPECT_EQ(get_uint(full_node, "last_successful_target_presentation_time"), 0u);
+    EXPECT_EQ(full_node->GetByPath({"FrameSchedulerStats"}), nullptr);
+  }
+
+  constexpr SessionId kSessionId = 1;
+
+  // After rendering a frame: `last_successful_update_start_time` updates while
+  // `last_successful_target_presentation_time` and `wakeups_without_rendering` stay 0.
+  local_scheduler->ScheduleUpdateForSession(
+      zx::time(0), {.session_id = kSessionId, .present_id = GetNextPresentId()},
+      /*squashable=*/true, /*schedule_asap=*/false);
+  const std::optional<zx::time> frame1_wakeup = local_scheduler->next_wakeup();
+  ASSERT_TRUE(frame1_wakeup.has_value());
+  ASSERT_GT(frame1_wakeup->get(), 0);
+  RunLoopUntil(*frame1_wakeup);
+  ASSERT_TRUE(pending_present_cb.has_value());
+  ASSERT_TRUE(last_target_presentation_time.has_value());
+  const zx::time frame1_update_start = Now();
+  const zx::time frame1_target = *last_target_presentation_time;
+  ASSERT_GT(frame1_target.get(), 0);
+
+  {
+    const std::optional<inspect::Hierarchy> vmo = read_vmo();
+    ASSERT_TRUE(vmo.has_value());
+    const inspect::Hierarchy* vmo_node = vmo->GetByPath({"FrameScheduler"});
+    ASSERT_NE(vmo_node, nullptr);
+    EXPECT_EQ(get_uint(vmo_node, "wakeups_without_rendering"), std::nullopt);
+    EXPECT_EQ(get_uint(vmo_node, "last_successful_update_start_time"), std::nullopt);
+    EXPECT_EQ(get_uint(vmo_node, "last_successful_target_presentation_time"), std::nullopt);
+
+    const std::optional<inspect::Hierarchy> full = read_inspector();
+    ASSERT_TRUE(full.has_value());
+    const inspect::Hierarchy* full_node = full->GetByPath({"FrameScheduler"});
+    ASSERT_NE(full_node, nullptr);
+    EXPECT_EQ(get_uint(full_node, "last_successful_update_start_time"),
+              static_cast<uint64_t>(frame1_update_start.get()));
+    EXPECT_EQ(get_uint(full_node, "last_successful_target_presentation_time"), 0u);
+    EXPECT_EQ(get_uint(full_node, "wakeups_without_rendering"), 0u);
+  }
+
+  // After `FramePresentedCallback` with `render_done_time != kTimeDropped`:
+  // `last_successful_target_presentation_time` updates to that frame's `target_presentation_time`.
+  (*pending_present_cb)(Timestamps{
+      .render_done_time = Now(),
+      .actual_presentation_time = Now(),
+  });
+  pending_present_cb.reset();
+
+  {
+    const std::optional<inspect::Hierarchy> full = read_inspector();
+    ASSERT_TRUE(full.has_value());
+    const inspect::Hierarchy* full_node = full->GetByPath({"FrameScheduler"});
+    ASSERT_NE(full_node, nullptr);
+    EXPECT_EQ(get_uint(full_node, "last_successful_update_start_time"),
+              static_cast<uint64_t>(frame1_update_start.get()));
+    EXPECT_EQ(get_uint(full_node, "last_successful_target_presentation_time"),
+              static_cast<uint64_t>(frame1_target.get()));
+    EXPECT_EQ(get_uint(full_node, "wakeups_without_rendering"), 0u);
+  }
+
+  // After a wakeup with no updates: `wakeups_without_rendering` increments while
+  // `last_successful_update_start_time` stays unchanged.
+  local_scheduler->ScheduleUpdateForSession(
+      Now() + vsync_timing_->vsync_interval(),
+      {.session_id = kSessionId, .present_id = GetNextPresentId()}, /*squashable=*/true,
+      /*schedule_asap=*/false);
+  const std::optional<zx::time> empty_wakeup = local_scheduler->next_wakeup();
+  ASSERT_TRUE(empty_wakeup.has_value());
+  ASSERT_GT(*empty_wakeup, frame1_update_start);
+  local_scheduler->RemoveSession(kSessionId);
+  RunLoopUntil(*empty_wakeup);
+  EXPECT_FALSE(pending_present_cb.has_value());
+
+  {
+    const std::optional<inspect::Hierarchy> full = read_inspector();
+    ASSERT_TRUE(full.has_value());
+    const inspect::Hierarchy* full_node = full->GetByPath({"FrameScheduler"});
+    ASSERT_NE(full_node, nullptr);
+    EXPECT_EQ(get_uint(full_node, "wakeups_without_rendering"), 1u);
+    EXPECT_EQ(get_uint(full_node, "last_successful_update_start_time"),
+              static_cast<uint64_t>(frame1_update_start.get()));
+    EXPECT_EQ(get_uint(full_node, "last_successful_target_presentation_time"),
+              static_cast<uint64_t>(frame1_target.get()));
+  }
+
+  // After `FramePresentedCallback` with `render_done_time == kTimeDropped`:
+  // `last_successful_update_start_time` updates while `last_successful_target_presentation_time`
+  // stays at the prior frame's value.
+  local_scheduler->ScheduleUpdateForSession(
+      Now() + vsync_timing_->vsync_interval(),
+      {.session_id = kSessionId, .present_id = GetNextPresentId()}, /*squashable=*/true,
+      /*schedule_asap=*/false);
+  const std::optional<zx::time> frame2_wakeup = local_scheduler->next_wakeup();
+  ASSERT_TRUE(frame2_wakeup.has_value());
+  ASSERT_GT(*frame2_wakeup, frame1_update_start);
+  RunLoopUntil(*frame2_wakeup);
+  ASSERT_TRUE(pending_present_cb.has_value());
+  ASSERT_TRUE(last_target_presentation_time.has_value());
+  ASSERT_NE(*last_target_presentation_time, frame1_target);
+  const zx::time frame2_update_start = Now();
+  (*pending_present_cb)(Timestamps{
+      .render_done_time = kTimeDropped,
+      .actual_presentation_time = kTimeDropped,
+  });
+  pending_present_cb.reset();
+
+  {
+    const std::optional<inspect::Hierarchy> vmo = read_vmo();
+    ASSERT_TRUE(vmo.has_value());
+    const inspect::Hierarchy* vmo_node = vmo->GetByPath({"FrameScheduler"});
+    ASSERT_NE(vmo_node, nullptr);
+    EXPECT_EQ(get_uint(vmo_node, "most_recent_frame_number"), 2u);
+    EXPECT_EQ(get_uint(vmo_node, "wakeups_without_rendering"), std::nullopt);
+    EXPECT_EQ(get_uint(vmo_node, "last_successful_update_start_time"), std::nullopt);
+    EXPECT_EQ(get_uint(vmo_node, "last_successful_target_presentation_time"), std::nullopt);
+
+    const std::optional<inspect::Hierarchy> full = read_inspector();
+    ASSERT_TRUE(full.has_value());
+    const inspect::Hierarchy* full_node = full->GetByPath({"FrameScheduler"});
+    ASSERT_NE(full_node, nullptr);
+    EXPECT_EQ(get_uint(full_node, "most_recent_frame_number"), 2u);
+    EXPECT_EQ(get_uint(full_node, "last_successful_update_start_time"),
+              static_cast<uint64_t>(frame2_update_start.get()));
+    EXPECT_EQ(get_uint(full_node, "last_successful_target_presentation_time"),
+              static_cast<uint64_t>(frame1_target.get()));
+    EXPECT_EQ(get_uint(full_node, "wakeups_without_rendering"), 1u);
+    EXPECT_EQ(full_node->GetByPath({"FrameSchedulerStats"}), nullptr);
+  }
+
+  // After destroying `DefaultFrameScheduler`: `ReadFromInspector()` succeeds without reading
+  // `FrameScheduler`.
+  local_scheduler.reset();
+  {
+    const std::optional<inspect::Hierarchy> full = read_inspector();
+    ASSERT_TRUE(full.has_value());
+    EXPECT_EQ(full->GetByPath({"FrameScheduler"}), nullptr);
+  }
 }
 
 }  // namespace
