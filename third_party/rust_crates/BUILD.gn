@@ -4877,19 +4877,19 @@ rustc_library("block-buffer-v0_10_4") {
   applicable_licenses = [ ":block-buffer-v0_10_4.license" ]
 }
 
-license("block-buffer-v0_12_1.license") {
+license("block-buffer-v0_12_2.license") {
   public_package_name = "block_buffer"
   license_files = [
-    "//third_party/rust_crates/vendor/block-buffer-0.12.1/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/block-buffer-0.12.1/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/block-buffer-0.12.2/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/block-buffer-0.12.2/LICENSE-MIT",
   ]
 }
 
-rustc_library("block-buffer-v0_12_1") {
+rustc_library("block-buffer-v0_12_2") {
   crate_name = "block_buffer"
   source_root =
-      "//third_party/rust_crates/vendor/block-buffer-0.12.1/src/lib.rs"
-  output_name = "block_buffer-1e5007bcfdecd1af"
+      "//third_party/rust_crates/vendor/block-buffer-0.12.2/src/lib.rs"
+  output_name = "block_buffer-41f8108582f4d6c7"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -4903,14 +4903,14 @@ rustc_library("block-buffer-v0_12_1") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=1e5007bcfdecd1af",
-    "-Cextra-filename=-1e5007bcfdecd1af",
+    "-Cmetadata=41f8108582f4d6c7",
+    "-Cextra-filename=-41f8108582f4d6c7",
     "--cfg=feature=\"zeroize\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":block-buffer-v0_12_1.license" ]
+  applicable_licenses = [ ":block-buffer-v0_12_2.license" ]
 }
 
 license("block-padding-v0_4_2.license") {
@@ -5989,7 +5989,7 @@ rustc_library("cipher-v0_5_2") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":block-buffer-v0_12_1" ]
+  deps += [ ":block-buffer-v0_12_2" ]
   deps += [ ":crypto-common-v0_2_2" ]
   deps += [ ":inout-v0_2_6" ]
 
@@ -8206,7 +8206,7 @@ rustc_library("digest-v0_11_3") {
 
   deps = []
   deps += [ ":zeroize-v1_9_1" ]
-  deps += [ ":block-buffer-v0_12_1" ]
+  deps += [ ":block-buffer-v0_12_2" ]
   deps += [ ":const-oid-v0_10_3" ]
   deps += [ ":crypto-common-v0_2_2" ]
   deps += [ ":ctutils-v0_4_8" ]
