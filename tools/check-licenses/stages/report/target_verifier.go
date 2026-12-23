@@ -103,6 +103,14 @@ func (v *TargetComplianceVerifier) Run(ctx context.Context, projects []*pipeline
 			targetIsDir[tp] = true
 		}
 	}
+	virtualTargetProj := make(map[string]string)
+	for _, proj := range projects {
+		if proj.Readme != nil && proj.Readme.Path != "" {
+			cleanReadme := filepath.Clean(proj.Readme.Path)
+			virtualTargetProj[cleanReadme] = proj.RootPath
+			virtualTargetProj[filepath.Join(filepath.Dir(cleanReadme), "NOTICE.fuchsia")] = proj.RootPath
+		}
+	}
 
 	// 1. Check compliance and policy errors for target paths.
 	// First-party code is governed by repository compliance policies (e.g. required Fuchsia
@@ -125,7 +133,9 @@ func (v *TargetComplianceVerifier) Run(ctx context.Context, projects []*pipeline
 				}
 				isDir := targetIsDir[targetPath]
 
-				if errorMatchesTarget(targetPath, isDir, e.CheckName, filePath, projPath) {
+				projMatch := !isDir && (filePath == "" || validate.IsProjectScopePolicy(e.CheckName)) &&
+					virtualTargetProj[targetPath] != "" && filepath.Clean(projPath) == filepath.Clean(virtualTargetProj[targetPath])
+				if errorMatchesTarget(targetPath, isDir, e.CheckName, filePath, projPath) || projMatch {
 					relPath := v.relPath(e.FilePath)
 					if relPath == "" {
 						relPath = v.relPath(targetPath)
@@ -171,10 +181,12 @@ func (v *TargetComplianceVerifier) Run(ctx context.Context, projects []*pipeline
 			relTargetClean, err := filepath.Rel(proj.RootPath, absTarget)
 			targetInProj := err == nil && !strings.HasPrefix(relTargetClean, "..")
 			projInTarget := isDir && isWithin(absTarget, proj.RootPath)
-			// Virtual READMEs reside under tools/check-licenses/assets/readmes/ outside proj.RootPath,
-			// so explicitly check if the target path is the project's governing README.
-			isReadmeTarget := filepath.Clean(absTarget) == filepath.Clean(proj.Readme.Path)
-			if !targetInProj && !projInTarget && !isReadmeTarget {
+			// Virtual READMEs/NOTICEs reside under tools/check-licenses/assets/readmes/ outside proj.RootPath,
+			// so explicitly check if the target path is the project's governing README or sibling NOTICE.
+			cleanReadme := filepath.Clean(proj.Readme.Path)
+			isReadmeTarget := absTarget == cleanReadme
+			isVirtualNoticeTarget := absTarget == filepath.Join(filepath.Dir(cleanReadme), "NOTICE.fuchsia")
+			if !targetInProj && !projInTarget && !isReadmeTarget && !isVirtualNoticeTarget {
 				continue
 			}
 
@@ -242,7 +254,7 @@ func (v *TargetComplianceVerifier) Run(ctx context.Context, projects []*pipeline
 			var expectedEntry string
 			var actualEntry string
 			targetNeedsNotice := false
-			if !isDir && !isReadmeTarget {
+			if !isDir && !isReadmeTarget && !isVirtualNoticeTarget {
 				relTarget, err := filepath.Rel(proj.RootPath, absTarget)
 				if err == nil {
 					relTarget = filepath.ToSlash(filepath.Clean(relTarget))

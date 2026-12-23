@@ -659,3 +659,57 @@ func TestManifestIgnoredWhenAncestorHasReadme(t *testing.T) {
 		t.Errorf("FindProjectReadme(%q) with root README = (%v, %q, %v), want %q", unbarrieredSrc, r, readmePath, err, unbarrieredCargo)
 	}
 }
+
+func TestResolveVirtualReadmeTargetAndFindReadme(t *testing.T) {
+	fuchsiaDir := t.TempDir()
+	write := func(rel, content string) string {
+		p := filepath.Join(fuchsiaDir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	write("tools/check-licenses/assets/readmes/OWNERS", "*\n")
+	rootVirtual := write("tools/check-licenses/assets/readmes/README.fuchsia", "Name: Fuchsia\nFirst Party: yes\n")
+	projVirtual := write("tools/check-licenses/assets/readmes/third_party/vfoo/README.fuchsia", "Name: vfoo\nLicense: MIT\n")
+
+	cases := []struct {
+		target      string
+		wantDir     string
+		wantVirtual bool
+	}{
+		{"tools/check-licenses/assets/readmes/README.fuchsia", fuchsiaDir, true},
+		{"tools/check-licenses/assets/readmes/NOTICE.fuchsia", fuchsiaDir, true},
+		{"//tools/check-licenses/assets/readmes/third_party/vfoo/README.fuchsia", filepath.Join(fuchsiaDir, "third_party", "vfoo"), true},
+		{"tools/check-licenses/assets/readmes/third_party/vfoo/NOTICE.fuchsia", filepath.Join(fuchsiaDir, "third_party", "vfoo"), true},
+		{"tools/check-licenses/assets/readmes/third_party/vfoo", filepath.Join(fuchsiaDir, "third_party", "vfoo"), true},
+		{"vendor/google/tools/check-licenses/assets/readmes/vendor/google/fw/README.fuchsia", filepath.Join(fuchsiaDir, "vendor", "google", "fw"), true},
+		{"tools/check-licenses/assets/readmes", "", false},
+		{"tools/check-licenses/assets/readmes/OWNERS", "", false},
+		{"third_party/foo/tools/check-licenses/assets/readmes/bar/README.fuchsia", "", false},
+		{"vendor/a/b/tools/check-licenses/assets/readmes/bar/README.fuchsia", "", false},
+	}
+	for _, tc := range cases {
+		gotDir, gotVirtual := ResolveVirtualReadmeTarget(fuchsiaDir, tc.target)
+		if gotDir != tc.wantDir || gotVirtual != tc.wantVirtual {
+			t.Errorf("ResolveVirtualReadmeTarget(%q) = (%q, %v), want (%q, %v)", tc.target, gotDir, gotVirtual, tc.wantDir, tc.wantVirtual)
+		}
+	}
+
+	grouper := NewGrouper(fuchsiaDir, Config{
+		OutOfTreeReadmes: map[string]string{".": rootVirtual, "third_party/vfoo": projVirtual},
+	})
+	if r, p, err := grouper.FindProjectReadme(projVirtual); err != nil || r == nil || p != projVirtual {
+		t.Errorf("FindProjectReadme(projVirtual) = (%v, %q, %v), want %q", r, p, err, projVirtual)
+	}
+	if r, p, err := grouper.FindProjectReadme(rootVirtual); err != nil || r == nil || p != rootVirtual {
+		t.Errorf("FindProjectReadme(rootVirtual) = (%v, %q, %v), want %q", r, p, err, rootVirtual)
+	}
+	missingVirtual := filepath.Join(fuchsiaDir, "tools", "check-licenses", "assets", "readmes", "src", "missing", "README.fuchsia")
+	if _, _, err := grouper.FindProjectReadme(missingVirtual); err == nil {
+		t.Errorf("FindProjectReadme(missingVirtual) expected error, got nil")
+	}
+}

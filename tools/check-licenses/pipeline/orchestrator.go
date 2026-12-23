@@ -74,9 +74,19 @@ func (o *Orchestrator) Run(ctx context.Context, rootDirs []string) error {
 		return fmt.Errorf("pruning stage failed: %w", err)
 	}
 
+	var keptProjects []*Project
+	projectsForClassifier := make(chan FilteredProject, len(allProjects))
+	for fp := range filteredProjects {
+		if proj, ok := projectsByRoot[fp.RootPath]; ok {
+			keptProjects = append(keptProjects, proj)
+		}
+		projectsForClassifier <- fp
+	}
+	close(projectsForClassifier)
+
 	// Stage 4: Classify (License Identification)
 	log.Printf("[Orchestrator] Starting Stage 4: Classification (Executing regex engines)...")
-	classifiedFiles, err := o.Classifier.Run(ctx, filteredProjects)
+	classifiedFiles, err := o.Classifier.Run(ctx, projectsForClassifier)
 	if err != nil {
 		return fmt.Errorf("classification stage failed: %w", err)
 	}
@@ -112,7 +122,7 @@ func (o *Orchestrator) Run(ctx context.Context, rootDirs []string) error {
 	// Stage 6: Render (Reporting & Output Sinks)
 	log.Printf("[Orchestrator] Starting Stage 6: Reporting (Executing renderers)...")
 	if o.Renderer != nil {
-		if err := o.Renderer.Run(ctx, allProjects, allErrors); err != nil {
+		if err := o.Renderer.Run(ctx, keptProjects, allErrors); err != nil {
 			return err
 		}
 	}

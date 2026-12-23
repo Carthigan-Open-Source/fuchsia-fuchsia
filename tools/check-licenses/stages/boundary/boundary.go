@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -419,6 +420,52 @@ func (g *Grouper) hasReadmeAncestor(dir string) bool {
 	return false
 }
 
+// ResolveVirtualReadmeTarget resolves a virtual README/NOTICE asset path
+// (`[vendor/<name>/]tools/check-licenses/assets/readmes/<project>[/README.fuchsia|/NOTICE.fuchsia]`
+// or root `[vendor/<name>/]tools/check-licenses/assets/readmes/README.fuchsia`)
+// to its governing logical project directory under fuchsiaDir.
+func ResolveVirtualReadmeTarget(fuchsiaDir, targetPath string) (string, bool) {
+	absFuchsiaDir := filepath.Clean(fuchsiaDir)
+	if abs, err := filepath.Abs(absFuchsiaDir); err == nil {
+		absFuchsiaDir = abs
+	}
+
+	absTarget := targetPath
+	if strings.HasPrefix(absTarget, "//") {
+		absTarget = filepath.Join(absFuchsiaDir, strings.TrimPrefix(absTarget, "//"))
+	} else if !filepath.IsAbs(absTarget) {
+		absTarget = filepath.Join(absFuchsiaDir, absTarget)
+	}
+	absTarget = filepath.Clean(absTarget)
+
+	rel, err := filepath.Rel(absFuchsiaDir, absTarget)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return "", false
+	}
+
+	slashRel := filepath.ToSlash(rel)
+	if afterVendor, ok := strings.CutPrefix(slashRel, "vendor/"); ok {
+		v, after, ok := strings.Cut(afterVendor, "/")
+		if !ok || v == "" || v == "." || v == ".." {
+			return "", false
+		}
+		slashRel = after
+	}
+	rest, ok := strings.CutPrefix(slashRel, "tools/check-licenses/assets/readmes/")
+	if !ok || rest == "" {
+		return "", false
+	}
+
+	if base := path.Base(rest); base == "README.fuchsia" || base == "NOTICE.fuchsia" {
+		if rest = path.Dir(rest); rest == "." || rest == "" {
+			return absFuchsiaDir, true
+		}
+	} else if info, err := os.Stat(absTarget); err == nil && !info.IsDir() {
+		return "", false
+	}
+	return filepath.Join(absFuchsiaDir, filepath.FromSlash(rest)), true
+}
+
 // FindProjectReadme walks up the directory tree from targetPath to find the closest
 // physical README.fuchsia or virtual out-of-tree README, stopping at defined barriers.
 func (g *Grouper) FindProjectReadme(targetPath string) (*readme.Readme, string, error) {
@@ -431,7 +478,13 @@ func (g *Grouper) FindProjectReadme(targetPath string) (*readme.Readme, string, 
 	absTarget = filepath.Clean(absTarget)
 
 	var dir string
-	if stat, err := os.Stat(absTarget); err == nil && stat.IsDir() {
+	if logicalDir, isVirtual := ResolveVirtualReadmeTarget(g.FuchsiaDir, absTarget); isVirtual {
+		if _, err := os.Stat(absTarget); err != nil {
+			return nil, "", fmt.Errorf("virtual README path does not exist: %s", targetPath)
+		}
+		absTarget = logicalDir
+		dir = logicalDir
+	} else if stat, err := os.Stat(absTarget); err == nil && stat.IsDir() {
 		dir = absTarget
 	} else {
 		dir = filepath.Dir(absTarget)
@@ -487,16 +540,8 @@ func (g *Grouper) ResolveProjectRoot(targetPath string) string {
 	}
 	absTarget = filepath.Clean(absTarget)
 
-	slashTarget := filepath.ToSlash(absTarget)
-	if idx := strings.Index(slashTarget, "/tools/check-licenses/assets/readmes/"); idx != -1 {
-		logical := slashTarget[idx+len("/tools/check-licenses/assets/readmes/"):]
-		if filepath.Base(logical) == "README.fuchsia" || filepath.Base(logical) == "NOTICE.fuchsia" {
-			logical = filepath.Dir(logical)
-		}
-		if logical == "." || logical == "" {
-			return g.FuchsiaDir
-		}
-		return filepath.Join(g.FuchsiaDir, filepath.FromSlash(logical))
+	if logicalDir, isVirtual := ResolveVirtualReadmeTarget(g.FuchsiaDir, absTarget); isVirtual {
+		return logicalDir
 	}
 
 	var dir string

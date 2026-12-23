@@ -1196,3 +1196,120 @@ func TestProjectCommand_Check_JSONFormat_Stdout(t *testing.T) {
 		t.Fatalf("Expected non-empty findings on stdout, got 0")
 	}
 }
+
+func TestProjectCommand_VirtualReadmeTargets(t *testing.T) {
+	tempDir := t.TempDir()
+	scaffoldV2Config(t, tempDir)
+	write := func(rel, content string) string {
+		t.Helper()
+		p := filepath.Join(tempDir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	write("tools/check-licenses/assets/patterns/Permissive/MIT/mit.txt", mockMITLicenseText)
+	write("tools/check-licenses/assets/patterns/Permissive/BSD/bsd.txt", "Redistribution and use in source and binary forms")
+	write("tools/check-licenses/assets/configs/skips/default.json", `{"skips":[{"paths":["tools/check-licenses/assets","third_party/skipped_gone"]}]}`)
+	write("tools/check-licenses/assets/configs/copyright_extensions/default.json", `{"copyright_extensions":{"extensions":[".cc"]}}`)
+	write("tools/check-licenses/assets/configs/barriers/default.json", `{"barriers":[{"paths":["third_party"]}]}`)
+
+	rootVirtual := write("tools/check-licenses/assets/readmes/README.fuchsia",
+		"Name: Fuchsia\nSecurity Critical: yes\nFirst Party: yes\nLicense: BSD\nLicense File: LICENSE\n")
+	write("LICENSE", mockBSDLicenseText)
+	write("src/unindexed/missing_copyright.cc", "int missing() { return 0; }\n")
+
+	noLicVirtual := "Name: vproj\nURL: https://example.com\nVersion: 1.0\nSecurity Critical: no\n"
+	initialVirtual := noLicVirtual + "License File: LICENSE\n"
+	projVirtual := write("tools/check-licenses/assets/readmes/third_party/vproj/README.fuchsia", noLicVirtual)
+	projVirtualNotice := filepath.Join(filepath.Dir(projVirtual), "NOTICE.fuchsia")
+	write("third_party/vproj/LICENSE", mockMITLicenseText+"\n")
+	write("third_party/vproj/extra.cc", "/* Redistribution and use in source and binary forms */\nint extra() {}\n")
+
+	subInitial := "Name: sub\nURL: https://example.com\nVersion: 1.0\nSecurity Critical: no\nLicense File: LICENSE\n"
+	subReadme := write("third_party/vproj/sub/README.fuchsia", subInitial)
+	write("third_party/vproj/sub/LICENSE", mockMITLicenseText+"\n")
+	write("third_party/vproj/sub/sub.cc", "/* Redistribution and use in source and binary forms */\nint sub() {}\n")
+
+	staleVirtual := write("tools/check-licenses/assets/readmes/third_party/deleted/README.fuchsia", initialVirtual)
+	skippedVirtual := write("tools/check-licenses/assets/readmes/third_party/skipped_gone/README.fuchsia", initialVirtual)
+
+	expect := func(want subcommands.ExitStatus, args ...string) {
+		t.Helper()
+		cmd := &ProjectCommand{fuchsiaDir: tempDir}
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		cmd.SetFlags(fs)
+		fs.Parse(append([]string{"--fuchsia_dir", tempDir}, args...))
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if got := cmd.Execute(ctx, fs); got != want {
+			t.Errorf("%v = %v, want %v", args, got, want)
+		}
+	}
+	assertSubUntouched := func(label string) {
+		t.Helper()
+		if got, err := os.ReadFile(subReadme); err != nil || string(got) != subInitial {
+			t.Errorf("%s modified nested subproject README: err=%v got=%q", label, err, string(got))
+		}
+		if _, err := os.Stat(filepath.Join(filepath.Dir(subReadme), "NOTICE.fuchsia")); !os.IsNotExist(err) {
+			t.Errorf("%s unexpectedly created nested subproject NOTICE.fuchsia", label)
+		}
+	}
+
+	// Virtual README must not be skipped by tools/check-licenses/assets skip rule
+	// and must not cascade into nested subprojects (both --fast and full).
+	findingsFile := filepath.Join(tempDir, "virtual_findings.json")
+	expectFinding := func(wantCheck string, args ...string) {
+		t.Helper()
+		expect(subcommands.ExitFailure, append([]string{"check", "--format=json", "-findings_file", findingsFile}, args...)...)
+		if data, err := os.ReadFile(findingsFile); err != nil || !strings.Contains(string(data), wantCheck) || strings.Contains(string(data), "third_party/vproj/sub") {
+			t.Fatalf("check %v: want %s without subproject findings, err=%v data=%s", args, wantCheck, err, string(data))
+		}
+	}
+	expectFinding("AllProjectsMustHaveALicense", "--fast", projVirtual)
+	write("tools/check-licenses/assets/readmes/third_party/vproj/README.fuchsia", initialVirtual)
+	expectFinding("ReadmeDeclarationOutOfDate", projVirtual)
+	expect(subcommands.ExitSuccess, "info", projVirtual)
+
+	// Fast update classifies declared LICENSE and updates virtual README without wiping or touching subproject.
+	expect(subcommands.ExitSuccess, "update", "--fast", projVirtual)
+	if got, err := os.ReadFile(projVirtual); err != nil || !strings.Contains(string(got), "License: MIT") || !strings.Contains(string(got), "License File: LICENSE") {
+		t.Errorf("update --fast failed to update LICENSE: err=%v got:\n%s", err, string(got))
+	}
+	assertSubUntouched("update --fast projVirtual")
+
+	// Full update updates virtual README + virtual NOTICE.fuchsia without touching subproject.
+	write("tools/check-licenses/assets/readmes/third_party/vproj/README.fuchsia", initialVirtual)
+	expect(subcommands.ExitSuccess, "update", projVirtual)
+	if got, err := os.ReadFile(projVirtual); err != nil || !strings.Contains(string(got), "BSD") || !strings.Contains(string(got), "Generated Notice File: NOTICE.fuchsia") {
+		t.Errorf("full update failed to add BSD/NOTICE: err=%v got:\n%s", err, string(got))
+	}
+	assertSubUntouched("update projVirtual")
+	expect(subcommands.ExitSuccess, "check", projVirtual)
+
+	// Virtual NOTICE.fuchsia check/update must scope strictly to owning project.
+	write("tools/check-licenses/assets/readmes/third_party/vproj/NOTICE.fuchsia", "stale\n")
+	expectFinding("NoticeFileOutOfDate", projVirtualNotice)
+	expect(subcommands.ExitSuccess, "update", "--fast", projVirtualNotice)
+	assertSubUntouched("update --fast projVirtualNotice")
+	expect(subcommands.ExitSuccess, "update", projVirtualNotice)
+	assertSubUntouched("update projVirtualNotice")
+	expect(subcommands.ExitSuccess, "check", projVirtualNotice)
+
+	// Root virtual README must classify root LICENSE without crawling src/unindexed/missing_copyright.cc.
+	beforeProcessed, _ := metrics.TotalFilesProcessed.GetCount()
+	expect(subcommands.ExitSuccess, "check", rootVirtual)
+	if afterProcessed, _ := metrics.TotalFilesProcessed.GetCount(); afterProcessed-beforeProcessed != 1 {
+		t.Errorf("Expected 1 file processed for root virtual README, got %d", afterProcessed-beforeProcessed)
+	}
+
+	expect(subcommands.ExitSuccess, "check", skippedVirtual)
+	missingVirtual := filepath.Join(tempDir, "tools", "check-licenses", "assets", "readmes", "third_party", "missing", "README.fuchsia")
+	expect(subcommands.ExitFailure, "check", missingVirtual)
+	expect(subcommands.ExitFailure, "update", missingVirtual)
+	expect(subcommands.ExitFailure, "check", staleVirtual)
+}
