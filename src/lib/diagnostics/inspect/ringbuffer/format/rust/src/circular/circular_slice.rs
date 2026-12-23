@@ -37,7 +37,7 @@ impl<'a> CircularSlice<'a> {
 
     /// Returns the usable payload capacity in bytes.
     #[inline]
-    pub(crate) const fn capacity(&self) -> u32 {
+    pub const fn capacity(&self) -> u32 {
         self.capacity
     }
 
@@ -64,7 +64,7 @@ impl<'a> CircularSlice<'a> {
     /// Returns [`Cow::Borrowed`] without allocating whenever the range is contiguous (including
     /// zero-length reads with `offset < capacity`), and allocates [`Cow::Owned`] only when the
     /// range wraps across the end of the buffer.
-    pub(crate) fn read_cow(&self, offset: u32, length: u32) -> Result<Cow<'a, [u8]>, ReadError> {
+    pub fn read_cow(&self, offset: u32, length: u32) -> Result<Cow<'a, [u8]>, ReadError> {
         if offset >= self.capacity || length > self.capacity {
             return Err(ReadError::OffsetOutOfBounds { offset, length, capacity: self.capacity });
         }

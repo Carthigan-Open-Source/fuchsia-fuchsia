@@ -2,10 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::circular::{CircularSlice, advance_offset};
-use crate::error::ReadError;
-use crate::format::RingBufferHeader;
-use crate::varint::decode_varint;
+use inspect_ringbuffer_format::__internal::{
+    CircularSlice, advance_offset, decode_varint, header_parse_from_prefix,
+};
+use inspect_ringbuffer_format::{ReadError, RingBufferHeader};
 use std::borrow::Cow;
 use std::iter::FusedIterator;
 
@@ -51,7 +51,7 @@ use std::iter::FusedIterator;
 /// # Examples
 ///
 /// ```no_run
-/// use inspect_ringbuffer::{ReadError, RingBufferReader};
+/// use inspect_ringbuffer_reader::{ReadError, RingBufferReader};
 ///
 /// fn read_all(bytes: &[u8]) -> Result<usize, ReadError> {
 ///     let reader = RingBufferReader::new(bytes)?;
@@ -91,7 +91,7 @@ impl<'a> RingBufferReader<'a> {
     /// - [`ReadError::WriteHeadOutOfBounds`] if `write_head >= capacity`.
     /// - [`ReadError::ZeroCapacity`] if `capacity == 0`.
     pub fn new(bytes: &'a [u8]) -> Result<Self, ReadError> {
-        let (header, payload_bytes, used_bytes) = RingBufferHeader::parse_from_prefix(bytes)?;
+        let (header, payload_bytes, used_bytes) = header_parse_from_prefix(bytes)?;
         let payload = CircularSlice::new(payload_bytes).ok_or(ReadError::ZeroCapacity)?;
         Ok(Self { header, payload, used_bytes })
     }
@@ -271,10 +271,11 @@ impl FusedIterator for Iter<'_> {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::circular::CircularSliceMut;
-    use crate::format::{HEADER_MAGIC, MAX_CAPACITY, RING_BUFFER_HEADER_SIZE_BYTES};
-    use crate::varint::{MAX_RECORD_SIZE, encode_varint};
     use assert_matches::assert_matches;
+    use inspect_ringbuffer_format::__internal::{CircularSliceMut, encode_varint};
+    use inspect_ringbuffer_format::{
+        HEADER_MAGIC, MAX_CAPACITY, MAX_RECORD_SIZE, RING_BUFFER_HEADER_SIZE_BYTES,
+    };
 
     struct RawTestHeader {
         magic: [u8; 4],

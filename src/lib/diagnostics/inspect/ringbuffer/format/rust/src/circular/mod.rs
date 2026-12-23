@@ -6,7 +6,7 @@ mod circular_slice;
 mod circular_slice_mut;
 
 pub use circular_slice::CircularSlice;
-pub(crate) use circular_slice_mut::CircularSliceMut;
+pub use circular_slice_mut::CircularSliceMut;
 
 /// Advances `offset` by `step` bytes modulo `capacity` using checked arithmetic.
 ///
@@ -18,7 +18,7 @@ pub(crate) use circular_slice_mut::CircularSliceMut;
 /// Returns `None` if `offset >= capacity` (which also covers `capacity == 0`), `step > capacity`,
 /// or checked arithmetic overflows.
 #[inline]
-pub(crate) fn advance_offset(offset: u32, step: u32, capacity: u32) -> Option<(u32, bool)> {
+pub fn advance_offset(offset: u32, step: u32, capacity: u32) -> Option<(u32, bool)> {
     if offset >= capacity || step > capacity {
         return None;
     }

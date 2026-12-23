@@ -5,8 +5,8 @@
 //! Microbenchmarks for the canonical LEB128 varint codec used by `inspect_ringbuffer`.
 
 use fuchsia_criterion::criterion;
-use inspect_ringbuffer::__bench::{CircularSlice, decode_varint, encode_varint};
-use inspect_ringbuffer::MAX_RECORD_SIZE;
+use inspect_ringbuffer_format::__internal::{CircularSlice, decode_varint, encode_varint};
+use inspect_ringbuffer_format::MAX_RECORD_SIZE;
 use rand::{RngExt as _, SeedableRng as _};
 use rand_xorshift::XorShiftRng;
 use std::hint::black_box;

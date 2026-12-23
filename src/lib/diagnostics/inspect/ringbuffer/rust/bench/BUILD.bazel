@@ -28,7 +28,7 @@ rustc_binary(
     visibility = ["//visibility:private"],
     deps = [
         "//src/developer/fuchsia-criterion",
-        "//src/lib/diagnostics/inspect/ringbuffer/rust",
+        "//src/lib/diagnostics/inspect/ringbuffer/format/rust",
         "//third_party/rust_crates/vendor:rand",
         "//third_party/rust_crates/vendor:rand_xorshift",
     ],

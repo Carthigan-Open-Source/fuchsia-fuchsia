@@ -15,7 +15,7 @@ use std::borrow::Cow;
 /// All offsets are relative to the start of the usable ring data payload (`0..capacity`), keeping
 /// framing headers and any trailing page-alignment padding unreachable.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct CircularSliceMut<'a> {
+pub struct CircularSliceMut<'a> {
     bytes: &'a mut [u8],
     capacity: u32,
 }
@@ -25,7 +25,7 @@ impl<'a> CircularSliceMut<'a> {
     ///
     /// Returns `None` if `bytes` is empty or longer than `u32::MAX`.
     #[inline]
-    pub(crate) fn new(bytes: &'a mut [u8]) -> Option<Self> {
+    pub fn new(bytes: &'a mut [u8]) -> Option<Self> {
         let capacity = u32::try_from(bytes.len()).ok()?;
         if capacity == 0 {
             return None;
@@ -35,7 +35,7 @@ impl<'a> CircularSliceMut<'a> {
 
     /// Borrows this mutable circular slice as a read-only [`CircularSlice`].
     #[inline]
-    pub(crate) fn as_circular_slice(&self) -> CircularSlice<'_> {
+    pub fn as_circular_slice(&self) -> CircularSlice<'_> {
         CircularSlice::from_validated_parts(self.bytes, self.capacity)
     }
 
@@ -50,7 +50,7 @@ impl<'a> CircularSliceMut<'a> {
     /// - [`InternalWriteError::LengthExceedsCapacity`] if `data.len() > capacity`.
     /// - [`InternalWriteError::ArithmeticOverflow`] if checked offset or length arithmetic
     ///   overflows.
-    pub(crate) fn write_at(
+    pub fn write_at(
         &mut self,
         offset: u32,
         data: &[u8],

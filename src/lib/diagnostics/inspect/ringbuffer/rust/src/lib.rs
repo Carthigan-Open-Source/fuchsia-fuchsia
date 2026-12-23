@@ -2,8 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Writer ([`RingBuffer`]), reader ([`RingBufferReader`]), and wire-format primitives
-//! for the Inspect `"RB01"` binary ring buffer stored inside an Inspect `BlobProperty`.
+//! Writer ([`RingBuffer`]) for the Inspect `"RB01"` binary ring buffer stored inside an Inspect
+//! `BlobProperty`.
+//!
+//! This crate intentionally exposes only the writer API and shared wire-format constants/header
+//! metadata ([`RingBuffer`], [`WriteError`], [`ReadError`], [`RingBufferHeader`], and format
+//! constants). For reading or decoding `"RB01"` ring buffers (for example in host tools or tests
+//! without depending on `fuchsia_inspect`), use `inspect_ringbuffer_reader::RingBufferReader`.
 //!
 //! # Layout
 //!
@@ -26,22 +31,12 @@
 
 #![forbid(unsafe_code)]
 
-pub(crate) mod circular;
 mod error;
-mod format;
-mod reader;
-pub(crate) mod varint;
 mod writer;
 
-pub use error::{ReadError, WriteError};
-pub use format::{HEADER_MAGIC, MAX_CAPACITY, RING_BUFFER_HEADER_SIZE_BYTES, RingBufferHeader};
-pub use reader::{Iter, RingBufferReader};
-pub use varint::{MAX_RECORD_SIZE, MAX_VARINT_BYTES};
+pub use error::WriteError;
+pub use inspect_ringbuffer_format::{
+    HEADER_MAGIC, MAX_CAPACITY, MAX_RECORD_SIZE, MAX_VARINT_BYTES, RING_BUFFER_HEADER_SIZE_BYTES,
+    ReadError, RingBufferHeader,
+};
 pub use writer::RingBuffer;
-
-/// Internal helpers exposed solely for benchmarks (not part of the public API).
-#[doc(hidden)]
-pub mod __bench {
-    pub use crate::circular::CircularSlice;
-    pub use crate::varint::{decode_varint, encode_varint};
-}

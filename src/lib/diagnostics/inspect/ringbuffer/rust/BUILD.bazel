@@ -18,14 +18,8 @@ alias(
 rustc_library(
     name = "inspect-ringbuffer",
     srcs = [
-        "src/circular/circular_slice.rs",
-        "src/circular/circular_slice_mut.rs",
-        "src/circular/mod.rs",
         "src/error.rs",
-        "src/format.rs",
         "src/lib.rs",
-        "src/reader.rs",
-        "src/varint.rs",
         "src/writer.rs",
     ],
     crate_name = "inspect_ringbuffer",
@@ -35,9 +29,9 @@ rustc_library(
     # Keep intra-package visibility explicit so bazel2gn emits `visibility = [ ":*" ]`.
     visibility = [":__pkg__"],
     deps = [
+        "//src/lib/diagnostics/inspect/ringbuffer/format/rust",
         "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
         "//third_party/rust_crates/vendor:thiserror",
-        "//third_party/rust_crates/vendor:zerocopy",
     ],
 )
 
@@ -48,8 +42,8 @@ rustc_test(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     tags = ["manual"],
     deps = [
+        "//src/lib/diagnostics/inspect/ringbuffer/reader/rust",
         "//src/lib/fuchsia",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:rand",
         "//third_party/rust_crates/vendor:rand_xorshift",
     ],
