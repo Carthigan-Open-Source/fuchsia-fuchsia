@@ -200,8 +200,8 @@ validates it):
         `License Allowlist`, `Policy Exception`, `Compliance Error`,
         `Asset Overlay`).
     -   [`docs/architecture.md`](docs/architecture.md): Six-stage pipeline DAG,
-        package inventory, config overlay assembly, SHAC integration, concern
-        and concern ownership.
+        package inventory, config overlay assembly, SHAC integration, and
+        concern ownership.
 -   **User Guides (`docs/users/`)**:
     -   [`docs/users/overview.md`](docs/users/overview.md): Contributor
         overview covering policy purpose, SHAC `check_licenses` presubmit
@@ -244,6 +244,8 @@ validates it):
         Git helper, and standalone GN helper binaries under `util/cmd/gn/`.
     -   [`build/README.md`](build/README.md): `project_json.gni` GN template
         and relationship to `//build/licenses`.
+    -   [`assets/README.md`](assets/README.md): Router for public compliance
+        configs, classifier patterns, virtual READMEs, and SDK notice assets.
 -   **External Touchpoints & Cross-Links**:
     -   [`//tools/readme_fuchsia/README.md`](/tools/readme_fuchsia/README.md):
         Standalone `README.fuchsia` parser, validator, formatter, and CLI.
