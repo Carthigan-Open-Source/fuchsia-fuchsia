@@ -209,15 +209,7 @@ group("component_tool") {
 }
 
 group("psutils") {
-  deps = [ ":psutils.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("psutils.bootfs_files_package") {
-  deps = [ "//src/sys/bin/psutils:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel("psutils.bootfs_files_package.bazel_input") {
-  package = ":psutils.bootfs_files_package"
+  deps = []
 }
 
 group("bootstrap_userdebug") {

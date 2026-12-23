@@ -4,6 +4,14 @@
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/packages:fx_bootfs_files_package.bzl",
+    "fx_bootfs_files_package",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -14,7 +22,6 @@ fx_cc_library(
     srcs = ["object-utils.cc"],
     hdrs = ["object-utils.h"],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//visibility:private"],
     alwayslink = True,
 )
 
@@ -25,7 +32,6 @@ fx_cc_library(
     srcs = ["vmo-utils.c"],
     hdrs = ["vmo-utils.h"],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//visibility:private"],
     alwayslink = True,
 )
 
@@ -56,12 +62,9 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# GN places this legacy Zircon binary under $root_out_dir/zircon-migrated.
-# @bazel2gn:raw_attribute:output_dir = "$root_out_dir/zircon-migrated"
 fx_cc_binary(
     name = "ps",
     srcs = ["ps.c"],
-    visibility = ["//visibility:private"],
     deps = [
         ":ps_internal",
         "//sdk/lib/fdio",
@@ -73,7 +76,6 @@ fx_cc_binary(
 fx_cc_binary(
     name = "top",
     srcs = ["top.c"],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/lib/fdio",
         "//src/lib/listnode",
@@ -85,7 +87,6 @@ fx_cc_binary(
 fx_cc_binary(
     name = "kill",
     srcs = ["kill.c"],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/lib/fdio",
         "//zircon/system/ulib/task-utils",
@@ -95,7 +96,6 @@ fx_cc_binary(
 fx_cc_binary(
     name = "killall",
     srcs = ["killall.c"],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/lib/fdio",
         "//zircon/system/ulib/task-utils",
@@ -105,7 +105,6 @@ fx_cc_binary(
 fx_cc_binary(
     name = "vmaps",
     srcs = ["vmaps.c"],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/lib/fdio",
         "//zircon/system/ulib/pretty",
@@ -116,7 +115,6 @@ fx_cc_binary(
 fx_cc_binary(
     name = "vmos",
     srcs = ["vmos.cc"],
-    visibility = ["//visibility:private"],
     deps = [
         ":vmo-utils",
         "//sdk/lib/fdio",
@@ -134,7 +132,6 @@ fx_cc_library(
         "//sdk/lib/component/incoming/cpp",
         "//sdk/lib/fdio",
     ],
-    visibility = ["//visibility:private"],
     alwayslink = True,
 )
 
@@ -154,26 +151,13 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# GN exposes the generated memgraph-schema.h via `include_dirs = [ target_gen_dir ]`
-# and `deps += [ ":gen-memgraph-schema" ]`, whereas Bazel compiles against the
-# genrule output via `srcs` and `includes`.
-# TODO(https://fxbug.dev/570694755): Support `includes` and generated header `srcs` on `fx_cc_binary` in bazel2gn.
-# @bazel2gn:raw_attribute:include_dirs = [ target_gen_dir ]
-# @bazel2gn:raw_attribute:deps += [ ":gen-memgraph-schema" ]
 fx_cc_binary(
     name = "memgraph",
     srcs = [
         "memgraph.cc",
-        # GN depends on `:gen-memgraph-schema` in `deps` instead of `srcs`.
-        # TODO(https://fxbug.dev/570694755): Support generated header `srcs` on `fx_cc_binary` in bazel2gn.
-        ":gen-memgraph-schema",  # @bazel2gn:skip
+        ":gen-memgraph-schema",
     ],
-    # bazel2gn does not translate `includes` on `fx_cc_binary`; GN uses
-    # `include_dirs = [ target_gen_dir ]` via `@bazel2gn:raw_attribute` above.
-    # TODO(https://fxbug.dev/570694755): Support `includes` on `fx_cc_binary` in bazel2gn.
-    # @bazel2gn:skip
     includes = ["."],
-    visibility = ["//visibility:private"],
     deps = [
         ":memgraph_internal",
         ":resources",
@@ -186,19 +170,14 @@ fx_cc_binary(
 genrule(
     name = "gen-memgraph-schema",
     srcs = ["memgraph-schema.json"],
-    outs = [
-        # GN action() outputs require an explicit $target_gen_dir prefix.
-        "memgraph-schema.h",  # @bazel2gn:path_overwrite:$target_gen_dir/memgraph-schema.h
-    ],
-    cmd = "$(location :gen-memgraph-schema-header.sh) $@ $<",
+    outs = ["memgraph-schema.h"],
+    cmd = "$(execpath :gen-memgraph-schema-header.sh) $@ $<",
     tools = [":gen-memgraph-schema-header.sh"],
-    visibility = ["//visibility:private"],
 )
 
 fx_cc_binary(
     name = "kstats",
     srcs = ["kstats.c"],
-    visibility = ["//visibility:private"],
     deps = [
         ":resources",
         "//sdk/lib/fdio",
@@ -209,7 +188,6 @@ fx_cc_binary(
 fx_cc_binary(
     name = "threads",
     srcs = ["threads.cc"],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/lib/fdio",
         "//zircon/system/ulib/fbl",
@@ -225,22 +203,103 @@ fx_cc_binary(
 fx_cc_binary(
     name = "signal",
     srcs = ["signal.c"],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/lib/fdio",
         "//zircon/system/ulib/task-utils",
     ],
 )
 
-# GN places this legacy Zircon binary under $root_out_dir/zircon-migrated.
-# @bazel2gn:raw_attribute:output_dir = "$root_out_dir/zircon-migrated"
 fx_cc_binary(
     name = "handles",
     srcs = ["handles.cc"],
-    visibility = ["//visibility:private"],
     deps = [
         ":handles_internal",
         "//sdk/lib/fdio",
         "//zircon/system/ulib/task-utils",
     ],
+)
+
+fx_packaged_binary(
+    name = "handles_packaged",
+    binary = ":handles",
+    binary_name = "handles",
+)
+
+fx_packaged_binary(
+    name = "kill_packaged",
+    binary = ":kill",
+    binary_name = "kill",
+)
+
+fx_packaged_binary(
+    name = "killall_packaged",
+    binary = ":killall",
+    binary_name = "killall",
+)
+
+fx_packaged_binary(
+    name = "kstats_packaged",
+    binary = ":kstats",
+    binary_name = "kstats",
+)
+
+fx_packaged_binary(
+    name = "memgraph_packaged",
+    binary = ":memgraph",
+    binary_name = "memgraph",
+)
+
+fx_packaged_binary(
+    name = "ps_packaged",
+    binary = ":ps",
+    binary_name = "ps",
+)
+
+fx_packaged_binary(
+    name = "signal_packaged",
+    binary = ":signal",
+    binary_name = "signal",
+)
+
+fx_packaged_binary(
+    name = "threads_packaged",
+    binary = ":threads",
+    binary_name = "threads",
+)
+
+fx_packaged_binary(
+    name = "top_packaged",
+    binary = ":top",
+    binary_name = "top",
+)
+
+fx_packaged_binary(
+    name = "vmaps_packaged",
+    binary = ":vmaps",
+    binary_name = "vmaps",
+)
+
+fx_packaged_binary(
+    name = "vmos_packaged",
+    binary = ":vmos",
+    binary_name = "vmos",
+)
+
+fx_bootfs_files_package(
+    name = "bootfs",
+    package_name = "psutils.bootfs_files_package",
+    resources = [
+        ":handles_packaged",
+        ":kill_packaged",
+        ":killall_packaged",
+        ":kstats_packaged",
+        ":memgraph_packaged",
+        ":ps_packaged",
+        ":signal_packaged",
+        ":threads_packaged",
+        ":top_packaged",
+        ":vmaps_packaged",
+        ":vmos_packaged",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

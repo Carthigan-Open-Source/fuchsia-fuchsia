@@ -688,7 +688,7 @@ assembly_input_bundle(
         "userdebug",
         "eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:psutils.bootfs_files_package",
+    bootfs_files_package = "//src/sys/bin/psutils:bootfs",
 )
 
 fx_bootfs_files_package(

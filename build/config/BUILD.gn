@@ -1150,7 +1150,6 @@ config("Wno-vla-cxx-extension") {
     "//src/storage/lib/vfs/cpp/journal:*",
     "//src/storage/minfs:*",
     "//src/storage/minfs/test:*",
-    "//src/sys/bin/psutils:*",
     "//src/ui/input/drivers/hid:*",
     "//src/ui/input/drivers/hid-input-report:*",
     "//src/ui/scenic/lib/flatland/renderer/tests:*",
