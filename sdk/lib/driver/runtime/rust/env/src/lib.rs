@@ -835,6 +835,10 @@ unsafe impl Send for ResumeRequesterRegistration {}
 
 impl ResumeRequesterRegistration {
     /// Unregisters the resume requester from the runtime and frees the memory associated with it.
+    ///
+    /// Blocks until any in-flight invocations of the callback have returned. Callers must not hold
+    /// any lock that the callback may acquire, and must not call this reentrantly from inside the
+    /// callback.
     pub fn unregister(mut self) {
         // Unregister the callback from the runtime.
         // SAFETY: The null pointer is handled correctly by the runtime. If driver_ptr is no longer valid

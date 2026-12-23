@@ -4659,6 +4659,60 @@ void VerifyWakeVectorExecutesBeforeNonWakeWaitOnResume(fdf_dispatcher_t* dispatc
   ASSERT_OK(fdf_dispatcher_unregister_wake_vector(dispatcher, wake_event.get(), ZX_USER_SIGNAL_0));
 }
 
+struct CompletionSuspendCompleter : public fdf_env_suspend_completer_t {
+  CompletionSuspendCompleter() : fdf_env_suspend_completer_t{} {
+    handler = [](fdf_env_suspend_completer_t* c) {
+      static_cast<CompletionSuspendCompleter*>(c)->completed.Signal();
+    };
+  }
+  libsync::Completion completed;
+};
+
+void SuspendDriverSync(const void* driver) {
+  CompletionSuspendCompleter completer;
+  fdf_env_driver_suspend(driver, &completer);
+  ASSERT_OK(completer.completed.Wait(zx::time::infinite()));
+}
+
+struct BlockingResumeRequester : public fdf_env_resume_requester_t {
+  BlockingResumeRequester() : fdf_env_resume_requester_t{} {
+    handler = [](fdf_env_resume_requester_t* r) -> zx_status_t {
+      auto* self = static_cast<BlockingResumeRequester*>(r);
+      self->entered.Signal();
+      self->allow_finish.Wait();
+      self->finished.store(true);
+      return ZX_OK;
+    };
+  }
+  libsync::Completion entered;
+  libsync::Completion allow_finish;
+  std::atomic_bool finished = false;
+};
+
+struct CountingResumeRequester : public fdf_env_resume_requester_t {
+  CountingResumeRequester() : fdf_env_resume_requester_t{} {
+    handler = [](fdf_env_resume_requester_t* r) -> zx_status_t {
+      static_cast<CountingResumeRequester*>(r)->calls.fetch_add(1);
+      return ZX_OK;
+    };
+  }
+  std::atomic<int> calls = 0;
+};
+
+void WaitForDispatcherBarrier(async_dispatcher_t* dispatcher) {
+  struct BarrierReceiver : public async_receiver_t {
+    libsync::Completion ran;
+  };
+  BarrierReceiver barrier{};
+  barrier.state = ASYNC_STATE_INIT;
+  barrier.handler = [](async_dispatcher_t*, async_receiver_t* receiver, zx_status_t,
+                       const zx_packet_user_t*) {
+    static_cast<BarrierReceiver*>(receiver)->ran.Signal();
+  };
+  ASSERT_OK(async_queue_packet(dispatcher, &barrier, nullptr));
+  ASSERT_OK(barrier.ran.Wait(zx::time::infinite()));
+}
+
 }  // namespace
 
 TEST_F(DispatcherTest, WakeVectorExecutesBeforeNonWakeWaitOnResumeAllowSyncCalls) {
@@ -4681,4 +4735,457 @@ TEST_F(DispatcherTest, WakeVectorExecutesBeforeNonWakeWaitOnResumeNoThreadMigrat
                                            kRole, fake_driver, &dispatcher));
   ASSERT_NO_FATAL_FAILURE(
       VerifyWakeVectorExecutesBeforeNonWakeWaitOnResume(dispatcher, fake_driver));
+}
+
+TEST_F(DispatcherTest, UnregisterResumeRequesterDrainsInFlightCallback) {
+  auto fake_driver = CreateFakeDriver();
+  libsync::Completion shutdown_completion;
+  auto destructed_handler = [&](fdf_dispatcher_t* dispatcher) { shutdown_completion.Signal(); };
+
+  auto dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+      fake_driver, {}, "dispatcher", destructed_handler);
+  ASSERT_FALSE(dispatcher.is_error());
+
+  async_dispatcher_t* async_dispatcher = dispatcher->async_dispatcher();
+  ASSERT_NOT_NULL(async_dispatcher);
+
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+  ASSERT_OK(fdf_dispatcher_register_wake_vector(dispatcher->get(), event.get(), ZX_USER_SIGNAL_0));
+
+  auto requester1 = std::make_unique<BlockingResumeRequester>();
+  fdf_env_register_resume_requester(fake_driver, requester1.get());
+
+  ASSERT_NO_FATAL_FAILURE(SuspendDriverSync(fake_driver));
+
+  async::WaitOnce wait(event.get(), ZX_USER_SIGNAL_0);
+  ASSERT_OK(
+      wait.Begin(async_dispatcher, [](async_dispatcher_t* d, async::WaitOnce* w, zx_status_t status,
+                                      const zx_packet_signal_t* signal) {}));
+  ASSERT_OK(event.signal(0, ZX_USER_SIGNAL_0));
+  ASSERT_OK(requester1->entered.Wait(zx::time::infinite()));
+
+  // Replace requester1 with requester2 while requester1 is in flight. Replacement must drain
+  // requester1 before installing requester2 and triggering requester2 for the queued wake vector.
+  struct SimpleRequester : public fdf_env_resume_requester_t {
+    libsync::Completion requested;
+  };
+  SimpleRequester requester2{};
+  requester2.handler = [](fdf_env_resume_requester_t* r) -> zx_status_t {
+    static_cast<SimpleRequester*>(r)->requested.Signal();
+    return ZX_OK;
+  };
+
+  libsync::Completion replace_done;
+  std::thread replace_thread([&] {
+    fdf_env_register_resume_requester(fake_driver, &requester2);
+    replace_done.Signal();
+  });
+  auto cleanup_replace = fit::defer([&] {
+    if (requester1) {
+      requester1->allow_finish.Signal();
+    }
+    if (replace_thread.joinable()) {
+      replace_thread.join();
+    }
+  });
+
+  zx::nanosleep(zx::deadline_after(zx::msec(20)));
+  ASSERT_FALSE(replace_done.signaled());
+  ASSERT_FALSE(requester2.requested.signaled());
+
+  requester1->allow_finish.Signal();
+  ASSERT_OK(replace_done.Wait(zx::time::infinite()));
+  replace_thread.join();
+  ASSERT_TRUE(requester1->finished.load());
+  // Free requester1 immediately after replacement returns to verify no UAF.
+  requester1.reset();
+  ASSERT_OK(requester2.requested.Wait(zx::time::infinite()));
+
+  // Now verify clear (non-null -> null) also drains an in-flight callback.
+  auto requester3 = std::make_unique<BlockingResumeRequester>();
+
+  std::thread register_thread(
+      [&] { fdf_env_register_resume_requester(fake_driver, requester3.get()); });
+  libsync::Completion unregister_done;
+  std::thread unregister_thread;
+  auto cleanup_clear = fit::defer([&] {
+    if (requester3) {
+      requester3->allow_finish.Signal();
+    }
+    if (unregister_thread.joinable()) {
+      unregister_thread.join();
+    }
+    if (register_thread.joinable()) {
+      register_thread.join();
+    }
+  });
+
+  ASSERT_OK(requester3->entered.Wait(zx::time::infinite()));
+  unregister_thread = std::thread([&] {
+    fdf_env_register_resume_requester(fake_driver, nullptr);
+    unregister_done.Signal();
+  });
+
+  zx::nanosleep(zx::deadline_after(zx::msec(20)));
+  ASSERT_FALSE(unregister_done.signaled());
+
+  requester3->allow_finish.Signal();
+  ASSERT_OK(unregister_done.Wait(zx::time::infinite()));
+  unregister_thread.join();
+  register_thread.join();
+  ASSERT_TRUE(requester3->finished.load());
+  requester3.reset();
+
+  fdf_env_driver_resume(fake_driver);
+  ASSERT_OK(
+      fdf_dispatcher_unregister_wake_vector(dispatcher->get(), event.get(), ZX_USER_SIGNAL_0));
+  dispatcher->ShutdownAsync();
+  shutdown_completion.Wait();
+}
+
+TEST_F(DispatcherTest, UnregisterResumeRequesterDrainsShuttingDownDispatcher) {
+  auto fake_driver = CreateFakeDriver();
+  libsync::Completion shutdown_completion;
+  auto destructed_handler = [&](fdf_dispatcher_t* dispatcher) { shutdown_completion.Signal(); };
+
+  auto dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+      fake_driver, {}, "dispatcher", destructed_handler);
+  ASSERT_FALSE(dispatcher.is_error());
+
+  async_dispatcher_t* async_dispatcher = dispatcher->async_dispatcher();
+  ASSERT_NOT_NULL(async_dispatcher);
+
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+  ASSERT_OK(fdf_dispatcher_register_wake_vector(dispatcher->get(), event.get(), ZX_USER_SIGNAL_0));
+
+  auto requester = std::make_unique<BlockingResumeRequester>();
+  fdf_env_register_resume_requester(fake_driver, requester.get());
+
+  libsync::Completion wake_cb_entered;
+  libsync::Completion allow_wake_cb_finish;
+  async::WaitOnce wait(event.get(), ZX_USER_SIGNAL_0);
+  ASSERT_OK(wait.Begin(async_dispatcher, [&](async_dispatcher_t* d, async::WaitOnce* w,
+                                             zx_status_t status, const zx_packet_signal_t* signal) {
+    wake_cb_entered.Signal();
+    allow_wake_cb_finish.Wait();
+  }));
+  ASSERT_OK(event.signal(0, ZX_USER_SIGNAL_0));
+  ASSERT_OK(wake_cb_entered.Wait(zx::time::infinite()));
+
+  CompletionSuspendCompleter completer;
+
+  std::thread suspend_thread([&] { fdf_env_driver_suspend(fake_driver, &completer); });
+  std::thread unregister_thread;
+  libsync::Completion unregister_done;
+  auto cleanup = fit::defer([&] {
+    allow_wake_cb_finish.Signal();
+    if (requester) {
+      requester->allow_finish.Signal();
+    }
+    if (unregister_thread.joinable()) {
+      unregister_thread.join();
+    }
+    if (suspend_thread.joinable()) {
+      suspend_thread.join();
+    }
+  });
+
+  // Wait until SuspendAsync has entered the resume requester callback outside callback_lock_.
+  ASSERT_OK(requester->entered.Wait(zx::time::infinite()));
+
+  // Let the wake callback finish and begin dispatcher shutdown while suspend_thread is still
+  // blocked inside requester->handler. Shutdown completion must wait for the in-flight requester
+  // so the dispatcher cannot be destroyed before unregister drains it.
+  allow_wake_cb_finish.Signal();
+  ASSERT_OK(completer.completed.Wait(zx::time::infinite()));
+  ASSERT_OK(
+      fdf_dispatcher_unregister_wake_vector(dispatcher->get(), event.get(), ZX_USER_SIGNAL_0));
+  dispatcher->ShutdownAsync();
+  zx::nanosleep(zx::deadline_after(zx::msec(20)));
+  ASSERT_FALSE(shutdown_completion.signaled());
+
+  // Unregistering must drain the in-flight requester callback on the shutting-down dispatcher.
+  unregister_thread = std::thread([&] {
+    fdf_env_register_resume_requester(fake_driver, nullptr);
+    unregister_done.Signal();
+  });
+
+  zx::nanosleep(zx::deadline_after(zx::msec(20)));
+  ASSERT_FALSE(unregister_done.signaled());
+  ASSERT_FALSE(shutdown_completion.signaled());
+
+  requester->allow_finish.Signal();
+  ASSERT_OK(unregister_done.Wait(zx::time::infinite()));
+  ASSERT_OK(shutdown_completion.Wait(zx::time::infinite()));
+  unregister_thread.join();
+  suspend_thread.join();
+  ASSERT_TRUE(requester->finished.load());
+  requester.reset();
+}
+
+TEST_F(DispatcherTest, UnregisterOtherDriverResumeRequesterFromCallbackSucceeds) {
+  auto driver_a = CreateFakeDriver();
+  auto driver_b = CreateFakeDriver();
+  libsync::Completion shutdown_a;
+  libsync::Completion shutdown_b;
+
+  auto dispatcher_a = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+      driver_a, {}, "dispatcher_a", [&](fdf_dispatcher_t*) { shutdown_a.Signal(); });
+  ASSERT_FALSE(dispatcher_a.is_error());
+  auto dispatcher_b = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+      driver_b, {}, "dispatcher_b", [&](fdf_dispatcher_t*) { shutdown_b.Signal(); });
+  ASSERT_FALSE(dispatcher_b.is_error());
+
+  zx::event event_a;
+  zx::event event_b;
+  ASSERT_OK(zx::event::create(0, &event_a));
+  ASSERT_OK(zx::event::create(0, &event_b));
+  ASSERT_OK(
+      fdf_dispatcher_register_wake_vector(dispatcher_a->get(), event_a.get(), ZX_USER_SIGNAL_0));
+  ASSERT_OK(
+      fdf_dispatcher_register_wake_vector(dispatcher_b->get(), event_b.get(), ZX_USER_SIGNAL_0));
+
+  CountingResumeRequester requester_b;
+  fdf_env_register_resume_requester(driver_b, &requester_b);
+
+  struct CrossDriverRequester : public fdf_env_resume_requester_t {
+    const void* other_driver = nullptr;
+    libsync::Completion done;
+  };
+  CrossDriverRequester requester_a{};
+  requester_a.other_driver = driver_b;
+  requester_a.handler = [](fdf_env_resume_requester_t* r) -> zx_status_t {
+    auto* self = static_cast<CrossDriverRequester*>(r);
+    fdf_env_register_resume_requester(self->other_driver, nullptr);
+    self->done.Signal();
+    return ZX_OK;
+  };
+  fdf_env_register_resume_requester(driver_a, &requester_a);
+
+  ASSERT_NO_FATAL_FAILURE(SuspendDriverSync(driver_a));
+
+  async::WaitOnce wait_a(event_a.get(), ZX_USER_SIGNAL_0);
+  ASSERT_OK(wait_a.Begin(
+      dispatcher_a->async_dispatcher(),
+      [](async_dispatcher_t*, async::WaitOnce*, zx_status_t, const zx_packet_signal_t*) {}));
+  ASSERT_OK(event_a.signal(0, ZX_USER_SIGNAL_0));
+  ASSERT_OK(requester_a.done.Wait(zx::time::infinite()));
+
+  // Confirm driver_b's requester was cleared by triggering a wake vector on driver_b.
+  ASSERT_NO_FATAL_FAILURE(SuspendDriverSync(driver_b));
+
+  async::WaitOnce wait_b(event_b.get(), ZX_USER_SIGNAL_0);
+  ASSERT_OK(wait_b.Begin(
+      dispatcher_b->async_dispatcher(),
+      [](async_dispatcher_t*, async::WaitOnce*, zx_status_t, const zx_packet_signal_t*) {}));
+  ASSERT_OK(event_b.signal(0, ZX_USER_SIGNAL_0));
+
+  ASSERT_NO_FATAL_FAILURE(WaitForDispatcherBarrier(dispatcher_b->async_dispatcher()));
+  ASSERT_EQ(requester_b.calls.load(), 0);
+
+  fdf_env_register_resume_requester(driver_a, nullptr);
+  fdf_env_driver_resume(driver_a);
+  fdf_env_driver_resume(driver_b);
+  ASSERT_OK(
+      fdf_dispatcher_unregister_wake_vector(dispatcher_a->get(), event_a.get(), ZX_USER_SIGNAL_0));
+  ASSERT_OK(
+      fdf_dispatcher_unregister_wake_vector(dispatcher_b->get(), event_b.get(), ZX_USER_SIGNAL_0));
+  dispatcher_a->ShutdownAsync();
+  dispatcher_b->ShutdownAsync();
+  shutdown_a.Wait();
+  shutdown_b.Wait();
+}
+
+TEST_F(DispatcherTest, UnregisterResumeRequesterFromSuspendCompleterDoesNotDeadlock) {
+  auto fake_driver = CreateFakeDriver();
+  libsync::Completion shutdown_completion;
+  auto dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+      fake_driver, {}, "dispatcher", [&](fdf_dispatcher_t*) { shutdown_completion.Signal(); });
+  ASSERT_FALSE(dispatcher.is_error());
+
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+  ASSERT_OK(fdf_dispatcher_register_wake_vector(dispatcher->get(), event.get(), ZX_USER_SIGNAL_0));
+
+  CountingResumeRequester requester;
+  fdf_env_register_resume_requester(fake_driver, &requester);
+
+  fdf_dispatcher_t* always_on = fdf_dispatcher_get_always_on_dispatcher(dispatcher->get());
+  ASSERT_NOT_NULL(always_on);
+
+  // Hold this synchronized dispatcher busy via an inlined always-on channel read on another thread
+  // (with executing_power_managed_tasks_ == 0), leaving the dispatcher's port loop thread free to
+  // dequeue the wake vector signal and queue it onto callback_queue_.
+  WaitUntilIdle(dispatcher->get());
+  libsync::Completion always_on_entered;
+  libsync::Completion allow_always_on_finish;
+  ASSERT_NO_FATAL_FAILURE(
+      RegisterAsyncReadBlock(remote_ch_, always_on, &always_on_entered, &allow_always_on_finish));
+  std::thread writer([&] {
+    thread_context::PushDriver(CreateFakeDriver());
+    auto pop_driver = fit::defer([] { thread_context::PopDriver(); });
+    ASSERT_EQ(ZX_OK, fdf_channel_write(local_ch_, 0, nullptr, nullptr, 0, nullptr, 0));
+  });
+  auto cleanup_writer = fit::defer([&] {
+    allow_always_on_finish.Signal();
+    if (writer.joinable()) {
+      writer.join();
+    }
+  });
+  ASSERT_OK(always_on_entered.Wait(zx::time::infinite()));
+
+  // Signal a wake vector while the synchronized dispatcher is busy with the always-on callback so
+  // the wake wait is queued in callback_queue_ when fdf_env_driver_suspend() runs.
+  async::WaitOnce wait(event.get(), ZX_USER_SIGNAL_0);
+  ASSERT_OK(wait.Begin(
+      dispatcher->async_dispatcher(),
+      [](async_dispatcher_t*, async::WaitOnce*, zx_status_t, const zx_packet_signal_t*) {}));
+  ASSERT_OK(event.signal(0, ZX_USER_SIGNAL_0));
+
+  // Wait until the dispatcher's port loop thread has pulled the wake signal off the port and
+  // queued it onto callback_queue_ because the dispatcher is busy on |writer|.
+  while (true) {
+    driver_runtime::DumpState state;
+    dispatcher->get()->GetDispatcher()->Dump(&state);
+    if (state.debug_stats.non_inlined.parallel_dispatch > 0) {
+      break;
+    }
+    zx::nanosleep(zx::deadline_after(zx::msec(1)));
+  }
+
+  // Suspend completes immediately (executing_power_managed_tasks_ == 0) despite the queued wake
+  // vector. Unregistering the resume requester synchronously inside the completer must not
+  // self-deadlock, and the unregistered requester must not be invoked afterward.
+  struct UnregisteringCompleter : public fdf_env_suspend_completer_t {
+    const void* driver = nullptr;
+    libsync::Completion completed;
+  };
+  UnregisteringCompleter completer{};
+  completer.driver = fake_driver;
+  completer.handler = [](fdf_env_suspend_completer_t* c) {
+    auto* self = static_cast<UnregisteringCompleter*>(c);
+    fdf_env_register_resume_requester(self->driver, nullptr);
+    self->completed.Signal();
+  };
+  fdf_env_driver_suspend(fake_driver, &completer);
+  ASSERT_OK(completer.completed.Wait(zx::time::infinite()));
+  ASSERT_EQ(requester.calls.load(), 0);
+
+  allow_always_on_finish.Signal();
+  writer.join();
+  fdf_env_driver_resume(fake_driver);
+  ASSERT_OK(
+      fdf_dispatcher_unregister_wake_vector(dispatcher->get(), event.get(), ZX_USER_SIGNAL_0));
+  dispatcher->ShutdownAsync();
+  shutdown_completion.Wait();
+}
+
+TEST_F(DispatcherTest, ConcurrentReplaceAndClearResumeRequesterConsistent) {
+  auto fake_driver = CreateFakeDriver();
+  libsync::Completion shutdown1;
+  auto dispatcher1 = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+      fake_driver, {}, "dispatcher1", [&](fdf_dispatcher_t*) { shutdown1.Signal(); });
+  ASSERT_FALSE(dispatcher1.is_error());
+
+  zx::event event1;
+  ASSERT_OK(zx::event::create(0, &event1));
+  ASSERT_OK(
+      fdf_dispatcher_register_wake_vector(dispatcher1->get(), event1.get(), ZX_USER_SIGNAL_0));
+
+  auto requester1 = std::make_unique<BlockingResumeRequester>();
+  fdf_env_register_resume_requester(fake_driver, requester1.get());
+
+  ASSERT_NO_FATAL_FAILURE(SuspendDriverSync(fake_driver));
+
+  libsync::Completion wait1_done;
+  async::WaitOnce wait1(event1.get(), ZX_USER_SIGNAL_0);
+  ASSERT_OK(wait1.Begin(dispatcher1->async_dispatcher(),
+                        [&](async_dispatcher_t*, async::WaitOnce*, zx_status_t,
+                            const zx_packet_signal_t*) { wait1_done.Signal(); }));
+  ASSERT_OK(event1.signal(0, ZX_USER_SIGNAL_0));
+  ASSERT_OK(requester1->entered.Wait(zx::time::infinite()));
+
+  CountingResumeRequester requester2;
+
+  libsync::Completion replace_done;
+  libsync::Completion clear_done;
+  std::thread replace_thread([&] {
+    fdf_env_register_resume_requester(fake_driver, &requester2);
+    replace_done.Signal();
+  });
+  std::thread clear_thread([&] {
+    fdf_env_register_resume_requester(fake_driver, nullptr);
+    clear_done.Signal();
+  });
+  auto cleanup_threads = fit::defer([&] {
+    if (requester1) {
+      requester1->allow_finish.Signal();
+    }
+    if (replace_thread.joinable()) {
+      replace_thread.join();
+    }
+    if (clear_thread.joinable()) {
+      clear_thread.join();
+    }
+  });
+
+  zx::nanosleep(zx::deadline_after(zx::msec(20)));
+  ASSERT_FALSE(replace_done.signaled());
+  ASSERT_FALSE(clear_done.signaled());
+
+  requester1->allow_finish.Signal();
+  ASSERT_OK(replace_done.Wait(zx::time::infinite()));
+  ASSERT_OK(clear_done.Wait(zx::time::infinite()));
+  replace_thread.join();
+  clear_thread.join();
+  ASSERT_TRUE(requester1->finished.load());
+  requester1.reset();
+
+  // Drain wait1, then create a second dispatcher that inherits DriverState's final requester.
+  // Both dispatchers must agree on whether requester2 or nullptr won.
+  fdf_env_driver_resume(fake_driver);
+  ASSERT_OK(wait1_done.Wait(zx::time::infinite()));
+  ASSERT_OK(event1.signal(ZX_USER_SIGNAL_0, 0));
+
+  libsync::Completion shutdown2;
+  auto dispatcher2 = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+      fake_driver, {}, "dispatcher2", [&](fdf_dispatcher_t*) { shutdown2.Signal(); });
+  ASSERT_FALSE(dispatcher2.is_error());
+  zx::event event2;
+  ASSERT_OK(zx::event::create(0, &event2));
+  ASSERT_OK(
+      fdf_dispatcher_register_wake_vector(dispatcher2->get(), event2.get(), ZX_USER_SIGNAL_0));
+
+  ASSERT_NO_FATAL_FAILURE(SuspendDriverSync(fake_driver));
+
+  requester2.calls.store(0);
+  async::WaitOnce wait1_again(event1.get(), ZX_USER_SIGNAL_0);
+  ASSERT_OK(wait1_again.Begin(
+      dispatcher1->async_dispatcher(),
+      [](async_dispatcher_t*, async::WaitOnce*, zx_status_t, const zx_packet_signal_t*) {}));
+  async::WaitOnce wait2(event2.get(), ZX_USER_SIGNAL_0);
+  ASSERT_OK(wait2.Begin(
+      dispatcher2->async_dispatcher(),
+      [](async_dispatcher_t*, async::WaitOnce*, zx_status_t, const zx_packet_signal_t*) {}));
+  ASSERT_OK(event1.signal(0, ZX_USER_SIGNAL_0));
+  ASSERT_OK(event2.signal(0, ZX_USER_SIGNAL_0));
+
+  ASSERT_NO_FATAL_FAILURE(WaitForDispatcherBarrier(dispatcher1->async_dispatcher()));
+
+  int final_calls = requester2.calls.load();
+  EXPECT_TRUE(final_calls == 0 || final_calls == 2,
+              "Expected dispatcher1 and DriverState to agree (0 or 2 calls), got %d", final_calls);
+
+  fdf_env_register_resume_requester(fake_driver, nullptr);
+  fdf_env_driver_resume(fake_driver);
+  ASSERT_OK(
+      fdf_dispatcher_unregister_wake_vector(dispatcher1->get(), event1.get(), ZX_USER_SIGNAL_0));
+  ASSERT_OK(
+      fdf_dispatcher_unregister_wake_vector(dispatcher2->get(), event2.get(), ZX_USER_SIGNAL_0));
+  dispatcher1->ShutdownAsync();
+  dispatcher2->ShutdownAsync();
+  shutdown1.Wait();
+  shutdown2.Wait();
 }

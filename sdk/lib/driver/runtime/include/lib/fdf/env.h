@@ -253,6 +253,11 @@ void fdf_env_register_stall_scanner(fdf_env_stall_scanner_t* scanner) ZX_AVAILAB
 
 /// Registers for callbacks for when the driver needs to be resumed.
 /// The callback being triggered should eventually result in |fdf_env_driver_resume| being called.
+///
+/// Clearing (passing NULL) or replacing an existing requester blocks until all in-flight
+/// invocations of the previous requester callback have returned. Callers must not hold any lock
+/// that the callback may acquire, and must not call this reentrantly for the same driver from
+/// inside its resume requester callback.
 void fdf_env_register_resume_requester(const void* driver, fdf_env_resume_requester_t* requester)
     ZX_AVAILABLE_SINCE(32);
 

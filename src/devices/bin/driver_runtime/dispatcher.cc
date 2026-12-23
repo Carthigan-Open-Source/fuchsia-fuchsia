@@ -19,6 +19,16 @@ namespace driver_runtime {
 
 namespace {
 
+// Tracks active resume requester callbacks on the current thread so clearing or replacing a
+// requester for the same driver from inside its callback asserts rather than self-deadlocking,
+// while allowing callbacks to operate on unrelated drivers.
+struct ActiveResumeRequesterScope {
+  const void* owner;
+  ActiveResumeRequesterScope* prev;
+};
+
+thread_local ActiveResumeRequesterScope* g_active_resume_requester = nullptr;
+
 const async_ops_t g_dispatcher_ops = {
     .version = ASYNC_OPS_V4,
     .reserved = 0,
@@ -1012,7 +1022,7 @@ void Dispatcher::QueueRegisteredCallback(driver_runtime::CallbackRequest* reques
           req_type == CallbackRequest::RequestType::kWakeWait) {
         wake_queue_.push_back(std::move(callback_request));
         should_trigger_resume = true;
-        local_resume_requester = resume_requester_;
+        local_resume_requester = AcquireResumeRequesterLocked();
       } else if (!callback_request->IsAlwaysOn()) {
         sleep_queue_.push_back(std::move(callback_request));
         return;  // No signal, just return.
@@ -1081,8 +1091,8 @@ void Dispatcher::QueueRegisteredCallback(driver_runtime::CallbackRequest* reques
   }
 
   if (should_trigger_resume) {
-    if (local_resume_requester && local_resume_requester->handler) {
-      local_resume_requester->handler(local_resume_requester);
+    if (local_resume_requester) {
+      InvokeResumeRequester(local_resume_requester);
     }
     return;
   }
@@ -1469,8 +1479,8 @@ void Dispatcher::WaitUntilIdle() {
 
 bool Dispatcher::IsIdleLocked() {
   // If the event waiter was signaled, the thread will be scheduled to run soon.
-  return (num_active_threads_ == 0) && callback_queue_.is_empty() &&
-         (!event_waiter_ || !event_waiter_->signaled());
+  return (num_active_threads_ == 0) && (in_flight_resume_requests_ == 0) &&
+         callback_queue_.is_empty() && (!event_waiter_ || !event_waiter_->signaled());
 }
 
 bool Dispatcher::HasFutureOpsScheduledLocked() {
@@ -1640,24 +1650,30 @@ void Dispatcher::SuspendAsync(fit::closure completion_callback) {
     // Clear pending timers to avoid spurious wakeups.
     ResetTimerLocked(true /* force */);
 
-    local_resume_requester = resume_requester_;
-
     if (executing_power_managed_tasks_ == 0) {
       should_complete_immediately = true;
     } else {
       ZX_ASSERT(!suspend_completion_callback_);
       suspend_completion_callback_ = std::move(completion_callback);
+      if (IsRunningLocked() && should_trigger_resume) {
+        local_resume_requester = AcquireResumeRequesterLocked();
+      }
     }
   }  // Lock released here
 
   if (should_complete_immediately) {
     completion_callback();
+    if (should_trigger_resume) {
+      fbl::AutoLock lock(&callback_lock_);
+      if (IsRunningLocked() && suspend_state_ == SuspendState::kSuspended &&
+          (!wake_queue_.is_empty() || executing_wake_vectors_ > 0)) {
+        local_resume_requester = AcquireResumeRequesterLocked();
+      }
+    }
   }
 
-  if (should_trigger_resume) {
-    if (local_resume_requester && local_resume_requester->handler) {
-      local_resume_requester->handler(local_resume_requester);
-    }
+  if (local_resume_requester) {
+    InvokeResumeRequester(local_resume_requester);
   }
 }
 
@@ -1696,24 +1712,59 @@ void Dispatcher::Resume() {
   }
 }
 
-void Dispatcher::SetResumeRequester(fdf_env_resume_requester_t* requester) {
-  bool should_trigger_resume = false;
-  fdf_env_resume_requester_t* local_resume_requester = nullptr;
-
-  {
-    fbl::AutoLock lock(&callback_lock_);
-    resume_requester_ = requester;
-
-    if (suspend_state_ == SuspendState::kSuspended &&
-        (!wake_queue_.is_empty() || executing_wake_vectors_ > 0)) {
-      should_trigger_resume = true;
-      local_resume_requester = resume_requester_;
+// static
+bool Dispatcher::IsInResumeRequesterForDriver(const void* driver) {
+  for (auto* scope = g_active_resume_requester; scope != nullptr; scope = scope->prev) {
+    if (driver != nullptr && scope->owner == driver) {
+      return true;
     }
   }
+  return false;
+}
 
-  if (should_trigger_resume && local_resume_requester && local_resume_requester->handler) {
-    local_resume_requester->handler(local_resume_requester);
+void Dispatcher::InvokeResumeRequester(fdf_env_resume_requester_t* requester) {
+  ZX_ASSERT(requester && requester->handler);
+  ActiveResumeRequesterScope scope{
+      .owner = owner_,
+      .prev = g_active_resume_requester,
+  };
+  g_active_resume_requester = &scope;
+  auto cleanup = fit::defer([this, &scope] {
+    ZX_ASSERT(g_active_resume_requester == &scope);
+    g_active_resume_requester = scope.prev;
+    fbl::AutoLock lock(&callback_lock_);
+    ZX_ASSERT(in_flight_resume_requests_ > 0);
+    in_flight_resume_requests_--;
+    if (in_flight_resume_requests_ == 0) {
+      resume_requester_idle_event_.Broadcast();
+      IdleCheckLocked();
+    }
+  });
+  requester->handler(requester);
+}
+
+fdf_env_resume_requester_t* Dispatcher::SetResumeRequester(fdf_env_resume_requester_t* requester) {
+  fbl::AutoLock lock(&callback_lock_);
+  fdf_env_resume_requester_t* previous = resume_requester_;
+  if (requester == nullptr || previous != requester) {
+    // Clear first so no new wake triggers can capture the outgoing requester while draining.
+    resume_requester_ = nullptr;
+    if (previous != nullptr || in_flight_resume_requests_ > 0) {
+      ZX_ASSERT_MSG(
+          !IsInResumeRequesterForDriver(owner_),
+          "Cannot clear or replace resume requester reentrantly from inside its callback");
+      while (in_flight_resume_requests_ > 0) {
+        resume_requester_idle_event_.Wait(&callback_lock_);
+      }
+    }
   }
+  resume_requester_ = requester;
+
+  if (IsRunningLocked() && suspend_state_ == SuspendState::kSuspended &&
+      (!wake_queue_.is_empty() || executing_wake_vectors_ > 0)) {
+    return AcquireResumeRequesterLocked();
+  }
+  return nullptr;
 }
 
 // NOTE: Limitations of current Wake Vector implementation:

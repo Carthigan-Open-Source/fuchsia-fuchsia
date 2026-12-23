@@ -8,6 +8,8 @@
 #include <lib/fit/defer.h>
 #include <lib/trace/event.h>
 
+#include <utility>
+
 #include "dispatcher_internals.h"
 #include "src/devices/lib/log/log.h"
 
@@ -228,19 +230,50 @@ void DispatcherCoordinator::ResumeDispatchers(const void* driver) {
 // static
 void DispatcherCoordinator::RegisterResumeRequester(const void* driver,
                                                     fdf_env_resume_requester_t* requester) {
-  std::vector<fbl::RefPtr<Dispatcher>> dispatchers;
-  {
-    fbl::AutoLock lock(&(GetDispatcherCoordinator().lock_));
-    auto driver_state_iter = GetDispatcherCoordinator().drivers_.find(driver);
-    if (!driver_state_iter.IsValid()) {
-      return;
-    }
-    driver_state_iter->GetDispatchers(dispatchers);
-    driver_state_iter->SetResumeRequester(requester);
-  }
+  ZX_ASSERT_MSG(!Dispatcher::IsInResumeRequesterForDriver(driver),
+                "Cannot modify resume requester reentrantly for the same driver from inside its "
+                "callback");
 
-  for (auto& dispatcher : dispatchers) {
-    dispatcher->SetResumeRequester(requester);
+  while (true) {
+    fbl::RefPtr<DriverState> driver_state;
+    {
+      fbl::AutoLock lock(&GetDispatcherCoordinator().lock_);
+      auto driver_state_iter = GetDispatcherCoordinator().drivers_.find(driver);
+      if (!driver_state_iter.IsValid()) {
+        return;
+      }
+      driver_state = fbl::RefPtr<DriverState>(&(*driver_state_iter));
+    }
+
+    std::vector<std::pair<fbl::RefPtr<Dispatcher>, fdf_env_resume_requester_t*>> pending_wakes;
+    {
+      fbl::AutoLock requester_lock(&driver_state->resume_requester_lock());
+      std::vector<fbl::RefPtr<Dispatcher>> dispatchers;
+      {
+        fbl::AutoLock lock(&GetDispatcherCoordinator().lock_);
+        auto driver_state_iter = GetDispatcherCoordinator().drivers_.find(driver);
+        if (!driver_state_iter.IsValid()) {
+          return;
+        }
+        if (&(*driver_state_iter) != driver_state.get()) {
+          continue;
+        }
+        driver_state->GetDispatchers(dispatchers);
+        driver_state->GetShutdownDispatchers(dispatchers);
+        driver_state->SetResumeRequester(requester);
+      }
+
+      for (auto& dispatcher : dispatchers) {
+        if (auto* wake = dispatcher->SetResumeRequester(requester)) {
+          pending_wakes.emplace_back(std::move(dispatcher), wake);
+        }
+      }
+    }
+
+    for (auto& [dispatcher, wake] : pending_wakes) {
+      dispatcher->InvokeResumeRequester(wake);
+    }
+    return;
   }
 }
 
@@ -381,7 +414,7 @@ zx_status_t DispatcherCoordinator::RegisterDispatcherLocked(
   }
 
   dispatcher->SetThreadPool(thread_pool, thread_pool->loop()->dispatcher());
-  dispatcher->SetResumeRequester(driver_state->GetResumeRequester());
+  ZX_ASSERT(dispatcher->SetResumeRequester(driver_state->GetResumeRequester()) == nullptr);
   driver_state->AddDispatcher(std::move(dispatcher));
 
   return ZX_OK;

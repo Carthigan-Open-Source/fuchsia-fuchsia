@@ -118,6 +118,7 @@ class DispatcherCoordinator {
 
     void SetResumeRequester(fdf_env_resume_requester_t* r) { resume_requester_ = r; }
     fdf_env_resume_requester_t* GetResumeRequester() const { return resume_requester_; }
+    fbl::Mutex& resume_requester_lock() { return resume_requester_lock_; }
 
     // Required to instantiate fbl::DefaultKeyedObjectTraits.
     const void* GetKey() const { return driver_; }
@@ -211,6 +212,10 @@ class DispatcherCoordinator {
     // for a dispatcher.
     uint32_t num_pending_observer_calls_ = 0;
 
+    // Serializes RegisterResumeRequester calls for this driver.
+    // Lock order: DriverState::resume_requester_lock_ -> DispatcherCoordinator::lock_ ->
+    // Dispatcher::callback_lock_. Never held across resume requester callbacks.
+    fbl::Mutex resume_requester_lock_;
     fdf_env_resume_requester_t* resume_requester_ = nullptr;
   };
 

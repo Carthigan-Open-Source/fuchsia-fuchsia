@@ -523,7 +523,7 @@ unsafe extern "C" {
     pub fn fdf_env_register_stall_scanner(scanner: *mut fdf_env_stall_scanner_t);
 }
 unsafe extern "C" {
-    #[doc = " Registers for callbacks for when the driver needs to be resumed.\n The callback being triggered should eventually result in |fdf_env_driver_resume| being called."]
+    #[doc = " Registers for callbacks for when the driver needs to be resumed.\n The callback being triggered should eventually result in |fdf_env_driver_resume| being called.\n\n Clearing (passing NULL) or replacing an existing requester blocks until all in-flight\n invocations of the previous requester callback have returned. Callers must not hold any lock\n that the callback may acquire, and must not call this reentrantly for the same driver from\n inside its resume requester callback."]
     pub fn fdf_env_register_resume_requester(
         driver: *const ::core::ffi::c_void,
         requester: *mut fdf_env_resume_requester_t,
