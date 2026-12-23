@@ -35,6 +35,7 @@ use crate::events::EventsFile;
 use crate::freeze::{FreezeFile, StatLocalFile};
 use crate::fs::CgroupVersion;
 use crate::kill::KillFile;
+use crate::memory::{MemoryCurrentFile, MemoryEventFile, MemoryLimitFile};
 use crate::procs::ControlGroupNode;
 
 const CONTROLLERS_FILE: &str = "cgroup.controllers";
@@ -47,6 +48,13 @@ const TYPE_FILE: &str = "cgroup.type";
 const SUBTREE_CONTROL_FILE: &str = "cgroup.subtree_control";
 const TASKS_FILE: &str = "tasks";
 const CPUS_FILE: &str = "cpus";
+const MEMORY_CURRENT_FILE: &str = "memory.current";
+const MEMORY_MIN_FILE: &str = "memory.min";
+const MEMORY_HIGH_FILE: &str = "memory.high";
+const MEMORY_MAX_FILE: &str = "memory.max";
+const MEMORY_SWAP_MAX_FILE: &str = "memory.swap.max";
+const MEMORY_EVENTS_FILE: &str = "memory.events";
+const MEMORY_EVENTS_LOCAL_FILE: &str = "memory.events.local";
 
 /// Directory backing a cgroup (`CgroupRoot` or `Cgroup`).
 #[derive(Debug)]
@@ -275,7 +283,7 @@ impl InterfaceFiles {
                     (
                         KILL_FILE.into(),
                         fs.create_node_and_allocate_node_id(
-                            KillFile::new_node(cgroup),
+                            KillFile::new_node(cgroup.clone()),
                             FsNodeInfo::new(mode!(IFREG, 0o200), owner),
                         ),
                     ),
@@ -289,7 +297,54 @@ impl InterfaceFiles {
                             FsNodeInfo::new(mode!(IFREG, 0o644), owner),
                         ),
                     ),
+                    // TODO(https://fxbug.dev/568892309): Gate memory interface files on
+                    // `cgroup.subtree_control` once dynamic controller activation is implemented.
+                    // Other files such as `memory.reclaim` and `memory.stat` are omitted so
+                    // callers do not treat stubs as functional reclaim or emit all-zero stats.
+                    (
+                        MEMORY_EVENTS_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            MemoryEventFile::new_node(
+                                cgroup.clone(),
+                                MEMORY_EVENTS_FILE,
+                                "memory.events wait_async",
+                            ),
+                            FsNodeInfo::new(mode!(IFREG, 0o444), owner),
+                        ),
+                    ),
+                    (
+                        MEMORY_EVENTS_LOCAL_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            MemoryEventFile::new_node(
+                                cgroup.clone(),
+                                MEMORY_EVENTS_LOCAL_FILE,
+                                "memory.events.local wait_async",
+                            ),
+                            FsNodeInfo::new(mode!(IFREG, 0o444), owner),
+                        ),
+                    ),
+                    (
+                        MEMORY_CURRENT_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            MemoryCurrentFile::new_node(cgroup.clone()),
+                            FsNodeInfo::new(mode!(IFREG, 0o444), owner),
+                        ),
+                    ),
                 ]);
+                for (name, initial) in [
+                    (MEMORY_MIN_FILE, 0),
+                    (MEMORY_HIGH_FILE, u64::MAX),
+                    (MEMORY_MAX_FILE, u64::MAX),
+                    (MEMORY_SWAP_MAX_FILE, u64::MAX),
+                ] {
+                    files.insert(
+                        name.into(),
+                        fs.create_node_and_allocate_node_id(
+                            MemoryLimitFile::new_node(cgroup.clone(), initial, name),
+                            FsNodeInfo::new(mode!(IFREG, 0o644), owner),
+                        ),
+                    );
+                }
                 Self::Dynamic { core: files, controllers: Default::default() }
             }
             CgroupVersion::V1(_) => Self::Static(files),

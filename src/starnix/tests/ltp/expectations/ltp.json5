@@ -183,11 +183,8 @@
                 "madvise08",
                 "membarrier01",
 
-                // TODO(https://fxbug.dev/568892309): Requires cgroup v1 memory controller.
-                "madvise09",
+                // TODO(https://fxbug.dev/568892309): Requires cgroup memory limit enforcement.
                 "memcg_control",
-                "memcg_regression",
-                "memcontrol02",
                 "swapon01",
                 "mincore01",
                 "mincore02",
@@ -426,6 +423,17 @@
                 // the pipe before sibling epoll waiters re-query target events in
                 // EpollFileObject::process_triggered_events().
                 "epoll_wait16",
+
+                // TODO(https://fxbug.dev/568892309): With memory.current stubbed and memory.stat
+                // omitted, the forked child hits TBROK on missing memory.stat and LTP kills the
+                // test process before cleanup removes the child cgroup, causing tst_cg_cleanup()
+                // to loop infinitely on EBUSY and time out starnix_ltp_tests_m.
+                "memcontrol02",
+
+                // TODO(https://fxbug.dev/568892309): With memory.max and memory.swap.max stubbed
+                // without enforcement, madvise09's memory-pressure loop allocates unbounded
+                // anonymous memory expecting a cgroup OOM kill, OOM-crashing the Fuchsia target.
+                "madvise09",
             ],
         },
     ],
