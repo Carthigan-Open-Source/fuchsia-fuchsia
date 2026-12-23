@@ -253,6 +253,10 @@
                 // TODO(https://fxbug.dev/322874886): Support CLOCK_PROCESS_CPUTIME_ID in clock_nanosleep.
                 "ClockNanosleepProcessTest.SleepFiveSeconds",
 
+                // TODO(https://fxbug.dev/598613989): Return EINVAL on invalid clock and validate clock before EFAULT.
+                "ClockNanosleepTest.InvalidClock",
+                "ClockNanosleepTest.BadRequest",
+
                 // epoll_test
                 // TODO(https://fxbug.dev/586789080): Support epoll on /dev/random and /dev/urandom.
                 "EpollTest.WatchOpenRandomDevice",
@@ -481,6 +485,13 @@
                 // Assumes structure of root directory.
                 "LseekTest.EtcPasswdDup",
 
+                // TODO(https://fxbug.dev/353282720): Support SEEK_DATA and SEEK_HOLE and reject negative offsets with ENXIO.
+                "LseekTest.SeekDataAndSeekHoleTmpfs",
+                "LseekTest.SeekDataAndSeekHoleMemfd",
+                "LseekTest.SeekDataAndSeekHoleWriteOnlyFD",
+                "LseekTest.SeekDataAndSeekHoleFallocateTmpfs",
+                "LseekTest.SeekDataAndSeekHoleMmapFaultTmpfs",
+
                 // link_test
                 // TODO(https://fxbug.dev/474544848): New failing tests.
                 "LinkTest.LinkAtWithEmptyPathNeedsNoCapForSameCreds",
@@ -488,6 +499,10 @@
 
                 // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
                 "LinkTest.LinkAtWithEmptyPathNeedsCapDacReadSearch",
+
+                // TODO(https://fxbug.dev/599744601): Check existing newpath (EEXIST) and EROFS before trailing slash ENOENT in linkat.
+                "LinkTest.TrailingSlashBeforeWritePermission",
+                "LinkTest.CrossMountOrdering",
 
                 // madvise_test
                 // TODO(https://fxbug.dev/322874496): Support MADV_DONTNEED on private file-backed mappings.
@@ -552,7 +567,11 @@
                 "MountTest.ChangeMountFlagsOfLockedMount",
                 "MountTest.LockedMountFlagsAreInheritedByBind",
                 "MountTest.LockedMountStopsNonRecBind",
+                "MountTest.MakeRootUnbindableInUserNamespace",
+                "MountTest.MountNamespaceCopyKeepsUnbindable",
                 "MountTest.MountNamespaceSlavesNewUserNamespace",
+                "MountTest.PropagationChangeOfParentNamespaceMountFails",
+                "MountTest.RecursiveBindLockedUnbindableFails",
                 "MountTest.UmountPropagatedSubtreeFromPrivilegedNS",
 
                 // TODO(https://fxbug.dev/556076762): Enforce /proc/sys/fs/mount-max limit.
@@ -588,9 +607,25 @@
                 // namespace bind-mount rules and implement open_tree.
                 "MountTest.BindMountNamespaceFile",
                 "MountTest.BindMountNamespaceFileInTree",
+                "MountTest.PropagationChangeOfOpenTreeClone",
 
                 // TODO(https://fxbug.dev/376149316): Default tmpfs f_blocks and f_files to half of total RAM.
                 "MountTest.TmpfsDefaultLimitsAreHalfOfTotalRam",
+
+                // TODO(https://fxbug.dev/599745430): Support MS_UNBINDABLE mount propagation type.
+                "MountTest.BindUnbindableFails",
+                "MountTest.DirMountedInOtherBindMountIsNotMountPoint",
+                "MountTest.MakeUnbindable",
+                "MountTest.MountMoveUnbindableTree",
+                "MountTest.PropagationChangeOfCoveredMountRoot",
+                "MountTest.PropagationChangeWithOtherFlagsFails",
+                "MountTest.PropagationTypeChangeOfUnbindableMount",
+                "MountTest.RecursiveBindSkipsUnbindable",
+                "MountTest.UnbindableLeavesPeerGroup",
+
+                // mremap_test
+                // TODO(https://fxbug.dev/598613352): Return EINVAL for mremap with old_size=0 without MREMAP_MAYMOVE.
+                "MremapTest.Copy_PrivateFails",
 
                 // msgqueue_test
                 // See https://fxbug.dev/529448634: Requires SysV message queues.
@@ -637,6 +672,10 @@
                 "NetworkNamespaceTest.LinkChangeFlagsLikeLinux",
                 "NetworkNamespaceTest.LoopbackUpAcrossSave",
                 "NetworkNamespaceTest.RecursiveBindMount",
+
+                // open_create_test
+                // TODO(https://fxbug.dev/598613284): Reject O_CREAT | O_DIRECTORY with EINVAL before path lookup.
+                "CreateTest.DirectoryWithCreate",
 
                 // open_test
                 // TODO(https://fxbug.dev/584256561): Return ENOTDIR when opening symlink to directory with trailing slash and O_DIRECTORY|O_NOFOLLOW.
@@ -807,6 +846,9 @@
                 // TODO(https://fxbug.dev/366113399): Complete /proc/devices entries.
                 "ProcDevices.ExpectedLines",
 
+                // TODO(https://fxbug.dev/599744917): Reject write opens, truncate, and W_OK access on /proc/[pid]/ns/* with EPERM.
+                "ProcTaskNs.NsNodeIsImmutable",
+
                 // proc_isolated_test
                 "ProcDefaults.PresenceOfSem",
                 "ProcDefaults.PresenceOfShmMaxMniAll",
@@ -861,6 +903,12 @@
                 // TODO(https://fxbug.dev/519607444): Support CLONE_NEWPID (and share sysctl state across proc mounts per fxbug.dev/582636340).
                 "ProcSysNetIPv4Forwarding.SharedAcrossProcMounts",
                 "ProcSysNetIPv6Forwarding.SharedAcrossProcMounts",
+
+                // TODO(https://fxbug.dev/599744499): Implement /proc/net/igmp and /proc/net/igmp6.
+                "ProcNetIGMP.HeaderAndMode",
+                "ProcNetIGMP.MembershipLifecycle",
+                "ProcNetIGMP6.FormatAndMode",
+                "ProcNetIGMP6.MembershipLifecycle",
 
                 // proc_net_udp_test
                 "ProcNetUDP.Exists",
@@ -955,6 +1003,9 @@
 
                 // sigaltstack_test - https://fxbug.dev/42159586
                 "SigaltstackTest.ResetByExecve",
+
+                // TODO(https://fxbug.dev/598613945): Reject SS_ONSTACK with EINVAL and commit before copying out old_ss.
+                "SigaltstackTest.CopyOutFault",
 
                 // sigreturn_test
                 // TODO(https://fxbug.dev/322874521): Requires setitimer(ITIMER_VIRTUAL).
@@ -1106,6 +1157,7 @@
 
                 // TODO(https://fxbug.dev/468074994): Support network namespaces.
                 "NetlinkRouteTest.ChangeNetnsAndOtherAttrsTogether",
+                "NetlinkRouteTest.LinkChangeMulticast",
                 "NetlinkRouteTest.LinIndexOrder",
                 "NetlinkRouteTest.LinkInfoKind",
                 "NetlinkRouteTest.LinkMulticastGroupNamespaced",
@@ -1193,6 +1245,7 @@
                 "StatTest.StatxMountRootOnRootDirectory",
 
                 // TODO(https://fxbug.dev/597777321): Report allocated blocks instead of logical VMO size in st_blocks.
+                "MemfdTest.MmapFaultStaysSparse",
                 "StatSparseTest.TmpfsSparseBlocks",
                 "StatSparseTest.MemfdGrowSealedFallocateNoBlocks",
 
@@ -1233,6 +1286,9 @@
                 // TODO(https://fxbug.dev/582347521): Support SO_LINGER on stream sockets.
                 "AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/*",
 
+                // TODO(https://fxbug.dev/598613517): Validate optlen and return EOPNOTSUPP or support SO_PEEK_OFF.
+                "AllTCPSockets/TCPSocketPairTest.PeekOffRejectedOrHonored/*",
+
                 // socket_ip_tcp_loopback_test
                 // TODO(https://fxbug.dev/582346929): Support CLONE_NEWUSER and SO_RCVBUFFORCE on Unix and inet sockets.
                 "AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0",
@@ -1250,6 +1306,9 @@
                 // socket_ipv6_unbound_test
                 "IPv6UnboundSockets/IPv6UnboundSocketTest.ZeroHopLimit/0",
                 "IPv6UnboundSockets/IPv6UnboundSocketTest.ZeroHopLimit/1",
+
+                // TODO(https://fxbug.dev/598613590): Return EPROTO for IPV6_ADD_MEMBERSHIP/IPV6_DROP_MEMBERSHIP on TCP sockets.
+                "IPv6TCPSocketTest.MulticastMembershipRejected",
 
                 // udp_socket_test
                 // TODO(https://fxbug.dev/333060595): Support IP_RECVERR / IPV6_RECVERR and MSG_ERRQUEUE.
@@ -1338,6 +1397,13 @@
                 // TODO(https://fxbug.dev/597007140): Preserve FUSE_CREATE file handle and support negative dentry caching.
                 "FuseTest.NegativeLookup",
 
+                // TODO(https://fxbug.dev/598614304): Do not report POLLIN on unmounted /dev/fuse.
+                "FuseTest.PollBeforeMount",
+                "FuseTest.EpollAcrossMount",
+
+                // TODO(https://fxbug.dev/599745074): Forward caller open flags in FUSE_CREATE requests.
+                "FuseCreateTest.FlagsWithoutLandlockDomain",
+
                 // partial usercopy
                 // TODO(https://fxbug.dev/297370529): Allow partial writes on partially invalid buffers.
                 "WriteTest.PartialWriteSIGSEGV",
@@ -1384,6 +1450,13 @@
 
                 // TODO(https://fxbug.dev/593481610): Check RENAME_EXCHANGE ancestor cycles before parent write permissions.
                 "Renameat2Test.ExchangeWithOwnAncestorIsEinvalBeforePermissionChecks",
+
+                // TODO(https://fxbug.dev/599743808): Check moved directory write permission and same-inode hard-link ordering in rename.
+                "RenameTest.DirectoryToNewParentNeedsWritePermissionOnIt",
+                "Renameat2Test.OverHardLinkToSameFile",
+
+                // TODO(https://fxbug.dev/599744124): Perform path, type, and permission checks before ENOSYS for RENAME_WHITEOUT.
+                "Renameat2Test.WhiteoutChecksBeforeUnsupportedFlag",
 
                 // TODO(https://fxbug.dev/594424690): Re-run seccomp filters after ptrace syscall-enter and seccomp stops.
                 "SeccompTest.FilterRechecksAfterTraceStop",
@@ -1475,6 +1548,7 @@
                 "NetlinkRouteTest.GetRouteRoot",
                 "NetlinkRouteTest.GetRoutePrefSrc",
                 "NetlinkRouteTest.GetRouteUnreachable",
+                "NetlinkRouteTest.GetRouteShortRequest",
 
                 // TODO(https://fxbug.dev/534455279): The MaxMounts test succeeds, but something in
                 // the unmounting process doesn't clean up properly. This causes most subsequent
