@@ -171,6 +171,23 @@ mod real_sys {
 
     #[test]
     #[cfg(unix)]
+    fn test_trailing_separator_requires_directory() {
+        let f = TestFixture::new();
+        let name = format!("./a/{}", BIN_NAME);
+        assert!(_which_uncanonicalized(&f, &name).is_ok());
+        for suffix in ["/", "/."] {
+            let query = format!("{name}{suffix}");
+            assert!(
+                _which_uncanonicalized(&f, &query).is_err(),
+                "{query} should not resolve to a file"
+            );
+        }
+        // Without a leading `./` the trailing `/.` still makes this a path lookup.
+        assert!(_which_uncanonicalized(&f, format!("a/{BIN_NAME}/.")).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn test_which_tilde() {
         let old_home = env::var_os("HOME");
         let f = TestFixture::new_with_tilde_path();
@@ -216,6 +233,27 @@ mod real_sys {
         let result: Vec<PathBuf> = which::which_re_in(re, Some(f.paths)).unwrap().collect();
 
         assert_eq!(result, Vec::<PathBuf>::new())
+    }
+
+    #[test]
+    #[cfg(all(unix, feature = "regex"))]
+    fn test_which_re_in_non_executable() {
+        // Shouldn't return non-executable files or directories.
+        let f = TestFixture::new();
+        let bin = f.mk_bin("a/bin_0", "").unwrap();
+        f.touch("a/bin_1", "").unwrap();
+        fs::create_dir(f.tempdir.path().join("b/bin_2")).unwrap();
+        std::os::unix::fs::symlink(&bin, f.tempdir.path().join("c/bin_3")).unwrap();
+        let re = Regex::new(r"bin_\d").unwrap();
+
+        let result: Vec<PathBuf> = which::which_re_in(re, Some(f.paths)).unwrap().collect();
+
+        let temp = f.tempdir;
+
+        assert_eq!(
+            result,
+            vec![temp.path().join("a/bin_0"), temp.path().join("c/bin_3")]
+        )
     }
 
     #[test]

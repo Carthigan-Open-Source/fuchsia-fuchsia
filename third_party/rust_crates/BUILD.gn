@@ -2812,11 +2812,11 @@ group("walkdir-2.5.1") {
 }
 
 group("which") {
-  public_deps = [ ":which-v8_0_6" ]
+  public_deps = [ ":which-v8_0_7" ]
 }
 
-group("which-8.0.6") {
-  public_deps = [ ":which-v8_0_6" ]
+group("which-8.0.7") {
+  public_deps = [ ":which-v8_0_7" ]
 }
 
 group("winnow") {
@@ -9694,7 +9694,7 @@ rustc_library("fuse3-v0_10_0") {
   deps += [ ":slab-v0_4_12" ]
   deps += [ ":tokio-v1_54_1" ]
   deps += [ ":tracing-v0_1_44" ]
-  deps += [ ":which-v8_0_6" ]
+  deps += [ ":which-v8_0_7" ]
   deps += [ ":zerocopy-v0_8_66" ]
 
   rustenv = []
@@ -25514,15 +25514,15 @@ rustc_library("rustls-webpki-v0_103_17") {
   applicable_licenses = [ ":rustls-webpki-v0_103_17.license" ]
 }
 
-license("which-v8_0_6.license") {
+license("which-v8_0_7.license") {
   public_package_name = "which"
-  license_files = [ "//third_party/rust_crates/vendor/which-8.0.6/LICENSE.txt" ]
+  license_files = [ "//third_party/rust_crates/vendor/which-8.0.7/LICENSE.txt" ]
 }
 
-rustc_library("which-v8_0_6") {
+rustc_library("which-v8_0_7") {
   crate_name = "which"
-  source_root = "//third_party/rust_crates/vendor/which-8.0.6/src/lib.rs"
-  output_name = "which-1a05182cf5938bfb"
+  source_root = "//third_party/rust_crates/vendor/which-8.0.7/src/lib.rs"
+  output_name = "which-cab0753102b949c6"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -25537,15 +25537,15 @@ rustc_library("which-v8_0_6") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=1a05182cf5938bfb",
-    "-Cextra-filename=-1a05182cf5938bfb",
+    "-Cmetadata=cab0753102b949c6",
+    "-Cextra-filename=-cab0753102b949c6",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"real-sys\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":which-v8_0_6.license" ]
+  applicable_licenses = [ ":which-v8_0_7.license" ]
 }
 
 rustc_library("winapi-v0_3_9") {

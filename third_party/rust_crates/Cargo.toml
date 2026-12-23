@@ -286,7 +286,7 @@ valico = "4.0.0"
 vt100 = "0.18.1"
 vte = "0.15"
 walkdir = "2.5.1"
-which = "8.0.6"
+which = "8.0.7"
 winnow = "1.0.5"
 xml = "1.4.0"
 zerocopy = { version = "0.8.66", features = ["alloc", "derive", "simd", "std"] }
