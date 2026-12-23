@@ -145,7 +145,7 @@ humansize = "2.1.3"
 # TODO(https://fxbug.dev/100964): We intentionally did not enable http2, since we're
 # currently not using it on Fuchsia. Please see this ticket if you want to
 # enable it.
-hyper = { version = "1.13.0", default-features = false, features = ["client", "http1", "server"] }
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client", "http1", "service", "server"] }
 indexmap = { version = "2.14.2", features = ["serde"] }
 iota = "0.2.3"

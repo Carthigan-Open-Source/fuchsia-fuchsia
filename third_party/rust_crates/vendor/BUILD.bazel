@@ -1378,14 +1378,14 @@ alias(
 )
 
 alias(
-    name = "hyper-1.13.0",
-    actual = "//third_party/rust_crates/vendor/hyper-1.13.0:hyper",
+    name = "hyper-1.13.1",
+    actual = "//third_party/rust_crates/vendor/hyper-1.13.1:hyper",
     tags = ["manual"],
 )
 
 alias(
     name = "hyper",
-    actual = "//third_party/rust_crates/vendor/hyper-1.13.0:hyper",
+    actual = "//third_party/rust_crates/vendor/hyper-1.13.1:hyper",
     tags = ["manual"],
 )
 
