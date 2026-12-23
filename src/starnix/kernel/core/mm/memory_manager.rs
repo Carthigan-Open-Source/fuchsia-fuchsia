@@ -518,7 +518,7 @@ impl DerefMut for MemoryManagerState {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ReleasedMappings {
+struct ReleasedMappings {
     doomed: Vec<Mapping>,
     doomed_pins: Vec<Arc<PinnedMapping>>,
     doomed_pin_map: RangeMap<UserAddress, Arc<PinnedMapping>>,
@@ -546,7 +546,7 @@ impl ReleasedMappings {
         self.doomed.len() + self.doomed_pins.len() + self.doomed_pin_map.len()
     }
 
-    pub(super) fn finalize(&mut self, mm_state: LockDepWriteGuard<'_, MemoryManagerState>) {
+    fn finalize(&mut self, mm_state: LockDepWriteGuard<'_, MemoryManagerState>) {
         // Drop the state before the unmapped mappings, since dropping a mapping may acquire a lock
         // in `DirEntry`'s `drop`.
         std::mem::drop(mm_state);
@@ -1464,7 +1464,7 @@ impl MemoryManagerState {
     ///
     /// For writing, writable `LAZY_PRIVATE_FILE` mappings are first moved onto a copy-on-write
     /// child of their file VMO.
-    pub(super) fn ensure_ranges_mapped_in_user_vmar_for_access<I>(
+    fn ensure_ranges_mapped_in_user_vmar_for_access<I>(
         &mut self,
         ranges: I,
         access: MappingAccess,
@@ -5088,10 +5088,46 @@ impl MemoryManager {
     /// (updating the mapping covering `addr`), whereas `length: Some(len)` (with `len > 0`) updates
     /// all mappings intersecting the range `addr..(addr + len)`. Returns `true` if any mappings
     /// were updated in the user VMAR.
+    ///
+    /// Intended for fault and user-buffer access; intentionally does not invalidate `cached_stats`.
+    /// For `/proc/[pid]` accounting walks that bulk-materialize the address space, use
+    /// [`Self::materialize_all_lazy_mappings_for_stats`].
     pub fn ensure_ranges_mapped_in_user_vmar_for_access<I>(
         &self,
         ranges: I,
         access: MappingAccess,
+    ) -> Result<bool, Errno>
+    where
+        I: IntoIterator<Item = (UserAddress, Option<usize>)>,
+        I::IntoIter: Clone,
+    {
+        self.ensure_ranges_mapped_in_user_vmar_inner(
+            ranges, access, /* invalidate_stats = */ false,
+        )
+    }
+
+    /// Materializes all `MappingMode::Lazy` entries across the address space into `user_vmar` for
+    /// `/proc/[pid]` accounting (such as `smaps`) so their resident and swap pages appear in
+    /// `ZX_INFO_VMAR_MAPS`, invalidating `cached_stats` whenever mappings may have been flushed.
+    ///
+    /// Uses `MappingAccess::ForReading` so unmodified writable `LAZY_PRIVATE_FILE` mappings are not
+    /// promoted onto Copy-on-Write children just to inspect stats. For fault or user-buffer access
+    /// (which should not invalidate `cached_stats`), use [`Self::ensure_range_mapped_in_user_vmar`]
+    /// or [`Self::ensure_ranges_mapped_in_user_vmar_for_access`] instead.
+    pub(super) fn materialize_all_lazy_mappings_for_stats(&self) -> Result<(), Errno> {
+        self.ensure_ranges_mapped_in_user_vmar_inner(
+            std::iter::once((UserAddress::from(0), Some(self.maximum_valid_user_address.ptr()))),
+            MappingAccess::ForReading,
+            /* invalidate_stats = */ true,
+        )
+        .map(|_| ())
+    }
+
+    fn ensure_ranges_mapped_in_user_vmar_inner<I>(
+        &self,
+        ranges: I,
+        access: MappingAccess,
+        invalidate_stats: bool,
     ) -> Result<bool, Errno>
     where
         I: IntoIterator<Item = (UserAddress, Option<usize>)>,
@@ -5120,6 +5156,13 @@ impl MemoryManager {
             &self.mapping_context,
             &mut released_mappings,
         );
+        if invalidate_stats && !matches!(result, Ok(false)) {
+            // Invalidate the cached stats while the state is still locked, so that no `get_stats`
+            // call that locks the state after this change uses or caches stats from before it.
+            // Invalidate unless we know nothing was flushed: a mid-batch error may have already
+            // mapped earlier ranges into `user_vmar`.
+            self.invalidate_cached_stats();
+        }
         released_mappings.finalize(state);
         result
     }
@@ -7764,9 +7807,10 @@ impl MemoryManager {
     /// - `vm_size` and `vm_stack` are always exact (`O(1)` from `Mappings::{total_usage,
     ///   stack_usage}`), and so is `vm_lck` (from `Mappings::locked_usage`).
     /// - `MAP_POPULATE` (when `!prot_flags.is_empty()`, since `PROT_NONE` does not populate
-    ///   pages), `mlock`, `munlock`, `mlockall`, and `munlockall` expire the cache, while
-    ///   `process_mrelease` clears it, so bulk page population/reclaim and `rss_locked` changes
-    ///   trigger a fresh walk on the next permitted read.
+    ///   pages), `mlock`, `munlock`, `mlockall`, `munlockall`, and
+    ///   `materialize_all_lazy_mappings_for_stats` expire the cache, while `process_mrelease`
+    ///   clears it, so bulk page population/reclaim, lazy materialization, and `rss_locked`
+    ///   changes trigger a fresh walk on the next permitted read.
     /// - Other `Mappings` mutations (lazy VMA fault materialization, `mprotect`, `PR_SET_VMA`,
     ///   `madvise`, non-`POPULATE` `mmap`, `PROT_NONE` `MAP_POPULATE`, `munmap`) and in-place page
     ///   faults do not invalidate the cache, so `vm_rss`, `rss_*`, `vm_swap`, `vm_data`, and
@@ -13199,6 +13243,136 @@ mod tests {
             },
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
         )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_materialize_all_lazy_mappings_for_stats_invalidates_cached_stats() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = MemoryManager::enable_lazy_mappings_for_test(current_task);
+            let page_size = *PAGE_SIZE as usize;
+
+            let memory = create_anonymous_mapping_memory(page_size as u64).unwrap();
+            memory.write(&[0x42; 16], 0).unwrap();
+            let addr = (mm.base_addr + 8 * page_size).unwrap();
+            let mapping = Mapping::with_name(
+                MappingBacking::Memory(MappingBackingMemory::new(addr, memory, 0)),
+                MappingFlags::from_access_flags_and_options(
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                ),
+                MappingName::None,
+                MappingMode::Lazy,
+            );
+            mm.state.write().mappings.insert(addr..(addr + page_size).unwrap(), mapping);
+
+            // Before materializing lazy mappings, `get_stats` caches `vm_rss == 0`.
+            let before = mm.get_stats(current_task, StatsCacheMode::BypassForSelf);
+            assert_eq!(before.vm_rss, 0);
+            assert!(mm.cached_stats.lock().is_some());
+
+            // `materialize_all_lazy_mappings_for_stats()` materializes the mapping and expires
+            // `cached_stats` so a cached read immediately observes the newly mapped resident page.
+            mm.materialize_all_lazy_mappings_for_stats()
+                .expect("materialize_all_lazy_mappings_for_stats");
+            assert_eq!(
+                mm.cached_stats.lock().map(|(ts, _)| ts),
+                Some(zx::MonotonicInstant::INFINITE_PAST)
+            );
+            let after = mm.get_stats(current_task, StatsCacheMode::AllowCached);
+            assert!(after.vm_rss >= page_size);
+            let cached_ts = mm.cached_stats.lock().map(|(ts, _)| ts);
+            assert!(cached_ts.is_some_and(|ts| ts != zx::MonotonicInstant::INFINITE_PAST));
+
+            // A second call when no lazy mappings remain takes the no-op fast path and leaves
+            // `cached_stats` valid.
+            mm.materialize_all_lazy_mappings_for_stats()
+                .expect("no-op materialize_all_lazy_mappings_for_stats");
+            assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), cached_ts);
+
+            // Single-range fault/usercopy materialization leaves `cached_stats` valid.
+            let memory2 = create_anonymous_mapping_memory(page_size as u64).unwrap();
+            memory2.write(&[0x43; 16], 0).unwrap();
+            let addr2 = (mm.base_addr + 12 * page_size).unwrap();
+            let mapping2 = Mapping::with_name(
+                MappingBacking::Memory(MappingBackingMemory::new(addr2, memory2, 0)),
+                MappingFlags::from_access_flags_and_options(
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                ),
+                MappingName::None,
+                MappingMode::Lazy,
+            );
+            mm.state.write().mappings.insert(addr2..(addr2 + page_size).unwrap(), mapping2);
+            assert_eq!(mm.ensure_range_mapped_in_user_vmar(addr2, Some(page_size)), Ok(true));
+            assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), cached_ts);
+
+            // A writable unmodified `LAZY_PRIVATE_FILE` mapping inherited as `MappingMode::Lazy`
+            // across `fork()` must materialize as `MappingMode::Eager` without being CoW-promoted
+            // onto a child VMO.
+            let file = new_memfd(
+                current_task,
+                b"lazy_private_file_stats".into(),
+                SealFlags::empty(),
+                OpenFlags::RDWR,
+            )
+            .unwrap();
+            file.node().truncate(current_task, &file.name.mount, *PAGE_SIZE).unwrap();
+            let fd = current_task.add_file(file, FdFlags::empty()).unwrap();
+            let file_addr = do_mmap(
+                current_task,
+                UserAddress::default(),
+                page_size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE,
+                fd,
+                0,
+            )
+            .expect("mmap private file");
+            let child = current_task.clone_task_for_test(0, None);
+            let child_mm = child.mm().unwrap();
+            let orig_koid = {
+                let state = child_mm.state.read();
+                let (_, m) = state.mappings.get(file_addr).expect("lazy private file present");
+                assert_eq!(m.mapping_mode(), MappingMode::Lazy);
+                assert!(m.flags().contains(MappingFlags::LAZY_PRIVATE_FILE));
+                assert!(m.is_unmodified_private_file());
+                state
+                    .get_mapping_backing(m)
+                    .as_memory()
+                    .expect("memory backing")
+                    .memory()
+                    .get_koid()
+            };
+            child_mm
+                .materialize_all_lazy_mappings_for_stats()
+                .expect("materialize child lazy mappings");
+            {
+                let state = child_mm.state.read();
+                let (_, m) = state.mappings.get(file_addr).expect("eager private file present");
+                assert_eq!(m.mapping_mode(), MappingMode::Eager);
+                assert!(m.flags().contains(MappingFlags::LAZY_PRIVATE_FILE));
+                assert!(m.is_unmodified_private_file());
+                assert_eq!(
+                    state
+                        .get_mapping_backing(m)
+                        .as_memory()
+                        .expect("memory backing")
+                        .memory()
+                        .get_koid(),
+                    orig_koid,
+                );
+            }
+            drop(child);
+
+            // A torn-down `MemoryManager` has its mappings cleared by `exec_internal`, so
+            // `materialize_all_lazy_mappings_for_stats()` returns `Ok(())` without touching the
+            // destroyed VMAR.
+            let _replacement_mm = MemoryManager::enable_lazy_mappings_for_test(current_task);
+            assert!(mm.is_torn_down());
+            mm.materialize_all_lazy_mappings_for_stats()
+                .expect("torn-down materialize_all_lazy_mappings_for_stats");
+        })
         .await;
     }
 

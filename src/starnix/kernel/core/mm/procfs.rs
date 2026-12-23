@@ -5,10 +5,9 @@
 //! Sources for the memory-related `/proc/[pid]` files: `maps`, `smaps`, `smaps_rollup` and
 //! `pagemap`.
 
-use crate::mm::memory_manager::ReleasedMappings;
 use crate::mm::{
-    Mapping, MappingAccess, MappingBacking, MappingFlags, MappingMode, MappingNameRef,
-    MemoryManager, MemoryManagerState, PAGE_SIZE, StatsCacheMode,
+    Mapping, MappingBacking, MappingFlags, MappingNameRef, MemoryManager, MemoryManagerState,
+    PAGE_SIZE, StatsCacheMode,
 };
 use crate::security;
 use crate::task::{CurrentTask, Task, TaskContainer};
@@ -490,33 +489,7 @@ impl DynamicFileSource for ProcSmapsFile {
             return Ok(());
         };
 
-        // Ensure any lazy mappings are mapped into the user vmar so their committed
-        // bytes can be discovered through Zircon map info. We only map actual mappings
-        // in `state.mappings` rather than the entire 48-bit address space.
-        let lazy_ranges: SmallVec<[_; 4]> = {
-            let state = mm.state.read();
-            if mm.is_torn_down() {
-                return Ok(());
-            }
-            state
-                .mappings
-                .iter()
-                .filter(|(_, m)| m.mapping_mode() == MappingMode::Lazy)
-                .map(|(range, _)| (range.start, Some(range.end - range.start)))
-                .collect()
-        };
-        if !lazy_ranges.is_empty() {
-            let mut state = mm.state.write();
-            let mut released_mappings = ReleasedMappings::default();
-            let result = state.ensure_ranges_mapped_in_user_vmar_for_access(
-                lazy_ranges,
-                MappingAccess::ForReading,
-                &mm.mapping_context,
-                &mut released_mappings,
-            );
-            released_mappings.finalize(state);
-            result?;
-        }
+        mm.materialize_all_lazy_mappings_for_stats()?;
 
         let fs_context = task.fs().ok();
         let fs_context_ref = fs_context.as_deref();
@@ -1002,7 +975,7 @@ mod tests {
     use crate::mm::mapping::MappingBackingMemory;
     use crate::mm::memory::MemoryObject;
     use crate::mm::memory_accessor::MemoryAccessor;
-    use crate::mm::{MappingName, MappingOptions, ProtectionFlags};
+    use crate::mm::{MappingMode, MappingName, MappingOptions, ProtectionFlags};
     use crate::task::KernelFeatures;
     use crate::testing::*;
     use crate::vfs::{
