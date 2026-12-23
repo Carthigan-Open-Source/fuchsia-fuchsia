@@ -63,9 +63,17 @@ failure_mode_checks:
   emit_top_level_test: true
 
 # For https://fxbug.dev/519274961.
+# Matches CAS tree symlink/directory collisions across luci-go cas download
+# versions: os.Symlink / root.Symlink failures ("cas: failed to create
+# symlink:" or `cas: failed to create symlink "<path>":`), pre-check
+# directory collisions ("cas: failed to remove existing output ...: directory
+# not empty" or `...: path "<path>" is a directory`), and createDirectories
+# non-directory collisions (`cas: path "<path>" exists and is not a directory`).
 - kind: "string_in_log"
   name: "cas_symlink_conflict"
-  string: "cas: failed to create symlink:"
+  string: '(?m)^cas: (?:failed to create symlink(?: "[^\n]*")?:|failed to remove existing output [^\n]*(?:: directory not empty|: path "[^\n]*" is a directory)|path "[^\n]*" exists and is not a directory)'
+  is_regex: true
+  prefilter_prefix: "cas: "
   log_types: ["swarmingOutputType"]
   category: "system_or_test"
   only_on_states: ["BOT_DIED"]
