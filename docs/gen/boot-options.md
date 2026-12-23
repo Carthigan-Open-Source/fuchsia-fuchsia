@@ -1567,6 +1567,14 @@ those points, not only when `k amu` is run.
 
 This enables use of ASIDs. True by default if the underlying hardware supports 16-bit ASIDs.
 
+### kernel.arm64.enable-hw-af=\<bool>
+
+**Default:** `true`
+
+Enables hardware Access Flag management (`FEAT_HAFDBS`, `TCR_EL1.HA`) for user address
+spaces when supported by the CPU. When disabled or unsupported, the kernel falls back to
+software Access Flag faults.
+
 ### kernel.arm64.event-stream.enable=\<bool>
 
 **Default:** `true`
