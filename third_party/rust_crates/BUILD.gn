@@ -1180,11 +1180,11 @@ group("md-5-0.11.0") {
 }
 
 group("memchr") {
-  public_deps = [ ":memchr-v2_8_3" ]
+  public_deps = [ ":memchr-v2_8_4" ]
 }
 
-group("memchr-2.8.3") {
-  public_deps = [ ":memchr-v2_8_3" ]
+group("memchr-2.8.4") {
+  public_deps = [ ":memchr-v2_8_4" ]
 }
 
 group("memoffset") {
@@ -3233,7 +3233,7 @@ rustc_library("aho-corasick-v1_1_5") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
 
   rustenv = []
 
@@ -3830,7 +3830,7 @@ rustc_library("askama_derive-v0_16_1") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
   deps += [ ":askama_parser-v0_16_1" ]
   deps += [ ":basic-toml-v0_1_10" ]
   deps += [ ":glob-v0_3_4" ]
@@ -5032,7 +5032,7 @@ rustc_library("bstr-v1_14_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
   deps += [ ":serde_core-v1_0_229" ]
 
   rustenv = []
@@ -7341,7 +7341,7 @@ rustc_library("csv-core-v0_1_13") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
 
   rustenv = []
 
@@ -10118,7 +10118,7 @@ rustc_library("futures-util-v0_3_34") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
   deps += [ ":futures-channel-v0_3_34" ]
   deps += [ ":futures-core-v0_3_34" ]
   deps += [ ":futures-io-v0_3_34" ]
@@ -13378,15 +13378,15 @@ rustc_library("md-5-v0_11_0") {
   applicable_licenses = [ ":md-5-v0_11_0.license" ]
 }
 
-license("memchr-v2_8_3.license") {
+license("memchr-v2_8_4.license") {
   public_package_name = "memchr"
   license_files = [ "//third_party/rust_crates/ask2patch/memchr/LICENSE-MIT" ]
 }
 
-rustc_library("memchr-v2_8_3") {
+rustc_library("memchr-v2_8_4") {
   crate_name = "memchr"
   source_root = "//third_party/rust_crates/ask2patch/memchr/src/lib.rs"
-  output_name = "memchr-9e14128c4d04268c"
+  output_name = "memchr-563e1f4f0d1b1d44"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -13398,8 +13398,8 @@ rustc_library("memchr-v2_8_3") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=9e14128c4d04268c",
-    "-Cextra-filename=-9e14128c4d04268c",
+    "-Cmetadata=563e1f4f0d1b1d44",
+    "-Cextra-filename=-563e1f4f0d1b1d44",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
@@ -13408,7 +13408,7 @@ rustc_library("memchr-v2_8_3") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":memchr-v2_8_3.license" ]
+  applicable_licenses = [ ":memchr-v2_8_4.license" ]
 }
 
 license("memoffset-v0_9_1.license") {
@@ -14237,7 +14237,7 @@ rustc_library("nom-v8_0_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
 
   rustenv = []
 
@@ -14302,7 +14302,7 @@ rustc_library("nom_locate-v5_0_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
   deps += [ ":bytecount-v0_6_9" ]
   deps += [ ":nom-v8_0_0" ]
 
@@ -15588,7 +15588,7 @@ rustc_library("pest-v2_9_7") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
   deps += [ ":pest_stack_guard-v1_0_1" ]
   deps += [ ":ucd-trie-v0_1_8" ]
 
@@ -17388,7 +17388,7 @@ rustc_library("pulldown-cmark-v0_13_6") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
   deps += [ ":bitflags-v2_13_2" ]
   deps += [ ":getopts-v0_2_24" ]
   deps += [ ":pulldown-cmark-escape-v0_11_0" ]
@@ -18077,7 +18077,7 @@ rustc_library("regex-v1_13_2") {
 
   deps = []
   deps += [ ":aho-corasick-v1_1_5" ]
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
   deps += [ ":regex-automata-v0_4_19" ]
   deps += [ ":regex-syntax-v0_8_12" ]
 
@@ -18131,7 +18131,7 @@ rustc_library("regex-automata-v0_4_19") {
 
   deps = []
   deps += [ ":aho-corasick-v1_1_5" ]
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
   deps += [ ":regex-syntax-v0_8_12" ]
 
   rustenv = []
@@ -19388,7 +19388,7 @@ rustc_library("rustyline-v19_0_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
   deps += [ ":libc-v0_2_191" ]
   deps += [ ":bitflags-v2_13_2" ]
   deps += [ ":home-v0_5_12" ]
@@ -20649,7 +20649,7 @@ rustc_library("serde_json-v1_0_154") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
   deps += [ ":foldhash-v0_2_0" ]
   deps += [ ":indexmap-v2_14_2" ]
   deps += [ ":itoa-v1_0_19" ]
@@ -23154,7 +23154,7 @@ rustc_library("tokio-v1_54_1") {
   if (!(current_os == "fuchsia")) {
     deps += [ ":bytes-v1_12_2" ]
     deps += [ ":libc-v0_2_191" ]
-    deps += [ ":memchr-v2_8_3" ]
+    deps += [ ":memchr-v2_8_4" ]
     deps += [ ":mio-v1_2_5" ]
     deps += [ ":num_cpus-v1_17_0" ]
     deps += [ ":signal-hook-registry-v1_4_9" ]
@@ -25284,7 +25284,7 @@ rustc_library("vte-v0_15_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
   deps += [ ":arrayvec-v0_7_9" ]
 
   rustenv = []
@@ -25770,7 +25770,7 @@ rustc_library("winnow-v1_0_5") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
 
   rustenv = []
 
@@ -26462,7 +26462,7 @@ rustc_library("zip-v9_9_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":memchr-v2_8_3" ]
+  deps += [ ":memchr-v2_8_4" ]
   deps += [ ":constant_time_eq-v0_6_1" ]
   deps += [ ":zeroize-v1_9_1" ]
   deps += [ ":crc32fast-v1_5_6" ]
