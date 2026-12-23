@@ -1099,9 +1099,6 @@ class FfxImpl(ffx_interface.FFX):
         # Add log file path
         ffx_args.extend(["-o", str(Path(self.config.logs_dir) / "ffx.log")])
 
-        # To run FFX in direct mode
-        ffx_args.extend(["--direct"])
-
         # Inject base configuration before per-command overrides so later `-c`
         # flags take precedence.
         ffx_args.extend(self.config.get_config_args())
