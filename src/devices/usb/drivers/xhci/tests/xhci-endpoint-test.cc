@@ -1142,6 +1142,77 @@ TEST_F(EndpointHarness, WaitForTransferCompletionsWakesAllWaiters) {
   EXPECT_EQ(ep->transfer_completion_waiters_for_testing(), 0u);
 }
 
+TEST_F(EndpointHarness, OnUnboundSkipsCancelAndDisableWhenRingInactive) {
+  auto state = driver_test().driver()->GetDeviceState(kDeviceId);
+  ASSERT_TRUE(state);
+  const int base_refs = state->ref_count_debug();
+
+  auto verify_inactive_unbind = [&](const char* thread_name, auto prepare_ep, auto before_close) {
+    async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
+    loop.StartThread(thread_name);
+
+    auto endpoints = fidl::Endpoints<fendpoint::Endpoint>::Create();
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      auto& ep = state->GetEndpoint(0);
+      prepare_ep(ep);
+      ASSERT_OK(ep.Connect(loop.dispatcher(), std::move(endpoints.server), state));
+      ASSERT_TRUE(ep.IsBound());
+    }
+
+    fidl::SyncClient<fendpoint::Endpoint> client(std::move(endpoints.client));
+    ASSERT_TRUE(client->GetInfo().is_ok());
+
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      before_close(state->GetEndpoint(0));
+    }
+
+    // CancelAll on an inactive transfer ring must return ZX_ERR_IO_NOT_PRESENT without forwarding
+    // to UsbHciCancelAll.
+    auto cancel_res = client->CancelAll();
+    ASSERT_TRUE(cancel_res.is_error());
+    ASSERT_TRUE(cancel_res.error_value().is_domain_error())
+        << cancel_res.error_value().FormatDescription();
+    EXPECT_EQ(cancel_res.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+
+    // Closing a channel whose transfer ring is inactive must skip UsbHciCancelAll and
+    // UsbHciDisableEndpoint (expected queues remain empty; any call fails the test).
+    client = {};
+    loop.Shutdown();
+
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      EXPECT_FALSE(state->GetEndpoint(0).IsBound());
+    }
+    EXPECT_EQ(state->ref_count_debug(), base_refs);
+    EXPECT_TRUE(expected_cancel_all_.empty());
+    EXPECT_TRUE(expected_disable_endpoint_.empty());
+  };
+
+  // Subcase 1: transfer ring was never initialized.
+  ASSERT_NO_FATAL_FAILURE(verify_inactive_unbind(
+      "ep-inactive-unbind-thread",
+      [](Endpoint& ep) {
+        ep.set_ep_type(fdescriptor::EndpointType::kIsochronous);
+        ASSERT_FALSE(ep.transfer_ring().active());
+      },
+      [](Endpoint& ep) { ASSERT_FALSE(ep.transfer_ring().active()); }));
+
+  // Subcase 2: transfer ring was initialized and then synchronously deinitialized before unbind.
+  ASSERT_NO_FATAL_FAILURE(verify_inactive_unbind(
+      "ep-deinit-unbind-thread",
+      [](Endpoint& ep) {
+        ep.set_ep_type(fdescriptor::EndpointType::kBulk);
+        ASSERT_OK(ep.Init(nullptr, nullptr));
+        ASSERT_TRUE(ep.transfer_ring().active());
+      },
+      [](Endpoint& ep) {
+        ASSERT_OK(ep.transfer_ring().DeinitIfActive());
+        ASSERT_FALSE(ep.transfer_ring().active());
+      }));
+}
+
 }  // namespace
 
 TEST_F(EndpointHarness, XhciEndpointIndexMasksReservedBits) {

@@ -193,7 +193,8 @@ class Endpoint : public usb::EndpointServer {
     }
   }
 
-  // In addition to usb::EndpointServer::OnUnbound, calls CancelAll and DisableEndpoint.
+  // In addition to usb::EndpointServer::OnUnbound, cancels and disables the endpoint if its
+  // transfer ring is still active.
   void OnUnbound(fidl::UnbindInfo info,
                  fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end) override;
 

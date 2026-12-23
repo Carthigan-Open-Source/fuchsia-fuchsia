@@ -167,12 +167,14 @@ void Endpoint::OnUnbound(fidl::UnbindInfo info,
   }
 
   bool disconnecting = true;
+  bool ring_active = false;
   if (state_ref) {
     fbl::AutoLock _(&state_ref->transaction_lock());
     disconnecting = state_ref->IsDisconnecting() || !state_ref->GetSlot();
+    ring_active = transfer_ring_.active();
   }
 
-  if (hci_->Running() && !disconnecting) {
+  if (hci_->Running() && !disconnecting && ring_active) {
     auto status = hci_->UsbHciCancelAll(device_id_, ep_addr());
     if (status != ZX_OK && status != ZX_ERR_IO_NOT_PRESENT) {
       fdf::error("Could not cancel all {}", zx_status_get_string(status));
@@ -234,7 +236,7 @@ void Endpoint::CancelAll(CancelAllCompleter::Sync& completer) {
   }
   {
     fbl::AutoLock _(&state->transaction_lock());
-    if (state->IsDisconnecting() || !state->GetSlot()) {
+    if (state->IsDisconnecting() || !state->GetSlot() || !transfer_ring_.active()) {
       completer.Reply(fit::as_error(ZX_ERR_IO_NOT_PRESENT));
       return;
     }

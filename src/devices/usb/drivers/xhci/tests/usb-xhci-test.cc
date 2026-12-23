@@ -1193,6 +1193,10 @@ class XhciMmioHarness : public XhciHarness {
     std::atomic<uint8_t> not_present_slot{0};
     std::atomic<zx_status_t> next_command_error{ZX_OK};
     std::atomic<bool> hold_commands{false};
+    std::atomic<size_t> stop_endpoint_commands{0};
+    std::atomic<size_t> configure_endpoint_commands{0};
+    std::atomic<uint8_t> last_stop_endpoint_slot{0};
+    std::atomic<uint8_t> last_stop_endpoint_dci{0};
     libsync::Completion command_queued;
 
     CommandDoorbellControl() {
@@ -1229,6 +1233,24 @@ class XhciMmioHarness : public XhciHarness {
             inject_err != ZX_OK) {
           cmd.completer->complete_error(inject_err);
           continue;
+        }
+        if (cmd.trb) {
+          switch (Control::FromTRB(cmd.trb).Type()) {
+            case Control::StopEndpointCommand: {
+              StopEndpoint stop_cmd;
+              static_cast<TRB&>(stop_cmd) = *cmd.trb;
+              ctrl->last_stop_endpoint_slot.store(static_cast<uint8_t>(stop_cmd.SLOT()),
+                                                  std::memory_order_relaxed);
+              ctrl->last_stop_endpoint_dci.store(static_cast<uint8_t>(stop_cmd.ENDPOINT()),
+                                                 std::memory_order_relaxed);
+              ctrl->stop_endpoint_commands.fetch_add(1, std::memory_order_relaxed);
+            } break;
+            case Control::ConfigureEndpointCommand:
+              ctrl->configure_endpoint_commands.fetch_add(1, std::memory_order_relaxed);
+              break;
+            default:
+              break;
+          }
         }
         if (cmd.trb && Control::FromTRB(cmd.trb).Type() == Control::DisableSlot) {
           DisableSlot disable_cmd;
@@ -5541,6 +5563,302 @@ TEST_F(XhciMmioHarness, ControlErrorPropagation) {
     driver_test().runtime().RunUntil([&] { return done; });
     EXPECT_EQ(observed_status, err_status);
   }
+}
+
+TEST_F(XhciMmioHarness, ConnectToEndpointConnectedStateUnbind) {
+  auto doorbell = InstallCommandDoorbellListener();
+  ConnectDevice(1, USB_SPEED_HIGH);
+
+  UsbXhci* xhci = driver_test().driver();
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  auto state = xhci->GetDeviceState(0);
+  ASSERT_TRUE(state);
+  const int base_refs = state->ref_count_debug();
+
+  zx::result hci_client_end =
+      driver_test().Connect<fuchsia_hardware_usb_hci::UsbHciService::Device>();
+  ASSERT_OK(hci_client_end);
+  fidl::WireSyncClient<fuchsia_hardware_usb_hci::UsbHci> hci_client(std::move(*hci_client_end));
+
+  auto connect_endpoint = [&](uint8_t ep_addr, bool expect_get_info_ok) {
+    auto [client_end, server_end] =
+        fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+    EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] {
+      auto res = hci_client->ConnectToEndpoint(0, ep_addr, std::move(server_end));
+      ASSERT_TRUE(res.ok());
+      ASSERT_TRUE(res->is_ok());
+    }));
+    fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> ep_client(std::move(client_end));
+    EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] {
+      auto info = ep_client->GetInfo();
+      if (expect_get_info_ok) {
+        ASSERT_TRUE(info.is_ok()) << info.error_value().FormatDescription();
+      } else {
+        ASSERT_TRUE(info.is_error());
+        ASSERT_TRUE(info.error_value().is_domain_error()) << info.error_value().FormatDescription();
+        EXPECT_EQ(info.error_value().domain_error(), ZX_ERR_NOT_SUPPORTED);
+      }
+    }));
+    return ep_client;
+  };
+
+  auto make_ep_desc = [](uint8_t ep_addr, fdescriptor::EndpointType type) {
+    usb_endpoint_descriptor_t desc = {};
+    desc.b_length = sizeof(desc);
+    desc.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+    desc.b_endpoint_address = ep_addr;
+    desc.bm_attributes = fidl::ToUnderlying(type);
+    desc.w_max_packet_size = htole16(64);
+    desc.b_interval = 1;
+    return desc;
+  };
+
+  // Case 1: Never-enabled endpoint unbinding while connected must not submit StopEndpoint or
+  // ConfigureEndpoint commands.
+  {
+    constexpr uint8_t kNeverEnabledEp = 0x82;
+    const uint8_t ep_idx = XhciEndpointIndex(kNeverEnabledEp) - 1;
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      EXPECT_EQ(state->TryGetEndpoint(ep_idx), nullptr);
+    }
+
+    auto ep_client = connect_endpoint(kNeverEnabledEp, /*expect_get_info_ok=*/false);
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      auto& ep = state->GetEndpoint(ep_idx);
+      EXPECT_TRUE(ep.IsBound());
+      EXPECT_FALSE(ep.transfer_ring().active());
+    }
+    EXPECT_EQ(state->ref_count_debug(), base_refs + 1);
+
+    const size_t stops_before = doorbell->stop_endpoint_commands.load(std::memory_order_relaxed);
+    const size_t cfgs_before =
+        doorbell->configure_endpoint_commands.load(std::memory_order_relaxed);
+
+    EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] {
+      auto cancel_res = ep_client->CancelAll();
+      ASSERT_TRUE(cancel_res.is_error());
+      ASSERT_TRUE(cancel_res.error_value().is_domain_error())
+          << cancel_res.error_value().FormatDescription();
+      EXPECT_EQ(cancel_res.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+      ep_client = {};
+    }));
+    driver_test().runtime().RunUntilIdle();
+
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      auto& ep = state->GetEndpoint(ep_idx);
+      EXPECT_FALSE(ep.IsBound());
+      EXPECT_FALSE(ep.transfer_ring().active());
+    }
+    EXPECT_EQ(state->ref_count_debug(), base_refs);
+    EXPECT_EQ(doorbell->stop_endpoint_commands.load(std::memory_order_relaxed), stops_before);
+    EXPECT_EQ(doorbell->configure_endpoint_commands.load(std::memory_order_relaxed), cfgs_before);
+  }
+
+  // Case 2: Synchronously disabled endpoint unbinding while connected must not submit redundant
+  // StopEndpoint or ConfigureEndpoint commands.
+  {
+    constexpr uint8_t kDisabledEp = 0x02;
+    const uint8_t ep_idx = XhciEndpointIndex(kDisabledEp) - 1;
+    const usb_endpoint_descriptor_t ep_desc =
+        make_ep_desc(kDisabledEp, fdescriptor::EndpointType::kIsochronous);
+
+    const size_t cfgs_before_enable =
+        doorbell->configure_endpoint_commands.load(std::memory_order_relaxed);
+    ASSERT_OK(xhci->UsbHciEnableEndpoint(0, &ep_desc, nullptr, /*enable=*/true));
+    EXPECT_EQ(doorbell->configure_endpoint_commands.load(std::memory_order_relaxed),
+              cfgs_before_enable + 1);
+
+    auto ep_client = connect_endpoint(kDisabledEp, /*expect_get_info_ok=*/true);
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      auto& ep = state->GetEndpoint(ep_idx);
+      EXPECT_TRUE(ep.IsBound());
+      EXPECT_TRUE(ep.transfer_ring().active());
+    }
+    EXPECT_EQ(state->ref_count_debug(), base_refs + 1);
+
+    ASSERT_OK(xhci->UsbHciEnableEndpoint(0, &ep_desc, nullptr, /*enable=*/false));
+    EXPECT_EQ(doorbell->configure_endpoint_commands.load(std::memory_order_relaxed),
+              cfgs_before_enable + 2);
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      EXPECT_FALSE(state->GetEndpoint(ep_idx).transfer_ring().active());
+    }
+
+    const size_t stops_before = doorbell->stop_endpoint_commands.load(std::memory_order_relaxed);
+    const size_t cfgs_before =
+        doorbell->configure_endpoint_commands.load(std::memory_order_relaxed);
+
+    EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] {
+      auto cancel_res = ep_client->CancelAll();
+      ASSERT_TRUE(cancel_res.is_error());
+      ASSERT_TRUE(cancel_res.error_value().is_domain_error())
+          << cancel_res.error_value().FormatDescription();
+      EXPECT_EQ(cancel_res.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+      ep_client = {};
+    }));
+    driver_test().runtime().RunUntilIdle();
+
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      auto& ep = state->GetEndpoint(ep_idx);
+      EXPECT_FALSE(ep.IsBound());
+      EXPECT_FALSE(ep.transfer_ring().active());
+    }
+    EXPECT_EQ(state->ref_count_debug(), base_refs);
+    EXPECT_EQ(doorbell->stop_endpoint_commands.load(std::memory_order_relaxed), stops_before);
+    EXPECT_EQ(doorbell->configure_endpoint_commands.load(std::memory_order_relaxed), cfgs_before);
+  }
+
+  // Case 3: Active endpoint unbinding while connected must still issue StopEndpoint and
+  // ConfigureEndpoint (drop) and deinitialize the transfer ring.
+  {
+    constexpr uint8_t kActiveEp = 0x81;
+    const uint8_t xhci_idx = XhciEndpointIndex(kActiveEp);
+    const uint8_t ep_idx = xhci_idx - 1;
+    const usb_endpoint_descriptor_t ep_desc =
+        make_ep_desc(kActiveEp, fdescriptor::EndpointType::kBulk);
+
+    ASSERT_OK(xhci->UsbHciEnableEndpoint(0, &ep_desc, nullptr, /*enable=*/true));
+    auto ep_client = connect_endpoint(kActiveEp, /*expect_get_info_ok=*/true);
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      auto& ep = state->GetEndpoint(ep_idx);
+      EXPECT_TRUE(ep.IsBound());
+      EXPECT_TRUE(ep.transfer_ring().active());
+    }
+    EXPECT_EQ(state->ref_count_debug(), base_refs + 1);
+
+    const size_t stops_before = doorbell->stop_endpoint_commands.load(std::memory_order_relaxed);
+    const size_t cfgs_before =
+        doorbell->configure_endpoint_commands.load(std::memory_order_relaxed);
+
+    EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] { ep_client = {}; }));
+    driver_test().runtime().RunUntilIdle();
+
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      auto& ep = state->GetEndpoint(ep_idx);
+      EXPECT_FALSE(ep.IsBound());
+      EXPECT_FALSE(ep.transfer_ring().active());
+      const InputControlContext control = ReadInputControlContext(*state->GetInputContext());
+      EXPECT_EQ(control.drop_flags, 1u << (xhci_idx + 1));
+    }
+    EXPECT_EQ(state->ref_count_debug(), base_refs);
+    EXPECT_EQ(doorbell->stop_endpoint_commands.load(std::memory_order_relaxed), stops_before + 1);
+    EXPECT_EQ(doorbell->last_stop_endpoint_slot.load(std::memory_order_relaxed), 1u);
+    EXPECT_EQ(doorbell->last_stop_endpoint_dci.load(std::memory_order_relaxed), xhci_idx + 1);
+    EXPECT_EQ(doorbell->configure_endpoint_commands.load(std::memory_order_relaxed),
+              cfgs_before + 1);
+
+    // A subsequent disable call after OnUnbound already disabled the endpoint must be a no-op.
+    EXPECT_OK(xhci->UsbHciEnableEndpoint(0, &ep_desc, nullptr, /*enable=*/false));
+    EXPECT_EQ(doorbell->configure_endpoint_commands.load(std::memory_order_relaxed),
+              cfgs_before + 1);
+  }
+
+  state.reset();
+  RunDeviceOffline(1);
+}
+
+TEST_F(XhciMmioHarness, DisableEndpointSkipsInactiveRing) {
+  auto doorbell = InstallCommandDoorbellListener();
+  ConnectDevice(1, USB_SPEED_HIGH);
+
+  UsbXhci* xhci = driver_test().driver();
+  auto state = xhci->GetDeviceState(0);
+  ASSERT_TRUE(state);
+  const size_t slot_size = xhci->slot_size_bytes();
+
+  auto make_ep_desc = [](uint8_t ep_addr) {
+    usb_endpoint_descriptor_t desc = {};
+    desc.b_length = sizeof(desc);
+    desc.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+    desc.b_endpoint_address = ep_addr;
+    desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk);
+    desc.w_max_packet_size = htole16(512);
+    desc.b_interval = 1;
+    return desc;
+  };
+
+  constexpr uint8_t kEp1In = 0x81;
+  constexpr uint8_t kEp2In = 0x82;
+  const usb_endpoint_descriptor_t ep1_desc = make_ep_desc(kEp1In);
+  const usb_endpoint_descriptor_t ep2_desc = make_ep_desc(kEp2In);
+
+  // 1. Disabling a never-enabled endpoint succeeds without allocating an Endpoint, mutating
+  //    InputContext, or submitting a ConfigureEndpoint command.
+  {
+    InputControlContext prev_control = {};
+    uint32_t prev_context_entries = 0;
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      EXPECT_EQ(state->TryGetEndpoint(XhciEndpointIndex(kEp2In) - 1), nullptr);
+      prev_control = ReadInputControlContext(*state->GetInputContext());
+      prev_context_entries =
+          ReadSlotContext(*state->GetInputContext(), slot_size).CONTEXT_ENTRIES();
+    }
+    const size_t cfgs_before =
+        doorbell->configure_endpoint_commands.load(std::memory_order_relaxed);
+
+    EXPECT_OK(xhci->UsbHciEnableEndpoint(0, &ep2_desc, nullptr, /*enable=*/false));
+    EXPECT_EQ(doorbell->configure_endpoint_commands.load(std::memory_order_relaxed), cfgs_before);
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      EXPECT_EQ(state->TryGetEndpoint(XhciEndpointIndex(kEp2In) - 1), nullptr);
+      const InputControlContext control = ReadInputControlContext(*state->GetInputContext());
+      EXPECT_EQ(control.drop_flags, prev_control.drop_flags);
+      EXPECT_EQ(control.add_flags, prev_control.add_flags);
+      EXPECT_EQ(ReadSlotContext(*state->GetInputContext(), slot_size).CONTEXT_ENTRIES(),
+                prev_context_entries);
+    }
+  }
+
+  // 2. Enable and disable kEp1In, then enable kEp2In and disable kEp1In a second time. The
+  //    duplicate disable must be a no-op and leave InputContext (configured for kEp2In) untouched.
+  ASSERT_OK(xhci->UsbHciEnableEndpoint(0, &ep1_desc, nullptr, /*enable=*/true));
+  ASSERT_OK(xhci->UsbHciEnableEndpoint(0, &ep1_desc, nullptr, /*enable=*/false));
+  ASSERT_OK(xhci->UsbHciEnableEndpoint(0, &ep2_desc, nullptr, /*enable=*/true));
+
+  InputControlContext prev_control = {};
+  uint32_t prev_context_entries = 0;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    EXPECT_FALSE(state->GetEndpoint(XhciEndpointIndex(kEp1In) - 1).transfer_ring().active());
+    EXPECT_TRUE(state->GetEndpoint(XhciEndpointIndex(kEp2In) - 1).transfer_ring().active());
+    prev_control = ReadInputControlContext(*state->GetInputContext());
+    prev_context_entries = ReadSlotContext(*state->GetInputContext(), slot_size).CONTEXT_ENTRIES();
+    EXPECT_EQ(prev_context_entries, 5u);
+  }
+  const size_t cfgs_before_dup =
+      doorbell->configure_endpoint_commands.load(std::memory_order_relaxed);
+
+  EXPECT_OK(xhci->UsbHciEnableEndpoint(0, &ep1_desc, nullptr, /*enable=*/false));
+  EXPECT_EQ(doorbell->configure_endpoint_commands.load(std::memory_order_relaxed), cfgs_before_dup);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    EXPECT_TRUE(state->GetEndpoint(XhciEndpointIndex(kEp2In) - 1).transfer_ring().active());
+    const InputControlContext control = ReadInputControlContext(*state->GetInputContext());
+    EXPECT_EQ(control.drop_flags, prev_control.drop_flags);
+    EXPECT_EQ(control.add_flags, prev_control.add_flags);
+    EXPECT_EQ(ReadSlotContext(*state->GetInputContext(), slot_size).CONTEXT_ENTRIES(), 5u);
+  }
+
+  // 3. Disabling the still-active kEp2In endpoint still submits ConfigureEndpoint and clears it.
+  EXPECT_OK(xhci->UsbHciEnableEndpoint(0, &ep2_desc, nullptr, /*enable=*/false));
+  EXPECT_EQ(doorbell->configure_endpoint_commands.load(std::memory_order_relaxed),
+            cfgs_before_dup + 1);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    EXPECT_FALSE(state->GetEndpoint(XhciEndpointIndex(kEp2In) - 1).transfer_ring().active());
+    EXPECT_EQ(ReadSlotContext(*state->GetInputContext(), slot_size).CONTEXT_ENTRIES(), 1u);
+  }
+
+  state.reset();
+  RunDeviceOffline(1);
 }
 
 TEST_F(XhciMmioHarness, RequestQueueBoundsCheck) {
