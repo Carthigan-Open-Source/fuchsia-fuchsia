@@ -25,6 +25,7 @@ TransformHandle TransformGraph::CreateTransform() {
   FX_DCHECK(!working_set_.contains(retval));
   working_set_.insert(retval);
   live_set_.insert(retval);
+  dirty_ = true;
   return retval;
 }
 
@@ -36,6 +37,7 @@ bool TransformGraph::ReleaseTransform(TransformHandle handle) {
   }
 
   working_set_.erase(iter);
+  dirty_ = true;
   return true;
 }
 
@@ -44,7 +46,10 @@ void TransformGraph::ClearChildren(TransformHandle parent) {
   FX_DCHECK(working_set_.contains(parent));
   auto iter = children_.find(parent);
   if (iter != children_.end()) {
-    iter->second.normal_children.clear();
+    if (!iter->second.normal_children.empty()) {
+      iter->second.normal_children.clear();
+      dirty_ = true;
+    }
     if (!iter->second.priority_child.has_value()) {
       children_.erase(iter);
     }
@@ -65,6 +70,7 @@ bool TransformGraph::AddChild(TransformHandle parent, TransformHandle child) {
 
   vec.reserve(4);
   vec.push_back(child);
+  dirty_ = true;
   FLATLAND_VERBOSE_LOG << "TransformGraph::AddChild() parent=" << parent << "  child=" << child
                        << "  success!";
 
@@ -94,6 +100,7 @@ bool TransformGraph::RemoveChild(TransformHandle parent, TransformHandle child) 
   if (vec.empty() && !iter->second.priority_child.has_value()) {
     children_.erase(iter);
   }
+  dirty_ = true;
 
   FLATLAND_VERBOSE_LOG << "TransformGraph::RemoveChild() parent=" << parent << "  child=" << child
                        << "  success!";
@@ -133,6 +140,7 @@ bool TransformGraph::ReplaceChildren(TransformHandle parent,
                          << verbose_child_count++ << "=" << child << "  success!";
     normal_children.push_back(child);
   }
+  dirty_ = true;
 
   return true;
 }
@@ -141,7 +149,11 @@ void TransformGraph::SetPriorityChild(TransformHandle parent, TransformHandle ch
   FX_DCHECK(is_valid_);
   FX_DCHECK(working_set_.contains(parent));
 
-  children_[parent].priority_child = child;
+  auto& priority_child = children_[parent].priority_child;
+  if (priority_child != child) {
+    priority_child = child;
+    dirty_ = true;
+  }
 }
 
 void TransformGraph::ClearPriorityChild(TransformHandle parent) {
@@ -150,7 +162,10 @@ void TransformGraph::ClearPriorityChild(TransformHandle parent) {
 
   auto iter = children_.find(parent);
   if (iter != children_.end()) {
-    iter->second.priority_child.reset();
+    if (iter->second.priority_child.has_value()) {
+      iter->second.priority_child.reset();
+      dirty_ = true;
+    }
     if (iter->second.normal_children.empty()) {
       children_.erase(iter);
     }
@@ -163,6 +178,10 @@ void TransformGraph::ResetGraph(TransformHandle exception) {
   working_set_.insert(exception);
   children_.clear();
   is_valid_ = true;
+  dirty_ = true;
+  cached_start_ = TransformHandle();
+  cached_iterations_ = 0;
+  cached_sorted_transforms_.clear();
 }
 
 TransformGraph::TopologyData TransformGraph::ComputeAndCleanup(
@@ -171,8 +190,19 @@ TransformGraph::TopologyData TransformGraph::ComputeAndCleanup(
   FX_DCHECK(is_valid_);
   FX_DCHECK(working_set_.contains(start));
 
-  TopologyData data;
-  data.sorted_transforms = TopologyVector(output_resource);
+  if (!dirty_ && start == cached_start_ && cached_iterations_ < max_iterations) {
+    return TopologyData{
+        .sorted_transforms = TopologyVector(cached_sorted_transforms_.begin(),
+                                            cached_sorted_transforms_.end(), output_resource),
+        .iterations = cached_iterations_,
+    };
+  }
+
+  ++slow_path_count_for_test_;
+
+  TopologyData data{
+      .sorted_transforms = TopologyVector(output_resource),
+  };
 
   // Swap all the live nodes into the dead set, so we can pull them out as we visit them.
   std::swap(live_set_, data.dead_transforms);
@@ -216,6 +246,15 @@ TransformGraph::TopologyData TransformGraph::ComputeAndCleanup(
 
   if (data.iterations >= max_iterations) {
     is_valid_ = false;
+  }
+
+  if (data.cyclical_edges.empty() && is_valid_) {
+    dirty_ = false;
+    cached_start_ = start;
+    cached_iterations_ = data.iterations;
+    cached_sorted_transforms_.assign(data.sorted_transforms.begin(), data.sorted_transforms.end());
+  } else {
+    dirty_ = true;
   }
 
   return data;
