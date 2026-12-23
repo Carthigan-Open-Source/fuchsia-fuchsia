@@ -298,21 +298,6 @@ fx_package(
     visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
-# Transitional prebuilt package wrapper backed by GN
-# fuchsia_driver_package("ufs-rust-pdev-package") (export_to_bazel = true) to
-# preserve third-party Rust crate SPDX licenses until downstream board input
-# bundles consume :ufs-rust-pdev-package directly via
-# board_input_bundle_from_fuchsia_platform().
-# @bazel2gn:skip
-fuchsia_prebuilt_package(
-    name = "ufs_rust_pdev_package",
-    archive = "@gn_targets//src/devices/block/drivers/ufs:ufs-rust-pdev-package",
-    drivers = [
-        "meta/ufs-rust-pdev.cm",
-    ],
-    visibility = ["//vendor/google/boards:__subpackages__"],
-)
-
 # @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "ufs-unit-tests-bin",

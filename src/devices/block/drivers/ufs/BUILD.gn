@@ -41,15 +41,10 @@ bazel_fuchsia_package("ufs-rust-pci-package") {
   visibility = [ ":*" ]
 }
 
-# Keep as a GN fuchsia_driver_package until downstream board input bundles
-# consume //src/devices/block/drivers/ufs:ufs-rust-pdev-package directly via
-# board_input_bundle_from_fuchsia_platform(); wrapping bazel_fuchsia_package
-# with export_fuchsia_package_to_bazel drops third-party Rust crate SPDX
-# licenses on non-stub builds (generate_licenses_spdx_stubs = false).
-fuchsia_driver_package("ufs-rust-pdev-package") {
+bazel_fuchsia_package("ufs-rust-pdev-package") {
+  bazel_config = "fuchsia_platform"
   package_name = "ufs-rust-pdev"
-  driver_components = [ ":ufs-rust-pdev" ]
-  export_to_bazel = true
+  visibility = [ ":*" ]
 }
 
 group("ufs") {
