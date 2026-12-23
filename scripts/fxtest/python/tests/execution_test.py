@@ -755,19 +755,24 @@ class TestExecution(_ExecutionTestCase):
                     }
                 )
             )
-            result = subprocess.run(
-                [
-                    str(test_data / "test-pilot"),
-                    f"--schema={test_data / 'test_config_schema.json5'}",
-                    f"--include={package_config}",
-                    *test.command_line()[1:],
-                ],
-                capture_output=True,
-                text=True,
-                # Without this test's own TEST_OUTPUT_SUMMARY_PATH.
-                env={"PATH": os.environ["PATH"]},
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
+            command = [
+                str(test_data / "test-pilot"),
+                f"--schema={test_data / 'test_config_schema.json5'}",
+                f"--include={package_config}",
+                *test.command_line()[1:],
+            ]
+            for debug in (False, True):
+                result = subprocess.run(
+                    command + ["--debug"] * debug,
+                    capture_output=True,
+                    text=True,
+                    # Without this test's own TEST_OUTPUT_SUMMARY_PATH.
+                    env={"PATH": os.environ["PATH"]},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                # Only the output of the test itself, which prints nothing.
+                self.assertEqual(result.stdout, "")
+                self.assertEqual("Valid args received" in result.stderr, debug)
             config = json.loads((out_dir / "test_config.json").read_text())
 
         self.assertEqual(config["test_case_filters"], ["CaseA*", "-CaseA.Skip"])
