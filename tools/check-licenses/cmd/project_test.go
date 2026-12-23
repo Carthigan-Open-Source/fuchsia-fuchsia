@@ -154,7 +154,7 @@ func TestProjectCommand_Check(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(skipsConfig), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(skipsConfig, []byte(`{"paths":["build/bazel_sdk/tests"]}`), 0644); err != nil {
+	if err := os.WriteFile(skipsConfig, []byte(`{"skips":[{"paths":["build/bazel_sdk/tests"]}]}`), 0644); err != nil {
 		t.Fatal(err)
 	}
 

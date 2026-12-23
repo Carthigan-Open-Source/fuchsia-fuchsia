@@ -32,11 +32,13 @@ Depends on `stages/discover`, `stages/boundary`, `stages/classify`,
 
 ## Component Internals & Concerns
 
--   **Unified `ConfigFile` schema**: Any `.json` file under an included overlay
-    (outside `patterns/`, excluding `template.json` and `config.json`) may
-    declare `includes`, `skips`, `target_extensions`, `copyright_extensions`,
-    `barriers`, `policy_exceptions`, or `allowed_licenses`. Unknown JSON keys
-    are ignored.
+-   **Unified `ConfigFile` schema**: Any `.json` file under an included
+    overlay's `configs/` subtree (excluding `template.json` and `config.json`)
+    may declare `includes`, `skips`, `target_extensions`,
+    `copyright_extensions`, `barriers`, `policy_exceptions`, or
+    `allowed_licenses`. Decoding is strict (`DisallowUnknownFields` and no
+    trailing JSON tokens); `.json` files outside `configs/` (such as auxiliary
+    allowlists outside `configs/`) are ignored.
 -   **Merge semantics**:
     -   Missing optional `includes` entries are silently skipped.
     -   `skips`, `barriers`, `target_extensions`, `copyright_extensions` merge
