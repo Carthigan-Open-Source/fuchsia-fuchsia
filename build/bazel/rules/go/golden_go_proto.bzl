@@ -154,6 +154,7 @@ def _golden_go_proto_impl(ctx):
         ),
     ]
 
+# LINT.IfChange(golden_go_proto_rule)
 _golden_go_proto = rule(
     doc = "Compiles `.proto` files for Go and verifies them against checked-in golden files. Use `golden_go_proto()` instead.",
     implementation = _golden_go_proto_impl,
@@ -172,6 +173,7 @@ _golden_go_proto = rule(
             doc = "Checked-in golden `.desc.pb` file to generate and verify, if any.",
             allow_single_file = [".desc.pb"],
         ),
+        # LINT.ThenChange(//tools/devshell/contrib/check-goldens.py:bazel_golden_rules)
         "import_protobuf_full": attr.bool(
             doc = "If True, adds well-known protobuf `.proto` files and their include root.",
             default = False,

@@ -162,10 +162,14 @@ def _verify_golden_files_impl(ctx):
         execution_requirements = execution_requirements,
     )
 
-    # TODO(https://fxbug.dev/427998443): Provide metadata for //:golden_files.
+    # `fx check-goldens` discovers `verify_golden_files` targets directly via
+    # `bazel query` (//tools/devshell/contrib/check-goldens.py).
+    # TODO(https://fxbug.dev/427998443): Provide metadata for //:golden_files if
+    # build API consumers beyond `fx check-goldens` still need it.
 
     return [DefaultInfo(files = depset([output_stamp]))]
 
+# LINT.IfChange(verify_golden_files_rule)
 verify_golden_files = rule(
     implementation = _verify_golden_files_impl,
     attrs = {
@@ -265,3 +269,4 @@ verify_golden_files = rule(
         ),
     },
 )
+# LINT.ThenChange(//tools/devshell/contrib/check-goldens.py:bazel_golden_rules)

@@ -45,6 +45,8 @@ dependencies, not to group together similar standalone libraries.
 ## Golden tests
 
 FIDL tools in //tools/fidl use the test libraries as input when defining golden
-tests with //build/testing/golden_files.gni.
+tests with //build/testing/golden_files.gni, Bazel's `verify_golden_files()`
+(//build/bazel/rules:golden_files.bzl), or Bazel's `golden_test()`
+(//build/bazel/rules/testing:golden_test.bzl).
 
 To check or update all FIDL-related goldens, run `fx check-goldens fidl`.

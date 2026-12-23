@@ -856,7 +856,10 @@ function main {
               return 1
               ;;
           esac
-          # LINT.ThenChange(//build/bazel/scripts/bazel_action_utils.py:bazel_rbe_exec_strategy_map)
+          # LINT.ThenChange(
+          #     //build/bazel/scripts/bazel_action_utils.py:bazel_rbe_exec_strategy_map,
+          #     //tools/devshell/contrib/check-goldens.py:bazel_rbe_exec_strategy_map,
+          # )
         fi
       fi
 
