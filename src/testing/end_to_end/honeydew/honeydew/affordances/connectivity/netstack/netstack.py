@@ -7,9 +7,10 @@ import asyncio
 import logging
 import re
 import subprocess
-import time
+from collections.abc import Callable, Collection
 from datetime import timedelta
 from ipaddress import IPv4Address, IPv6Address
+from typing import TypeVar
 
 import fidl_fuchsia_net_interfaces as f_net_interfaces
 import fidl_fuchsia_net_root as f_net_root
@@ -47,6 +48,9 @@ _STATE_PROXY = FidlEndpoint(
 _INTERFACES_PROXY = FidlEndpoint(
     "core/network/netstack", "fuchsia.net.root.Interfaces"
 )
+
+_DEFAULT_WAIT_TIMEOUT = timedelta(seconds=30)
+_T = TypeVar("_T")
 
 
 class Netstack(Affordance):
@@ -123,19 +127,9 @@ class Netstack(Affordance):
             self._fc_transport.connect_device_proxy(_INTERFACES_PROXY)
         )
 
-    async def list_interfaces(self) -> list[InterfaceProperties]:
-        """List interfaces.
-
-        Returns:
-            Information on all interfaces on the device.
-
-        Raises:
-            NetstackError: Error from the netstack.
-            TypeError: Received invalid Watcher events from netstack.
-        """
+    def _create_watcher(self) -> f_net_interfaces.WatcherClient:
         client, server = self._fc_transport.channel_create()
         watcher = f_net_interfaces.WatcherClient(client.take())
-
         try:
             self._state_proxy.get_watcher(
                 options=f_net_interfaces.WatcherOptions(
@@ -148,64 +142,187 @@ class Netstack(Affordance):
                 watcher=server.take(),
             )
         except FcTransportStatus as status:
+            watcher.close_cleanly()
             raise NetstackError(
                 f"State.GetWatcher() error {status}"
             ) from status
+        return watcher
 
+    async def _fetch_interface_properties(
+        self, fidl: f_net_interfaces.Properties
+    ) -> InterfaceProperties | None:
+        assert fidl.id_ is not None, f"{fidl!r} missing id"
+        try:
+            try:
+                get_mac_response = (
+                    await self._interfaces_proxy.get_mac(id_=fidl.id_)
+                ).unwrap()
+            except AssertionError:
+                _LOGGER.debug(
+                    'Failed to find the MAC of interface "%s" (%s); '
+                    "it no longer exists",
+                    fidl.name,
+                    fidl.id_,
+                )
+                return None
+
+            mac = (
+                MacAddress(bytes(get_mac_response.mac.octets))
+                if get_mac_response.mac
+                else None
+            )
+        except (FcTransportStatus, ZxStatus) as status:
+            raise NetstackError(
+                f"Interfaces.GetMac() error {status}"
+            ) from status
+
+        return InterfaceProperties.from_fidl(fidl, mac)
+
+    async def list_interfaces(self) -> list[InterfaceProperties]:
+        """List interfaces.
+
+        Returns:
+            Information on all interfaces on the device.
+
+        Raises:
+            NetstackError: Error from the netstack.
+            TypeError: Received invalid Watcher events from netstack.
+        """
+        watcher = self._create_watcher()
         properties: list[InterfaceProperties] = []
 
-        while True:
-            try:
-                resp = await watcher.watch()
-            except FcTransportStatus as status:
-                raise NetstackError(
-                    f"Watcher.Watch() error {status}"
-                ) from status
-
-            event = resp.event
-            if event.existing:
-                assert (
-                    event.existing.id_ is not None
-                ), f"{event.existing!r} missing id"
+        try:
+            while True:
                 try:
-                    try:
-                        get_mac_response = (
-                            await self._interfaces_proxy.get_mac(
-                                id_=event.existing.id_
-                            )
-                        ).unwrap()
-                    except AssertionError:
-                        _LOGGER.debug(
-                            'Failed to find the MAC of interface "%s" (%s); '
-                            "it no longer exists",
-                            event.existing.name,
-                            event.existing.id_,
-                        )
-                        continue  # this is fine and sometimes even expected
-
-                    mac = (
-                        MacAddress(bytes(get_mac_response.mac.octets))
-                        if get_mac_response.mac
-                        else None
-                    )
+                    resp = await watcher.watch()
                 except (FcTransportStatus, ZxStatus) as status:
                     raise NetstackError(
-                        f"Interfaces.GetMac() error {status}"
+                        f"Watcher.Watch() error {status}"
                     ) from status
 
-                properties.append(
-                    InterfaceProperties.from_fidl(event.existing, mac)
-                )
-            elif event.idle:
-                # No more information readily available.
-                break
-            else:
-                raise NetstackError(
-                    "Received invalid Watcher event from netstack. "
-                    f"Expected existing or idle events, got {event}"
-                )
+                event = resp.event
+                if event.existing is not None:
+                    iface = await self._fetch_interface_properties(
+                        event.existing
+                    )
+                    if iface is not None:
+                        properties.append(iface)
+                elif event.idle is not None:
+                    # No more information readily available.
+                    break
+                else:
+                    raise NetstackError(
+                        "Received invalid Watcher event from netstack. "
+                        f"Expected existing or idle events, got {event}"
+                    )
+        finally:
+            watcher.close_cleanly()
 
         return properties
+
+    # Black in python_format does not yet parse PEP 695 type parameter lists.
+    async def wait_for_interfaces(  # noqa: UP047
+        self,
+        predicate: Callable[[Collection[InterfaceProperties]], _T | None],
+        timeout: timedelta = _DEFAULT_WAIT_TIMEOUT,
+        *,
+        description: str = "matching interface state",
+    ) -> _T:
+        """Watch interface updates until `predicate` returns a non-None value.
+
+        Drives a single `fuchsia.net.interfaces/Watcher` hanging get. Waits for
+        the initial `existing` events to finish (`idle`) before invoking
+        `predicate`, then re-evaluates `predicate` after each `added`,
+        `changed`, or `removed` event that updates tracked interface state.
+
+        Args:
+            predicate: Called with the current snapshot of tracked interfaces.
+                Return a non-None value to stop watching and return it.
+            timeout: Max time to wait before raising `NetstackError`.
+            description: Human-readable target condition for timeout errors.
+
+        Returns:
+            The first non-None value returned by `predicate`.
+
+        Raises:
+            NetstackError: On Watcher/netstack error or timeout.
+            TypeError: Received invalid interface fields from netstack.
+        """
+        watcher = self._create_watcher()
+        interfaces: dict[int, InterfaceProperties] = {}
+        initial_sync_done = False
+
+        try:
+            async with asyncio.timeout(timeout.total_seconds()):
+                while True:
+                    try:
+                        resp = await watcher.watch()
+                    except (FcTransportStatus, ZxStatus) as status:
+                        raise NetstackError(
+                            f"Watcher.Watch() error {status}"
+                        ) from status
+
+                    event = resp.event
+                    if not initial_sync_done:
+                        if event.existing is not None:
+                            iface = await self._fetch_interface_properties(
+                                event.existing
+                            )
+                            if iface is not None:
+                                interfaces[iface.id_] = iface
+                            continue
+                        if event.idle is not None:
+                            initial_sync_done = True
+                        else:
+                            raise NetstackError(
+                                "Received invalid Watcher event from netstack. "
+                                f"Expected existing or idle events, got {event}"
+                            )
+                    elif event.added is not None:
+                        iface = await self._fetch_interface_properties(
+                            event.added
+                        )
+                        if iface is None:
+                            continue
+                        interfaces[iface.id_] = iface
+                    elif event.changed is not None:
+                        iface_id = event.changed.id_
+                        if iface_id is None:
+                            raise NetstackError(
+                                "Received Watcher changed event missing id: "
+                                f"{event.changed!r}"
+                            )
+                        existing = interfaces.get(iface_id)
+                        if existing is None:
+                            _LOGGER.debug(
+                                "Ignoring changed event for untracked interface %s",
+                                iface_id,
+                            )
+                            continue
+                        interfaces[iface_id] = existing.apply_changes(
+                            event.changed
+                        )
+                    elif event.removed is not None:
+                        if interfaces.pop(event.removed, None) is None:
+                            continue
+                    else:
+                        raise NetstackError(
+                            "Received invalid Watcher event from netstack. "
+                            "Expected added, changed, or removed event after "
+                            f"idle, got {event}"
+                        )
+
+                    result = predicate(tuple(interfaces.values()))
+                    if result is not None:
+                        return result
+        except TimeoutError as err:
+            raise NetstackError(
+                f"Timed out after {timeout.total_seconds():g} seconds waiting "
+                f"for {description}. Last observed interfaces: "
+                f"{tuple(interfaces.values())}"
+            ) from err
+        finally:
+            watcher.close_cleanly()
 
     async def ping(
         self,
@@ -320,7 +437,7 @@ class Netstack(Affordance):
     async def wait_for_ipv4_addr(
         self,
         interface_id: int,
-        timeout: timedelta = timedelta(seconds=30),
+        timeout: timedelta = _DEFAULT_WAIT_TIMEOUT,
     ) -> IPv4Address:
         """Waits for an interface with the specified ID to have an IPv4 address.
 
@@ -334,22 +451,25 @@ class Netstack(Affordance):
         Raises:
             NetstackError: If timeout occurs before an address is assigned.
         """
-        end_time = time.time() + timeout.total_seconds()
-        while time.time() < end_time:
-            interfaces = await self.list_interfaces()
+
+        def _find_ipv4(
+            interfaces: Collection[InterfaceProperties],
+        ) -> IPv4Address | None:
             for iface in interfaces:
                 if iface.id_ == interface_id and iface.ipv4_addresses:
                     return iface.ipv4_addresses[0]
-            await asyncio.sleep(1)
-        raise NetstackError(
-            f"Timed out after {timeout.total_seconds():.0f} seconds waiting for an IPv4 address"
-            f" on interface ID {interface_id}"
+            return None
+
+        return await self.wait_for_interfaces(
+            _find_ipv4,
+            timeout=timeout,
+            description=f"an IPv4 address on interface ID {interface_id}",
         )
 
     async def wait_for_ipv6_addr(
         self,
         interface_id: int,
-        timeout: timedelta = timedelta(seconds=30),
+        timeout: timedelta = _DEFAULT_WAIT_TIMEOUT,
         *,
         include_link_local: bool = False,
     ) -> IPv6Address:
@@ -368,29 +488,33 @@ class Netstack(Affordance):
         Raises:
             NetstackError: If timeout occurs before an address is assigned.
         """
-        end_time = time.time() + timeout.total_seconds()
-        while time.time() < end_time:
-            interfaces = await self.list_interfaces()
+
+        def _find_ipv6(
+            interfaces: Collection[InterfaceProperties],
+        ) -> IPv6Address | None:
             for iface in interfaces:
-                if iface.id_ == interface_id:
-                    for addr in iface.ipv6_addresses:
-                        if include_link_local or not addr.is_link_local:
-                            return addr
-            await asyncio.sleep(1)
+                if iface.id_ != interface_id:
+                    continue
+                for addr in iface.ipv6_addresses:
+                    if include_link_local or not addr.is_link_local:
+                        return addr
+            return None
+
         addr_type_str = (
             "an IPv6"
             if include_link_local
             else "a routable (non-link-local) IPv6"
         )
-        raise NetstackError(
-            f"Timed out after {timeout.total_seconds():.0f} seconds waiting for {addr_type_str} address"
-            f" on interface ID {interface_id}"
+        return await self.wait_for_interfaces(
+            _find_ipv6,
+            timeout=timeout,
+            description=f"{addr_type_str} address on interface ID {interface_id}",
         )
 
     async def wait_for_interface(
         self,
         port_class: PortClass,
-        timeout: timedelta = timedelta(seconds=30),
+        timeout: timedelta = _DEFAULT_WAIT_TIMEOUT,
     ) -> InterfaceProperties:
         """Waits for an interface with the specified port class to become available.
 
@@ -404,13 +528,17 @@ class Netstack(Affordance):
         Raises:
             NetstackError: If timeout occurs before interface is found.
         """
-        end_time = time.time() + timeout.total_seconds()
-        while time.time() < end_time:
-            interfaces = await self.list_interfaces()
+
+        def _find_interface(
+            interfaces: Collection[InterfaceProperties],
+        ) -> InterfaceProperties | None:
             for interface in interfaces:
                 if interface.port_class is port_class:
                     return interface
-            await asyncio.sleep(1)
-        raise NetstackError(
-            f"Timed out after {timeout.total_seconds():.0f} seconds waiting for a {port_class.name} interface"
+            return None
+
+        return await self.wait_for_interfaces(
+            _find_interface,
+            timeout=timeout,
+            description=f"a {port_class.name} interface",
         )

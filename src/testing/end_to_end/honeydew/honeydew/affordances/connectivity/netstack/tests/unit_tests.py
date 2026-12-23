@@ -4,10 +4,12 @@
 """Unit tests for honeydew.affordances.connectivity.netstack."""
 
 import asyncio
+import contextlib
 import functools
 import subprocess
 import types
 import unittest
+from collections.abc import Collection
 from datetime import timedelta
 from ipaddress import IPv4Address, IPv6Address
 from typing import TypeVar
@@ -39,6 +41,7 @@ from mobly import signals
 
 _TEST_MAC: MacAddress = MacAddress("12:34:56:78:90:ab")
 _TEST_INTERFACE_ID: int = 1
+_SHORT_TIMEOUT: timedelta = timedelta(milliseconds=200)
 
 _T = TypeVar("_T")
 
@@ -54,6 +57,10 @@ async def _async_mac_response(
     **_kwargs: object,
 ) -> f_net_root.InterfacesGetMacResult:
     return response
+
+
+def _never_match(_interfaces: Collection[InterfaceProperties]) -> None:
+    return None
 
 
 # pylint: disable=protected-access
@@ -103,6 +110,57 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.watcher: asyncio.Task[None] | None = None
+
+    async def asyncTearDown(self) -> None:
+        if self.watcher is not None:
+            if not self.watcher.done():
+                self.watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError, ZxStatus):
+                await self.watcher
+        await super().asyncTearDown()
+
+    def _setup_watcher(
+        self,
+        items: list[InterfaceProperties],
+        events: list[f_net_interfaces.Event] | None = None,
+        *,
+        hang_after_events: bool = True,
+        mac_side_effect: object | None = None,
+    ) -> tuple[mock.Mock, mock.Mock]:
+        state_proxy = mock.MagicMock(spec=f_net_interfaces.StateClient)
+
+        def get_watcher(
+            # pylint: disable-next=unused-argument
+            options: f_net_interfaces.WatcherOptions,
+            watcher: int,
+        ) -> None:
+            server = TestWatcherImpl(
+                Channel(watcher),
+                items=list(items),
+                events=list(events) if events is not None else [],
+                hang_after_events=hang_after_events,
+            )
+            self.watcher = asyncio.create_task(server.serve())
+
+        get_watcher_mock = mock.Mock(wraps=get_watcher)
+        state_proxy.get_watcher = get_watcher_mock
+        self.netstack_obj._state_proxy = state_proxy
+
+        interfaces_proxy = mock.MagicMock(spec=f_net_root.InterfacesClient)
+        if mac_side_effect is not None:
+            get_mac_mock = mock.Mock(side_effect=mac_side_effect)
+        else:
+            mac_result = f_net_root.InterfacesGetMacResult(
+                response=f_net_root.InterfacesGetMacResponse(
+                    mac=f_net.MacAddress(octets=list(bytes(_TEST_MAC))),
+                )
+            )
+            get_mac_mock = mock.Mock(
+                side_effect=functools.partial(_async_mac_response, mac_result)
+            )
+        interfaces_proxy.get_mac = get_mac_mock
+        self.netstack_obj._interfaces_proxy = interfaces_proxy
+        return get_watcher_mock, get_mac_mock
 
     def test_verify_supported(self) -> None:
         """Test if verify_supported works."""
@@ -227,129 +285,73 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    @mock.patch("asyncio.sleep", return_value=None)
-    async def test_wait_for_ipv4_addr_success(
-        self, mock_sleep: mock.Mock
-    ) -> None:
-        """Test if wait_for_ipv4_addr succeeds when the address appears."""
-        self.netstack_obj._state_proxy = mock.MagicMock(
-            spec=f_net_interfaces.StateClient
+    async def test_wait_for_ipv4_addr_success(self) -> None:
+        """Test wait_for_ipv4_addr succeeds on a Watcher changed delta."""
+        updated = InterfaceProperties(
+            _TEST_INTERFACE_ID,
+            "wlan1",
+            mac=_TEST_MAC,
+            ipv4_addresses=[IPv4Address("192.168.1.1")],
+            ipv6_addresses=[],
+            port_class=PortClass.WLAN_CLIENT,
         )
-
-        is_first_call = True
-
-        def get_watcher(
-            # pylint: disable-next=unused-argument
-            options: f_net_interfaces.WatcherOptions,
-            watcher: int,
-        ) -> None:
-            nonlocal is_first_call
-            if is_first_call:
-                is_first_call = False
-                items = [
-                    InterfaceProperties(
-                        _TEST_INTERFACE_ID,
-                        "wlan1",
-                        mac=_TEST_MAC,
-                        ipv4_addresses=[],
-                        ipv6_addresses=[],
-                        port_class=PortClass.WLAN_CLIENT,
+        get_watcher, get_mac = self._setup_watcher(
+            items=[
+                InterfaceProperties(
+                    _TEST_INTERFACE_ID,
+                    "wlan1",
+                    mac=_TEST_MAC,
+                    ipv4_addresses=[],
+                    ipv6_addresses=[],
+                    port_class=PortClass.WLAN_CLIENT,
+                )
+            ],
+            events=[
+                f_net_interfaces.Event(
+                    changed=f_net_interfaces.Properties(
+                        id_=_TEST_INTERFACE_ID,
+                        addresses=updated.to_fidl().addresses,
                     )
-                ]
-            else:
-                items = [
-                    InterfaceProperties(
-                        _TEST_INTERFACE_ID,
-                        "wlan1",
-                        mac=_TEST_MAC,
-                        ipv4_addresses=[IPv4Address("192.168.1.1")],
-                        ipv6_addresses=[],
-                        port_class=PortClass.WLAN_CLIENT,
-                    )
-                ]
-
-            server = TestWatcherImpl(Channel(watcher), items=items)
-            self.watcher = asyncio.create_task(server.serve())
-
-        self.netstack_obj._state_proxy.get_watcher = mock.Mock(
-            wraps=get_watcher,
-        )
-
-        self.netstack_obj._interfaces_proxy = mock.MagicMock(
-            spec=f_net_root.InterfacesClient
-        )
-        mac_result = f_net_root.InterfacesGetMacResult(
-            response=f_net_root.InterfacesGetMacResponse(
-                mac=f_net.MacAddress(octets=list(bytes(_TEST_MAC))),
-            )
-        )
-        self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            functools.partial(_async_mac_response, mac_result)
+                )
+            ],
         )
 
         addr_v4 = await self.netstack_obj.wait_for_ipv4_addr(
             interface_id=_TEST_INTERFACE_ID
         )
         self.assertEqual(addr_v4, IPv4Address("192.168.1.1"))
+        get_watcher.assert_called_once()
+        get_mac.assert_called_once()
 
-    @mock.patch("asyncio.sleep", return_value=None)
-    async def test_wait_for_ipv6_addr_success(
-        self, mock_sleep: mock.Mock
-    ) -> None:
-        """Test if wait_for_ipv6_addr succeeds when the address appears."""
-        self.netstack_obj._state_proxy = mock.MagicMock(
-            spec=f_net_interfaces.StateClient
+    async def test_wait_for_ipv6_addr_success(self) -> None:
+        """Test wait_for_ipv6_addr succeeds on a Watcher changed delta."""
+        updated = InterfaceProperties(
+            _TEST_INTERFACE_ID,
+            "wlan1",
+            mac=_TEST_MAC,
+            ipv4_addresses=[],
+            ipv6_addresses=[IPv6Address("fe80::2")],
+            port_class=PortClass.WLAN_CLIENT,
         )
-
-        is_first_call = True
-
-        def get_watcher(
-            # pylint: disable-next=unused-argument
-            options: f_net_interfaces.WatcherOptions,
-            watcher: int,
-        ) -> None:
-            nonlocal is_first_call
-            if is_first_call:
-                is_first_call = False
-                items = [
-                    InterfaceProperties(
-                        _TEST_INTERFACE_ID,
-                        "wlan1",
-                        mac=_TEST_MAC,
-                        ipv4_addresses=[],
-                        ipv6_addresses=[],
-                        port_class=PortClass.WLAN_CLIENT,
+        get_watcher, _ = self._setup_watcher(
+            items=[
+                InterfaceProperties(
+                    _TEST_INTERFACE_ID,
+                    "wlan1",
+                    mac=_TEST_MAC,
+                    ipv4_addresses=[],
+                    ipv6_addresses=[],
+                    port_class=PortClass.WLAN_CLIENT,
+                )
+            ],
+            events=[
+                f_net_interfaces.Event(
+                    changed=f_net_interfaces.Properties(
+                        id_=_TEST_INTERFACE_ID,
+                        addresses=updated.to_fidl().addresses,
                     )
-                ]
-            else:
-                items = [
-                    InterfaceProperties(
-                        _TEST_INTERFACE_ID,
-                        "wlan1",
-                        mac=_TEST_MAC,
-                        ipv4_addresses=[],
-                        ipv6_addresses=[IPv6Address("fe80::2")],
-                        port_class=PortClass.WLAN_CLIENT,
-                    )
-                ]
-
-            server = TestWatcherImpl(Channel(watcher), items=items)
-            self.watcher = asyncio.create_task(server.serve())
-
-        self.netstack_obj._state_proxy.get_watcher = mock.Mock(
-            wraps=get_watcher,
-        )
-
-        self.netstack_obj._interfaces_proxy = mock.MagicMock(
-            spec=f_net_root.InterfacesClient
-        )
-        mac_result = f_net_root.InterfacesGetMacResult(
-            response=f_net_root.InterfacesGetMacResponse(
-                mac=f_net.MacAddress(octets=list(bytes(_TEST_MAC))),
-            )
-        )
-        self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            functools.partial(_async_mac_response, mac_result)
+                )
+            ],
         )
 
         addr_v6 = await self.netstack_obj.wait_for_ipv6_addr(
@@ -357,93 +359,22 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
             include_link_local=True,
         )
         self.assertEqual(addr_v6, IPv6Address("fe80::2"))
+        get_watcher.assert_called_once()
 
-    @mock.patch("asyncio.sleep", return_value=None)
     async def test_wait_for_ipv6_addr_ignores_link_local_by_default(
-        self, mock_sleep: mock.Mock
+        self,
     ) -> None:
-        """Test if wait_for_ipv6_addr ignores fe80::2 and waits for ULA fd00::1 when include_link_local=False."""
-        self.netstack_obj._state_proxy = mock.MagicMock(
-            spec=f_net_interfaces.StateClient
+        """Test wait_for_ipv6_addr ignores fe80::2 and waits for fd00::1."""
+        updated = InterfaceProperties(
+            _TEST_INTERFACE_ID,
+            "wlan1",
+            mac=_TEST_MAC,
+            ipv4_addresses=[],
+            ipv6_addresses=[IPv6Address("fe80::2"), IPv6Address("fd00::1")],
+            port_class=PortClass.WLAN_CLIENT,
         )
-
-        is_first_call = True
-
-        def get_watcher(
-            # pylint: disable-next=unused-argument
-            options: f_net_interfaces.WatcherOptions,
-            watcher: int,
-        ) -> None:
-            nonlocal is_first_call
-            if is_first_call:
-                is_first_call = False
-                items = [
-                    InterfaceProperties(
-                        _TEST_INTERFACE_ID,
-                        "wlan1",
-                        mac=_TEST_MAC,
-                        ipv4_addresses=[],
-                        ipv6_addresses=[IPv6Address("fe80::2")],
-                        port_class=PortClass.WLAN_CLIENT,
-                    )
-                ]
-            else:
-                items = [
-                    InterfaceProperties(
-                        _TEST_INTERFACE_ID,
-                        "wlan1",
-                        mac=_TEST_MAC,
-                        ipv4_addresses=[],
-                        ipv6_addresses=[
-                            IPv6Address("fe80::2"),
-                            IPv6Address("fd00::1"),
-                        ],
-                        port_class=PortClass.WLAN_CLIENT,
-                    )
-                ]
-
-            server = TestWatcherImpl(Channel(watcher), items=items)
-            self.watcher = asyncio.create_task(server.serve())
-
-        self.netstack_obj._state_proxy.get_watcher = mock.Mock(
-            wraps=get_watcher,
-        )
-
-        self.netstack_obj._interfaces_proxy = mock.MagicMock(
-            spec=f_net_root.InterfacesClient
-        )
-        mac_result = f_net_root.InterfacesGetMacResult(
-            response=f_net_root.InterfacesGetMacResponse(
-                mac=f_net.MacAddress(octets=list(bytes(_TEST_MAC))),
-            )
-        )
-        self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            functools.partial(_async_mac_response, mac_result)
-        )
-
-        addr_v6 = await self.netstack_obj.wait_for_ipv6_addr(
-            interface_id=_TEST_INTERFACE_ID
-        )
-        self.assertEqual(addr_v6, IPv6Address("fd00::1"))
-
-    @mock.patch("asyncio.sleep", return_value=None)
-    @mock.patch("time.time")
-    async def test_wait_for_ipv6_addr_link_local_only_timeout(
-        self, mock_time: mock.Mock, mock_sleep: mock.Mock
-    ) -> None:
-        """Test if wait_for_ipv6_addr times out when only fe80::2 is present and include_link_local=False."""
-        mock_time.side_effect = [0.0, 1.0, 3.0]
-
-        self.netstack_obj._state_proxy = mock.MagicMock(
-            spec=f_net_interfaces.StateClient
-        )
-
-        def get_watcher(
-            # pylint: disable-next=unused-argument
-            options: f_net_interfaces.WatcherOptions,
-            watcher: int,
-        ) -> None:
-            items = [
+        get_watcher, _ = self._setup_watcher(
+            items=[
                 InterfaceProperties(
                     _TEST_INTERFACE_ID,
                     "wlan1",
@@ -452,54 +383,53 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
                     ipv6_addresses=[IPv6Address("fe80::2")],
                     port_class=PortClass.WLAN_CLIENT,
                 )
-            ]
-            server = TestWatcherImpl(Channel(watcher), items=items)
-            self.watcher = asyncio.create_task(server.serve())
-
-        self.netstack_obj._state_proxy.get_watcher = mock.Mock(
-            wraps=get_watcher,
+            ],
+            events=[
+                f_net_interfaces.Event(
+                    changed=f_net_interfaces.Properties(
+                        id_=_TEST_INTERFACE_ID,
+                        addresses=updated.to_fidl().addresses,
+                    )
+                )
+            ],
         )
 
-        self.netstack_obj._interfaces_proxy = mock.MagicMock(
-            spec=f_net_root.InterfacesClient
+        addr_v6 = await self.netstack_obj.wait_for_ipv6_addr(
+            interface_id=_TEST_INTERFACE_ID
         )
-        mac_result = f_net_root.InterfacesGetMacResult(
-            response=f_net_root.InterfacesGetMacResponse(
-                mac=f_net.MacAddress(octets=list(bytes(_TEST_MAC))),
-            )
-        )
-        self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            functools.partial(_async_mac_response, mac_result)
+        self.assertEqual(addr_v6, IPv6Address("fd00::1"))
+        get_watcher.assert_called_once()
+
+    async def test_wait_for_ipv6_addr_link_local_only_timeout(self) -> None:
+        """Test wait_for_ipv6_addr times out when only fe80::2 is present."""
+        get_watcher, _ = self._setup_watcher(
+            items=[
+                InterfaceProperties(
+                    _TEST_INTERFACE_ID,
+                    "wlan1",
+                    mac=_TEST_MAC,
+                    ipv4_addresses=[],
+                    ipv6_addresses=[IPv6Address("fe80::2")],
+                    port_class=PortClass.WLAN_CLIENT,
+                )
+            ],
         )
 
         with self.assertRaises(NetstackError) as context:
             await self.netstack_obj.wait_for_ipv6_addr(
-                interface_id=_TEST_INTERFACE_ID, timeout=timedelta(seconds=2)
+                interface_id=_TEST_INTERFACE_ID, timeout=_SHORT_TIMEOUT
             )
 
         self.assertIn(
-            "Timed out after 2 seconds waiting for a routable (non-link-local) IPv6 address",
+            "Timed out after 0.2 seconds waiting for a routable (non-link-local) IPv6 address",
             str(context.exception),
         )
+        get_watcher.assert_called_once()
 
-    @mock.patch("asyncio.sleep", return_value=None)
-    @mock.patch("time.time")
-    async def test_wait_for_addr_timeout(
-        self, mock_time: mock.Mock, mock_sleep: mock.Mock
-    ) -> None:
-        """Test if wait_for_ipv4_addr times out when address never appears."""
-        mock_time.side_effect = [0.0, 3.0]
-
-        self.netstack_obj._state_proxy = mock.MagicMock(
-            spec=f_net_interfaces.StateClient
-        )
-
-        def get_watcher(
-            # pylint: disable-next=unused-argument
-            options: f_net_interfaces.WatcherOptions,
-            watcher: int,
-        ) -> None:
-            items = [
+    async def test_wait_for_addr_timeout(self) -> None:
+        """Test wait_for_ipv4_addr times out when address never appears."""
+        get_watcher, _ = self._setup_watcher(
+            items=[
                 InterfaceProperties(
                     _TEST_INTERFACE_ID,
                     "wlan1",
@@ -508,101 +438,29 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
                     ipv6_addresses=[],
                     port_class=PortClass.WLAN_CLIENT,
                 )
-            ]
-            server = TestWatcherImpl(Channel(watcher), items=items)
-            self.watcher = asyncio.create_task(server.serve())
-
-        self.netstack_obj._state_proxy.get_watcher = mock.Mock(
-            wraps=get_watcher,
-        )
-
-        self.netstack_obj._interfaces_proxy = mock.MagicMock(
-            spec=f_net_root.InterfacesClient
-        )
-        mac_result = f_net_root.InterfacesGetMacResult(
-            response=f_net_root.InterfacesGetMacResponse(
-                mac=f_net.MacAddress(octets=list(bytes(_TEST_MAC))),
-            )
-        )
-        self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            functools.partial(_async_mac_response, mac_result)
+            ],
         )
 
         with self.assertRaises(NetstackError) as context:
             await self.netstack_obj.wait_for_ipv4_addr(
-                interface_id=_TEST_INTERFACE_ID, timeout=timedelta(seconds=2)
+                interface_id=_TEST_INTERFACE_ID, timeout=_SHORT_TIMEOUT
             )
 
         self.assertIn("Timed out", str(context.exception))
+        get_watcher.assert_called_once()
 
-    @mock.patch("asyncio.sleep", return_value=None)
-    async def test_wait_for_interface_success(
-        self, mock_sleep: mock.Mock
-    ) -> None:
-        """Test if wait_for_interface succeeds when the interface appears."""
-        self.netstack_obj._state_proxy = mock.MagicMock(
-            spec=f_net_interfaces.StateClient
+    async def test_wait_for_interface_success(self) -> None:
+        """Test wait_for_interface succeeds when interface is added."""
+        added_wlan = InterfaceProperties(
+            2,
+            "wlan1",
+            mac=_TEST_MAC,
+            ipv4_addresses=[],
+            ipv6_addresses=[],
+            port_class=PortClass.WLAN_CLIENT,
         )
-
-        def get_watcher(
-            # pylint: disable-next=unused-argument
-            options: f_net_interfaces.WatcherOptions,
-            watcher: int,
-        ) -> None:
-            items = [
-                InterfaceProperties(
-                    _TEST_INTERFACE_ID,
-                    "wlan1",
-                    mac=_TEST_MAC,
-                    ipv4_addresses=[],
-                    ipv6_addresses=[],
-                    port_class=PortClass.WLAN_CLIENT,
-                )
-            ]
-            server = TestWatcherImpl(Channel(watcher), items=items)
-            self.watcher = asyncio.create_task(server.serve())
-
-        self.netstack_obj._state_proxy.get_watcher = mock.Mock(
-            wraps=get_watcher,
-        )
-
-        self.netstack_obj._interfaces_proxy = mock.MagicMock(
-            spec=f_net_root.InterfacesClient
-        )
-        mac_result = f_net_root.InterfacesGetMacResult(
-            response=f_net_root.InterfacesGetMacResponse(
-                mac=f_net.MacAddress(octets=list(bytes(_TEST_MAC))),
-            )
-        )
-        self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            functools.partial(_async_mac_response, mac_result)
-        )
-
-        iface = await self.netstack_obj.wait_for_interface(
-            port_class=PortClass.WLAN_CLIENT
-        )
-        self.assertEqual(iface.id_, _TEST_INTERFACE_ID)
-        self.assertEqual(iface.name, "wlan1")
-        self.assertEqual(iface.port_class, PortClass.WLAN_CLIENT)
-
-    @mock.patch("asyncio.sleep", return_value=None)
-    @mock.patch("time.time")
-    async def test_wait_for_interface_timeout(
-        self, mock_time: mock.Mock, mock_sleep: mock.Mock
-    ) -> None:
-        """Test if wait_for_interface times out when interface never appears."""
-        mock_time.side_effect = [0.0, 3.0]
-
-        self.netstack_obj._state_proxy = mock.MagicMock(
-            spec=f_net_interfaces.StateClient
-        )
-
-        def get_watcher(
-            # pylint: disable-next=unused-argument
-            options: f_net_interfaces.WatcherOptions,
-            watcher: int,
-        ) -> None:
-            items = [
+        get_watcher, _ = self._setup_watcher(
+            items=[
                 InterfaceProperties(
                     _TEST_INTERFACE_ID,
                     "eth1",
@@ -611,32 +469,256 @@ class NetstackFCTests(unittest.IsolatedAsyncioTestCase):
                     ipv6_addresses=[],
                     port_class=PortClass.ETHERNET,
                 )
-            ]
-            server = TestWatcherImpl(Channel(watcher), items=items)
-            self.watcher = asyncio.create_task(server.serve())
-
-        self.netstack_obj._state_proxy.get_watcher = mock.Mock(
-            wraps=get_watcher,
+            ],
+            events=[f_net_interfaces.Event(added=added_wlan.to_fidl())],
         )
 
-        self.netstack_obj._interfaces_proxy = mock.MagicMock(
-            spec=f_net_root.InterfacesClient
+        iface = await self.netstack_obj.wait_for_interface(
+            port_class=PortClass.WLAN_CLIENT
         )
-        mac_result = f_net_root.InterfacesGetMacResult(
-            response=f_net_root.InterfacesGetMacResponse(
-                mac=f_net.MacAddress(octets=list(bytes(_TEST_MAC))),
-            )
-        )
-        self.netstack_obj._interfaces_proxy.get_mac.side_effect = (
-            functools.partial(_async_mac_response, mac_result)
+        self.assertEqual(iface.id_, 2)
+        self.assertEqual(iface.name, "wlan1")
+        self.assertEqual(iface.port_class, PortClass.WLAN_CLIENT)
+        get_watcher.assert_called_once()
+
+    async def test_wait_for_interface_timeout(self) -> None:
+        """Test wait_for_interface times out when interface never appears."""
+        get_watcher, _ = self._setup_watcher(
+            items=[
+                InterfaceProperties(
+                    _TEST_INTERFACE_ID,
+                    "eth1",
+                    mac=_TEST_MAC,
+                    ipv4_addresses=[],
+                    ipv6_addresses=[],
+                    port_class=PortClass.ETHERNET,
+                )
+            ],
         )
 
         with self.assertRaises(NetstackError) as context:
             await self.netstack_obj.wait_for_interface(
-                port_class=PortClass.WLAN_CLIENT, timeout=timedelta(seconds=2)
+                port_class=PortClass.WLAN_CLIENT, timeout=_SHORT_TIMEOUT
             )
 
         self.assertIn("Timed out", str(context.exception))
+        get_watcher.assert_called_once()
+
+    async def test_wait_for_interfaces_waits_for_idle(self) -> None:
+        """Test predicate is not invoked until after the initial idle event."""
+        self._setup_watcher(
+            items=[
+                InterfaceProperties(
+                    1, "lo", _TEST_MAC, [], [], PortClass.LOOPBACK
+                ),
+                InterfaceProperties(
+                    2, "lowpan0", _TEST_MAC, [], [], PortClass.LOWPAN
+                ),
+            ],
+        )
+        seen_counts: list[int] = []
+
+        def _predicate(
+            interfaces: Collection[InterfaceProperties],
+        ) -> bool | None:
+            seen_counts.append(len(interfaces))
+            return False if len(interfaces) == 2 else None
+
+        result = await self.netstack_obj.wait_for_interfaces(_predicate)
+        self.assertIs(result, False)
+        self.assertEqual(seen_counts, [2])
+
+    async def test_wait_for_interfaces_handles_changed_and_removed(
+        self,
+    ) -> None:
+        """Test partial changed deltas, empty address lists, and removal."""
+        with_omr = InterfaceProperties(
+            2,
+            "lowpan0",
+            _TEST_MAC,
+            [],
+            [IPv6Address("fd00:1::1")],
+            PortClass.LOWPAN,
+        )
+        self._setup_watcher(
+            items=[
+                InterfaceProperties(
+                    1,
+                    "eth0",
+                    _TEST_MAC,
+                    [IPv4Address("192.0.2.1")],
+                    [],
+                    PortClass.ETHERNET,
+                ),
+                InterfaceProperties(
+                    2, "lowpan0", _TEST_MAC, [], [], PortClass.LOWPAN
+                ),
+            ],
+            events=[
+                # Update only addresses on lowpan0; name/port_class/mac stay.
+                f_net_interfaces.Event(
+                    changed=f_net_interfaces.Properties(
+                        id_=2, addresses=with_omr.to_fidl().addresses
+                    )
+                ),
+                # Clear addresses on eth0 with an empty list (not None).
+                f_net_interfaces.Event(
+                    changed=f_net_interfaces.Properties(id_=1, addresses=[])
+                ),
+                # Remove eth0.
+                f_net_interfaces.Event(removed=1),
+            ],
+        )
+
+        eth0_cleared = False
+
+        def _predicate(
+            interfaces: Collection[InterfaceProperties],
+        ) -> InterfaceProperties | None:
+            nonlocal eth0_cleared
+            by_id = {iface.id_: iface for iface in interfaces}
+            if 1 in by_id and not by_id[1].ipv4_addresses:
+                eth0_cleared = True
+            if 1 in by_id or 2 not in by_id:
+                return None
+            return by_id[2]
+
+        lowpan = await self.netstack_obj.wait_for_interfaces(_predicate)
+        self.assertTrue(eth0_cleared)
+        self.assertEqual(lowpan, with_omr)
+
+    async def test_wait_for_interfaces_ignores_untracked_events(self) -> None:
+        """Test queued changed/removed for an already-gone interface are ignored."""
+        not_found = f_net_root.InterfacesGetMacResult(
+            err=f_net_root.InterfacesGetMacError.NOT_FOUND
+        )
+        ok_mac = f_net_root.InterfacesGetMacResult(
+            response=f_net_root.InterfacesGetMacResponse(
+                mac=f_net.MacAddress(octets=list(bytes(_TEST_MAC))),
+            )
+        )
+        added = InterfaceProperties(
+            2, "wlan0", _TEST_MAC, [], [], PortClass.WLAN_CLIENT
+        )
+        self._setup_watcher(
+            items=[
+                InterfaceProperties(
+                    1, "gone", _TEST_MAC, [], [], PortClass.ETHERNET
+                )
+            ],
+            events=[
+                f_net_interfaces.Event(
+                    changed=f_net_interfaces.Properties(id_=1, name="gone2")
+                ),
+                f_net_interfaces.Event(removed=1),
+                f_net_interfaces.Event(added=added.to_fidl()),
+            ],
+            mac_side_effect=[
+                _async_response(not_found),
+                _async_response(ok_mac),
+            ],
+        )
+
+        iface = await self.netstack_obj.wait_for_interface(
+            PortClass.WLAN_CLIENT
+        )
+        self.assertEqual(iface.id_, 2)
+
+    async def test_wait_for_interfaces_invalid_event_order(self) -> None:
+        """Test invalid Watcher event order raises NetstackError."""
+        self._setup_watcher(
+            items=[],
+            events=[
+                f_net_interfaces.Event(idle=f_net_interfaces.Empty()),
+            ],
+        )
+        with self.assertRaisesRegex(
+            NetstackError, "Expected added, changed, or removed"
+        ):
+            await self.netstack_obj.wait_for_interfaces(_never_match)
+
+    async def test_wait_for_interfaces_timeout_includes_description(
+        self,
+    ) -> None:
+        """Test timeout error includes custom description and last state."""
+        self._setup_watcher(
+            items=[
+                InterfaceProperties(
+                    1, "lo", _TEST_MAC, [], [], PortClass.LOOPBACK
+                )
+            ],
+        )
+        with self.assertRaises(NetstackError) as context:
+            await self.netstack_obj.wait_for_interfaces(
+                _never_match,
+                timeout=_SHORT_TIMEOUT,
+                description="lowpan0 OMR address",
+            )
+        self.assertIn("lowpan0 OMR address", str(context.exception))
+        self.assertIn("lo", str(context.exception))
+
+    async def test_wait_for_interfaces_watcher_closed(self) -> None:
+        """Test peer closure raises NetstackError."""
+        self._setup_watcher(items=[], events=[], hang_after_events=False)
+        with self.assertRaisesRegex(NetstackError, r"Watcher\.Watch\(\) error"):
+            await self.netstack_obj.wait_for_interfaces(_never_match)
+
+    async def test_wait_for_interfaces_watcher_zx_status(self) -> None:
+        """Test ZxStatus (such as EpitaphError) from watch raises NetstackError."""
+        fake_watcher = mock.MagicMock(spec=f_net_interfaces.WatcherClient)
+        fake_watcher.watch = mock.AsyncMock(
+            side_effect=ZxStatus(ZxStatus.ZX_ERR_PEER_CLOSED)
+        )
+        with mock.patch.object(
+            self.netstack_obj,
+            "_create_watcher",
+            autospec=True,
+            return_value=fake_watcher,
+        ):
+            with self.assertRaisesRegex(
+                NetstackError, r"Watcher\.Watch\(\) error"
+            ):
+                await self.netstack_obj.wait_for_interfaces(_never_match)
+        fake_watcher.close_cleanly.assert_called_once()
+
+    async def test_list_interfaces_watcher_zx_status(self) -> None:
+        """Test list_interfaces wraps ZxStatus from watch in NetstackError."""
+        fake_watcher = mock.MagicMock(spec=f_net_interfaces.WatcherClient)
+        fake_watcher.watch = mock.AsyncMock(
+            side_effect=ZxStatus(ZxStatus.ZX_ERR_PEER_CLOSED)
+        )
+        with mock.patch.object(
+            self.netstack_obj,
+            "_create_watcher",
+            autospec=True,
+            return_value=fake_watcher,
+        ):
+            with self.assertRaisesRegex(
+                NetstackError, r"Watcher\.Watch\(\) error"
+            ):
+                await self.netstack_obj.list_interfaces()
+        fake_watcher.close_cleanly.assert_called_once()
+
+    def test_interface_properties_apply_changes_mismatched_id(self) -> None:
+        """Test apply_changes rejects a Properties update for another ID."""
+        iface = InterfaceProperties(
+            1, "lo", _TEST_MAC, [], [], PortClass.LOOPBACK
+        )
+        with self.assertRaises(AssertionError):
+            iface.apply_changes(f_net_interfaces.Properties(id_=2, name="eth0"))
+
+    def test_interface_properties_apply_changes_preserves_port_class(
+        self,
+    ) -> None:
+        """Test apply_changes passes through immutable port_class unchanged."""
+        iface = InterfaceProperties(
+            1, "lo", _TEST_MAC, [], [], PortClass.LOOPBACK
+        )
+        updated = iface.apply_changes(
+            f_net_interfaces.Properties(id_=1, name="lo-renamed")
+        )
+        self.assertEqual(updated.name, "lo-renamed")
+        self.assertIs(updated.port_class, PortClass.LOOPBACK)
 
     async def test_ping_success(self) -> None:
         """Test successful ping execution and output parsing."""
@@ -797,30 +879,41 @@ class TestWatcherImpl(f_net_interfaces.WatcherServer):
     """Iterator for netstack events."""
 
     def __init__(
-        self, server: Channel, items: list[InterfaceProperties]
+        self,
+        server: Channel,
+        items: list[InterfaceProperties],
+        events: list[f_net_interfaces.Event] | None = None,
+        *,
+        hang_after_events: bool = False,
     ) -> None:
         super().__init__(server)
         self._items = items
-        self._done = False
+        self._events = events if events is not None else []
+        self._hang_after_events = hang_after_events
+        self._idle_sent = False
 
-    def watch(
+    async def watch(
         self,
     ) -> f_net_interfaces.WatcherWatchResponse:
-        """Get next set of NetworkConfigs."""
-
-        if len(self._items) == 0:
-            if self._done:
-                raise ZxStatus(ZxStatus.ZX_ERR_PEER_CLOSED)
-            else:
-                self._done = True
-                # Indicate no more existing events will be sent.
-                return f_net_interfaces.WatcherWatchResponse(
-                    event=f_net_interfaces.Event(idle=f_net_interfaces.Empty())
+        """Get next interface watcher event."""
+        if self._items:
+            return f_net_interfaces.WatcherWatchResponse(
+                event=f_net_interfaces.Event(
+                    existing=self._items.pop(0).to_fidl()
                 )
-
-        return f_net_interfaces.WatcherWatchResponse(
-            event=f_net_interfaces.Event(existing=self._items.pop(0).to_fidl())
-        )
+            )
+        if not self._idle_sent:
+            self._idle_sent = True
+            return f_net_interfaces.WatcherWatchResponse(
+                event=f_net_interfaces.Event(idle=f_net_interfaces.Empty())
+            )
+        if self._events:
+            return f_net_interfaces.WatcherWatchResponse(
+                event=self._events.pop(0)
+            )
+        if self._hang_after_events:
+            await asyncio.Event().wait()
+        raise ZxStatus(ZxStatus.ZX_ERR_PEER_CLOSED)
 
 
 if __name__ == "__main__":

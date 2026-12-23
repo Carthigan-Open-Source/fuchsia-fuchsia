@@ -4,11 +4,16 @@
 """Mobly test for netstack affordance."""
 
 import logging
+from collections.abc import Collection
 from datetime import timedelta
 
 import fuchsia_base_test
 from honeydew.affordances.connectivity.netstack.errors import (
     NetstackError,
+)
+from honeydew.affordances.connectivity.netstack.types import (
+    InterfaceProperties,
+    PortClass,
 )
 from mobly import asserts, test_runner
 
@@ -22,6 +27,24 @@ class NetstackTests(fuchsia_base_test.FuchsiaBaseTest):
         """Verify list_interfaces() works on device."""
         interfaces = await self.dut.netstack.list_interfaces()
         asserts.assert_greater(len(interfaces), 0)
+
+    async def test_wait_for_interfaces(self) -> None:
+        """Verify wait_for_interfaces() returns when loopback is present."""
+
+        def _find_loopback(
+            interfaces: Collection[InterfaceProperties],
+        ) -> InterfaceProperties | None:
+            for iface in interfaces:
+                if iface.port_class is PortClass.LOOPBACK:
+                    return iface
+            return None
+
+        loopback = await self.dut.netstack.wait_for_interfaces(
+            _find_loopback,
+            timeout=timedelta(seconds=5),
+            description="loopback interface",
+        )
+        asserts.assert_equal(loopback.port_class, PortClass.LOOPBACK)
 
     async def test_ping_success(self) -> None:
         """Verify pinging localhost succeeds."""

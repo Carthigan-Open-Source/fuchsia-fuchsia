@@ -4,6 +4,7 @@
 """Data types used by netstack affordance."""
 
 import enum
+from collections.abc import Collection
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address
 
@@ -49,33 +50,13 @@ class InterfaceProperties:
         include a MAC address. It has to be fetched separately using
         fuchsia.net.root/Interfaces.GetMac()
         """
-        ipv4_addresses: list[IPv4Address] = []
-        ipv6_addresses: list[IPv6Address] = []
-
         assert fidl.addresses is not None, f"{fidl!r} missing addresses"
         assert fidl.port_class is not None, f"{fidl!r} missing port_class"
         assert fidl.id_ is not None, f"{fidl!r} missing id"
         assert fidl.name is not None, f"{fidl!r} missing name"
 
-        for address in fidl.addresses:
-            assert address.addr is not None, f"{address!r} missing addr"
-            subnet = address.addr
-            ip = subnet.addr
-            if ip.ipv4:
-                ipv4_addresses.append(IPv4Address(bytes(ip.ipv4.addr)))
-            elif ip.ipv6:
-                ipv6_addresses.append(IPv6Address(bytes(ip.ipv6.addr)))
-            else:
-                raise TypeError(f"Unknown IP address type: {ip}")
-
-        if fidl.port_class.loopback:
-            port_class = PortClass.LOOPBACK
-        elif fidl.port_class.device:
-            port_class = PortClass(fidl.port_class.device)
-        elif fidl.port_class.blackhole:
-            port_class = PortClass.BLACKHOLE
-        else:
-            raise TypeError(f"Unknown port_class: {fidl.port_class}")
+        ipv4_addresses, ipv6_addresses = _parse_addresses(fidl.addresses)
+        port_class = _parse_port_class(fidl.port_class)
 
         return InterfaceProperties(
             id_=fidl.id_,
@@ -84,6 +65,27 @@ class InterfaceProperties:
             ipv4_addresses=ipv4_addresses,
             ipv6_addresses=ipv6_addresses,
             port_class=port_class,
+        )
+
+    def apply_changes(
+        self, fidl: f_net_interfaces.Properties
+    ) -> InterfaceProperties:
+        """Return a copy updated with fields set in a Watcher changed event."""
+        assert (
+            fidl.id_ == self.id_
+        ), f"Mismatched interface id: expected {self.id_}, got {fidl.id_}"
+        if fidl.addresses is not None:
+            ipv4_addresses, ipv6_addresses = _parse_addresses(fidl.addresses)
+        else:
+            ipv4_addresses = list(self.ipv4_addresses)
+            ipv6_addresses = list(self.ipv6_addresses)
+        return InterfaceProperties(
+            id_=self.id_,
+            name=fidl.name if fidl.name is not None else self.name,
+            mac=self.mac,
+            ipv4_addresses=ipv4_addresses,
+            ipv6_addresses=ipv6_addresses,
+            port_class=self.port_class,
         )
 
     def to_fidl(self) -> f_net_interfaces.Properties:
@@ -165,6 +167,35 @@ class PortClass(enum.IntEnum):
     VIRTUAL = 6
     LOWPAN = 7
     BLACKHOLE = 8  # not part of fuchsia.hardware.network/PortClass
+
+
+def _parse_addresses(
+    fidl_addresses: Collection[f_net_interfaces.Address],
+) -> tuple[list[IPv4Address], list[IPv6Address]]:
+    ipv4_addresses: list[IPv4Address] = []
+    ipv6_addresses: list[IPv6Address] = []
+    for address in fidl_addresses:
+        assert address.addr is not None, f"{address!r} missing addr"
+        ip = address.addr.addr
+        if ip.ipv4:
+            ipv4_addresses.append(IPv4Address(bytes(ip.ipv4.addr)))
+        elif ip.ipv6:
+            ipv6_addresses.append(IPv6Address(bytes(ip.ipv6.addr)))
+        else:
+            raise TypeError(f"Unknown IP address type: {ip}")
+    return ipv4_addresses, ipv6_addresses
+
+
+def _parse_port_class(
+    fidl_port_class: f_net_interfaces.PortClass,
+) -> PortClass:
+    if fidl_port_class.loopback is not None:
+        return PortClass.LOOPBACK
+    if fidl_port_class.device is not None:
+        return PortClass(fidl_port_class.device)
+    if fidl_port_class.blackhole is not None:
+        return PortClass.BLACKHOLE
+    raise TypeError(f"Unknown port_class: {fidl_port_class}")
 
 
 @dataclass
