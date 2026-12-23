@@ -10,6 +10,8 @@ from pydap.dap_types import DapBaseModel, Thread
 from pydap.models import Response, StackTraceArguments
 from zxdb_dap.models import (
     UnwinderType,
+    ZxdbAspaceArguments,
+    ZxdbAspaceResponse,
     ZxdbAsyncBacktraceArguments,
     ZxdbAsyncBacktraceResponse,
     ZxdbConsoleCommandArguments,
@@ -149,6 +151,21 @@ class ZxdbDapMixin:
         """Sends a pause request with process scope."""
         resp = await self._send_request("pause", args)
         return Response.model_validate(resp)
+
+    async def zxdb_aspace(
+        self: SupportsSendRequest,
+        args: ZxdbAspaceArguments,
+    ) -> ZxdbAspaceResponse:
+        """Sends a custom zxdb.Aspace request.
+
+        Args:
+            args: Arguments containing process_id and optional address.
+
+        Returns:
+            ZxdbAspaceResponse: Response containing address space regions.
+        """
+        resp = await self._send_request("zxdb.Aspace", args)
+        return ZxdbAspaceResponse.model_validate(resp)
 
     async def zxdb_async_backtrace(
         self: SupportsSendRequest,
