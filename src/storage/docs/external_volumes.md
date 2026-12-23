@@ -477,6 +477,14 @@ constructs a `zx::Stream` directly on a `REFERENCE` child VMO -- leaving `Remote
 solely by `VMO_ZERO_CHILDREN` and dirty-page pinning -- and remote-only operations that do not fit
 `fuchsia.io.File` have a clean home.
 
+### Standalone `GetVerityDescriptor` RPC
+
+`GetVerityDescriptor` was kept as a standalone RPC rather than folded into `GetBackingMemory` or
+`ReadAttribute`: `open`/`stat` only inspect `VERITY_ENABLED` (answered locally from the client's
+LSM tree with zero IPCs), cold `FS_IOC_MEASURE_VERITY` queries should not add Merkle-tree I/O or
+driver-pager registration to `GetBackingMemory`, and `ReadAttribute` is capped at 64 KiB and does
+not parse `FsverityMetadata` or compute the root digest.
+
 ### Inline `Purge` over the transaction FIFO
 
 Separate FIDL `Purge` and `PurgeAsync` calls in the original design had to block in Fxfs until the

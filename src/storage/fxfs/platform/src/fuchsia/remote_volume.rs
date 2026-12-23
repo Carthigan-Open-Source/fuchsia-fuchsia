@@ -2100,6 +2100,70 @@ impl FxRemoteVolume {
         res
     }
 
+    #[trace("oid" => object_id)]
+    async fn handle_get_verity_descriptor(
+        self: &Arc<Self>,
+        object_id: u64,
+    ) -> Result<(fio::VerificationOptions, Vec<u8>), zx::Status> {
+        self.validate_remote_object_id(object_id)?;
+        self.drain_for_object(object_id).await?;
+        let _scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
+        let reserved = self.reserve_node_waiting_for_verity(object_id).await?;
+
+        let fs = self.store.filesystem();
+        let read_lock = fs
+            .lock_manager()
+            .read_lock(lock_keys![LockKey::object(self.store.store_object_id(), object_id)])
+            .await;
+        if self.node_cache.is_purging(object_id) {
+            return Err(zx::Status::NOT_FOUND);
+        }
+
+        match reserved {
+            ReservedNode::Vmo(vmo) => {
+                // `OpenedNode<RemoteVmo>` already pins the node against purge/tombstoning. Drop
+                // `LockKey::Object` before reading `FSVERITY_MERKLE` (which acquires
+                // `LockKey::ObjectAttribute`) to preserve Fxfs's lock ordering.
+                drop(read_lock);
+                vmo.get_verity_descriptor()
+                    .await
+                    .map_err(map_to_status)?
+                    .ok_or(zx::Status::NOT_SUPPORTED)
+            }
+            ReservedNode::Placeholder(_placeholder) => {
+                // Keep uncached files uncached (and unregistered from the driver pager) by reading
+                // via a transient handle without committing `_placeholder`.
+                self.store
+                    .tree()
+                    .find_map(&ObjectKey::object(object_id), |item| match item.value {
+                        ObjectValue::Object { kind: ObjectKind::File { .. }, .. } => Ok(()),
+                        ObjectValue::Object { .. } => Err(zx::Status::NOT_SUPPORTED),
+                        _ => Err(zx::Status::NOT_FOUND),
+                    })
+                    .await
+                    .map_err(map_to_status)?
+                    .unwrap_or(Err(zx::Status::NOT_FOUND))?;
+                let handle = ObjectStore::open_object(self, object_id, HandleOptions::default())
+                    .await
+                    .map_err(map_to_status)?;
+                if !handle.is_verified_file() {
+                    return Err(zx::Status::NOT_SUPPORTED);
+                }
+                // Drop `LockKey::Object` before `get_descriptor()` acquires
+                // `LockKey::ObjectAttribute(FSVERITY_MERKLE)` so we preserve canonical lock order
+                // (`node_cache` -> `LockKey::ObjectAttribute` -> `LockKey::Object`). A verified
+                // file's descriptor and Merkle attribute are immutable, and `_placeholder` defers
+                // any concurrent `Purge`.
+                drop(read_lock);
+                handle
+                    .get_descriptor()
+                    .await
+                    .map_err(map_to_status)?
+                    .ok_or(zx::Status::NOT_SUPPORTED)
+            }
+        }
+    }
+
     async fn unmount(self: &Arc<Self>) -> Result<(), Error> {
         let unmount_fn = self.unmount_fn.lock().take();
         let res = match unmount_fn {
@@ -2250,6 +2314,21 @@ impl FxRemoteVolume {
                         },
                         move |this| async move {
                             this.handle_enable_verity(object_id, options).await
+                        },
+                    );
+                }
+                Ok(ffxfs::RemoteVolumeRequest::GetVerityDescriptor { object_id, responder }) => {
+                    self.spawn_rpc(
+                        move |res: Result<(fio::VerificationOptions, Vec<u8>), i32>| {
+                            let _ = match res {
+                                Ok((ref options, ref root_hash)) => {
+                                    responder.send(Ok((options, root_hash.as_slice())))
+                                }
+                                Err(e) => responder.send(Err(e)),
+                            };
+                        },
+                        move |this| async move {
+                            this.handle_get_verity_descriptor(object_id).await
                         },
                     );
                 }

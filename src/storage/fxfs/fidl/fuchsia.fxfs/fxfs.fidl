@@ -553,8 +553,9 @@ type SyncMode = strict enum {
 ///   (`ReadAttribute`).
 ///
 /// Object RPCs (`GetBackingMemory`, `WriteAttribute`, `ReadAttribute`, `Truncate`, `Allocate`,
-/// `Sync`, `EnableVerity`) and `Close` return `ZX_ERR_BAD_STATE` once the transaction FIFO is
-/// closed or closing (except `QueryFilesystem`, which continues reporting volume metadata).
+/// `Sync`, `EnableVerity`, `GetVerityDescriptor`) and `Close` return `ZX_ERR_BAD_STATE` once the
+/// transaction FIFO is closed or closing (except `QueryFilesystem`, which continues reporting
+/// volume metadata).
 closed protocol RemoteVolume {
     /// Allocates between `1` and `count` unused object IDs for the remote volume.
     ///
@@ -675,6 +676,24 @@ closed protocol RemoteVolume {
         object_id uint64;
         options fuchsia.io.VerificationOptions;
     }) -> () error zx.Status;
+
+    /// Returns the fs-verity [`fuchsia.io/VerificationOptions`] and root hash for the primary
+    /// data attribute of `object_id` after draining any pending FIFO entries referencing
+    /// `object_id`.
+    ///
+    /// ## Error
+    ///
+    /// - `ZX_ERR_INVALID_ARGS` if `object_id` is invalid or reserved.
+    /// - `ZX_ERR_NOT_SUPPORTED` if `object_id` is not an fs-verity-enabled regular file.
+    /// - `ZX_ERR_NOT_FOUND` if `object_id` does not exist or is being purged.
+    /// - `ZX_ERR_ACCESS_DENIED` if the file's encryption key is unavailable.
+    /// - `ZX_ERR_IO_DATA_INTEGRITY` if the on-disk Merkle tree is corrupt.
+    strict GetVerityDescriptor(struct {
+        object_id uint64;
+    }) -> (struct {
+        options fuchsia.io.VerificationOptions;
+        root_hash vector<uint8>:64;
+    }) error zx.Status;
 
     /// Returns filesystem information for the volume, matching what
     /// `fuchsia.io/Node.QueryFilesystem` returns for a node in a locally mounted volume. If the

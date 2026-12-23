@@ -13,8 +13,8 @@ use crate::fuchsia::pager::{
     create_child_vmo, default_page_in,
 };
 use crate::fuchsia::verity_file::{
-    try_register_verity_handle, try_register_verity_with_driver_pager,
-    unregister_verity_from_driver_pager,
+    get_or_load_verity_descriptor, try_register_verity_handle,
+    try_register_verity_with_driver_pager, unregister_verity_from_driver_pager,
 };
 use crate::fuchsia::volume::READ_AHEAD_SIZE;
 use anyhow::Error;
@@ -34,7 +34,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry as HashEntry;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Poll, Waker};
 use storage_device::buffer;
 
@@ -49,7 +49,13 @@ enum VerityTransitionState {
 #[allow(clippy::large_enum_variant)]
 enum RemoteVmoBacking {
     Paged(PagedObjectHandle<FxRemoteVolume>),
-    Verity { handle: StoreObjectHandle<FxRemoteVolume>, vmo: zx::Vmo, mapper_key: u64, size: u64 },
+    Verity {
+        handle: StoreObjectHandle<FxRemoteVolume>,
+        vmo: zx::Vmo,
+        mapper_key: u64,
+        size: u64,
+        descriptor: OnceLock<(fio::VerificationOptions, Box<[u8]>)>,
+    },
 }
 
 struct RemoteVmoState {
@@ -125,6 +131,7 @@ impl RemoteVmo {
                     vmo,
                     mapper_key,
                     size,
+                    descriptor: OnceLock::new(),
                 },
                 state: Mutex::new(RemoteVmoState {
                     open_count: 1,
@@ -161,7 +168,13 @@ impl RemoteVmo {
             let pager_packet_receiver_registration =
                 store_handle.owner().pager().register_external_vmo(weak.clone());
             Self {
-                backing: RemoteVmoBacking::Verity { handle: store_handle, vmo, mapper_key, size },
+                backing: RemoteVmoBacking::Verity {
+                    handle: store_handle,
+                    vmo,
+                    mapper_key,
+                    size,
+                    descriptor: OnceLock::new(),
+                },
                 state: Mutex::new(RemoteVmoState {
                     open_count: 1,
                     to_be_purged: false,
@@ -188,6 +201,17 @@ impl RemoteVmo {
         match &self.backing {
             RemoteVmoBacking::Paged(handle) => Some(handle),
             RemoteVmoBacking::Verity { .. } => None,
+        }
+    }
+
+    pub(super) async fn get_verity_descriptor(
+        &self,
+    ) -> Result<Option<(fio::VerificationOptions, Vec<u8>)>, Error> {
+        match &self.backing {
+            RemoteVmoBacking::Paged(handle) => handle.uncached_handle().get_descriptor().await,
+            RemoteVmoBacking::Verity { handle, descriptor, .. } => {
+                get_or_load_verity_descriptor(handle, descriptor).await
+            }
         }
     }
 

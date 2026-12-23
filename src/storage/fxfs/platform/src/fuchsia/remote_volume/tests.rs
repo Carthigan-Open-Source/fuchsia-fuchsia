@@ -19,8 +19,8 @@ use fxfs::lsm_tree::types::{BoxedLayerIterator, Existence, Item, Layer, LayerIte
 use fxfs::object_handle::{LayerObject, ObjectHandle, ReadObjectHandle as _, WriteObjectHandle};
 use fxfs::object_store::journal::JournalOptions;
 use fxfs::object_store::object_record::{
-    BytesAndNodes, ChildValue, EncryptedCasefoldChild, EncryptionKey, ObjectAttributes,
-    ObjectDescriptor, PosixOwner, Timestamp,
+    BytesAndNodes, ChildValue, EncryptedCasefoldChild, EncryptionKey, FsverityMetadata,
+    ObjectAttributes, ObjectDescriptor, PosixOwner, Timestamp,
 };
 use fxfs::object_store::transaction::{LockKeys, Mutation, Options, ReservationOptions};
 use fxfs::object_store::volume::root_volume;
@@ -61,6 +61,23 @@ async fn format_test_fs_with_driver_pager(blocks: u64) -> (OpenFxFilesystem, Dev
         Arc::new(DriverPagerImpl::new(mapper.proxy()).await.expect("DriverPagerImpl::new"));
     let fs =
         FxFilesystemBuilder::new().driver_pager(Some(driver_pager)).format(device).await.unwrap();
+    (fs, mapper)
+}
+
+async fn open_test_fs_with_driver_pager(
+    device: DeviceHolder,
+    read_only: bool,
+) -> (OpenFxFilesystem, DeviceMapper) {
+    device.reopen(read_only);
+    let mapper = DeviceMapper::new((*device).clone()).expect("DeviceMapper::new");
+    let driver_pager =
+        Arc::new(DriverPagerImpl::new(mapper.proxy()).await.expect("DriverPagerImpl::new"));
+    let fs = FxFilesystemBuilder::new()
+        .driver_pager(Some(driver_pager))
+        .read_only(read_only)
+        .open(device)
+        .await
+        .unwrap();
     (fs, mapper)
 }
 
@@ -4905,11 +4922,13 @@ async fn test_remote_volume_wait_for_verity_transition_commit_and_rollback() {
             pin!(proxy.get_backing_memory(commit_oid, fio::VmoFlags::READ | fio::VmoFlags::WRITE));
         let mut sync_fut = pin!(proxy.sync(commit_oid, ffxfs::SyncMode::Full));
         let mut truncate_fut = pin!(proxy.truncate(commit_oid, 0));
+        let mut get_descriptor_fut = pin!(proxy.get_verity_descriptor(commit_oid));
 
         assert!(futures::poll!(&mut get_read_fut).is_pending());
         assert!(futures::poll!(&mut get_write_fut).is_pending());
         assert!(futures::poll!(&mut sync_fut).is_pending());
         assert!(futures::poll!(&mut truncate_fut).is_pending());
+        assert!(futures::poll!(&mut get_descriptor_fut).is_pending());
 
         // Give the server tasks time to enter `wait_for_verity_transition` and verify they remain
         // parked until `enable_verity` finishes.
@@ -4918,6 +4937,7 @@ async fn test_remote_volume_wait_for_verity_transition_commit_and_rollback() {
         assert!(futures::poll!(&mut get_write_fut).is_pending());
         assert!(futures::poll!(&mut sync_fut).is_pending());
         assert!(futures::poll!(&mut truncate_fut).is_pending());
+        assert!(futures::poll!(&mut get_descriptor_fut).is_pending());
 
         drop(commit_guard);
 
@@ -4950,6 +4970,14 @@ async fn test_remote_volume_wait_for_verity_transition_commit_and_rollback() {
             truncate_fut.await.unwrap().map_err(zx::Status::err_from_raw),
             Err(zx::Status::ACCESS_DENIED)
         );
+        let (got_opts, got_root) = get_descriptor_fut
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("parked GetVerityDescriptor should succeed after commit");
+        assert_eq!(got_opts.hash_algorithm, Some(fio::HashAlgorithm::Sha256));
+        assert_eq!(got_opts.salt, verity_options.salt);
+        assert_eq!(got_root.len(), 32);
     }
 
     // Part 2: Fail `enable_verity` on commit and verify parked `GetBackingMemory(READ | WRITE)`
@@ -4986,12 +5014,15 @@ async fn test_remote_volume_wait_for_verity_transition_commit_and_rollback() {
             proxy.get_backing_memory(rollback_oid, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
         );
         let mut truncate_fut = pin!(proxy.truncate(rollback_oid, 16));
+        let mut get_descriptor_fut = pin!(proxy.get_verity_descriptor(rollback_oid));
 
         assert!(futures::poll!(&mut get_write_fut).is_pending());
         assert!(futures::poll!(&mut truncate_fut).is_pending());
+        assert!(futures::poll!(&mut get_descriptor_fut).is_pending());
         fasync::Timer::new(Duration::from_millis(20)).await;
         assert!(futures::poll!(&mut get_write_fut).is_pending());
         assert!(futures::poll!(&mut truncate_fut).is_pending());
+        assert!(futures::poll!(&mut get_descriptor_fut).is_pending());
 
         drop(lock_txn);
 
@@ -5009,6 +5040,10 @@ async fn test_remote_volume_wait_for_verity_transition_commit_and_rollback() {
             .unwrap()
             .map_err(zx::Status::err_from_raw)
             .expect("parked Truncate should succeed after rollback");
+        assert_eq!(
+            get_descriptor_fut.await.unwrap().map_err(zx::Status::err_from_raw),
+            Err(zx::Status::NOT_SUPPORTED)
+        );
         drop(restored_vmo);
     }
 
@@ -7087,4 +7122,424 @@ async fn test_per_object_fifo_drain_skips_unrelated_and_drains_matching() {
     assert!(corrupt_env.remote_vol.is_closed());
     assert_eq!(corrupt_env.sync_data_only(file_a).await, Err(zx::Status::BAD_STATE));
     corrupt_env.close_and_fsck().await;
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_get_verity_descriptor() {
+    let salt = vec![0x3c; 8];
+    let verity_opts = fio::VerificationOptions {
+        hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+        salt: Some(salt.clone()),
+        ..Default::default()
+    };
+    let sha512_opts = fio::VerificationOptions {
+        hash_algorithm: Some(fio::HashAlgorithm::Sha512),
+        salt: Some(salt.clone()),
+        ..Default::default()
+    };
+
+    let (
+        snapshot,
+        uncached_id,
+        verity_id,
+        empty_id,
+        sha512_id,
+        plain_id,
+        dir_id,
+        sym_id,
+        corrupt_id,
+        expected_root,
+        expected_empty_root,
+        expected_sha512_root,
+    ) = {
+        let env = TestEnv::new_with_driver_pager().await;
+
+        let paged_id = env.create_file("paged_verity").await;
+        env.write_file_bytes(paged_id, &vec![0x5a; 8192]).await;
+        env.proxy.enable_verity(paged_id, &verity_opts).await.unwrap().unwrap();
+        // After `enable_verity` drops its transient opened handle, clean non-empty nodes are
+        // evicted immediately; `get_verity_descriptor` still succeeds via uncached fallback.
+        let (paged_opts, paged_root) =
+            env.proxy.get_verity_descriptor(paged_id).await.unwrap().unwrap();
+        assert_eq!(paged_opts.hash_algorithm, Some(fio::HashAlgorithm::Sha256));
+        assert_eq!(paged_opts.salt.as_deref(), Some(salt.as_slice()));
+        assert_eq!(paged_root.len(), 32);
+
+        // Shift `paged_id`'s `FSVERITY_MERKLE` to a non-zero offset so `fsverity_driver_info()`
+        // returns `Ok(None)` and `RemoteVmo::open_verity` genuinely falls back to
+        // `RemoteVmoBacking::Paged` even with a driver pager enabled.
+        {
+            let block_size = env.store.block_size();
+            let handle =
+                ObjectStore::open_object(&env.remote_vol, paged_id, HandleOptions::default())
+                    .await
+                    .unwrap();
+            let merkle_bytes =
+                handle.read_attr(AttributeId::FSVERITY_MERKLE).await.unwrap().unwrap();
+            let mut shifted = vec![0u8; block_size.get() as usize + merkle_bytes.len()];
+            shifted[block_size.get() as usize..].copy_from_slice(&merkle_bytes);
+            handle.write_attr(AttributeId::FSVERITY_MERKLE, &shifted).await.unwrap();
+            drop(handle);
+            let mut txn = env
+                .store
+                .new_transaction(
+                    lock_keys![LockKey::object(env.store.store_object_id(), paged_id)],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            txn.add(
+                env.store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::attribute(paged_id, AttributeId::DATA, AttributeKey::Attribute),
+                    ObjectValue::verified_attribute(
+                        8192,
+                        FsverityMetadata::F2fs(block_size.get()..shifted.len() as u64),
+                    ),
+                ),
+            );
+            txn.commit().await.unwrap();
+
+            let cached_paged_vmo = env.get_vmo(paged_id, fio::VmoFlags::READ).await.unwrap();
+            match env.remote_vol.node_cache.get_if_cached(paged_id).unwrap() {
+                Some(TryOpenResult::Opened(vmo)) => {
+                    assert!(
+                        vmo.paged_handle().is_some(),
+                        "expected non-zero-offset F2fs verified file to fall back to Paged backing"
+                    );
+                }
+                _ => panic!("expected cached Paged RemoteVmo for paged_id"),
+            }
+            let (cached_paged_opts, cached_paged_root) =
+                env.proxy.get_verity_descriptor(paged_id).await.unwrap().unwrap();
+            assert_eq!(cached_paged_opts.hash_algorithm, Some(fio::HashAlgorithm::Sha256));
+            assert_eq!(cached_paged_opts.salt.as_deref(), Some(salt.as_slice()));
+            assert_eq!(cached_paged_root, paged_root);
+            drop(cached_paged_vmo);
+        }
+
+        // Create files tested uncached/driver-paged, empty, SHA-512, and corrupt after reopen.
+        let uncached_id = env.create_file("uncached_verity").await;
+        env.write_file_bytes(uncached_id, &vec![0x5a; 8192]).await;
+        env.proxy.enable_verity(uncached_id, &verity_opts).await.unwrap().unwrap();
+
+        let verity_id = env.create_file("cached_verity").await;
+        env.write_file_bytes(verity_id, &vec![0x5a; 8192]).await;
+        env.proxy.enable_verity(verity_id, &verity_opts).await.unwrap().unwrap();
+
+        let empty_id = env.create_file("empty_verity").await;
+        env.proxy.enable_verity(empty_id, &verity_opts).await.unwrap().unwrap();
+        let (empty_opts, empty_root) =
+            env.proxy.get_verity_descriptor(empty_id).await.unwrap().unwrap();
+        assert_eq!(empty_opts.hash_algorithm, Some(fio::HashAlgorithm::Sha256));
+        assert_eq!(empty_root.len(), 32);
+
+        let sha512_id = env.create_file("sha512_verity").await;
+        env.write_file_bytes(sha512_id, &vec![0x9d; 8192]).await;
+        env.proxy.enable_verity(sha512_id, &sha512_opts).await.unwrap().unwrap();
+        let (s512_opts, s512_root) =
+            env.proxy.get_verity_descriptor(sha512_id).await.unwrap().unwrap();
+        assert_eq!(s512_opts.hash_algorithm, Some(fio::HashAlgorithm::Sha512));
+        assert_eq!(s512_root.len(), 64);
+
+        let corrupt_id = env.create_file("corrupt_verity").await;
+        env.write_file_bytes(corrupt_id, &vec![0x5a; 8192]).await;
+        env.proxy.enable_verity(corrupt_id, &verity_opts).await.unwrap().unwrap();
+
+        let plain_id = env.create_file("plain").await;
+        let dir_id = env.create_dir("dir").await;
+        let sym_id = env.create_symlink("sym", b"target").await;
+
+        // Edge cases on RW mount.
+        assert_eq!(
+            env.proxy.get_verity_descriptor(plain_id).await.unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+        // Cached unverified `Paged` handle returns `NOT_SUPPORTED`, and cached 0-byte verified
+        // file (`Verity` backing with `NO_MAPPER_KEY`) returns its descriptor.
+        let cached_plain_vmo = env.get_vmo(plain_id, fio::VmoFlags::READ).await.unwrap();
+        assert!(env.remote_vol.node_cache.contains_key(plain_id));
+        assert_eq!(
+            env.proxy.get_verity_descriptor(plain_id).await.unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+        drop(cached_plain_vmo);
+
+        let cached_empty_vmo = env.get_vmo(empty_id, fio::VmoFlags::READ).await.unwrap();
+        match env.remote_vol.node_cache.get_if_cached(empty_id).unwrap() {
+            Some(TryOpenResult::Opened(vmo)) => assert!(vmo.paged_handle().is_none()),
+            _ => panic!("expected cached Verity RemoteVmo for empty_id"),
+        }
+        let (cached_empty_opts, cached_empty_root) =
+            env.proxy.get_verity_descriptor(empty_id).await.unwrap().unwrap();
+        assert_eq!(cached_empty_opts.hash_algorithm, Some(fio::HashAlgorithm::Sha256));
+        assert_eq!(cached_empty_root, empty_root);
+        drop(cached_empty_vmo);
+
+        assert_eq!(
+            env.proxy.get_verity_descriptor(dir_id).await.unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+        assert_eq!(
+            env.proxy.get_verity_descriptor(env.client.root_dir_id).await.unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+        assert_eq!(
+            env.proxy.get_verity_descriptor(sym_id).await.unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+        assert_eq!(
+            env.proxy.get_verity_descriptor(999_999).await.unwrap(),
+            Err(zx::Status::NOT_FOUND.into_raw())
+        );
+        assert_eq!(
+            env.proxy.get_verity_descriptor(INVALID_OBJECT_ID).await.unwrap(),
+            Err(zx::Status::INVALID_ARGS.into_raw())
+        );
+        assert_eq!(
+            env.proxy.get_verity_descriptor(env.client.graveyard_dir_id).await.unwrap(),
+            Err(zx::Status::INVALID_ARGS.into_raw())
+        );
+        assert_eq!(
+            env.proxy
+                .get_verity_descriptor(env.store.internal_directory_object_id())
+                .await
+                .unwrap(),
+            Err(zx::Status::INVALID_ARGS.into_raw())
+        );
+
+        // Pending FIFO creation referencing `object_id` is drained before descriptor lookup.
+        let queued_id = env.client.alloc_object_id().await;
+        env.client.write_tx(&env.client.make_create_file_tx(queued_id, "queued_verity")).unwrap();
+        assert_eq!(
+            env.proxy.get_verity_descriptor(queued_id).await.unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+
+        // Purging object fails with `NOT_FOUND` even while open child VMO keeps it live.
+        let purging_id = env.client.alloc_object_id().await;
+        env.client.write_tx(&env.client.make_create_file_tx(purging_id, "purging")).unwrap();
+        let child_vmo =
+            env.get_vmo(purging_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+        env.client.write_tx(&env.client.make_unlink_file_tx(purging_id, "purging")).unwrap();
+        env.client.write_purge(purging_id).unwrap();
+        assert_eq!(
+            env.proxy.get_verity_descriptor(purging_id).await.unwrap(),
+            Err(zx::Status::NOT_FOUND.into_raw())
+        );
+        drop(child_vmo);
+        env.wait_object_missing(purging_id).await;
+
+        let (snapshot, _, _) = env.close_and_take_device().await;
+        (
+            snapshot,
+            uncached_id,
+            verity_id,
+            empty_id,
+            sha512_id,
+            plain_id,
+            dir_id,
+            sym_id,
+            corrupt_id,
+            paged_root,
+            empty_root,
+            s512_root,
+        )
+    };
+
+    // Corrupt `corrupt_id`'s on-disk `FSVERITY_MERKLE` attribute while uncached, and test RW/RO
+    // mounts with driver pager enabled.
+    {
+        let (fs, _mapper) = open_test_fs_with_driver_pager(snapshot, false).await;
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store = root_vol.volume("remote_test_vol", StoreOptions::default()).await.unwrap();
+        let (remote_vol, client) = attach_remote_volume(store, None, None, false).await;
+
+        // Flip a bit in the Merkle attribute while keeping length a multiple of 32 bytes.
+        let corrupt_handle =
+            ObjectStore::open_object(&remote_vol, corrupt_id, HandleOptions::default())
+                .await
+                .unwrap();
+        let mut merkle =
+            corrupt_handle.read_attr(AttributeId::FSVERITY_MERKLE).await.unwrap().unwrap();
+        merkle[0] ^= 0xff;
+        corrupt_handle.write_attr(AttributeId::FSVERITY_MERKLE, &merkle).await.unwrap();
+        drop(corrupt_handle);
+
+        // Uncached verified files (SHA-256, 0-byte, SHA-512) succeed without polluting `node_cache`.
+        assert!(!remote_vol.node_cache.contains_key(uncached_id));
+        let (got_opts, got_root) =
+            client.proxy.get_verity_descriptor(uncached_id).await.unwrap().unwrap();
+        assert!(!remote_vol.node_cache.contains_key(uncached_id));
+        assert_eq!(got_opts.hash_algorithm, Some(fio::HashAlgorithm::Sha256));
+        assert_eq!(got_opts.salt.as_deref(), Some(salt.as_slice()));
+        assert_eq!(got_root, expected_root);
+
+        assert!(!remote_vol.node_cache.contains_key(empty_id));
+        let (got_empty_opts, got_empty_root) =
+            client.proxy.get_verity_descriptor(empty_id).await.unwrap().unwrap();
+        assert!(!remote_vol.node_cache.contains_key(empty_id));
+        assert_eq!(got_empty_opts.hash_algorithm, Some(fio::HashAlgorithm::Sha256));
+        assert_eq!(got_empty_root, expected_empty_root);
+
+        assert!(!remote_vol.node_cache.contains_key(sha512_id));
+        let (got_s512_opts, got_s512_root) =
+            client.proxy.get_verity_descriptor(sha512_id).await.unwrap().unwrap();
+        assert!(!remote_vol.node_cache.contains_key(sha512_id));
+        assert_eq!(got_s512_opts.hash_algorithm, Some(fio::HashAlgorithm::Sha512));
+        assert_eq!(got_s512_root, expected_sha512_root);
+
+        // Cached `Verity` backing also returns the descriptor (and hits the in-memory cache on a
+        // repeat call).
+        let ro_vmo = client.get_vmo(verity_id, fio::VmoFlags::READ).await.unwrap();
+        assert!(remote_vol.node_cache.contains_key(verity_id));
+        let (verity_opts_out, verity_root_out) =
+            client.proxy.get_verity_descriptor(verity_id).await.unwrap().unwrap();
+        assert_eq!(verity_opts_out.hash_algorithm, Some(fio::HashAlgorithm::Sha256));
+        assert_eq!(verity_opts_out.salt.as_deref(), Some(salt.as_slice()));
+        assert_eq!(verity_root_out, expected_root);
+        let (cached_verity_opts, cached_verity_root) =
+            client.proxy.get_verity_descriptor(verity_id).await.unwrap().unwrap();
+        assert_eq!(cached_verity_opts, verity_opts_out);
+        assert_eq!(cached_verity_root, verity_root_out);
+        drop(ro_vmo);
+
+        // Corrupt Merkle attribute returns `IO_DATA_INTEGRITY`.
+        assert_eq!(
+            client.proxy.get_verity_descriptor(corrupt_id).await.unwrap(),
+            Err(zx::Status::IO_DATA_INTEGRITY.into_raw())
+        );
+
+        // Closed FIFO fails with `BAD_STATE`.
+        remote_vol.close_fifo().await;
+        assert_eq!(
+            client.proxy.get_verity_descriptor(uncached_id).await.unwrap(),
+            Err(zx::Status::BAD_STATE.into_raw())
+        );
+        let _ = client.proxy.close().await;
+        remote_vol.wait().await;
+        let ro_snap = fs.device().snapshot().unwrap();
+        fs.close().await.unwrap();
+
+        // Read-only mount serves uncached & cached `GetVerityDescriptor`.
+        let (ro_fs, _ro_mapper) = open_test_fs_with_driver_pager(ro_snap, true).await;
+        let ro_root_vol = root_volume(ro_fs.clone()).await.unwrap();
+        let ro_store =
+            ro_root_vol.volume("remote_test_vol", StoreOptions::default()).await.unwrap();
+        let (ro_remote_vol, ro_client) = attach_remote_volume(ro_store, None, None, true).await;
+        assert!(!ro_remote_vol.node_cache.contains_key(uncached_id));
+        let (ro_opts, ro_root) =
+            ro_client.proxy.get_verity_descriptor(uncached_id).await.unwrap().unwrap();
+        assert!(!ro_remote_vol.node_cache.contains_key(uncached_id));
+        assert_eq!(ro_opts.hash_algorithm, Some(fio::HashAlgorithm::Sha256));
+        assert_eq!(ro_opts.salt.as_deref(), Some(salt.as_slice()));
+        assert_eq!(ro_root, expected_root);
+
+        let ro_cached_vmo = ro_client.get_vmo(verity_id, fio::VmoFlags::READ).await.unwrap();
+        assert!(ro_remote_vol.node_cache.contains_key(verity_id));
+        let (ro_cached_opts, ro_cached_root) =
+            ro_client.proxy.get_verity_descriptor(verity_id).await.unwrap().unwrap();
+        assert_eq!(ro_cached_opts.hash_algorithm, Some(fio::HashAlgorithm::Sha256));
+        assert_eq!(ro_cached_root, expected_root);
+        drop(ro_cached_vmo);
+
+        assert_eq!(
+            ro_client.proxy.get_verity_descriptor(plain_id).await.unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+        assert_eq!(
+            ro_client.proxy.get_verity_descriptor(dir_id).await.unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+        assert_eq!(
+            ro_client.proxy.get_verity_descriptor(sym_id).await.unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+        let _ = ro_client.proxy.close().await;
+        ro_remote_vol.wait().await;
+        ro_fs.close().await.unwrap();
+    }
+
+    // Locked fscrypt file returns `ACCESS_DENIED` while key is locked, then succeeds after unlock.
+    {
+        const FSCRYPT_WRAPPING_KEY_ID: [u8; 16] = [0x42; 16];
+        const FSCRYPT_RAW_KEY: [u8; 32] = [0xab; 32];
+        let enc_env = {
+            let (fs, mapper) = format_test_fs_with_driver_pager(32768).await;
+            let root_vol = root_volume(fs.clone()).await.unwrap();
+            let crypt = Arc::new(new_insecure_crypt());
+            let store = root_vol
+                .new_volume(
+                    "remote_test_vol",
+                    NewChildStoreOptions {
+                        options: StoreOptions {
+                            crypt: Some(crypt.clone() as Arc<dyn Crypt>),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let mut env = TestEnv::from_store_with_config(
+                fs,
+                store,
+                Some(crypt),
+                Some((16, 16 * TRANSACTION_METADATA_MAX_AMOUNT)),
+                true,
+            )
+            .await;
+            env.mapper = Some(mapper);
+            env
+        };
+        let crypt = enc_env.crypt.as_ref().unwrap().clone();
+        crypt.add_wrapping_key(FSCRYPT_WRAPPING_KEY_ID, FSCRYPT_RAW_KEY).unwrap();
+
+        let fscrypt_file_id = enc_env.client.alloc_object_id().await;
+        let (key, _unwrapped) = <_ as Crypt>::create_key_with_id(
+            &*crypt,
+            fscrypt_file_id,
+            FSCRYPT_WRAPPING_KEY_ID,
+            ObjectType::File,
+            fio::FscryptPolicyFlags::empty(),
+            fio::FscryptFilenamesMode::Aes256Cts,
+        )
+        .await
+        .unwrap();
+        let mut create_tx = enc_env.client.make_create_file_tx(fscrypt_file_id, "fscrypt_verity");
+        create_tx.mutations.insert(
+            1,
+            Mutation::replace_or_insert_object(
+                ObjectKey::keys(fscrypt_file_id),
+                ObjectValue::keys(vec![(FSCRYPT_KEY_ID, key)].into()),
+            ),
+        );
+        enc_env.client.write_tx(&create_tx).unwrap();
+        enc_env.write_file_bytes(fscrypt_file_id, &vec![0x7e; 4096]).await;
+        enc_env.proxy.enable_verity(fscrypt_file_id, &verity_opts).await.unwrap().unwrap();
+        enc_env.sync(fscrypt_file_id).await.unwrap();
+        let (_, fscrypt_expected_root) =
+            enc_env.proxy.get_verity_descriptor(fscrypt_file_id).await.unwrap().unwrap();
+
+        // Evict cached VMO & key, and forget wrapping key so `GetVerityDescriptor` sees a locked
+        // fscrypt file.
+        enc_env.remote_vol.minimize_memory().await;
+        assert!(!enc_env.remote_vol.node_cache.contains_key(fscrypt_file_id));
+        let _ = enc_env.store.key_manager().remove(fscrypt_file_id).await;
+        crypt.forget_wrapping_key(&FSCRYPT_WRAPPING_KEY_ID).unwrap();
+
+        assert_eq!(
+            enc_env.proxy.get_verity_descriptor(fscrypt_file_id).await.unwrap(),
+            Err(zx::Status::ACCESS_DENIED.into_raw())
+        );
+
+        crypt.add_wrapping_key(FSCRYPT_WRAPPING_KEY_ID, FSCRYPT_RAW_KEY).unwrap();
+        let (unlocked_opts, unlocked_root) =
+            enc_env.proxy.get_verity_descriptor(fscrypt_file_id).await.unwrap().unwrap();
+        assert_eq!(unlocked_opts.hash_algorithm, Some(fio::HashAlgorithm::Sha256));
+        assert_eq!(unlocked_opts.salt.as_deref(), Some(salt.as_slice()));
+        assert_eq!(unlocked_root, fscrypt_expected_root);
+
+        enc_env.close_and_fsck().await;
+    }
 }
