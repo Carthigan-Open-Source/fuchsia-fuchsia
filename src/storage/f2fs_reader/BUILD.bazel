@@ -40,6 +40,7 @@ rustc_library(
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//src/lib/fuchsia-sync",
+        "//src/storage/lib/f2fs_compression",
         "//src/storage/lib/fscrypt",
         "//src/storage/lib/fsverity-merkle",
         "//src/storage/lib/storage_device",

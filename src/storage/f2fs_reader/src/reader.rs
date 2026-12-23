@@ -532,8 +532,7 @@ impl F2fsReader {
         // zeros.
         let mut cached_block_addr = None;
         if let Some(params) = inode.compression_params()? {
-            let cluster_blocks = 1u32 << params.log_cluster_size;
-            let cluster_start = (block_num / cluster_blocks) * cluster_blocks;
+            let cluster_start = params.align_down_cluster_blocks(block_num);
             let cluster_addr = inode.data_block_addr(cluster_start);
             ensure!(
                 cluster_addr != BlockAddr::Compressed,
@@ -677,6 +676,7 @@ mod test {
     use crate::inode::{Flags, InodeExtraAttr, InodeHeader, Mode};
     use crate::nat::NatJournalEntry;
     use crate::{open_f2fs_test_image, xattr};
+    use f2fs_compression::COMPRESS_ALGORITHM_LZ4;
     use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1355,7 +1355,7 @@ mod test {
         header.size = 8 * BLOCK_SIZE as u64;
         let mut extra = InodeExtraAttr::new_zeroed();
         extra.extra_size = std::mem::size_of::<InodeExtraAttr>() as u16;
-        extra.compression_algorithm = 1;
+        extra.compression_algorithm = COMPRESS_ALGORITHM_LZ4;
         extra.log_cluster_size = 2;
 
         // Cluster 0: compressed (slot 0 marker, slot 1 payload, slot 2 NEW_ADDR, slot 3 NULL_ADDR).

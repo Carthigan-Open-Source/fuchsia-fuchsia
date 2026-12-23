@@ -5,6 +5,8 @@ use crate::checkpoint::MAX_BITMAP_BYTES;
 use anyhow::{Error, anyhow, ensure};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
+pub use f2fs_compression::f2fs_crc32;
+
 pub const F2FS_MAGIC: u32 = 0xf2f52010;
 // The primary superblock is at byte offset 1024 in block 0, and the backup superblock
 // is at byte offset 1024 in block 1.
@@ -12,21 +14,10 @@ pub const SUPERBLOCK_OFFSET: u64 = 1024;
 pub const SUPERBLOCK_BACKUP_OFFSET: u64 = BLOCK_SIZE as u64 + SUPERBLOCK_OFFSET;
 // We only support 4kB blocks.
 pub const BLOCK_SIZE: usize = 4096;
+pub(crate) const LOG_BLOCK_SIZE: u8 = BLOCK_SIZE.trailing_zeros() as u8;
 // We only support 2MB segments.
 pub const BLOCKS_PER_SEGMENT: usize = 512;
 pub const SEGMENT_SIZE: usize = BLOCK_SIZE * BLOCKS_PER_SEGMENT;
-
-// Simple CRC used to validate data structures.
-pub fn f2fs_crc32(mut seed: u32, buf: &[u8]) -> u32 {
-    const CRC_POLY: u32 = 0xedb88320;
-    for ch in buf {
-        seed ^= *ch as u32;
-        for _ in 0..8 {
-            seed = (seed >> 1) ^ (if (seed & 1) == 1 { CRC_POLY } else { 0 });
-        }
-    }
-    seed
-}
 
 #[repr(C, packed)]
 #[derive(Copy, Clone, Debug, PartialEq, FromBytes, Immutable, IntoBytes, KnownLayout)]
