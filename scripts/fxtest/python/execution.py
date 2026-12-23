@@ -513,7 +513,7 @@ class TestExecution:
                 ]
 
             for test_filter in self._flags.test_filter:
-                extra_args += ["--test-case-filter=" + test_filter]
+                extra_args += ["--test-case-filters=" + test_filter]
             if self._flags.also_run_disabled_tests:
                 extra_args += ["--run-disabled-cases"]
             if self._flags.show_full_moniker_in_logs:

@@ -10,6 +10,11 @@ exports_files([
     "format_golden.sh",
 ])
 
+exports_files(
+    ["test_config_schema.json5"],
+    visibility = ["//scripts/fxtest/python:__pkg__"],
+)
+
 py_binary(
     name = "verify_golden_files",
     srcs = [
