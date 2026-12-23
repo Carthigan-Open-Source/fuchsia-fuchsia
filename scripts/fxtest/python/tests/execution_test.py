@@ -656,6 +656,7 @@ class TestExecution(_ExecutionTestCase):
                 "--break-on-failure",
                 "--target-test-args=--some_extra_arg",
                 "--timeout=300",
+                "--strict",
             ),
         )
         env = test.environment()
@@ -770,6 +771,36 @@ class TestExecution(_ExecutionTestCase):
             config = json.loads((out_dir / "test_config.json").read_text())
 
         self.assertEqual(config["test_case_filters"], ["CaseA*", "-CaseA.Skip"])
+
+    def test_test_execution_pure_device_test_min_severity_override(
+        self,
+    ) -> None:
+        """Verify that --min-severity-logs overrides the package config."""
+        entry = _make_test_entry(
+            os_name="linux",
+            package_url=_FOO_URL,
+            path="bin/test_component_wrapper.sh",
+            execution_entry=_make_component_execution_entry(
+                min_severity_logs="DEBUG"
+            ),
+        )
+        for cli_args, expected_flag in (
+            (("--min-severity-logs", "WARN"), "--min-severity-logs=WARN"),
+            (
+                ("--min-severity-logs", "core/foo#ERROR"),
+                "--min-severity-logs=core/foo#ERROR",
+            ),
+            (
+                ("--min-severity-logs", "core/foo#ERROR", "core/bar#WARN"),
+                "--min-severity-logs=core/foo#ERROR,core/bar#WARN",
+            ),
+        ):
+            with self.subTest(cli_args=cli_args):
+                test, _flags = _make_test_execution(entry, cli_args)
+                cmd = test.command_line()
+                self.assertIn(expected_flag, cmd)
+                self.assertEqual(cmd[-1], "--strict")
+                self.assertEqual(cmd.count("--strict"), 1)
 
     @parameterized.expand(
         (

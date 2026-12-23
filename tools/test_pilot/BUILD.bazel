@@ -42,6 +42,7 @@ rustc_binary_host_tool(
 
 host_rustc_test(
     name = "test-pilot_test",
+    compile_data = ["//build/testing:test_config_schema.json5"],
     crate = ":test-pilot",
     edition = "2024",
     deps = [

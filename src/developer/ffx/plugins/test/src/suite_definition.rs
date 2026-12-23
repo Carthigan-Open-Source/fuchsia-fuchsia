@@ -32,9 +32,10 @@ struct PilotTestParams {
     #[serde(default)]
     pub max_severity_logs: Option<diagnostics_data::Severity>,
 
-    /// Severity below which log messages will not be printed.
+    /// Severity below which log messages will not be printed: comma-separated entries of the form
+    /// `<selector>#<level>`, or `<level>` for all components.
     #[serde(default)]
-    pub min_severity_logs: Option<diagnostics_data::Severity>,
+    pub min_severity_logs: Option<String>,
 
     /// Realm in which to execute the test in the form <realm path>:<collection>.
     #[serde(default)]
@@ -114,6 +115,9 @@ pub async fn combined_params_from_pilot_reader<R: Read>(
         );
     }
 
+    let min_severity_logs =
+        parse_pilot_min_severity_logs(pilot_test_params.min_severity_logs.as_deref())?;
+
     let test_params = TestParams {
         test_url: pilot_test_params.target_test_url,
         test_args: pilot_test_params.target_test_args,
@@ -123,9 +127,7 @@ pub async fn combined_params_from_pilot_reader<R: Read>(
         also_run_disabled_tests: pilot_test_params.run_disabled_cases,
         parallel: pilot_test_params.max_concurrent_test_case_runs,
         max_severity_logs: pilot_test_params.max_severity_logs,
-        min_severity_logs: min_severity_param_value_to_selectors(
-            pilot_test_params.min_severity_logs,
-        ),
+        min_severity_logs,
         tags: tags_param_value_to_test_tags(pilot_test_params.tags),
         break_on_failure: pilot_test_params.break_on_failure,
         no_exception_channel: pilot_test_params.no_exception_channel,
@@ -257,6 +259,21 @@ fn min_severity_param_value_to_selectors(
     }
 
     min_severity_selectors
+}
+
+/// Parses the value of [`PilotTestParams::min_severity_logs`].
+fn parse_pilot_min_severity_logs(value: Option<&str>) -> fho::Result<Vec<LogInterestSelector>> {
+    let Some(value) = value else {
+        return Ok(vec![]);
+    };
+    value
+        .split(',')
+        .map(|entry| {
+            selectors::parse_log_interest_selector_or_severity(entry).map_err(|e| {
+                errors::ffx_error!("Invalid min_severity_logs entry '{entry}': {e}").into()
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -535,5 +552,69 @@ mod test {
                 .await
                 .is_ok()
         );
+    }
+
+    async fn read_pilot_min_severity_logs(value: &str) -> fho::Result<CombinedParams> {
+        let client = fdomain_local::local_client_empty();
+        let (lifecycle_controller, _server_end1) =
+            client.create_proxy::<fsys::LifecycleControllerMarker>();
+        let (realm_query, _server_end2) = client.create_proxy::<fsys::RealmQueryMarker>();
+        let config = serde_json::json!({
+            "output_directory": "test/output/directory",
+            "target_test_url": "test_target_test_url",
+            "min_severity_logs": value,
+            "target": "test_target",
+        })
+        .to_string();
+        combined_params_from_pilot_reader(
+            config.as_bytes(),
+            &lifecycle_controller,
+            &realm_query,
+            10,
+        )
+        .await
+    }
+
+    #[fuchsia::test]
+    async fn pilot_min_severity_logs_accepts_selectors() {
+        let params = read_pilot_min_severity_logs("core/foo#WARN,bar/**#debug").await.unwrap();
+        let selector = |segments: Vec<StringSelector>, severity: diagnostics_data::Severity| {
+            LogInterestSelector {
+                selector: ComponentSelector {
+                    moniker_segments: Some(segments),
+                    ..Default::default()
+                },
+                interest: Interest { min_severity: Some(severity.into()), ..Default::default() },
+            }
+        };
+        let expected = vec![
+            selector(
+                vec![
+                    StringSelector::ExactMatch("core".into()),
+                    StringSelector::ExactMatch("foo".into()),
+                ],
+                diagnostics_data::Severity::Warn,
+            ),
+            selector(
+                vec![
+                    StringSelector::ExactMatch("bar".into()),
+                    StringSelector::StringPattern("**".into()),
+                ],
+                diagnostics_data::Severity::Debug,
+            ),
+        ];
+        assert_eq!(params.test_params.min_severity_logs, expected);
+        assert_eq!(params.run_params.min_severity_logs, expected);
+    }
+
+    #[fuchsia::test]
+    async fn pilot_min_severity_logs_names_the_invalid_entry() {
+        for (value, invalid) in
+            [("NOT_A_LEVEL", "NOT_A_LEVEL"), ("WARN,core/foo#NOPE", "core/foo#NOPE"), ("WARN,", "")]
+        {
+            let error = read_pilot_min_severity_logs(value).await.unwrap_err().to_string();
+            let expected = format!("Invalid min_severity_logs entry '{invalid}'");
+            assert!(error.contains(&expected), "{value}: {error}");
+        }
     }
 }

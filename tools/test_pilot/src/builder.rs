@@ -1426,4 +1426,31 @@ mod tests {
             Some(&Value::Bool(false))
         );
     }
+
+    #[test]
+    fn min_severity_logs_selectors_on_the_command_line_override_the_package() {
+        const SCHEMA: &str = include_str!("../../../build/testing/test_config_schema.json5");
+        let schema = Schema::from_value(serde_json5::from_str(SCHEMA).unwrap(), PathBuf::new())
+            .expect("valid schema");
+
+        let package_config = NamedTempFile::new().expect("create config");
+        let config = json!({
+            "host_test_binary": "ffx",
+            "output_directory": "/out",
+            "min_severity_logs": "DEBUG",
+        });
+        fs::write(package_config.path(), config.to_string()).expect("write config");
+
+        // The arguments in the order in which `fx test` passes them.
+        let include = format!("--include={}", package_config.path().display());
+        let selectors = "core/foo#WARN,core/bar#ERROR";
+        let min_severity_logs = format!("--min-severity-logs={selectors}");
+        let fake_env = FakeEnv::from_parts(&[&include, &min_severity_logs, "--strict"], &[]);
+        let under_test = TestConfigBuilder::from_env_like(&fake_env, schema, &mut NullLogger)
+            .expect("valid test config");
+        assert_eq!(
+            under_test.param_values_by_name.get(&Name::from_str("min_severity_logs")),
+            Some(&Value::String(String::from(selectors))),
+        );
+    }
 }

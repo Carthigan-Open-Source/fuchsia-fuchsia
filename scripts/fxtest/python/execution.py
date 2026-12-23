@@ -536,8 +536,7 @@ class TestExecution:
                 # test-pilot invokes `ffx --strict`, which rejects the default
                 # `$XDG_RUNTIME_DIR/ffx_usb.sock` variable mapping when
                 # connecting to a USB target. Pass the resolved socket path via
-                # `--ffx-config` and enable `--strict` so test-pilot keeps CLI
-                # overrides when it subsequently processes `--include`.
+                # `--ffx-config`.
                 ffx_config = json.dumps(
                     {
                         "connectivity": {
@@ -548,8 +547,11 @@ class TestExecution:
                 )
                 extra_args += [
                     "--ffx-config=" + ffx_config,
-                    "--strict",
                 ]
+
+            # test-pilot reads the package's config after the command line. With
+            # `--strict`, that config does not replace the values given here.
+            extra_args += ["--strict"]
 
             return [
                 os.path.join(self._exec_env.out_dir, self._test.build.test.path)
