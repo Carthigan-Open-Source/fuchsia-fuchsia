@@ -443,21 +443,7 @@ group("clock_development_tools") {
 }
 
 group("partitioning_tools") {
-  deps = [ ":partitioning_tools.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("partitioning_tools.bootfs_files_package") {
-  deps = [
-    "//src/storage/bin/disk-pave:bootfs",
-    "//src/storage/bin/mount:bootfs",
-    "//src/storage/bin/umount:bootfs",
-    "//src/storage/tools/logs/run-with-logs:bootfs",
-  ]
-}
-
-export_fuchsia_package_to_bazel(
-    "partitioning_tools.bootfs_files_package.bazel_input") {
-  package = ":partitioning_tools.bootfs_files_package"
+  deps = []
 }
 
 group("core_realm") {

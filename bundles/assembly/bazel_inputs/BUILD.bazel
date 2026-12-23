@@ -25,11 +25,6 @@ prebuilt_package(
 )
 
 prebuilt_package(
-    name = "partitioning_tools.bootfs_files_package",
-    archive = "@gn_targets//bundles/assembly/bazel_inputs:partitioning_tools.bootfs_files_package",
-)
-
-prebuilt_package(
     name = "bootstrap_realm_vsock_development_access.bootfs_files_package",
     archive = "@gn_targets//bundles/assembly/bazel_inputs:bootstrap_realm_vsock_development_access.bootfs_files_package",
 )

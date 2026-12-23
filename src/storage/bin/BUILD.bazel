@@ -26,12 +26,14 @@ fx_packaged_binary(
     name = "mount",
     binary = "//src/storage/bin/mount",
     binary_name = "mount",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fx_packaged_binary(
     name = "umount",
     binary = "//src/storage/bin/umount",
     binary_name = "umount",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fx_package(

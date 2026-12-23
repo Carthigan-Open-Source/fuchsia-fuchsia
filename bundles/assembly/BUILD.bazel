@@ -1430,13 +1430,23 @@ assembly_input_bundle(
 )
 
 # Includes the CLIs necessary for the Fuchsia installer.
+fx_bootfs_files_package(
+    name = "partitioning_tools.bootfs_files_package",
+    resources = [
+        "//src/storage/bin:mount",
+        "//src/storage/bin:umount",
+        "//src/storage/bin/disk-pave:install-disk-image_packaged",
+        "//src/storage/tools/logs/run-with-logs:run-with-logs_packaged",
+    ],
+)
+
 # buildifier: leave-alone
 assembly_input_bundle(
     name = "partitioning_tools",
     allowed_in = [
         "eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:partitioning_tools.bootfs_files_package",
+    bootfs_files_package = ":partitioning_tools.bootfs_files_package",
 )
 
 ########
