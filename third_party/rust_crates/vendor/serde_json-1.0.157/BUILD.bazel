@@ -23,7 +23,7 @@ package_info(
     name = "package_info",
     package_name = "serde_json",
     package_url = "https://github.com/serde-rs/json",
-    package_version = "1.0.154",
+    package_version = "1.0.157",
 )
 
 license(
@@ -89,7 +89,7 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "1.0.154",
+    version = "1.0.157",
     deps = [
         ":build_script_build",
         "//third_party/rust_crates/ask2patch/memchr",
@@ -162,7 +162,7 @@ cargo_build_script(
         "noclippy",
         "norustfmt",
     ],
-    version = "1.0.154",
+    version = "1.0.157",
     visibility = ["//visibility:private"],
 )
 

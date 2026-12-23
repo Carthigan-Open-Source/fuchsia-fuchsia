@@ -451,7 +451,7 @@ CRATE_ANNOTATIONS = {
     ],
     "serde_json": [
         crate.annotation(
-            version = "1.0.154",
+            version = "1.0.157",
             rustc_flags = [
                 '--cfg=fast_arithmetic="64"',
             ],
