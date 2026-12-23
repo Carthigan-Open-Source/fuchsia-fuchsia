@@ -49,8 +49,12 @@ def main() -> int:
     else:
         fuchsia_dir = _FUCHSIA_DIR
 
-    src_dir = os.path.join(fuchsia_dir, args.source_dir)
-    dst_dir = os.path.abspath(args.destination_dir)
+    # Resolve symlinks in source_dir (such as
+    # @fuchsia_build_config//:host_prebuilts/{rust,llvm}) so generated symlinks
+    # do not point through an intermediate directory symlink, which causes
+    # `cas archive` parent-symlink evaluation conflicts.
+    src_dir = os.path.realpath(os.path.join(fuchsia_dir, args.source_dir))
+    dst_dir = os.path.realpath(args.destination_dir)
 
     if not os.path.exists(src_dir):
         return parser.error("Source directory does not exist: " + src_dir)
