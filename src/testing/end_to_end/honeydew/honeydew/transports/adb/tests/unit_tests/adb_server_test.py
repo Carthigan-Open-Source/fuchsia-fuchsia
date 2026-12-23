@@ -1342,7 +1342,7 @@ class AdbServerTests(unittest.TestCase):
                 self.assertEqual(popen_kwargs["env"]["ADB_TRACE"], expected_env)
 
     @mock.patch("time.sleep", autospec=True)
-    @mock.patch("time.time", autospec=True)
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
     @mock.patch("subprocess.Popen", autospec=True)
     @mock.patch("socket.socket", autospec=True)
     def test_run_one_server_port_collision_timeout_kills_leaked_process(
@@ -1359,9 +1359,9 @@ class AdbServerTests(unittest.TestCase):
         mock_sock.connect_ex.return_value = errno.ECONNREFUSED
         mock_socket_cls.return_value = mock_sock
 
-        # In the 5s port-polling loop, time.time() calls:
-        # start_time=0.0, 1st poll=1.0 (<5s), 2nd check=6.0 (>=5s timeout)
-        mock_time.side_effect = [0.0, 1.0, 6.0]
+        # In the 5s port-polling loop, the deadline clock reads:
+        # start=0.0, 1st poll=1.0 (<5s), 2nd check=6.0 (>=5s timeout)
+        mock_time.monotonic.side_effect = [0.0, 1.0, 6.0]
 
         mock_proc = mock.Mock()
         # poll() returning None means the spawned process is still running in the finally block

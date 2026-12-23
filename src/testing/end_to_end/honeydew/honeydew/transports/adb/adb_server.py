@@ -15,10 +15,12 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import timedelta
 from pathlib import Path
 
 from honeydew.transports.adb import errors as adb_errors
 from honeydew.utils.deadline import (
+    Deadline,
     deadline_from_timeout,
     step_timeout,
 )
@@ -645,9 +647,9 @@ class AdbServer:
                     output_file.close()
 
             # Poll until the port is open
-            start_time = time.time()
+            port_deadline = Deadline.from_timeout(timedelta(seconds=5))
             port_open = False
-            while time.time() - start_time < 5:
+            while not port_deadline.is_due():
                 if self._server_stop_requested.is_set():
                     break
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
