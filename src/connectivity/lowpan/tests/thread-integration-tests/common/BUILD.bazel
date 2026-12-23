@@ -86,7 +86,10 @@ rustc_test(
     crate = ":thread_testing_common",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = ["//src/lib/fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
 )
 
 fx_unittest_component(
@@ -98,11 +101,13 @@ fx_unittest_component(
 fx_package(
     name = "thread-testing-common-test_package",
     package_name = "thread-testing-common-test",
-    # The fixture's own unit tests launch only netstack realms, so they need
-    # just these two of thread_test_subpackages.
+    # The fixture's own unit tests launch netstack realms and the simulated
+    # medium (when building a ThreadTestNetwork), so they need these
+    # subpackages of thread_test_subpackages.
     subpackages = [
         "//src/connectivity/network/netstack3:package-debug",
         "//src/connectivity/network/testing/netemul/service:package",
+        "//src/connectivity/openthread/tests/rf_medium_dispatcher:rf-medium-dispatcher",
     ],
     test_components = [":thread-testing-common-test_component"],
 )
