@@ -2,13 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <fidl/fuchsia.accessibility.semantics/cpp/fidl.h>
+#include <fidl/fuchsia.logger/cpp/fidl.h>
+#include <fidl/fuchsia.media/cpp/fidl.h>
+#include <fidl/fuchsia.posix.socket/cpp/fidl.h>
+#include <fidl/fuchsia.ui.composition/cpp/fidl.h>
+#include <fidl/fuchsia.ui.input/cpp/fidl.h>
 #include <fidl/fuchsia.web/cpp/fidl.h>
-#include <fuchsia/accessibility/semantics/cpp/fidl.h>
-#include <fuchsia/logger/cpp/fidl.h>
-#include <fuchsia/media/cpp/fidl.h>
-#include <fuchsia/posix/socket/cpp/fidl.h>
-#include <fuchsia/ui/composition/cpp/fidl.h>
-#include <fuchsia/ui/input/cpp/fidl.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 #include <lib/sys/component/cpp/testing/realm_builder_types.h>
 #include <lib/syslog/cpp/macros.h>
@@ -97,26 +97,32 @@ class WebRunnerPixelTest : public ui_testing::PortableUITest,
     }
     ui_testing::WebViewClient::AddToRealm(realm_builder().root(), dispatcher(), &web_client_,
                                           features);
-    realm_builder().AddRoute({.capabilities = {Protocol{fuchsia::ui::input::ImeService::Name_}},
-                              .source = ChildRef{kTextManager},
-                              .targets = {ui_testing::WebViewClient::kChildRef}});
     realm_builder().AddRoute(
-        {.capabilities = {Protocol{fuchsia::accessibility::semantics::SemanticsManager::Name_},
-                          Protocol{fuchsia::ui::composition::Flatland::Name_},
-                          Protocol{fuchsia::ui::composition::Allocator::Name_}},
+        {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_input::ImeService>}},
+         .source = ChildRef{kTextManager},
+         .targets = {ui_testing::WebViewClient::kChildRef}});
+    realm_builder().AddRoute(
+        {.capabilities = {
+             Protocol{
+                 fidl::DiscoverableProtocolName<fuchsia_accessibility_semantics::SemanticsManager>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>}},
          .source = kTestUIStackRef,
          .targets = {ui_testing::WebViewClient::kChildRef}});
     realm_builder().AddRoute(
-        {.capabilities = {Protocol{fuchsia::media::ProfileProvider::Name_},
-                          Protocol{fuchsia::media::AudioDeviceEnumerator::Name_}},
+        {.capabilities = {
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_media::ProfileProvider>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_media::AudioDeviceEnumerator>}},
          .source = ParentRef(),
          .targets = {ui_testing::WebViewClient::kChildRef}});
-    realm_builder().AddRoute({.capabilities = {Protocol{fuchsia::logger::LogSink::Name_}},
-                              .source = ParentRef(),
-                              .targets = {ChildRef{kHttpServer}}});
-    realm_builder().AddRoute({.capabilities = {Protocol{fuchsia::posix::socket::Provider::Name_}},
-                              .source = ui_testing::WebViewClient::kNetstackRef,
-                              .targets = {ChildRef{kHttpServer}}});
+    realm_builder().AddRoute(
+        {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_logger::LogSink>}},
+         .source = ParentRef(),
+         .targets = {ChildRef{kHttpServer}}});
+    realm_builder().AddRoute(
+        {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_posix_socket::Provider>}},
+         .source = ui_testing::WebViewClient::kNetstackRef,
+         .targets = {ChildRef{kHttpServer}}});
   }
 
   virtual std::string HtmlForTestCase() = 0;
