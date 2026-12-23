@@ -13,9 +13,12 @@
 
 #include <atomic>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "src/graphics/display/lib/api-types/cpp/display-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-config-stamp.h"
+#include "src/graphics/display/lib/api-types/cpp/power-mode.h"
 
 namespace display_coordinator {
 
@@ -72,6 +75,25 @@ class VsyncMonitor {
   void SetVsyncExpected(bool expected);
   bool is_vsync_expected() const { return vsync_expected_; }
 
+  // Tracks submitted configurations that have not yet been reported as latched
+  // by split-VSync display engines (`is_split_vsync_supported == true`).
+  // Detects stalled config latches even when hardware VSync ticks are disabled
+  // (`SetVsyncExpected(false)`).
+  //
+  // Uses lazy disarming across active frames so `CheckLatchStalls()` wakes at
+  // most once per 10 s while animating; after the last latch, at most one
+  // <= 10 s trailing check runs and leaves zero timers armed. `Deinitialize()`,
+  // power-off (`kOff`/`kDozeSuspend`), and `OnDisplayRemoved()` cancel the
+  // timer immediately when no active pending latches remain.
+  //
+  // Must be called on `dispatcher_`.
+  void OnConfigSubmitted(display::DisplayId display_id,
+                         display::DriverConfigStamp driver_config_stamp);
+  void OnConfigLatched(display::DisplayId display_id,
+                       display::DriverConfigStamp driver_config_stamp);
+  void OnDisplayPowerModeChanged(display::DisplayId display_id, display::PowerMode power_mode);
+  void OnDisplayRemoved(display::DisplayId display_id);
+
   // Overrides the monotonic clock source used in unit tests.
   //
   // `monotonic_clock_` is read both on `dispatcher_` (for stall detection) and
@@ -81,6 +103,15 @@ class VsyncMonitor {
 
   bool is_vsync_stalled() const { return vsync_stalled_; }
   uint64_t vsync_stalls_count() const { return vsync_stalls_count_; }
+  uint64_t latch_stalls_count() const { return latch_stalls_count_; }
+  bool has_stalled_latch() const;
+  size_t pending_latch_count() const { return pending_latches_.size(); }
+  bool has_pending_latch(display::DisplayId display_id) const {
+    return pending_latches_.contains(display_id);
+  }
+  bool is_latch_monitoring_paused(display::DisplayId display_id) const {
+    return latch_monitoring_paused_displays_.contains(display_id);
+  }
   uint64_t vsync_count() const { return vsync_count_; }
   zx::time_boot current_stall_start_boot() const { return current_stall_start_boot_; }
 
@@ -97,6 +128,18 @@ class VsyncMonitor {
   // `vsync_stalls_detected_` if no vsync has been observed in a given time
   // period.
   void UpdateStatistics();
+
+  // Checks pending unlatched configs against the latch stall threshold and
+  // re-arms `latch_stall_checker_` for the earliest remaining deadline.
+  void CheckLatchStalls();
+  bool HasActivePendingLatch() const;
+  void EnsureLatchStallCheckerArmed();
+
+  struct PendingLatchState {
+    zx::time_monotonic wait_start_mono;
+    display::DriverConfigStamp latest_submitted_stamp;
+    bool stalled = false;
+  };
 
   std::atomic<zx::time_monotonic> last_vsync_timestamp_mono_;
   std::atomic<zx::time_boot> last_vsync_timestamp_boot_;
@@ -168,8 +211,16 @@ class VsyncMonitor {
   inspect::UintProperty vsync_stalls_detected_;
   inspect::BoolProperty vsync_expected_property_;
 
+  // Per-display latch stall tracking (accessed exclusively on `dispatcher_`).
+  std::unordered_map<display::DisplayId, PendingLatchState> pending_latches_;
+  std::unordered_set<display::DisplayId> latch_monitoring_paused_displays_;
+  uint64_t latch_stalls_count_ = 0;
+  inspect::UintProperty latch_stalls_detected_;
+
   async_dispatcher_t& dispatcher_;
   async::TaskClosureMethod<VsyncMonitor, &VsyncMonitor::UpdateStatistics> updater_{this};
+  async::TaskClosureMethod<VsyncMonitor, &VsyncMonitor::CheckLatchStalls> latch_stall_checker_{
+      this};
 };
 
 }  // namespace display_coordinator

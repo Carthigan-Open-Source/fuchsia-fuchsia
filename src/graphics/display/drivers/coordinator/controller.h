@@ -52,6 +52,7 @@
 #include "src/graphics/display/lib/api-types/cpp/image-id.h"
 #include "src/graphics/display/lib/api-types/cpp/image-metadata.h"
 #include "src/graphics/display/lib/api-types/cpp/pixel-format.h"
+#include "src/graphics/display/lib/api-types/cpp/power-mode.h"
 
 namespace display_coordinator {
 
@@ -123,6 +124,9 @@ class Controller : public fidl::WireServer<fuchsia_hardware_display::Provider>,
 
   // Called when `client` changes its per-display VSync delivery preference.
   void OnClientVsyncPreferencesChanged(const Client& client);
+
+  // Called when the owning client successfully changes a display's power mode.
+  void OnDisplayPowerModeChanged(display::DisplayId display_id, display::PowerMode power_mode);
 
   void SubmitConfig(DisplayConfig& display_config, display::ConfigStamp client_config_stamp,
                     ClientId client_id);
@@ -217,6 +221,7 @@ class Controller : public fidl::WireServer<fuchsia_hardware_display::Provider>,
                        OpenCoordinatorCompleter::Sync& completer) override;
 
   const ClientSet& ClientsForTesting() const { return clients_; }
+  const VsyncMonitor& VsyncMonitorForTesting() const { return vsync_monitor_; }
 
  private:
   // Tracks the outstanding `ImportImage()` calls that use a buffer collection.

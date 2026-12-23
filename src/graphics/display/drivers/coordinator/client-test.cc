@@ -395,6 +395,81 @@ class ClientTest : public ::testing::Test {
     driver_runtime_.RunUntil([&] { return replied; });
   }
 
+  display::DriverConfigStamp CommitColorLayerConfig(display::LayerId layer_id,
+                                                    display::ConfigStamp stamp) {
+    if (!coordinator_.has_value()) {
+      BindCoordinator();
+    }
+    CreateLayer(layer_id);
+
+    static constexpr std::array<uint8_t, 8> kBlackBytes = {0, 0, 0, 255, 0, 0, 0, 0};
+    static constexpr display::Color kBlack({
+        .format = display::PixelFormat::kB8G8R8A8,
+        .bytes = kBlackBytes,
+    });
+    static constexpr display::Rectangle kFullscreen({
+        .x = 0,
+        .y = 0,
+        .width = 640,
+        .height = 480,
+    });
+    EXPECT_TRUE((*coordinator_)
+                    ->SetLayerColorConfig(layer_id.ToFidl(), kBlack.ToFidl(), kFullscreen.ToFidl())
+                    .ok());
+
+    fuchsia_hardware_display::wire::LayerId fidl_layer = layer_id.ToFidl();
+    EXPECT_TRUE((*coordinator_)
+                    ->SetDisplayLayers(
+                        kDisplayId.ToFidl(),
+                        fidl::VectorView<fuchsia_hardware_display::wire::LayerId>::FromExternal(
+                            &fidl_layer, 1))
+                    .ok());
+
+    mock_engine_.ExpectCheckConfiguration(
+        [](fuchsia_hardware_display_engine::wire::EngineCheckConfigurationRequest*,
+           fdf::Arena& arena,
+           testing::MockEngineFidl::CheckConfigurationCompleter::Sync& completer) {
+          completer.buffer(arena).ReplySuccess();
+        });
+    bool checked = false;
+    (*coordinator_)
+        ->CheckConfig()
+        .Then(
+            [&](fidl::WireUnownedResult<fuchsia_hardware_display::Coordinator::CheckConfig>& res) {
+              ASSERT_TRUE(res.ok()) << res.FormatDescription();
+              EXPECT_EQ(display::ConfigCheckResult(res->res), display::ConfigCheckResult::kOk);
+              checked = true;
+            });
+    driver_runtime_.RunUntil([&] { return checked; });
+
+    if (!expected_initial_minimum_rgb_) {
+      expected_initial_minimum_rgb_ = true;
+      mock_engine_.ExpectSetMinimumRgb(
+          [](fuchsia_hardware_display_engine::wire::EngineSetMinimumRgbRequest*, fdf::Arena& arena,
+             testing::MockEngineFidl::SetMinimumRgbCompleter::Sync& completer) {
+            completer.buffer(arena).ReplySuccess();
+          });
+    }
+
+    display::DriverConfigStamp submitted_driver_stamp = display::kInvalidDriverConfigStamp;
+    mock_engine_.ExpectSubmitConfiguration(
+        [&](fuchsia_hardware_display_engine::wire::EngineSubmitConfigurationRequest* request,
+            fdf::Arena& arena,
+            testing::MockEngineFidl::SubmitConfigurationCompleter::Sync& completer) {
+          EXPECT_EQ(display::DisplayId(request->display_config.display_id), kDisplayId);
+          submitted_driver_stamp = display::DriverConfigStamp(request->config_stamp);
+          completer.buffer(arena).Reply();
+        });
+
+    fidl::Arena arena;
+    auto builder = fuchsia_hardware_display::wire::CoordinatorCommitConfigRequest::Builder(arena);
+    builder.stamp(stamp.ToFidl());
+    EXPECT_TRUE((*coordinator_)->CommitConfig(builder.Build()).ok());
+    RoundTripCoordinator();
+    EXPECT_NE(submitted_driver_stamp, display::kInvalidDriverConfigStamp);
+    return submitted_driver_stamp;
+  }
+
   // Sends `Coordinator.ImportImage()` on `coordinator_`, for buffer
   // `kBufferIndex` in `buffer_collection`.
   //
@@ -522,6 +597,7 @@ class ClientTest : public ::testing::Test {
 
   std::unique_ptr<Controller> controller_;
   Client* client_ = nullptr;
+  bool expected_initial_minimum_rgb_ = false;
   bool prepare_stop_called_ = false;
 };
 
@@ -2745,6 +2821,122 @@ TEST_F(SplitVsyncClientTest, MigratedEngineIgnoresLegacyVsync) {
   coordinator_client = {};
   driver_runtime_.RunUntilIdle();
   engine_vsync_disabled.Wait();
+}
+
+TEST_F(ClientTest, LegacyEngineCommitDoesNotArmLatchMonitoring) {
+  EXPECT_EQ(controller_->VsyncMonitorForTesting().pending_latch_count(), 0u);
+  const display::DriverConfigStamp driver_stamp =
+      CommitColorLayerConfig(display::LayerId(1), display::ConfigStamp(1));
+  EXPECT_EQ(controller_->VsyncMonitorForTesting().pending_latch_count(), 0u);
+  EXPECT_FALSE(controller_->VsyncMonitorForTesting().has_pending_latch(kDisplayId));
+
+  controller_->OnDisplayVsync(kDisplayId, zx::time_monotonic(100), driver_stamp);
+  driver_runtime_.RunUntilIdle();
+  EXPECT_EQ(controller_->VsyncMonitorForTesting().pending_latch_count(), 0u);
+}
+
+TEST_F(SplitVsyncClientTest, CommitWithoutLatchLeavesPendingLatch) {
+  EXPECT_EQ(controller_->VsyncMonitorForTesting().pending_latch_count(), 0u);
+  CommitColorLayerConfig(display::LayerId(1), display::ConfigStamp(1));
+  EXPECT_EQ(controller_->VsyncMonitorForTesting().pending_latch_count(), 1u);
+  EXPECT_TRUE(controller_->VsyncMonitorForTesting().has_pending_latch(kDisplayId));
+}
+
+TEST_F(SplitVsyncClientTest, ConfigLatchedClearsPendingLatch) {
+  const display::DriverConfigStamp driver_stamp =
+      CommitColorLayerConfig(display::LayerId(1), display::ConfigStamp(1));
+  EXPECT_EQ(controller_->VsyncMonitorForTesting().pending_latch_count(), 1u);
+  EXPECT_TRUE(controller_->VsyncMonitorForTesting().has_pending_latch(kDisplayId));
+
+  controller_->OnDisplayConfigLatched(kDisplayId, zx::time_monotonic(100), driver_stamp);
+  driver_runtime_.RunUntilIdle();
+  EXPECT_EQ(controller_->VsyncMonitorForTesting().pending_latch_count(), 0u);
+  EXPECT_FALSE(controller_->VsyncMonitorForTesting().has_pending_latch(kDisplayId));
+}
+
+TEST_F(SplitVsyncClientTest, RemoveDisplayClearsPendingLatch) {
+  CommitColorLayerConfig(display::LayerId(1), display::ConfigStamp(1));
+  EXPECT_EQ(controller_->VsyncMonitorForTesting().pending_latch_count(), 1u);
+  EXPECT_TRUE(controller_->VsyncMonitorForTesting().has_pending_latch(kDisplayId));
+
+  controller_->OnDisplayRemoved(kDisplayId);
+  driver_runtime_.RunUntilIdle();
+  EXPECT_EQ(controller_->VsyncMonitorForTesting().pending_latch_count(), 0u);
+  EXPECT_FALSE(controller_->VsyncMonitorForTesting().has_pending_latch(kDisplayId));
+}
+
+TEST_F(SplitVsyncClientTest, SetDisplayPowerModePausesAndResumesLatchMonitoring) {
+  CommitColorLayerConfig(display::LayerId(1), display::ConfigStamp(1));
+  EXPECT_TRUE(controller_->VsyncMonitorForTesting().has_pending_latch(kDisplayId));
+  EXPECT_FALSE(controller_->VsyncMonitorForTesting().is_latch_monitoring_paused(kDisplayId));
+
+  mock_engine_.ExpectSetDisplayPowerMode(
+      [](fuchsia_hardware_display_engine::wire::EngineSetDisplayPowerModeRequest* request,
+         fdf::Arena& arena,
+         testing::MockEngineFidl::SetDisplayPowerModeCompleter::Sync& completer) {
+        EXPECT_EQ(display::DisplayId(request->display_id), kDisplayId);
+        EXPECT_EQ(display::PowerMode(request->power_mode), display::PowerMode::kOff);
+        completer.buffer(arena).ReplySuccess();
+      });
+  bool off_replied = false;
+  (*coordinator_)
+      ->SetDisplayPowerMode(kDisplayId.ToFidl(), display::PowerMode::kOff.ToFidl())
+      .Then([&](fidl::WireUnownedResult<fuchsia_hardware_display::Coordinator::SetDisplayPowerMode>&
+                    result) {
+        ASSERT_TRUE(result.ok()) << result.FormatDescription();
+        EXPECT_TRUE(result->is_ok());
+        off_replied = true;
+      });
+  driver_runtime_.RunUntil([&] { return off_replied; });
+  EXPECT_TRUE(controller_->VsyncMonitorForTesting().is_latch_monitoring_paused(kDisplayId));
+  EXPECT_TRUE(controller_->VsyncMonitorForTesting().has_pending_latch(kDisplayId));
+
+  mock_engine_.ExpectSetDisplayPowerMode(
+      [](fuchsia_hardware_display_engine::wire::EngineSetDisplayPowerModeRequest* request,
+         fdf::Arena& arena,
+         testing::MockEngineFidl::SetDisplayPowerModeCompleter::Sync& completer) {
+        EXPECT_EQ(display::DisplayId(request->display_id), kDisplayId);
+        EXPECT_EQ(display::PowerMode(request->power_mode), display::PowerMode::kOn);
+        completer.buffer(arena).ReplySuccess();
+      });
+  bool on_replied = false;
+  (*coordinator_)
+      ->SetDisplayPowerMode(kDisplayId.ToFidl(), display::PowerMode::kOn.ToFidl())
+      .Then([&](fidl::WireUnownedResult<fuchsia_hardware_display::Coordinator::SetDisplayPowerMode>&
+                    result) {
+        ASSERT_TRUE(result.ok()) << result.FormatDescription();
+        EXPECT_TRUE(result->is_ok());
+        on_replied = true;
+      });
+  driver_runtime_.RunUntil([&] { return on_replied; });
+  EXPECT_FALSE(controller_->VsyncMonitorForTesting().is_latch_monitoring_paused(kDisplayId));
+}
+
+TEST_F(SplitVsyncClientTest, SetDisplayPowerModeEngineErrorDoesNotPauseLatchMonitoring) {
+  CommitColorLayerConfig(display::LayerId(1), display::ConfigStamp(1));
+  EXPECT_TRUE(controller_->VsyncMonitorForTesting().has_pending_latch(kDisplayId));
+  EXPECT_FALSE(controller_->VsyncMonitorForTesting().is_latch_monitoring_paused(kDisplayId));
+
+  mock_engine_.ExpectSetDisplayPowerMode(
+      [](fuchsia_hardware_display_engine::wire::EngineSetDisplayPowerModeRequest* request,
+         fdf::Arena& arena,
+         testing::MockEngineFidl::SetDisplayPowerModeCompleter::Sync& completer) {
+        EXPECT_EQ(display::DisplayId(request->display_id), kDisplayId);
+        EXPECT_EQ(display::PowerMode(request->power_mode), display::PowerMode::kOff);
+        completer.buffer(arena).ReplyError(ZX_ERR_NOT_SUPPORTED);
+      });
+  bool off_replied = false;
+  (*coordinator_)
+      ->SetDisplayPowerMode(kDisplayId.ToFidl(), display::PowerMode::kOff.ToFidl())
+      .Then([&](fidl::WireUnownedResult<fuchsia_hardware_display::Coordinator::SetDisplayPowerMode>&
+                    result) {
+        ASSERT_TRUE(result.ok()) << result.FormatDescription();
+        ASSERT_TRUE(result->is_error());
+        EXPECT_STATUS(result->error_value(), ZX_ERR_NOT_SUPPORTED);
+        off_replied = true;
+      });
+  driver_runtime_.RunUntil([&] { return off_replied; });
+  EXPECT_FALSE(controller_->VsyncMonitorForTesting().is_latch_monitoring_paused(kDisplayId));
 }
 
 }  // namespace

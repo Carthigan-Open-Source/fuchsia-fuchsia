@@ -1149,6 +1149,7 @@ void Client::SetDisplayPowerMode(SetDisplayPowerModeRequestView request,
     completer.ReplyError(result.error_value());
     return;
   }
+  controller_.OnDisplayPowerModeChanged(display_id, power_mode);
   completer.ReplySuccess();
 }
 

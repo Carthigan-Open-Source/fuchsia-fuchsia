@@ -30,6 +30,10 @@ namespace {
 constexpr zx::duration kVsyncStallThreshold = zx::sec(10);
 constexpr zx::duration kVsyncMonitorInterval = kVsyncStallThreshold / 2;
 
+// A submitted configuration is considered stalled if the engine has not
+// reported it latched within this threshold.
+constexpr zx::duration kLatchStallThreshold = zx::sec(10);
+
 // Scale for the `vsync_frequency_hz` histogram: 1 Hz buckets covering
 // [0 Hz, 140 Hz).
 //
@@ -81,6 +85,7 @@ VsyncMonitor::VsyncMonitor(inspect::Node inspect_root, async_dispatcher_t* dispa
           inspect_root_.CreateUint("time_since_last_vsync_sampled_ns", 0)),
       vsync_stalls_detected_(inspect_root_.CreateUint("vsync_stalls", 0)),
       vsync_expected_property_(inspect_root_.CreateBool("vsync_expected", vsync_expected_)),
+      latch_stalls_detected_(inspect_root_.CreateUint("latch_stalls", 0)),
       dispatcher_(*dispatcher) {
   ZX_DEBUG_ASSERT(dispatcher != nullptr);
 
@@ -107,12 +112,14 @@ zx::result<> VsyncMonitor::Initialize() {
     }
   }
   initialized_ = true;
+  EnsureLatchStallCheckerArmed();
   return zx::ok();
 }
 
 void VsyncMonitor::Deinitialize() {
   initialized_ = false;
   updater_.Cancel();
+  latch_stall_checker_.Cancel();
 }
 
 void VsyncMonitor::SetMonotonicClockForTesting(
@@ -184,6 +191,142 @@ void VsyncMonitor::UpdateStatistics() {
   zx_status_t status = updater_.PostDelayed(&dispatcher_, kVsyncMonitorInterval);
   if (status != ZX_OK) {
     fdf::error("Failed to schedule vsync monitor: {}", zx::make_result(status));
+  }
+}
+
+bool VsyncMonitor::has_stalled_latch() const {
+  return std::ranges::any_of(pending_latches_, [](const auto& kv) { return kv.second.stalled; });
+}
+
+namespace {
+
+bool IsLatchMonitoringPausedPowerMode(display::PowerMode power_mode) {
+  return power_mode == display::PowerMode::kOff || power_mode == display::PowerMode::kDozeSuspend;
+}
+
+}  // namespace
+
+void VsyncMonitor::OnConfigSubmitted(display::DisplayId display_id,
+                                     display::DriverConfigStamp driver_config_stamp) {
+  auto [it, inserted] =
+      pending_latches_.try_emplace(display_id, PendingLatchState{
+                                                   .wait_start_mono = NowMonotonic(),
+                                                   .latest_submitted_stamp = driver_config_stamp,
+                                                   .stalled = false,
+                                               });
+  if (!inserted && driver_config_stamp > it->second.latest_submitted_stamp) {
+    it->second.latest_submitted_stamp = driver_config_stamp;
+  }
+  if (inserted && !latch_monitoring_paused_displays_.contains(display_id)) {
+    EnsureLatchStallCheckerArmed();
+  }
+}
+
+void VsyncMonitor::OnConfigLatched(display::DisplayId display_id,
+                                   display::DriverConfigStamp driver_config_stamp) {
+  auto it = pending_latches_.find(display_id);
+  if (it == pending_latches_.end()) {
+    return;
+  }
+  if (driver_config_stamp >= it->second.latest_submitted_stamp) {
+    pending_latches_.erase(it);
+    // Use lazy disarming across active frames to avoid cancelling and
+    // re-posting `latch_stall_checker_` on every presented frame. If no new
+    // configs arrive, `CheckLatchStalls()` runs at most once within
+    // `kLatchStallThreshold` and leaves zero timers armed.
+    return;
+  }
+
+  // Progress was made on an earlier submitted config; give the newer
+  // in-flight config a fresh stall window.
+  it->second.wait_start_mono = NowMonotonic();
+  it->second.stalled = false;
+  if (!latch_monitoring_paused_displays_.contains(display_id)) {
+    EnsureLatchStallCheckerArmed();
+  }
+}
+
+void VsyncMonitor::OnDisplayPowerModeChanged(display::DisplayId display_id,
+                                             display::PowerMode power_mode) {
+  if (IsLatchMonitoringPausedPowerMode(power_mode)) {
+    latch_monitoring_paused_displays_.insert(display_id);
+    if (auto it = pending_latches_.find(display_id); it != pending_latches_.end()) {
+      it->second.stalled = false;
+    }
+    if (!HasActivePendingLatch()) {
+      latch_stall_checker_.Cancel();
+    }
+    return;
+  }
+
+  const bool was_paused = latch_monitoring_paused_displays_.erase(display_id) > 0;
+  if (was_paused) {
+    if (auto it = pending_latches_.find(display_id); it != pending_latches_.end()) {
+      // Give any config committed before or during `kOff`/`kDozeSuspend` a
+      // fresh stall window once the display resumes active latching.
+      it->second.wait_start_mono = NowMonotonic();
+      it->second.stalled = false;
+      EnsureLatchStallCheckerArmed();
+    }
+  }
+}
+
+void VsyncMonitor::OnDisplayRemoved(display::DisplayId display_id) {
+  latch_monitoring_paused_displays_.erase(display_id);
+  if (pending_latches_.erase(display_id) > 0 && !HasActivePendingLatch()) {
+    latch_stall_checker_.Cancel();
+  }
+}
+
+bool VsyncMonitor::HasActivePendingLatch() const {
+  return std::ranges::any_of(pending_latches_, [this](const auto& kv) {
+    return !kv.second.stalled && !latch_monitoring_paused_displays_.contains(kv.first);
+  });
+}
+
+void VsyncMonitor::CheckLatchStalls() {
+  const zx::time_monotonic now = NowMonotonic();
+  for (auto& [display_id, state] : pending_latches_) {
+    if (latch_monitoring_paused_displays_.contains(display_id)) {
+      continue;
+    }
+    if (!state.stalled && (now - state.wait_start_mono) >= kLatchStallThreshold) {
+      state.stalled = true;
+      ++latch_stalls_count_;
+      latch_stalls_detected_.Add(1);
+      fdf::error("Display {} config latch stalled for {} ms (latest submitted driver stamp: {})",
+                 display_id.value(), (now - state.wait_start_mono).to_msecs(),
+                 state.latest_submitted_stamp.value());
+    }
+  }
+  EnsureLatchStallCheckerArmed();
+}
+
+void VsyncMonitor::EnsureLatchStallCheckerArmed() {
+  // Any new or reset `now + kLatchStallThreshold` deadline is never earlier
+  // than an already-armed timer on a monotonic clock, so skip posting while
+  // `latch_stall_checker_` is pending; `CheckLatchStalls()` will re-arm for
+  // any remaining duration when it wakes.
+  if (!initialized_ || latch_stall_checker_.is_pending()) {
+    return;
+  }
+  std::optional<zx::time_monotonic> earliest_deadline;
+  for (const auto& [display_id, state] : pending_latches_) {
+    if (state.stalled || latch_monitoring_paused_displays_.contains(display_id)) {
+      continue;
+    }
+    const zx::time_monotonic deadline = state.wait_start_mono + kLatchStallThreshold;
+    if (!earliest_deadline.has_value() || deadline < *earliest_deadline) {
+      earliest_deadline = deadline;
+    }
+  }
+  if (!earliest_deadline.has_value()) {
+    return;
+  }
+  const zx::duration delay = std::max(*earliest_deadline - NowMonotonic(), zx::duration(0));
+  zx_status_t status = latch_stall_checker_.PostDelayed(&dispatcher_, delay);
+  if (status != ZX_OK) {
+    fdf::error("Failed to schedule latch stall checker: {}", zx::make_result(status));
   }
 }
 

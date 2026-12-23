@@ -210,6 +210,7 @@ void Controller::RemoveDisplay(display::DisplayId removed_display_id) {
     return;
   }
 
+  vsync_monitor_.OnDisplayRemoved(removed_display_id);
   UpdateVsyncMonitorExpectation();
 
   // Release references to all images on the display.
@@ -372,6 +373,14 @@ void Controller::OnClientVsyncPreferencesChanged(const Client& client) {
   }
 }
 
+void Controller::OnDisplayPowerModeChanged(display::DisplayId display_id,
+                                           display::PowerMode power_mode) {
+  ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+  if (engine_info_.has_value() && engine_info_->is_split_vsync_supported()) {
+    vsync_monitor_.OnDisplayPowerModeChanged(display_id, power_mode);
+  }
+}
+
 void Controller::ProcessDisplayVsync(display::DisplayId display_id,
                                      zx::time_monotonic timestamp_mono,
                                      display::DriverConfigStamp driver_config_stamp) {
@@ -455,6 +464,7 @@ void Controller::ProcessDisplayConfigLatched(display::DisplayId display_id,
   }
 
   display_info.SetLatestLatchedDriverConfigStamp(driver_config_stamp);
+  vsync_monitor_.OnConfigLatched(display_id, driver_config_stamp);
   RetireConfigsBefore(display_info, driver_config_stamp);
 
   if (!display_info.engine_vsync_enabled()) {
@@ -619,6 +629,9 @@ void Controller::SubmitConfig(DisplayConfig& display_config,
 
   engine_driver_client_->SubmitConfiguration(driver_display_config, driver_layers,
                                              driver_config_stamp);
+  if (engine_info_->is_split_vsync_supported()) {
+    vsync_monitor_.OnConfigSubmitted(display_config.id(), driver_config_stamp);
+  }
 }
 
 void Controller::ImageWillBeDestroyed(display::DriverImageId driver_image_id) {

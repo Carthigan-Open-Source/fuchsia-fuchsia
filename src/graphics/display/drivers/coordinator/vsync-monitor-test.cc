@@ -447,6 +447,253 @@ TEST_F(VsyncMonitorTest, SetVsyncExpectedFalseBeforeInitializeDoesNotScheduleUpd
   EXPECT_EQ(1u, vsync_monitor_->vsync_stalls_count());
 }
 
+TEST_F(VsyncMonitorTest, LatchStallDetectedWhileVsyncPaused) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  vsync_monitor_->SetVsyncExpected(false);
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+
+  // No timers armed while idle.
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(30)));
+  EXPECT_EQ(0u, vsync_monitor_->latch_stalls_count());
+  EXPECT_FALSE(vsync_monitor_->has_stalled_latch());
+
+  // Submitting a config that latches promptly triggers at most one <= 10s
+  // trailing check (lazy disarming) with zero stalls, then leaves zero timers.
+  constexpr display::DisplayId kDisplayId(1);
+  vsync_monitor_->OnConfigSubmitted(kDisplayId, display::DriverConfigStamp(1));
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(2)));
+  vsync_monitor_->OnConfigLatched(kDisplayId, display::DriverConfigStamp(1));
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(8)));
+  EXPECT_EQ(0u, vsync_monitor_->latch_stalls_count());
+  EXPECT_EQ(0u, ReadUintProperty("latch_stalls"));
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(30)));
+
+  // Submitting a config that never latches triggers a stall at 10s even while
+  // VSync ticks are disabled, and a newer submission does not reset the timer.
+  vsync_monitor_->OnConfigSubmitted(kDisplayId, display::DriverConfigStamp(2));
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(5)));
+  vsync_monitor_->OnConfigSubmitted(kDisplayId, display::DriverConfigStamp(3));
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(4)));
+  EXPECT_EQ(0u, vsync_monitor_->latch_stalls_count());
+
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(1)));
+  EXPECT_TRUE(vsync_monitor_->has_stalled_latch());
+  EXPECT_EQ(1u, vsync_monitor_->latch_stalls_count());
+  EXPECT_EQ(1u, ReadUintProperty("latch_stalls"));
+
+  // No further timers fire while already stalled.
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(30)));
+  EXPECT_EQ(1u, vsync_monitor_->latch_stalls_count());
+
+  // Latching the latest config clears the stalled state and leaves zero timers.
+  vsync_monitor_->OnConfigLatched(kDisplayId, display::DriverConfigStamp(3));
+  EXPECT_FALSE(vsync_monitor_->has_stalled_latch());
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(30)));
+}
+
+TEST_F(VsyncMonitorTest, LatchStallPausedOnPowerOffAndDozeSuspendAndClearedOnRemove) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  vsync_monitor_->SetVsyncExpected(false);
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+
+  constexpr display::DisplayId kDisplay1(1);
+  constexpr display::DisplayId kDisplay2(2);
+
+  // Powering off pauses latch stall tracking (without losing pending stamps)
+  // and does not fire timers while off, even for configs submitted while off.
+  vsync_monitor_->OnConfigSubmitted(kDisplay1, display::DriverConfigStamp(1));
+  vsync_monitor_->OnDisplayPowerModeChanged(kDisplay1, display::PowerMode::kOff);
+  vsync_monitor_->OnConfigSubmitted(kDisplay1, display::DriverConfigStamp(2));
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(20)));
+  EXPECT_EQ(0u, vsync_monitor_->latch_stalls_count());
+  EXPECT_FALSE(vsync_monitor_->has_stalled_latch());
+
+  // Returning to `kOn` arms a fresh 10 s window for the unlatched config
+  // submitted while off (without needing a new CommitConfig).
+  vsync_monitor_->OnDisplayPowerModeChanged(kDisplay1, display::PowerMode::kOn);
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(9)));
+  EXPECT_EQ(0u, vsync_monitor_->latch_stalls_count());
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(1)));
+  EXPECT_TRUE(vsync_monitor_->has_stalled_latch());
+  EXPECT_EQ(1u, vsync_monitor_->latch_stalls_count());
+
+  // Transitioning an already-stalled display into `kDozeSuspend` clears the
+  // stalled state and pauses the checker until returning to an active mode.
+  vsync_monitor_->OnDisplayPowerModeChanged(kDisplay1, display::PowerMode::kDozeSuspend);
+  EXPECT_FALSE(vsync_monitor_->has_stalled_latch());
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(20)));
+  EXPECT_EQ(1u, vsync_monitor_->latch_stalls_count());
+
+  // Returning to `kDoze` re-arms a fresh window; latching clears pending state
+  // and leaves at most one trailing check before returning to zero timers.
+  vsync_monitor_->OnDisplayPowerModeChanged(kDisplay1, display::PowerMode::kDoze);
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(5)));
+  vsync_monitor_->OnConfigLatched(kDisplay1, display::DriverConfigStamp(2));
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(5)));
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(20)));
+  EXPECT_EQ(1u, vsync_monitor_->latch_stalls_count());
+
+  // Transitioning an already-stalled display to `kOff` also clears the stall.
+  vsync_monitor_->OnConfigSubmitted(kDisplay1, display::DriverConfigStamp(3));
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(10)));
+  EXPECT_TRUE(vsync_monitor_->has_stalled_latch());
+  EXPECT_EQ(2u, vsync_monitor_->latch_stalls_count());
+  vsync_monitor_->OnDisplayPowerModeChanged(kDisplay1, display::PowerMode::kOff);
+  EXPECT_FALSE(vsync_monitor_->has_stalled_latch());
+  vsync_monitor_->OnConfigLatched(kDisplay1, display::DriverConfigStamp(3));
+  vsync_monitor_->OnDisplayPowerModeChanged(kDisplay1, display::PowerMode::kOn);
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(20)));
+  EXPECT_EQ(2u, vsync_monitor_->latch_stalls_count());
+
+  // Removing an already-stalled display clears its stall and pending state.
+  vsync_monitor_->OnConfigSubmitted(kDisplay2, display::DriverConfigStamp(4));
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(10)));
+  EXPECT_TRUE(vsync_monitor_->has_stalled_latch());
+  EXPECT_EQ(3u, vsync_monitor_->latch_stalls_count());
+  vsync_monitor_->OnDisplayRemoved(kDisplay2);
+  EXPECT_FALSE(vsync_monitor_->has_stalled_latch());
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(20)));
+  EXPECT_EQ(3u, vsync_monitor_->latch_stalls_count());
+}
+
+TEST_F(VsyncMonitorTest, LatchStallPartialProgressResetsWindowAndClearsStall) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  vsync_monitor_->SetVsyncExpected(false);
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+
+  constexpr display::DisplayId kDisplayId(1);
+  vsync_monitor_->OnConfigSubmitted(kDisplayId, display::DriverConfigStamp(1));
+  vsync_monitor_->OnConfigSubmitted(kDisplayId, display::DriverConfigStamp(2));
+
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(10)));
+  EXPECT_TRUE(vsync_monitor_->has_stalled_latch());
+  EXPECT_EQ(1u, vsync_monitor_->latch_stalls_count());
+
+  // Latching stamp 1 (< latest submitted stamp 2) clears the stalled state and
+  // gives stamp 2 a fresh 10 s window.
+  vsync_monitor_->OnConfigLatched(kDisplayId, display::DriverConfigStamp(1));
+  EXPECT_FALSE(vsync_monitor_->has_stalled_latch());
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(9)));
+  EXPECT_EQ(1u, vsync_monitor_->latch_stalls_count());
+
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(1)));
+  EXPECT_TRUE(vsync_monitor_->has_stalled_latch());
+  EXPECT_EQ(2u, vsync_monitor_->latch_stalls_count());
+
+  vsync_monitor_->OnConfigLatched(kDisplayId, display::DriverConfigStamp(2));
+  EXPECT_FALSE(vsync_monitor_->has_stalled_latch());
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(30)));
+}
+
+TEST_F(VsyncMonitorTest, LatchStallConcurrentMultiDisplayStaggeredDeadlines) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  vsync_monitor_->SetVsyncExpected(false);
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+
+  constexpr display::DisplayId kDisplay1(1);
+  constexpr display::DisplayId kDisplay2(2);
+
+  // Display 1 submits at t=0; display 2 submits at t=4s.
+  vsync_monitor_->OnConfigSubmitted(kDisplay1, display::DriverConfigStamp(1));
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(4)));
+  vsync_monitor_->OnConfigSubmitted(kDisplay2, display::DriverConfigStamp(2));
+
+  // At t=10s, only display 1 stalls; checker re-arms for display 2 at t=14s.
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(6)));
+  EXPECT_TRUE(vsync_monitor_->has_stalled_latch());
+  EXPECT_EQ(1u, vsync_monitor_->latch_stalls_count());
+
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(3)));
+  EXPECT_EQ(1u, vsync_monitor_->latch_stalls_count());
+
+  // At t=14s, display 2 stalls while already-stalled display 1 is skipped.
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(1)));
+  EXPECT_EQ(2u, vsync_monitor_->latch_stalls_count());
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(20)));
+  EXPECT_EQ(2u, vsync_monitor_->latch_stalls_count());
+
+  // Clearing display 1 still leaves display 2 stalled until display 2 latches.
+  vsync_monitor_->OnConfigLatched(kDisplay1, display::DriverConfigStamp(1));
+  EXPECT_TRUE(vsync_monitor_->has_stalled_latch());
+  vsync_monitor_->OnConfigLatched(kDisplay2, display::DriverConfigStamp(2));
+  EXPECT_FALSE(vsync_monitor_->has_stalled_latch());
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(20)));
+}
+
+TEST_F(VsyncMonitorTest, LatchStallPausedDisplaySkippedWhileOtherDisplayStalls) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  vsync_monitor_->SetVsyncExpected(false);
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+
+  constexpr display::DisplayId kDisplay1(1);
+  constexpr display::DisplayId kDisplay2(2);
+
+  // Submit on display 1, power it kOff, and run 15s (zero timers / zero stalls).
+  vsync_monitor_->OnConfigSubmitted(kDisplay1, display::DriverConfigStamp(1));
+  vsync_monitor_->OnDisplayPowerModeChanged(kDisplay1, display::PowerMode::kOff);
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(15)));
+  EXPECT_EQ(0u, vsync_monitor_->latch_stalls_count());
+
+  // Submit on display 2 and run 10s: only display 2 stalls; paused display 1
+  // must be skipped in CheckLatchStalls().
+  vsync_monitor_->OnConfigSubmitted(kDisplay2, display::DriverConfigStamp(2));
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(10)));
+  EXPECT_EQ(1u, vsync_monitor_->latch_stalls_count());
+
+  // Power display 1 kOn: it must stall only after a fresh 10s window.
+  vsync_monitor_->OnDisplayPowerModeChanged(kDisplay1, display::PowerMode::kOn);
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(9)));
+  EXPECT_EQ(1u, vsync_monitor_->latch_stalls_count());
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(1)));
+  EXPECT_EQ(2u, vsync_monitor_->latch_stalls_count());
+}
+
+TEST_F(VsyncMonitorTest, LatchStallRedundantPowerOnDoesNotPostponeStall) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  vsync_monitor_->SetVsyncExpected(false);
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+
+  constexpr display::DisplayId kDisplayId(1);
+  vsync_monitor_->OnConfigSubmitted(kDisplayId, display::DriverConfigStamp(1));
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(5)));
+
+  // Calling kOn on an already-on display must not reset wait_start_mono.
+  vsync_monitor_->OnDisplayPowerModeChanged(kDisplayId, display::PowerMode::kOn);
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(5)));
+  EXPECT_TRUE(vsync_monitor_->has_stalled_latch());
+  EXPECT_EQ(1u, vsync_monitor_->latch_stalls_count());
+}
+
+TEST_F(VsyncMonitorTest, LatchStallLazyDisarmAcrossActiveFramesAndImmediateCancelOnRemove) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  vsync_monitor_->SetVsyncExpected(false);
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+
+  constexpr display::DisplayId kDisplayId(1);
+  // Present 10 frames over 1s (100ms apart): timer stays armed at t=10s
+  // without firing early or churning on each frame.
+  for (uint64_t i = 1; i <= 10; ++i) {
+    vsync_monitor_->OnConfigSubmitted(kDisplayId, display::DriverConfigStamp(i));
+    EXPECT_FALSE(test_loop_.RunFor(zx::msec(50)));
+    vsync_monitor_->OnConfigLatched(kDisplayId, display::DriverConfigStamp(i));
+    EXPECT_FALSE(test_loop_.RunFor(zx::msec(50)));
+  }
+  // No task fires before t=10s; one trailing check fires at t=10s with 0 stalls
+  // and leaves zero timers armed thereafter.
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(8)));
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(1)));
+  EXPECT_EQ(0u, vsync_monitor_->latch_stalls_count());
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(30)));
+
+  // Removing a display with an active (non-stalled) pending latch cancels the
+  // timer immediately when no other active pending latches remain.
+  vsync_monitor_->OnConfigSubmitted(kDisplayId, display::DriverConfigStamp(11));
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(2)));
+  vsync_monitor_->OnDisplayRemoved(kDisplayId);
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(30)));
+  EXPECT_EQ(0u, vsync_monitor_->latch_stalls_count());
+}
+
 }  // namespace
 
 }  // namespace display_coordinator
