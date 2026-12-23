@@ -9,8 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# Binaries do not export public headers in GN.
-# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "sdio",
     srcs = [
@@ -18,7 +16,6 @@ fx_cc_binary(
         "sdio.cc",
         "sdio.h",
     ],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.sdio:fuchsia.hardware.sdio_cpp",
         "//sdk/lib/component/incoming/cpp",
@@ -34,8 +31,6 @@ fx_packaged_binary(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
-# Binaries do not export public headers in GN.
-# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "sdio-test-bin",
     srcs = [
@@ -43,11 +38,9 @@ fx_cc_test_binary(
         "sdio.h",
         "sdio-test.cc",
     ],
-    gn_output_name = "sdio-test",
     deps = [
         "//sdk/fidl/fuchsia.hardware.sdio:fuchsia.hardware.sdio_cpp",
-        # In Bazel, wire_test_base.h is separated into the _cpp_testing target.
-        "//sdk/fidl/fuchsia.hardware.sdio:fuchsia.hardware.sdio_cpp_testing",  # @bazel2gn:skip
+        "//sdk/fidl/fuchsia.hardware.sdio:fuchsia.hardware.sdio_cpp_testing",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//zircon/system/ulib/fzl",

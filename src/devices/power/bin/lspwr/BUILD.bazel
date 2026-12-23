@@ -10,7 +10,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_binary(
     name = "lspwr",
     srcs = ["lspwr.cc"],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.powersource:fuchsia.hardware.powersource_cpp",
         "//sdk/lib/component/incoming/cpp",

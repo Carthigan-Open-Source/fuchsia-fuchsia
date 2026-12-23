@@ -45,7 +45,6 @@ group("tests") {
     "serial:tests",
     "spi:tests",
     "spmi:tests",
-    "suspend:tests",
     "tee:tests",
     "temperature:tests",
     "testing:tests",
@@ -54,7 +53,6 @@ group("tests") {
     "tools:tests",
     "tpm:tests",
     "usb:tests",
-    "usb/tests",
   ]
 }
 

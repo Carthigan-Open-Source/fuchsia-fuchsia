@@ -10,7 +10,6 @@ group("tests") {
   deps = [
     "biotime:tests",
     "lsblk:tests",
-    "sdio:tests",
     "ufsutil:tests",
   ]
 }

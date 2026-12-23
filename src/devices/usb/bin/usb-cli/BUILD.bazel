@@ -25,9 +25,7 @@ rustc_binary(
         "src/main.rs",
     ],
     binary_name = "usb-cli",
-    # Match GN's implicit crate_name derived from output_name = "usb-cli";
-    # skip in bazel2gn because bazel2gn maps both binary_name and crate_name to GN output_name.
-    crate_name = "usb_cli",  # @bazel2gn:skip
+    crate_name = "usb_cli",
     edition = "2024",
     deps = [
         "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_rust",
@@ -61,7 +59,6 @@ fx_package(
 rustc_test(
     name = "bin_test",
     crate = ":bin",
-    # Preserves the GN test binary name from `rustc_binary(name = "usb-cli", with_unit_tests = true)`.
     crate_name = "usb_cli_bin_test",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
@@ -80,7 +77,5 @@ resource(
     src = "usb-cli-wrapper.sh",
     allow_binary_output_dir = True,
     dest = "bin/usb-cli",
-    # Visibility for Bazel assembly; GN consumes :wrapper_script locally via :bootfs.
-    # @bazel2gn:skip
     visibility = ["//bundles/assembly:__subpackages__"],
 )

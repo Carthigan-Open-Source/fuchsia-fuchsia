@@ -10,8 +10,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_binary(
     name = "evil",
     srcs = ["evil.c"],
-    gn_output_name = "evil-tests",
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/lib/fdio",
         "//src/zircon/lib/zircon",

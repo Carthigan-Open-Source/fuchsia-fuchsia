@@ -12,7 +12,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "suspendctl",
     srcs = [
@@ -20,7 +19,6 @@ fx_cc_binary(
         "suspendctl.cc",
         "suspendctl.h",
     ],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
         "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_cpp",
@@ -38,7 +36,6 @@ fx_packaged_binary(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
-# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "suspendctl-test-bin",
     srcs = [
@@ -46,7 +43,6 @@ fx_cc_test_binary(
         "suspendctl.h",
         "suspendctl-test.cc",
     ],
-    gn_output_name = "suspendctl-test",
     deps = [
         "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
         "//sdk/fidl/fuchsia.device:fuchsia.device_cpp_testing",

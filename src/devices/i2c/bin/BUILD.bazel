@@ -9,8 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# Internal headers (args.h, i2cutil2.h) are in srcs.
-# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "i2cutil2",
     srcs = [
@@ -20,7 +18,6 @@ fx_cc_binary(
         "i2cutil2.h",
         "main.cc",
     ],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
         "//sdk/lib/component/incoming/cpp",
@@ -40,7 +37,6 @@ fx_packaged_binary(
 fx_cc_binary(
     name = "i2cutil",
     srcs = ["i2cutil.cc"],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
         "//sdk/lib/component/incoming/cpp",
@@ -58,9 +54,6 @@ fx_packaged_binary(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
-# TODO(https://fxbug.dev/457605523): bazel2gn does not map `includes` to GN `include_dirs`.
-# @bazel2gn:raw_attribute:include_dirs = [ "." ]
-# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "i2cutil-test-bin",
     srcs = [
@@ -70,9 +63,7 @@ fx_cc_test_binary(
         "i2cutil2.h",
         "test/i2cutil-test.cc",
     ],
-    gn_output_name = "i2cutil-test",
-    # TODO(https://fxbug.dev/457605523): Emitted as `include_dirs` in GN via raw_attribute above.
-    includes = ["."],  # @bazel2gn:skip
+    includes = ["."],
     deps = [
         "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",

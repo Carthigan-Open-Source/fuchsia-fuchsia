@@ -14,7 +14,6 @@ fx_cc_binary(
     disable_build_flags = select({
         "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
     }),
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/lib/fdio",
         "//src/zircon/lib/zircon",

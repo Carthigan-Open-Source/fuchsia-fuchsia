@@ -16,7 +16,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_binary(
     name = "thermal-cli",
     srcs = ["main.cc"],
-    visibility = ["//visibility:private"],
     deps = [
         ":common",
         "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
@@ -49,15 +48,9 @@ fx_cc_library(
 )
 
 # test/thermal-cli-test.cc includes "thermal-cli.h" from the package root.
-# @bazel2gn:raw_attribute:include_dirs = [ "." ]
 fx_cc_test_binary(
     name = "thermal-cli-test-bin",
     srcs = ["test/thermal-cli-test.cc"],
-    gn_output_name = "thermal-cli-test",
-    # bazel2gn does not translate `includes` on `fx_cc_test_binary`; GN uses
-    # `include_dirs = [ "." ]` via the raw attribute directive above.
-    # TODO(https://fxbug.dev/570694755): Support `includes` on `fx_cc_test_binary` in bazel2gn.
-    # @bazel2gn:skip
     includes = ["."],
     deps = [
         ":common",

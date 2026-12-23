@@ -36,7 +36,6 @@ group("tests") {
     "scenic:tests",
     "testing:tests",
     "tests",
-    "tools:tests",
   ]
 }
 
