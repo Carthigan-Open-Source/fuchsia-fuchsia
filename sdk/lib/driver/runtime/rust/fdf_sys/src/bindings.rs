@@ -530,14 +530,14 @@ unsafe extern "C" {
     );
 }
 unsafe extern "C" {
-    #[doc = " Asynchronously suspends the dispatchers owned by the driver.\n The runtime will stop accepting new work and drain existing work before calling the completer."]
+    #[doc = " Asynchronously suspends the dispatchers owned by the driver.\n The runtime will stop accepting new work and drain existing work before calling the completer.\n\n New dispatchers created for the driver while it is suspended start in the suspended state\n until |fdf_env_driver_resume| is called. Suspended state is only tracked while the driver has\n at least one non-destroyed dispatcher; if the driver has no dispatchers, the completer is\n invoked immediately and suspended state is not retained for dispatchers created later. Calling\n |fdf_env_driver_suspend| when the driver is already suspended is idempotent: if no\n power-managed tasks are executing the completer is invoked immediately, and overlapping suspend\n completers are chained and all invoked once the in-flight tasks drain (or upon\n |fdf_env_driver_resume|).\n\n Callers must serialize calls to |fdf_env_driver_suspend| and |fdf_env_driver_resume| for a\n given driver so that suspend and resume transitions do not race across threads, and must not\n call either reentrantly for the same driver from a suspend completer or resume requester\n callback."]
     pub fn fdf_env_driver_suspend(
         driver: *const ::core::ffi::c_void,
         completer: *mut fdf_env_suspend_completer_t,
     );
 }
 unsafe extern "C" {
-    #[doc = " Resumes the dispatchers owned by the driver.\n The runtime will move pending callbacks back to the main queue and start accepting new work."]
+    #[doc = " Resumes the dispatchers owned by the driver.\n The runtime will move pending callbacks back to the main queue and start accepting new work.\n Any pending or chained suspend completers from an in-progress |fdf_env_driver_suspend| are\n guaranteed to be invoked rather than dropped. A completer already triggered by a concurrently\n finishing task may still be in flight when this returns; callers must retain completer state\n until the handler runs.\n\n Callers must serialize calls to |fdf_env_driver_suspend| and |fdf_env_driver_resume| for a\n given driver, and must not call either reentrantly for the same driver from a suspend completer\n or resume requester callback."]
     pub fn fdf_env_driver_resume(driver: *const ::core::ffi::c_void);
 }
 pub type fdf_dispatcher_state_t = u32;

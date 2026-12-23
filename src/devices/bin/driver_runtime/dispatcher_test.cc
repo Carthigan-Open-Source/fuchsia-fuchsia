@@ -4674,6 +4674,24 @@ void SuspendDriverSync(const void* driver) {
   ASSERT_OK(completer.completed.Wait(zx::time::infinite()));
 }
 
+struct OrderedSuspendCompleter : public fdf_env_suspend_completer_t {
+  OrderedSuspendCompleter(int id, fbl::Mutex* order_lock, std::vector<int>* order)
+      : fdf_env_suspend_completer_t{}, id(id), order_lock(order_lock), order(order) {
+    handler = [](fdf_env_suspend_completer_t* raw) {
+      auto* c = static_cast<OrderedSuspendCompleter*>(raw);
+      {
+        fbl::AutoLock lock(c->order_lock);
+        c->order->push_back(c->id);
+      }
+      c->completed.Signal();
+    };
+  }
+  int id;
+  fbl::Mutex* order_lock;
+  std::vector<int>* order;
+  libsync::Completion completed;
+};
+
 struct BlockingResumeRequester : public fdf_env_resume_requester_t {
   BlockingResumeRequester() : fdf_env_resume_requester_t{} {
     handler = [](fdf_env_resume_requester_t* r) -> zx_status_t {
@@ -5187,5 +5205,202 @@ TEST_F(DispatcherTest, ConcurrentReplaceAndClearResumeRequesterConsistent) {
   dispatcher1->ShutdownAsync();
   dispatcher2->ShutdownAsync();
   shutdown1.Wait();
+  shutdown2.Wait();
+}
+
+TEST_F(DispatcherTest, NewDispatcherCreatedWhileDriverSuspendedStartsSuspended) {
+  const void* fake_driver = CreateFakeDriver();
+  libsync::Completion shutdown1;
+  auto dispatcher1 = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+      fake_driver, {}, "d1", [&](fdf_dispatcher_t*) { shutdown1.Signal(); });
+  ASSERT_OK(dispatcher1.status_value());
+
+  ASSERT_NO_FATAL_FAILURE(SuspendDriverSync(fake_driver));
+
+  // Create a second dispatcher for the same driver while suspended; it must start suspended.
+  libsync::Completion shutdown2;
+  auto dispatcher2 = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+      fake_driver, {}, "d2", [&](fdf_dispatcher_t*) { shutdown2.Signal(); });
+  ASSERT_OK(dispatcher2.status_value());
+
+  libsync::Completion regular_task_ran;
+  ASSERT_OK(async::PostTask(dispatcher2->async_dispatcher(), [&] { regular_task_ran.Signal(); }));
+
+  // An always-on task must still execute while the regular task stays deferred.
+  libsync::Completion always_on_ran;
+  async_dispatcher_t* always_on = dispatcher2->GetAlwaysOnDispatcher()->async_dispatcher();
+  ASSERT_OK(async::PostTask(always_on, [&] { always_on_ran.Signal(); }));
+  ASSERT_OK(always_on_ran.Wait(zx::time::infinite()));
+
+  zx::nanosleep(zx::deadline_after(zx::msec(20)));
+  ASSERT_FALSE(regular_task_ran.signaled());
+
+  // Resuming the driver must run the deferred task on the newly created dispatcher.
+  fdf_env_driver_resume(fake_driver);
+  ASSERT_OK(regular_task_ran.Wait(zx::time::infinite()));
+
+  dispatcher1->ShutdownAsync();
+  dispatcher2->ShutdownAsync();
+  shutdown1.Wait();
+  shutdown2.Wait();
+}
+
+TEST_F(DispatcherTest, SuspendAsyncIsIdempotentWhenIdle) {
+  const void* fake_driver = CreateFakeDriver();
+  libsync::Completion shutdown_completion;
+  auto dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+      fake_driver, {}, "d", [&](fdf_dispatcher_t*) { shutdown_completion.Signal(); });
+  ASSERT_OK(dispatcher.status_value());
+
+  // Calling suspend twice when already suspended and idle completes both immediately.
+  ASSERT_NO_FATAL_FAILURE(SuspendDriverSync(fake_driver));
+  ASSERT_NO_FATAL_FAILURE(SuspendDriverSync(fake_driver));
+
+  fdf_env_driver_resume(fake_driver);
+  dispatcher->ShutdownAsync();
+  shutdown_completion.Wait();
+}
+
+TEST_F(DispatcherTest, SuspendAsyncChainsOverlappingCompleters) {
+  const void* fake_driver = CreateFakeDriver();
+  libsync::Completion shutdown_completion;
+  auto dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+      fake_driver, {}, "d", [&](fdf_dispatcher_t*) { shutdown_completion.Signal(); });
+  ASSERT_OK(dispatcher.status_value());
+
+  // Overlapping suspend calls while a power-managed task is running chain in FIFO order.
+  libsync::Completion task_started;
+  libsync::Completion allow_task_finish;
+  auto release_task = fit::defer([&] { allow_task_finish.Signal(); });
+  ASSERT_OK(async::PostTask(dispatcher->async_dispatcher(), [&] {
+    task_started.Signal();
+    allow_task_finish.Wait();
+  }));
+  ASSERT_OK(task_started.Wait(zx::time::infinite()));
+
+  fbl::Mutex order_lock;
+  std::vector<int> completion_order;
+  OrderedSuspendCompleter c1(1, &order_lock, &completion_order);
+  OrderedSuspendCompleter c2(2, &order_lock, &completion_order);
+  OrderedSuspendCompleter c3(3, &order_lock, &completion_order);
+
+  fdf_env_driver_suspend(fake_driver, &c1);
+  fdf_env_driver_suspend(fake_driver, &c2);
+  fdf_env_driver_suspend(fake_driver, &c3);
+
+  zx::nanosleep(zx::deadline_after(zx::msec(20)));
+  ASSERT_FALSE(c1.completed.signaled());
+  ASSERT_FALSE(c2.completed.signaled());
+  ASSERT_FALSE(c3.completed.signaled());
+
+  allow_task_finish.Signal();
+  ASSERT_OK(c1.completed.Wait(zx::time::infinite()));
+  ASSERT_OK(c2.completed.Wait(zx::time::infinite()));
+  ASSERT_OK(c3.completed.Wait(zx::time::infinite()));
+
+  {
+    fbl::AutoLock lock(&order_lock);
+    ASSERT_EQ(completion_order.size(), 3u);
+    EXPECT_EQ(completion_order[0], 1);
+    EXPECT_EQ(completion_order[1], 2);
+    EXPECT_EQ(completion_order[2], 3);
+  }
+
+  fdf_env_driver_resume(fake_driver);
+  dispatcher->ShutdownAsync();
+  shutdown_completion.Wait();
+}
+
+TEST_F(DispatcherTest, ResumeInvokesChainedSuspendCompleters) {
+  const void* fake_driver = CreateFakeDriver();
+  libsync::Completion shutdown_completion;
+  auto dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+      fake_driver, {}, "d", [&](fdf_dispatcher_t*) { shutdown_completion.Signal(); });
+  ASSERT_OK(dispatcher.status_value());
+
+  libsync::Completion task_started;
+  libsync::Completion allow_task_finish;
+  auto release_task = fit::defer([&] { allow_task_finish.Signal(); });
+  ASSERT_OK(async::PostTask(dispatcher->async_dispatcher(), [&] {
+    task_started.Signal();
+    allow_task_finish.Wait();
+  }));
+  ASSERT_OK(task_started.Wait(zx::time::infinite()));
+
+  fbl::Mutex order_lock;
+  std::vector<int> completion_order;
+  OrderedSuspendCompleter c1(1, &order_lock, &completion_order);
+  OrderedSuspendCompleter c2(2, &order_lock, &completion_order);
+
+  fdf_env_driver_suspend(fake_driver, &c1);
+  fdf_env_driver_suspend(fake_driver, &c2);
+  ASSERT_FALSE(c1.completed.signaled());
+  ASSERT_FALSE(c2.completed.signaled());
+
+  // Resuming before the in-flight task finishes must invoke all chained completers.
+  fdf_env_driver_resume(fake_driver);
+  ASSERT_OK(c1.completed.Wait(zx::time::infinite()));
+  ASSERT_OK(c2.completed.Wait(zx::time::infinite()));
+  {
+    fbl::AutoLock lock(&order_lock);
+    ASSERT_EQ(completion_order.size(), 2u);
+    EXPECT_EQ(completion_order[0], 1);
+    EXPECT_EQ(completion_order[1], 2);
+  }
+
+  allow_task_finish.Signal();
+
+  libsync::Completion post_resume_task;
+  ASSERT_OK(async::PostTask(dispatcher->async_dispatcher(), [&] { post_resume_task.Signal(); }));
+  ASSERT_OK(post_resume_task.Wait(zx::time::infinite()));
+
+  dispatcher->ShutdownAsync();
+  shutdown_completion.Wait();
+}
+
+TEST_F(DispatcherTest, DriverShutdownWhileSuspendedResetsSuspendedState) {
+  const void* fake_driver = CreateFakeDriver();
+
+  // SynchronizedDispatcher destroys its handle on scope exit rather than on shutdown, so
+  // dispatcher1 keeps DriverState alive across SetDriverShutdownComplete().
+  libsync::Completion shutdown1;
+  auto dispatcher1 = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+      fake_driver, {}, "d1", [&](fdf_dispatcher_t*) { shutdown1.Signal(); });
+  ASSERT_OK(dispatcher1.status_value());
+
+  ASSERT_NO_FATAL_FAILURE(SuspendDriverSync(fake_driver));
+
+  // Shut down the driver while suspended without destroying dispatcher1.
+  fdf_env::DriverShutdown driver_shutdown;
+  libsync::Completion driver_shutdown_completion;
+  ASSERT_OK(driver_shutdown.Begin(fake_driver, [&](const void* driver) {
+    ASSERT_EQ(driver, fake_driver);
+    driver_shutdown_completion.Signal();
+  }));
+  ASSERT_OK(shutdown1.Wait(zx::time::infinite()));
+  driver_shutdown_completion.Wait();
+
+  // Wait for SetDriverShutdownComplete() (which runs right after the driver shutdown observer)
+  // to clear driver_shutting_down_ and suspended_, while dispatcher1 keeps DriverState alive.
+  libsync::Completion shutdown2;
+  zx::result<fdf::SynchronizedDispatcher> dispatcher2 = zx::error(ZX_ERR_BAD_STATE);
+  while (true) {
+    dispatcher2 = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+        fake_driver, {}, "d2", [&](fdf_dispatcher_t*) { shutdown2.Signal(); });
+    if (dispatcher2.is_ok()) {
+      break;
+    }
+    ASSERT_EQ(dispatcher2.status_value(), ZX_ERR_BAD_STATE);
+    zx::nanosleep(zx::deadline_after(zx::msec(5)));
+  }
+  ASSERT_OK(dispatcher2.status_value());
+
+  // If DriverState::suspended_ had leaked across shutdown, dispatcher2 would start suspended
+  // and this power-managed task would never execute.
+  libsync::Completion task_ran;
+  ASSERT_OK(async::PostTask(dispatcher2->async_dispatcher(), [&] { task_ran.Signal(); }));
+  ASSERT_OK(task_ran.Wait(zx::time::infinite()));
+
+  dispatcher2->ShutdownAsync();
   shutdown2.Wait();
 }

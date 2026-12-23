@@ -263,11 +263,33 @@ void fdf_env_register_resume_requester(const void* driver, fdf_env_resume_reques
 
 /// Asynchronously suspends the dispatchers owned by the driver.
 /// The runtime will stop accepting new work and drain existing work before calling the completer.
+///
+/// New dispatchers created for the driver while it is suspended start in the suspended state
+/// until |fdf_env_driver_resume| is called. Suspended state is only tracked while the driver has
+/// at least one non-destroyed dispatcher; if the driver has no dispatchers, the completer is
+/// invoked immediately and suspended state is not retained for dispatchers created later. Calling
+/// |fdf_env_driver_suspend| when the driver is already suspended is idempotent: if no
+/// power-managed tasks are executing the completer is invoked immediately, and overlapping suspend
+/// completers are chained and all invoked once the in-flight tasks drain (or upon
+/// |fdf_env_driver_resume|).
+///
+/// Callers must serialize calls to |fdf_env_driver_suspend| and |fdf_env_driver_resume| for a
+/// given driver so that suspend and resume transitions do not race across threads, and must not
+/// call either reentrantly for the same driver from a suspend completer or resume requester
+/// callback.
 void fdf_env_driver_suspend(const void* driver, fdf_env_suspend_completer_t* completer)
     ZX_AVAILABLE_SINCE(32);
 
 /// Resumes the dispatchers owned by the driver.
 /// The runtime will move pending callbacks back to the main queue and start accepting new work.
+/// Any pending or chained suspend completers from an in-progress |fdf_env_driver_suspend| are
+/// guaranteed to be invoked rather than dropped. A completer already triggered by a concurrently
+/// finishing task may still be in flight when this returns; callers must retain completer state
+/// until the handler runs.
+///
+/// Callers must serialize calls to |fdf_env_driver_suspend| and |fdf_env_driver_resume| for a
+/// given driver, and must not call either reentrantly for the same driver from a suspend completer
+/// or resume requester callback.
 void fdf_env_driver_resume(const void* driver) ZX_AVAILABLE_SINCE(32);
 
 typedef uint32_t fdf_dispatcher_state_t;

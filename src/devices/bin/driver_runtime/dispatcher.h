@@ -13,6 +13,7 @@
 
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include <fbl/auto_lock.h>
 #include <fbl/condition_variable.h>
@@ -121,6 +122,7 @@ class Dispatcher : public DispatcherInterface,
   fdf_dispatcher_t* to_fdf_dispatcher() {
     return static_cast<fdf_dispatcher_t*>(static_cast<DispatcherInterface*>(this));
   }
+  void SetInitialSuspendedState();
   void SuspendAsync(fit::closure completion_callback);
   void Resume();
   // Sets |requester| on this dispatcher after draining any in-flight invocations of the previous
@@ -485,7 +487,7 @@ class Dispatcher : public DispatcherInterface,
   // Notified when |in_flight_resume_requests_| drops to 0.
   fbl::ConditionVariable resume_requester_idle_event_ __TA_GUARDED(&callback_lock_);
 
-  fit::closure suspend_completion_callback_ __TA_GUARDED(&callback_lock_);
+  std::vector<fit::closure> suspend_completion_callbacks_ __TA_GUARDED(&callback_lock_);
 
   // If a call to |Destroy| has been made, this will store the name of the dispatcher that made the
   // call.
