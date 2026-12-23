@@ -15,6 +15,8 @@ use fuchsia_async::{LocalExecutor, LocalExecutorBuilder};
 
 use fxfs::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem};
 use fxfs::fsck::{FsckOptions, fsck_volume_with_options};
+use fxfs::object_handle::INVALID_OBJECT_ID;
+use fxfs::object_store::directory::{ReplacedChild, replace_child};
 use fxfs::object_store::journal::super_block::SuperBlockInstance;
 use fxfs::object_store::volume::root_volume as fxfs_root_volume;
 use fxfs::object_store::{Directory, HandleOptions, ObjectStore};
@@ -117,7 +119,7 @@ async fn test_fxfs_migration_at_offset(offset: u64) {
     let start_block = offset / block_size;
     let num_blocks = device.block_count() - start_block;
 
-    let original_superblock = {
+    let (original_superblock, original_max_ino) = {
         let ranged_device = Arc::new(
             RangedDevice::new(
                 device.clone(),
@@ -126,7 +128,7 @@ async fn test_fxfs_migration_at_offset(offset: u64) {
             .expect("create ranged device"),
         );
         let f2fs = F2fsReader::open_device(ranged_device).await.expect("f2fs open ok");
-        (*f2fs.superblock()).clone()
+        ((*f2fs.superblock()).clone(), f2fs.max_ino())
     };
 
     let block_server_clone = block_server.clone();
@@ -204,6 +206,10 @@ async fn test_fxfs_migration_at_offset(offset: u64) {
     let root_directory =
         Directory::open(&vol, vol.root_directory_object_id()).await.expect("open failed");
     let ino = original_superblock.root_ino;
+    assert_eq!(vol.root_directory_object_id(), ino as u64);
+    assert_eq!(vol.graveyard_directory_object_id(), original_max_ino as u64 + 1);
+    assert_ne!(vol.graveyard_directory_object_id(), vol.root_directory_object_id());
+    assert!(u32::try_from(vol.graveyard_directory_object_id()).is_ok());
 
     // Note that we can't check file contents in this test as we haven't given fxfs encryption keys.
     let check_file_contents = false;
@@ -668,7 +674,9 @@ async fn test_migrate_preserves_short_noinline_symlink_block() {
             "userdata",
             NewChildStoreOptions {
                 options: StoreOptions { crypt: Some(crypt), ..StoreOptions::default() },
-                reserve_32bit_object_ids: true,
+                low_32_bit_object_ids: true,
+                root_directory_object_id: NonZero::new(dir_ino as u64),
+                graveyard_directory_object_id: NonZero::new(f2fs.max_ino() as u64 + 1),
                 ..NewChildStoreOptions::default()
             },
         )
@@ -753,7 +761,9 @@ async fn test_migrate_preserves_and_verifies_symlink_attributes() {
             "userdata",
             NewChildStoreOptions {
                 options: StoreOptions { crypt: Some(crypt), ..StoreOptions::default() },
-                reserve_32bit_object_ids: true,
+                low_32_bit_object_ids: true,
+                root_directory_object_id: NonZero::new(dir_ino as u64),
+                graveyard_directory_object_id: NonZero::new(f2fs.max_ino() as u64 + 1),
                 ..NewChildStoreOptions::default()
             },
         )
@@ -866,7 +876,11 @@ fn connect_crypt(
     }
 }
 
-async fn new_empty_test_fxfs(crypt: Arc<dyn Crypt>) -> (OpenFxFilesystem, Arc<ObjectStore>) {
+async fn new_empty_test_fxfs(
+    crypt: Arc<dyn Crypt>,
+    root_directory_object_id: Option<NonZero<u64>>,
+    graveyard_directory_object_id: Option<NonZero<u64>>,
+) -> (OpenFxFilesystem, Arc<ObjectStore>) {
     let fxfs =
         FxFilesystem::new_empty(DeviceHolder::new(FakeDevice::new(8192, F2FS_BLOCK_SIZE as u32)))
             .await
@@ -878,7 +892,9 @@ async fn new_empty_test_fxfs(crypt: Arc<dyn Crypt>) -> (OpenFxFilesystem, Arc<Ob
             "userdata",
             NewChildStoreOptions {
                 options: StoreOptions { crypt: Some(crypt), ..StoreOptions::default() },
-                reserve_32bit_object_ids: true,
+                low_32_bit_object_ids: true,
+                root_directory_object_id,
+                graveyard_directory_object_id,
                 ..NewChildStoreOptions::default()
             },
         )
@@ -1086,7 +1102,12 @@ async fn test_verify_detects_xattr_errors() {
 
     let crypt_service = Arc::new(CryptService::new(&[0; 32], &[1; 32], None));
     let crypt = connect_crypt(&crypt_service, None);
-    let (mut fxfs, vol) = new_empty_test_fxfs(crypt).await;
+    let (mut fxfs, vol) = new_empty_test_fxfs(
+        crypt,
+        NonZero::new(dir_ino as u64),
+        NonZero::new(f2fs.max_ino() as u64 + 1),
+    )
+    .await;
 
     let root_dir =
         Directory::open_unchecked(vol.clone(), vol.root_directory_object_id(), DirType::Normal);
@@ -1228,7 +1249,7 @@ async fn test_verify_detects_xattr_errors() {
 async fn test_migrate_rejects_duplicate_xattrs() {
     let crypt_service = Arc::new(CryptService::new(&[0; 32], &[1; 32], None));
     let crypt = connect_crypt(&crypt_service, None);
-    let (fxfs, vol) = new_empty_test_fxfs(crypt).await;
+    let (fxfs, vol) = new_empty_test_fxfs(crypt, None, None).await;
 
     let xattrs = vec![
         XattrEntry {
@@ -1265,4 +1286,344 @@ async fn test_migrate_rejects_duplicate_xattrs() {
     assert!(xattrs_to_copy.is_empty());
 
     fxfs.close().await.expect("close fxfs");
+}
+
+#[fuchsia::test]
+async fn test_fxfs_migration_root_graveyard_and_post_migration_writes() {
+    let block_server = create_device_with_image_at_offset("/pkg/testdata/f2fs.img.zst", 0);
+
+    // Collect every F2FS inode in the source image before migration so we can verify
+    // non-collision with the graveyard and post-migration allocations.
+    let (root_ino, max_ino, uuid, migrated_inodes) = {
+        let inspect_device = Arc::new(connect_block_device(&block_server, true).await);
+        let f2fs = F2fsReader::open_device(inspect_device).await.expect("f2fs open ok");
+        let root_ino = f2fs.root_ino();
+        let max_ino = f2fs.max_ino();
+        let uuid = f2fs.superblock().uuid;
+        let mut inodes = HashSet::from([root_ino]);
+        let mut stack = vec![root_ino];
+        while let Some(dir_ino) = stack.pop() {
+            for entry in f2fs.readdir(dir_ino).await.expect("readdir") {
+                if entry.file_type == FileType::Socket {
+                    continue;
+                }
+                if inodes.insert(entry.ino) && entry.file_type == FileType::Directory {
+                    stack.push(entry.ino);
+                }
+            }
+        }
+        (root_ino, max_ino, uuid, inodes)
+    };
+
+    let block_server_clone = block_server.clone();
+    let (insecure_inline_crypto_proxy, server) =
+        fidl::endpoints::create_sync_proxy::<DeviceMarker>();
+    std::thread::spawn(move || {
+        LocalExecutor::default().run_singlethreaded(async {
+            block_server_clone.connect_insecure_inline_encryption_server(server, uuid).await
+        })
+    });
+
+    let crypt_service =
+        Arc::new(CryptService::new(&[0; 32], &[1; 32], Some(insecure_inline_crypto_proxy)));
+    let crypt = connect_crypt(&crypt_service, None);
+
+    let migrate_dev = connect_block_device(&block_server, false).await;
+    Box::pin(migrate_device(0, DeviceHolder::new(migrate_dev), crypt.clone()))
+        .await
+        .expect("migrate_device");
+
+    // Reopen read-write so we can verify root/graveyard IDs and create/unlink post-migration
+    // objects in the migrated volume.
+    let rw_device = DeviceHolder::new(connect_block_device(&block_server, false).await);
+    let fxfs = FxFilesystem::open(rw_device).await.expect("open rw fxfs");
+    let root_vol = fxfs_root_volume(fxfs.clone()).await.expect("Opening root volume");
+    let vol = root_vol
+        .volume("userdata", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
+        .await
+        .expect("Opening volume");
+
+    assert_eq!(vol.root_directory_object_id(), root_ino as u64);
+    let graveyard_id = vol.graveyard_directory_object_id();
+    assert_eq!(graveyard_id, max_ino as u64 + 1);
+    assert!(u32::try_from(graveyard_id).is_ok());
+    assert!(!migrated_inodes.contains(&(graveyard_id as u32)));
+    assert!(matches!(
+        vol.tree().find_value(&ObjectKey::object(graveyard_id)).await.expect("find graveyard"),
+        Some(ObjectValue::Object { kind: ObjectKind::Graveyard, .. })
+    ));
+
+    let root_dir = Directory::open(&vol, vol.root_directory_object_id()).await.expect("open root");
+    let mut created_ids = HashSet::new();
+    let mut first_file_id = INVALID_OBJECT_ID;
+    for i in 0..8 {
+        let mut transaction = vol
+            .new_transaction(
+                lock_keys![LockKey::object(vol.store_object_id(), root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction");
+        let handle = root_dir
+            .create_child_file(&mut transaction, &format!("post_migration_file_{i}"))
+            .await
+            .expect("create_child_file");
+        transaction.commit().await.expect("commit");
+        let oid = handle.object_id();
+        assert!(u32::try_from(oid).is_ok(), "post-migration object ID {oid} must fit in 32 bits");
+        assert_ne!(oid, graveyard_id);
+        assert!(!migrated_inodes.contains(&(oid as u32)));
+        assert!(created_ids.insert(oid));
+        if i == 0 {
+            first_file_id = oid;
+        }
+    }
+
+    // Create a post-migration directory and unlink one of the new files to exercise the graveyard.
+    let new_dir_id = {
+        let mut transaction = vol
+            .new_transaction(
+                lock_keys![LockKey::object(vol.store_object_id(), root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction");
+        let dir = root_dir
+            .create_child_dir(&mut transaction, "post_migration_dir")
+            .await
+            .expect("create_child_dir");
+        transaction.commit().await.expect("commit");
+        dir.object_id()
+    };
+    assert!(u32::try_from(new_dir_id).is_ok());
+    assert_ne!(new_dir_id, graveyard_id);
+    assert!(!migrated_inodes.contains(&(new_dir_id as u32)));
+    assert!(created_ids.insert(new_dir_id));
+
+    let unlinked_id = {
+        let mut transaction = vol
+            .new_transaction(
+                lock_keys![
+                    LockKey::object(vol.store_object_id(), root_dir.object_id()),
+                    LockKey::object(vol.store_object_id(), first_file_id),
+                ],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction");
+        let replaced = replace_child(&mut transaction, None, (&root_dir, "post_migration_file_0"))
+            .await
+            .expect("unlink post_migration_file_0");
+        transaction.commit().await.expect("commit unlink");
+        match replaced {
+            ReplacedChild::Object(id) => id,
+            other => panic!("expected unlinked file moved to graveyard, got {other:?}"),
+        }
+    };
+    assert_eq!(unlinked_id, first_file_id);
+    fxfs.graveyard().queue_tombstone_object(vol.store_object_id(), unlinked_id);
+    fxfs.graveyard().flush().await;
+
+    fsck_volume_with_options(
+        &fxfs,
+        &FsckOptions { fail_on_warning: true, ..Default::default() },
+        vol.store_object_id(),
+        Some(crypt.clone()),
+    )
+    .await
+    .expect("fsck volume after post-migration writes");
+
+    drop(root_dir);
+    drop(vol);
+    drop(root_vol);
+    fxfs.close().await.expect("close rw fxfs");
+}
+
+#[fuchsia::test]
+async fn test_migrate_rejects_object_id_collisions() {
+    let block_server = create_device_with_image_at_offset("/pkg/testdata/f2fs.img.zst", 0);
+    let ro_device = Arc::new(connect_block_device(&block_server, true).await);
+    let image_size = ro_device.size();
+    let f2fs = F2fsReader::open_device(ro_device).await.expect("f2fs open ok");
+    let a_ino = recurse_resolve_f2fs(&f2fs, f2fs.root_ino(), "a").await;
+    let c_ino = recurse_resolve_f2fs(&f2fs, f2fs.root_ino(), "a/b/c").await;
+    let regular_ino = recurse_resolve_f2fs(&f2fs, c_ino, "regular").await;
+    let graveyard_safe = NonZero::new(f2fs.max_ino() as u64 + 1);
+
+    let crypt_service = Arc::new(CryptService::new(&[0; 32], &[1; 32], None));
+
+    let new_image_builder_fxfs =
+        |root_directory_object_id: Option<NonZero<u64>>,
+         graveyard_directory_object_id: Option<NonZero<u64>>| {
+            let crypt = connect_crypt(&crypt_service, None);
+            async move {
+                let vmo = zx::Vmo::create(image_size).expect("create sparse vmo");
+                let server = Arc::new(
+                    VmoBackedServer::from_vmo(F2FS_BLOCK_SIZE as u32, vmo)
+                        .expect("create VmoBackedServer"),
+                );
+                let fxfs = FxFilesystemBuilder::new()
+                    .trim_config(None)
+                    .image_builder_mode(Some(SuperBlockInstance::B))
+                    .format(DeviceHolder::new(connect_block_device(&server, false).await))
+                    .await
+                    .expect("format fxfs");
+                let vol = fxfs_root_volume(fxfs.clone())
+                    .await
+                    .expect("root volume")
+                    .new_volume(
+                        "userdata",
+                        NewChildStoreOptions {
+                            options: StoreOptions { crypt: Some(crypt), ..StoreOptions::default() },
+                            low_32_bit_object_ids: true,
+                            root_directory_object_id,
+                            graveyard_directory_object_id,
+                            ..NewChildStoreOptions::default()
+                        },
+                    )
+                    .await
+                    .expect("new volume");
+                (server, fxfs, vol)
+            }
+        };
+
+    // 1. Graveyard collision: a migrated entry matches the volume's graveyard object ID.
+    {
+        let (_server, mut fxfs, vol) =
+            new_image_builder_fxfs(NonZero::new(c_ino as u64), NonZero::new(regular_ino as u64))
+                .await;
+        let root_dir =
+            Directory::open_unchecked(vol.clone(), vol.root_directory_object_id(), DirType::Normal);
+        let err = migrate(
+            0,
+            &f2fs,
+            &mut fxfs,
+            c_ino,
+            root_dir,
+            &mut HashSet::new(),
+            &mut Vec::new(),
+            &mut HashSet::new(),
+            |_| {},
+        )
+        .await
+        .expect_err("migrate must reject graveyard object ID collision");
+        assert!(
+            format!("{err:#}").contains("collides with graveyard object ID"),
+            "unexpected error: {err:#}"
+        );
+        drop(vol);
+        fxfs.enable_allocations();
+        fxfs.close().await.expect("close fxfs");
+    }
+
+    // 2. Nested root collision: caller passes a root directory whose object ID differs from `ino`
+    //    and matches a file inside a nested subdirectory (`a/b/c/regular`).
+    {
+        let (_server, mut fxfs, vol) =
+            new_image_builder_fxfs(NonZero::new(regular_ino as u64), graveyard_safe).await;
+        let root_dir =
+            Directory::open_unchecked(vol.clone(), vol.root_directory_object_id(), DirType::Normal);
+        let err = migrate(
+            0,
+            &f2fs,
+            &mut fxfs,
+            a_ino,
+            root_dir,
+            &mut HashSet::new(),
+            &mut Vec::new(),
+            &mut HashSet::new(),
+            |_| {},
+        )
+        .await
+        .expect_err("migrate must reject nested root directory object ID collision");
+        assert!(
+            format!("{err:#}").contains("collides with root directory"),
+            "unexpected error: {err:#}"
+        );
+        drop(vol);
+        fxfs.enable_allocations();
+        fxfs.close().await.expect("close fxfs");
+    }
+
+    // 3. Parent directory collision: a corrupt subdirectory entry points back to its own parent
+    //    directory (`large_dir2` -> self), distinct from `root_ino` and `root_dir_object_id`.
+    {
+        let rw_device: Arc<dyn Device> = Arc::new(connect_block_device(&block_server, false).await);
+        let large_dir2_ino = recurse_resolve_f2fs(&f2fs, f2fs.root_ino(), "large_dir2").await;
+        let large_dir2_entries = f2fs.readdir(large_dir2_ino).await.expect("readdir large_dir2");
+        assert_eq!(large_dir2_entries.len(), 1);
+        let child_ino = large_dir2_entries[0].ino;
+        let large_dir2_inode = f2fs.read_inode(large_dir2_ino).await.expect("read large_dir2");
+
+        // Patch the single active RawDirEntry in large_dir2's DentryBlock to reference
+        // `large_dir2_ino` itself. DentryBlock layout: 27-byte bitmap, 3-byte reserved,
+        // 214 x 11-byte RawDirEntry (ino at offset 4..8 within each entry).
+        const DENTRY_ARRAY_OFFSET: usize = 30;
+        const RAW_DENTRY_SIZE: usize = 11;
+        const RAW_DENTRY_INO_OFFSET: usize = 4;
+        const NUM_DENTRIES: usize = 214;
+        let mut patched = false;
+        'outer: for extent in large_dir2_inode.data_blocks() {
+            for i in 0..extent.length {
+                let block_addr = extent.physical_block_num + i;
+                let byte_offset = block_addr as u64 * F2FS_BLOCK_SIZE as u64;
+                let mut buf = rw_device.allocate_buffer(F2FS_BLOCK_SIZE).await;
+                rw_device.read(byte_offset, buf.as_mut()).await.expect("read dentry block");
+                let mut data = buf.to_vec();
+                for slot in 0..NUM_DENTRIES {
+                    if (data[slot / 8] >> (slot % 8)) & 1 == 0 {
+                        continue;
+                    }
+                    let ino_off =
+                        DENTRY_ARRAY_OFFSET + slot * RAW_DENTRY_SIZE + RAW_DENTRY_INO_OFFSET;
+                    let ino = u32::from_le_bytes(data[ino_off..ino_off + 4].try_into().unwrap());
+                    if ino == child_ino {
+                        data[ino_off..ino_off + 4].copy_from_slice(&large_dir2_ino.to_le_bytes());
+                        buf.copy_from_slice(&data);
+                        rw_device
+                            .write(byte_offset, buf.as_ref())
+                            .await
+                            .expect("write patched dentry block");
+                        patched = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        assert!(patched, "failed to locate large_dir2 child dentry");
+
+        let corrupt_f2fs =
+            F2fsReader::open_device(rw_device).await.expect("open patched f2fs image");
+        let patched_entries =
+            corrupt_f2fs.readdir(large_dir2_ino).await.expect("readdir patched large_dir2");
+        assert_eq!(patched_entries.len(), 1);
+        assert_eq!(patched_entries[0].ino, large_dir2_ino);
+
+        let (_server, mut fxfs, vol) =
+            new_image_builder_fxfs(NonZero::new(corrupt_f2fs.root_ino() as u64), graveyard_safe)
+                .await;
+        let root_dir =
+            Directory::open_unchecked(vol.clone(), vol.root_directory_object_id(), DirType::Normal);
+        let err = migrate(
+            0,
+            &corrupt_f2fs,
+            &mut fxfs,
+            corrupt_f2fs.root_ino(),
+            root_dir,
+            &mut HashSet::new(),
+            &mut Vec::new(),
+            &mut HashSet::new(),
+            |_| {},
+        )
+        .await
+        .expect_err("migrate must reject self-referential parent directory entry");
+        assert!(
+            format!("{err:#}").contains("references its parent directory"),
+            "unexpected error: {err:#}"
+        );
+        drop(corrupt_f2fs);
+        drop(vol);
+        fxfs.enable_allocations();
+        fxfs.close().await.expect("close fxfs");
+    }
 }

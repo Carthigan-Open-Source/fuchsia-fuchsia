@@ -391,10 +391,12 @@ impl F2fsReader {
         self.superblock.root_ino
     }
 
-    /// Gives the maximum addressable inode. This can be used to ensure we don't have namespace
-    /// collisions when building hybrid images.
+    /// Gives the maximum addressable inode (inclusive), bounded by both the NAT bitmap capacity
+    /// and the NAT segment region size (excluding `nat_journal`). Returns 0 if no NAT blocks are
+    /// addressable. Callers assigning object IDs above this value must still reject collisions
+    /// with entries from `nat_journal`.
     pub fn max_ino(&self) -> u32 {
-        (self.checkpoint.nat_bitmap.len() * 8) as u32
+        self.nat.max_nid()
     }
 
     /// Registers a new main key.
@@ -1396,5 +1398,27 @@ mod test {
         inode.header.mode = Mode::from_bits_retain(0o120000);
         inode.header.size = 4;
         assert!(f2fs.read_raw_symlink(&inode).await.is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_max_ino() {
+        let f2fs = F2fsReader::open_device(Arc::new(open_f2fs_test_image())).await.expect("open");
+        let bitmap_blocks = (f2fs.checkpoint().nat_bitmap.len() as u64) * 8;
+        let region_blocks =
+            (f2fs.superblock().segment_count_nat as u64 / 2) * (BLOCKS_PER_SEGMENT as u64);
+        let expected_max_ino =
+            (bitmap_blocks.min(region_blocks) * crate::nat::NAT_ENTRY_PER_BLOCK as u64 - 1) as u32;
+        assert_eq!(f2fs.max_ino(), expected_max_ino);
+
+        // Every real inode in the test image (including the 2001 entries under `/large_dir`)
+        // must be within `max_ino()`.
+        let large_dir = resolve_inode_path(&f2fs, "/large_dir").await.expect("resolve large_dir");
+        let entries = f2fs.readdir(large_dir).await.expect("readdir large_dir");
+        assert!(entries.iter().any(|e| e.ino as usize > f2fs.checkpoint().nat_bitmap.len() * 8));
+        for entry in &entries {
+            assert!(entry.ino <= f2fs.max_ino());
+        }
+        assert!(f2fs.nat().get_nat_block_for_entry(f2fs.max_ino()).is_ok());
+        assert!(f2fs.nat().get_nat_block_for_entry(f2fs.max_ino() + 1).is_err());
     }
 }

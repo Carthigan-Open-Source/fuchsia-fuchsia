@@ -91,6 +91,19 @@ impl Nat {
             .ok_or_else(|| anyhow!("NAT block address overflow for nid {nid}"))
     }
 
+    /// Returns the maximum addressable node ID (inclusive), bounded by both the NAT bitmap
+    /// capacity and the NAT segment region size (excluding `nat_journal`). Returns 0 if no NAT
+    /// blocks are addressable.
+    pub fn max_nid(&self) -> u32 {
+        let bitmap_blocks = (self.nat_bitmap.len() as u64).saturating_mul(8);
+        // NAT uses A/B segment pairs, so half of the NAT segments are active at any time.
+        let region_blocks = (self.nat_block_count as u64 / (2 * BLOCKS_PER_SEGMENT as u64))
+            .saturating_mul(BLOCKS_PER_SEGMENT as u64);
+        let usable_blocks = bitmap_blocks.min(region_blocks);
+        let total_entries = usable_blocks.saturating_mul(NAT_ENTRY_PER_BLOCK as u64);
+        total_entries.saturating_sub(1).min(u32::MAX as u64) as u32
+    }
+
     /// Returns the offset within the block containing 'nid'.
     pub fn get_nat_block_offset_for_entry(&self, nid: u32) -> usize {
         (nid as usize % NAT_ENTRY_PER_BLOCK) * std::mem::size_of::<RawNatEntry>()
@@ -164,5 +177,32 @@ mod tests {
         // Address wraparound near u32::MAX must fail rather than wrapping to block 0.
         let wrapping_nat = Nat::new(0xFFFF_FF00, 2, vec![0u8; 64], HashMap::new());
         assert!(wrapping_nat.get_nat_block_for_entry((256 * NAT_ENTRY_PER_BLOCK) as u32).is_err());
+    }
+
+    #[fuchsia::test]
+    fn test_nat_max_nid() {
+        let expected_two_seg = (BLOCKS_PER_SEGMENT * NAT_ENTRY_PER_BLOCK - 1) as u32;
+
+        // Standard 2-segment NAT (1 active segment = 512 blocks = 64 bitmap bytes).
+        let nat = Nat::new(2560, 2, vec![0u8; 64], HashMap::new());
+        assert_eq!(nat.max_nid(), expected_two_seg);
+        assert!(nat.get_nat_block_for_entry(nat.max_nid()).is_ok());
+        assert!(nat.get_nat_block_for_entry(nat.max_nid() + 1).is_err());
+
+        // Oversized bitmap must still be bounded by segment_count_nat.
+        let oversized = Nat::new(2560, 2, vec![0u8; 128], HashMap::new());
+        assert_eq!(oversized.max_nid(), expected_two_seg);
+        assert!(oversized.get_nat_block_for_entry(oversized.max_nid()).is_ok());
+        assert!(oversized.get_nat_block_for_entry(oversized.max_nid() + 1).is_err());
+
+        // Undersized bitmap must bound max_nid below segment_count_nat.
+        let undersized = Nat::new(2560, 4, vec![0u8; 64], HashMap::new());
+        assert_eq!(undersized.max_nid(), expected_two_seg);
+        assert!(undersized.get_nat_block_for_entry(undersized.max_nid()).is_ok());
+        assert!(undersized.get_nat_block_for_entry(undersized.max_nid() + 1).is_err());
+
+        // Empty bitmap yields 0 without underflow.
+        let empty = Nat::new(2560, 2, vec![], HashMap::new());
+        assert_eq!(empty.max_nid(), 0);
     }
 }
