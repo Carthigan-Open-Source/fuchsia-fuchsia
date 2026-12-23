@@ -590,7 +590,7 @@ def _discover_peer_ipv6s_via_ffx_mdns(
 ) -> Sequence[str]:
     """Discover peer link-local IPv6 on `host_iface` via CDC mDNS (`ffx`).
 
-    Invokes `ffx --strict --direct target list --no-usb --no-probe --allow-addrs ip6`
+    Invokes `ffx --strict target list --no-usb --no-probe --allow-addrs ip6`
     directly via subprocess so discovery works even when `dut.ffx` is marked
     unavailable (for example, on a VSOCK-booted target switched to CDC-only).
     """
@@ -624,7 +624,6 @@ def _discover_peer_ipv6s_via_ffx_mdns(
                 "json",
                 "-o",
                 log_file,
-                "--direct",
                 "-c",
                 json.dumps(base_cfg),
                 "target",
