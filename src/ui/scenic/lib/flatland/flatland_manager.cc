@@ -85,11 +85,15 @@ std::optional<scheduling::SessionId> FlatlandManager::CreateFlatland(
     fidl::ServerEnd<fuchsia_ui_composition::Flatland> request, const FlatlandConfig& config) {
   utils::CheckIsOnMainThread();
 
-  if (config.use_trusted_flatland_api) {
-    return CreateTrustedFlatland(std::move(request), config);
-  } else {
-    return CreateUntrustedFlatland(std::move(request), config);
+  std::optional<scheduling::SessionId> id =
+      config.use_trusted_flatland_api ? CreateTrustedFlatland(std::move(request), config)
+                                      : CreateUntrustedFlatland(std::move(request), config);
+  if (id.has_value() && config.skips_on_frame_presented) {
+    // `CreateFlatland()` runs on the main thread, and every present reaches the scheduler through a
+    // main-thread task that cannot run before it returns.
+    flatland_presenter_->SetSessionSkipsOnFramePresented(*id);
   }
+  return id;
 }
 
 std::optional<scheduling::SessionId> FlatlandManager::CreateTrustedFlatland(
@@ -437,6 +441,8 @@ void FlatlandManager::SendFramePresented(
 
   if (instance->impl->config().skips_on_frame_presented) {
     // This Flatland session has opted out of `-> OnFramePresented` events.
+    // `DefaultFrameScheduler` normally drops opted-out sessions before this point; this check keeps
+    // the opt-out for presenters and tests that do not.
     return;
   }
 

@@ -20,14 +20,20 @@ class MockFlatlandPresenter : public FlatlandPresenter {
               (zx::time requested_presentation_time, scheduling::SchedulingIdPair id_pair,
                bool squashable, std::vector<zx::event> release_fences,
                std::vector<zx::counter> release_counters, std::vector<zx::counter> present_fences,
-               bool schedule_asap));
+               bool schedule_asap),
+              (override));
   MOCK_METHOD(void, NotifyExpectedPresent,
               (scheduling::SessionId session_id, zx::time expected_present_time,
-               zx::duration frame_interval, bool schedule_asap));
-  MOCK_METHOD(std::vector<scheduling::FuturePresentationInfo>, GetFuturePresentationInfos, ());
+               zx::duration frame_interval, bool schedule_asap),
+              (override));
+  MOCK_METHOD(std::vector<scheduling::FuturePresentationInfo>, GetFuturePresentationInfos, (),
+              (override));
+  MOCK_METHOD(void, SetSessionSkipsOnFramePresented, (scheduling::SessionId session_id),
+              (override));
   MOCK_METHOD(void, RemoveSession,
               (scheduling::SessionId session_id, std::vector<zx::event> release_fences,
-               std::vector<zx::counter> release_counters));
+               std::vector<zx::counter> release_counters),
+              (override));
 };
 
 }  // namespace flatland

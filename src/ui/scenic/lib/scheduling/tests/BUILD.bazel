@@ -36,6 +36,7 @@ fx_cc_test_binary(
         "//src/ui/scenic/lib/scheduling:vsync_timing",
         "//src/ui/scenic/lib/utils",
         "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/trace-test-utils",
         "@com_google_googletest//:gtest",
     ],
 )
