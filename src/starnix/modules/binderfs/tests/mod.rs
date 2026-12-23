@@ -182,6 +182,15 @@ fn set_task_selinux_context(task: &CurrentTask, context: &CStr) {
     task.set_creds(creds);
 }
 
+/// Clones a sibling thread in `task`'s thread group for binder unit tests.
+fn clone_sibling_task(task: &CurrentTask) -> AutoReleasableTask {
+    let clone_flags = (starnix_uapi::CLONE_VM
+        | starnix_uapi::CLONE_THREAD
+        | starnix_uapi::CLONE_SIGHAND
+        | starnix_uapi::CLONE_FILES) as u64;
+    task.clone_task_for_test(clone_flags, None)
+}
+
 /// Simulates an mmap call on the binder driver, setting up shared memory between the driver and
 /// `proc`.
 fn mmap_shared_memory(driver: &BinderDriver, current_task: &CurrentTask, proc: &BinderProcess) {

@@ -12,6 +12,13 @@
         {
             type: "expect_failure",
             matchers: [
+                // See https://fxbug.dev/598702678: Starnix matches Linux `rust_binder` semantics,
+                // rejecting cross-process `BINDER_WRITE_READ` ioctls with `EINVAL` (these legacy
+                // C-binder tests rely on cross-process binder FD impersonation).
+                "binder/001",
+                "binder/004",
+                "binder/008",
+
                 // See https://fxbug.dev/398662840: Starnix cgroupfs does not implement
                 // `cgroup_seclabel` label inheritance. Must pass if/when implemented.
                 "cgroupfs_label/001",

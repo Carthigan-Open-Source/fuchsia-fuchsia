@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::{BinderProcessFixture, register_binder_object};
+use super::{BinderProcessFixture, clone_sibling_task, register_binder_object};
 use crate::binder::BinderDevice;
 use crate::objects::{BinderObject, BinderObjectFlags, RefCountActions};
 use crate::process::BinderProcess;
@@ -463,7 +463,7 @@ async fn enqueue_non_terminal_commands_stale_available_threads_fallback() {
         // Populate `available_threads` with both a dead `WeakRef` and a live thread that is
         // not currently blocked in `begin_wait()`. `unregister_thread` removes the thread's
         // entry from `available_threads`, so push `dead_weak` after unregistering it.
-        let dead_task = create_task(kernel, "dead_binder_worker");
+        let dead_task = clone_sibling_task(proc.task());
         let dead_thread =
             proc.proc.find_or_register_thread(&dead_task.task).expect("register dead_thread");
         let dead_weak = dead_thread.weak_self.clone();
@@ -592,7 +592,7 @@ async fn enqueue_command_skips_dead_available_thread_entries() {
 
         // Queue a dead WeakRef on top of the receiver thread. `unregister_thread` removes the
         // entry of the thread that it releases, so queue it once the thread is released.
-        let dead_task = create_task(kernel, "dead");
+        let dead_task = clone_sibling_task(receiver.task());
         let dead = receiver.proc.find_or_register_thread(&dead_task.task).expect("register");
         let dead_weak = dead.weak_self.clone();
         dead.release(kernel);
@@ -635,7 +635,7 @@ async fn enqueue_command_prefers_most_recently_available_thread() {
         // first command.
         receiver.thread.lock().registration = RegistrationState::Main;
         let first_guard = receiver.thread.lock().begin_wait();
-        let second_task = create_task(kernel, "second");
+        let second_task = clone_sibling_task(receiver.task());
         let second = receiver.proc.find_or_register_thread(&second_task.task).expect("register");
         second.lock().registration = RegistrationState::Main;
         let second_guard = second.lock().begin_wait();

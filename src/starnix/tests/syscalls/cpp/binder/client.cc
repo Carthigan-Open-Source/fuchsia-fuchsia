@@ -42,30 +42,26 @@ void ClientBehavior(std::string_view binder_dir, test_helper::Poker completed) {
 
   const TransactionWriteBuffer get_handle_write_buffer = {
       .command = BC_TRANSACTION,
-      .data =
-          {
-              .target =
-                  {
-                      .handle = kServiceManagerHandle,
-                  },
-              .cookie = 0,
-              .code = kGetService,
-              .flags = TF_ACCEPT_FDS,
-              .data_size = 0,
-              .offsets_size = 0,
-              .data =
-                  {
-                      .ptr =
-                          {
-                              .buffer = (binder_uintptr_t) nullptr,
-                              .offsets = (binder_uintptr_t) nullptr,
-                          },
-                  },
+      .data = {
+          .target = {
+              .handle = kServiceManagerHandle,
           },
+          .cookie = 0,
+          .code = kGetService,
+          .flags = TF_ACCEPT_FDS,
+          .data_size = 0,
+          .offsets_size = 0,
+          .data = {
+              .ptr = {
+                  .buffer = (binder_uintptr_t) nullptr,
+                  .offsets = (binder_uintptr_t) nullptr,
+              },
+          },
+      },
   };
 
   std::optional<uint32_t> service_provider_handle = std::nullopt;
-  std::optional<uint32_t> service_provider_binder_fd = std::nullopt;
+  std::optional<int> service_provider_binder_fd = std::nullopt;
   int8_t transactions_remaining = 3;
   std::queue<WriteReadIoctl> queue = {};
 
@@ -101,6 +97,17 @@ void ClientBehavior(std::string_view binder_dir, test_helper::Poker completed) {
           .read_buffer = (binder_uintptr_t)read_buffer.data(),
       };
       fd_for_ioctl = client_ioctl.fd;
+    }
+
+    if ((test_helper::IsStarnix() || test_helper::IsKernelVersionAtLeast(7, 4)) &&
+        service_provider_binder_fd.has_value() && fd_for_ioctl == *service_provider_binder_fd) {
+      // Starnix matches modern Linux `rust_binder` semantics, rejecting cross-process
+      // `BINDER_WRITE_READ` ioctls on a transferred binder FD with `EINVAL`.
+      ASSERT_THAT(ioctl(fd_for_ioctl, BINDER_WRITE_READ, &write_read),
+                  SyscallFailsWithErrno(EINVAL));
+      queue.pop();
+      transactions_remaining--;
+      continue;
     }
 
     ASSERT_THAT(ioctl(fd_for_ioctl, BINDER_WRITE_READ, &write_read), SyscallSucceeds());
@@ -158,10 +165,9 @@ void ClientBehavior(std::string_view binder_dir, test_helper::Poker completed) {
             };
             queue.push({
                 .size = sizeof(acquire_write_buffer),
-                .write_buffer =
-                    {
-                        .acquire = acquire_write_buffer,
-                    },
+                .write_buffer = {
+                    .acquire = acquire_write_buffer,
+                },
                 .read_buffer = false,
                 .fd = fd_and_mapping.fd_.get(),
             });
@@ -170,34 +176,29 @@ void ClientBehavior(std::string_view binder_dir, test_helper::Poker completed) {
 
             TransactionWriteBuffer send_fd_write_buffer = {
                 .command = BC_TRANSACTION,
-                .data =
-                    {
-                        .target =
-                            {
-                                .handle = obj.handle,
-                            },
-                        .cookie = 0,
-                        .code = kServiceSendFd,
-                        .flags = TF_ACCEPT_FDS,
-                        .data_size = 0,
-                        .offsets_size = 0,
-                        .data =
-                            {
-                                .ptr =
-                                    {
-                                        .buffer = (binder_uintptr_t) nullptr,
-                                        .offsets = (binder_uintptr_t) nullptr,
-                                    },
-                            },
+                .data = {
+                    .target = {
+                        .handle = obj.handle,
                     },
+                    .cookie = 0,
+                    .code = kServiceSendFd,
+                    .flags = TF_ACCEPT_FDS,
+                    .data_size = 0,
+                    .offsets_size = 0,
+                    .data = {
+                        .ptr = {
+                            .buffer = (binder_uintptr_t) nullptr,
+                            .offsets = (binder_uintptr_t) nullptr,
+                        },
+                    },
+                },
             };
 
             queue.push({
                 .size = sizeof(send_fd_write_buffer),
-                .write_buffer =
-                    {
-                        .transaction = send_fd_write_buffer,
-                    },
+                .write_buffer = {
+                    .transaction = send_fd_write_buffer,
+                },
                 .read_buffer = true,
                 .fd = fd_and_mapping.fd_.get(),
             });
@@ -219,39 +220,34 @@ void ClientBehavior(std::string_view binder_dir, test_helper::Poker completed) {
 
             const TransactionWriteBuffer impersonate = {
                 .command = BC_TRANSACTION,
-                .data =
-                    {
-                        .target =
-                            {
-                                .handle = received_transaction_data.target.handle,
-                            },
-                        .cookie = received_transaction_data.cookie,
-                        .code = received_transaction_data.code,
-                        .flags = TF_ONE_WAY,
-                        .data_size = 0,
-                        .offsets_size = 0,
-                        .data =
-                            {
-                                .ptr =
-                                    {
-                                        .buffer = (binder_uintptr_t) nullptr,
-                                        .offsets = (binder_uintptr_t) nullptr,
-                                    },
-                            },
+                .data = {
+                    .target = {
+                        .handle = received_transaction_data.target.handle,
                     },
+                    .cookie = received_transaction_data.cookie,
+                    .code = received_transaction_data.code,
+                    .flags = TF_ONE_WAY,
+                    .data_size = 0,
+                    .offsets_size = 0,
+                    .data = {
+                        .ptr = {
+                            .buffer = (binder_uintptr_t) nullptr,
+                            .offsets = (binder_uintptr_t) nullptr,
+                        },
+                    },
+                },
             };
 
             queue.push({
                 .size = sizeof(impersonate),
-                .write_buffer =
-                    {
-                        .transaction = impersonate,
-                    },
+                .write_buffer = {
+                    .transaction = impersonate,
+                },
                 .read_buffer = true,
                 .fd = static_cast<int>(binder_fd_obj.fd),
             });
 
-            service_provider_binder_fd = binder_fd_obj.fd;
+            service_provider_binder_fd = static_cast<int>(binder_fd_obj.fd);
           }
 
           cursor += sizeof(received_transaction_data);

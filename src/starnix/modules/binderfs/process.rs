@@ -874,7 +874,13 @@ impl BinderProcess {
     }
 
     /// Return the `BinderThread` with the given `task.tid`, creating it if it doesn't exist.
+    ///
+    /// Rejects tasks whose process does not match the process that opened this binder connection
+    /// with `EINVAL`, matching Linux `rust_binder`'s `Process::get_current_thread()` check.
     pub fn find_or_register_thread(&self, task: &Task) -> Result<OwnedRef<BinderThread>, Errno> {
+        if self.key != task.pid {
+            return error!(EINVAL);
+        }
         let mut thread_pool = self.thread_pool.lock();
         if let Some(thread) = thread_pool.get(&task.tid) {
             return Ok(OwnedRef::share(thread));
