@@ -5010,6 +5010,11 @@ impl MlockShadowProcess {
         })
     }
 
+    /// Returns the kernel's shared memory-pinning shadow process if it has been initialized.
+    pub fn peek(kernel: &Kernel) -> Option<Arc<Self>> {
+        kernel.expando.peek::<Self>()
+    }
+
     /// Pins `[offset..offset + length]` of `vmo` in the shadow process VMAR.
     pub fn pin_pages(
         &self,
@@ -5018,6 +5023,15 @@ impl MlockShadowProcess {
         length: usize,
     ) -> Result<Arc<PinnedMapping>, Errno> {
         self.0.pin_pages(vmo, offset, length)
+    }
+
+    /// Returns whether `koid` is currently pinned in this mlock shadow process (via `pin_pages` or
+    /// `pin_in_same_vmar`).
+    ///
+    /// Because all pins share a single shadow address space, a `true` result represents at most
+    /// `+1` in Zircon's `ZX_INFO_VMO` `share_count` regardless of how many ranges are pinned.
+    pub fn is_vmo_pinned(&self, koid: zx::Koid) -> bool {
+        self.0.is_vmo_pinned(koid)
     }
 
     /// Returns the koids of the VMOs currently mapped into the mlock shadow process, or an empty
@@ -5032,7 +5046,7 @@ impl MlockShadowProcess {
     /// process has not been initialized.
     #[cfg(test)]
     pub fn pinned_mappings(kernel: &Kernel) -> Vec<(zx::Koid, u64, usize)> {
-        let Some(shadow_process) = kernel.expando.peek::<Self>() else {
+        let Some(shadow_process) = Self::peek(kernel) else {
             return Vec::new();
         };
         let mut mappings: Vec<_> = shadow_process
@@ -16629,6 +16643,41 @@ mod tests {
             let (_, mapping) = state.mappings.get(top_page).expect("top page still mapped");
             assert_eq!(mapping.mapping_mode(), MappingMode::Lazy);
             assert!(mapping.flags().contains(MappingFlags::LAZY_PRIVATE_FILE));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mlock_shadow_process_is_vmo_pinned() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let vmo = zx::Vmo::create(2 * page_size as u64).expect("vmo");
+            let koid = vmo.koid().expect("koid");
+
+            assert!(MlockShadowProcess::peek(kernel).is_none());
+
+            let shadow = MlockShadowProcess::get_or_try_init(kernel).expect("shadow");
+            assert!(!shadow.is_vmo_pinned(koid));
+
+            let pin1 = shadow.pin_pages(&vmo, 0, page_size).expect("pin1");
+            {
+                // Verify LockDep ordering: `peek` and `is_vmo_pinned` are safe while holding
+                // `mm.state.read()`.
+                let _state = mm.state.read();
+                let peeked = MlockShadowProcess::peek(kernel).expect("peeked shadow");
+                assert!(peeked.is_vmo_pinned(koid));
+            }
+
+            let pin2 = pin1.pin_in_same_vmar(&vmo, page_size as u64, page_size).expect("pin2");
+            assert!(shadow.is_vmo_pinned(koid));
+
+            drop(pin1);
+            assert!(shadow.is_vmo_pinned(koid));
+
+            drop(pin2);
+            assert!(!shadow.is_vmo_pinned(koid));
         })
         .await;
     }

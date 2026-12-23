@@ -35,7 +35,9 @@ rustc_library(
         "//src/lib/fuchsia-component",
         "//src/lib/fuchsia-runtime",
         "//src/starnix/lib/starnix_logging",
+        "//src/starnix/lib/starnix_sync",
         "//src/starnix/lib/starnix_uapi",
+        "//third_party/rust_crates/vendor:rustc-hash",
     ],
 )
 
