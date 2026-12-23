@@ -138,13 +138,9 @@ source_set("image_formats") {
   visibility = [
     ":*",
     "//src/ui/scenic/lib/flatland/renderer:*",
-    "//src/ui/scenic/lib/flatland/renderer/tests:*",
     "//src/ui/scenic/lib/utils:*",
   ]
-  public_deps = [
-    "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
-    "//src/lib/vulkan",
-  ]
+  public_deps = [ "//src/lib/vulkan" ]
 }
 
 source_set("flatland_types") {

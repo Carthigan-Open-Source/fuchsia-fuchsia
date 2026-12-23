@@ -4,10 +4,6 @@
 
 #include "src/ui/scenic/lib/utils/shader_warmup.h"
 
-#include <fidl/fuchsia.images2/cpp/fidl.h>
-
-#include <array>
-
 #include "src/ui/lib/escher/escher.h"
 #include "src/ui/lib/escher/impl/vulkan_utils.h"
 #include "src/ui/lib/escher/renderer/sampler_cache.h"
@@ -49,38 +45,24 @@ std::vector<escher::SamplerPtr> ImmutableSamplersForShaderWarmup(escher::EscherW
     return {};
   }
 
-  // Generate the list of immutable samplers for all of the YUV types that we expect to see.
-  // For `YV12`, a Vulkan ICD may either swap plane offsets internally (returning an identity
-  // `samplerYcbcrConversionComponents`, already warmed by `I420`) or swap `r` and `b` via the
-  // YCbCr sampler conversion. Prewarm the `r`/`b`-swapped sampler here so neither ICD behavior
-  // triggers lazy pipeline creation on the first `YV12` frame.
-  constexpr vk::ComponentMapping kYv12ComponentMapping{
-      vk::ComponentSwizzle::eB, vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eR,
-      vk::ComponentSwizzle::eIdentity};
-  constexpr std::array<escher::ColorSpace, 2> kColorSpaces = {
+  // Generate the list of immutable samples for all of the YUV types that we expect to see.
+  std::vector<escher::SamplerPtr> immutable_samplers;
+  const std::vector<escher::ColorSpace> color_spaces{
       escher::ColorSpace::kRec709,
       escher::ColorSpace::kRec601Ntsc,
   };
-  const auto yuv_formats = flatland::SupportedClientYuvImageFormats();
-  std::vector<escher::SamplerPtr> immutable_samplers;
-  immutable_samplers.reserve(yuv_formats.size() * kColorSpaces.size());
-
   const auto vk_physical_device = escher->vk_physical_device();
-  for (const auto& fmt : yuv_formats) {
-    if (!escher::impl::IsYuvConversionSupported(vk_physical_device, fmt.vk_format)) {
-      FX_LOGS(WARNING) << "YUV conversion not supported for format=" << vk::to_string(fmt.vk_format)
-                       << ".  Skipping creating immutable sampler.";
-      continue;
-    }
-    if (!FilterSupportsOptimalTilingForFormat(vk_physical_device, filter, fmt.vk_format)) {
-      continue;
-    }
-    const vk::ComponentMapping components =
-        fmt.sysmem_pixel_format == fuchsia_images2::PixelFormat::kYv12 ? kYv12ComponentMapping
-                                                                       : vk::ComponentMapping{};
-    for (auto color_space : kColorSpaces) {
-      immutable_samplers.push_back(escher->sampler_cache()->ObtainYuvSampler(
-          fmt.vk_format, filter, color_space, components));
+  for (auto fmt : flatland::SupportedClientYuvImageFormats()) {
+    for (auto color_space : color_spaces) {
+      if (escher::impl::IsYuvConversionSupported(vk_physical_device, fmt)) {
+        if (FilterSupportsOptimalTilingForFormat(vk_physical_device, filter, fmt)) {
+          immutable_samplers.push_back(
+              escher->sampler_cache()->ObtainYuvSampler(fmt, filter, color_space));
+        }
+      } else {
+        FX_LOGS(WARNING) << "YUV conversion not supported for format=" << vk::to_string(fmt)
+                         << ".  Skipping creating immutable sampler.";
+      }
     }
   }
 
