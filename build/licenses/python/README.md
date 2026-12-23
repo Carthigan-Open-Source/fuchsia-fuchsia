@@ -30,9 +30,10 @@ library dependencies (`common_libraries`):
     unknown shapes, enforces identical duplicates, rebases absolute source paths
     to `//`, and strips `license()` targets from `applicable_licenses_by_target`.
 -   **`readme_fuchsia.py`**: Lightweight `ReadmesDB` and `Readme` parser
-    (`Name`, single-path `License File`, `License File URL`, comma-split
-    `Generated Notice File`) checking vendor overlay virtual READMEs before
-    public virtual READMEs and in-place files.
+    (`Name`, `First Party`, `Location`, `DEPENDENCY DIVIDER`, comma-split
+    `License File` and `Generated Notice File`, `License File URL`, and
+    multiline field tracking) checking sorted `vendor/*/` virtual README
+    overlays before public virtual READMEs and in-place files.
 -   **`file_access.py`**: `FileAccess` wrapper recording every existing visited
     file/directory and writing Ninja depfiles via `depfile.DepFile`.
 -   **`spdx_writer.py`**: Wraps `spdx_types.SpdxDocumentBuilder` to write

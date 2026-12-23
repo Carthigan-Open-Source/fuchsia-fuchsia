@@ -102,9 +102,9 @@ When `Collector` fails, it groups errors by `CollectorErrorKind`:
     `tools/check-licenses/assets/readmes/`). For legacy private non-third-party
     targets, use `//build/licenses:no_license`.
 -   **`LICENSE_FILE_IN_README_NOT_FOUND`** / **`NO_LICENSE_FILE_IN_README`** /
-    **`NO_PACKAGE_NAME_IN_README`**: Fix `Name:` or `License File:` entries in
-    the target's `README.fuchsia`. Ensure each `License File:` appears on its
-    own line (the Python parser does not split comma-separated paths).
+    **`NO_PACKAGE_NAME_IN_README`**: Fix `Name:`, `License File:`, or
+    `Generated Notice File:` entries in the target's `README.fuchsia` (or mark
+    first-party projects under third-party paths with `First Party: yes`).
 -   **`THIRD_PARTY_GOLIB_WITHOUT_LICENSES`**: Ensure a `LICENSE`, `COPYRIGHT`,
     or `NOTICE` file exists under `//third_party/golibs/vendor/<pkg>` (or an
     ancestor segment), or declare an explicit `license()` target.

@@ -5,10 +5,27 @@
 
 import dataclasses
 import logging
+import posixpath
+import re
 from typing import ClassVar
 
 from file_access import FileAccess
 from gn_label import GnLabel
+
+_DIVIDER_RE = re.compile(
+    r"(?m)^[ \t]*-------------------- DEPENDENCY DIVIDER --------------------[ \t]*$"
+)
+_MULTILINE_DIRECTIVES = frozenset(
+    {"DESCRIPTION", "LOCAL MODIFICATIONS", "MODIFICATIONS", "DEPRECATED"}
+)
+_HANDLED_DIRECTIVES = _MULTILINE_DIRECTIVES | frozenset(
+    {"NAME", "FIRST PARTY", "LOCATION", "LICENSE FILE", "GENERATED NOTICE FILE"}
+)
+
+
+def _resolve_location(base: GnLabel, loc: str) -> GnLabel:
+    norm = posixpath.normpath(loc) if loc else ""
+    return base if norm in ("", ".") else base.create_child_from_str(norm)
 
 
 @dataclasses.dataclass
@@ -16,61 +33,90 @@ class Readme:
     readme_label: GnLabel
     package_name: str | None
     license_files: tuple[GnLabel, ...]
+    first_party: bool = False
 
     @staticmethod
     def from_text(
-        readme_label: GnLabel, applicable_target: GnLabel, file_text: str
+        readme_label: GnLabel,
+        applicable_target: GnLabel,
+        file_text: str,
+        file_access: FileAccess | None = None,
     ) -> Readme:
-        package_name = None
-        last_license_file_path = ""
-        last_license_file_url = ""
+        package_name: str | None = None
+        first_party = False
         license_files: list[GnLabel] = []
-
-        def flush_license_file() -> None:
-            nonlocal last_license_file_path, last_license_file_url
-            if last_license_file_path:
-                license_file = applicable_target.create_child_from_str(
-                    last_license_file_path, url=last_license_file_url
-                )
-                license_files.append(license_file)
-                last_license_file_path = ""
-                last_license_file_url = ""
-
-        lines = file_text.split("\n")
-        for line in lines:
-            if ":" in line:
-                splitted_line = [s.strip() for s in line.split(":", 1)]
-                key = splitted_line[0].upper()
-                value = splitted_line[1]
-                if not value:
+        base_notice_dir = (
+            readme_label.parent_label()
+            if readme_label.has_parent_label()
+            else readme_label
+        )
+        for idx, block_text in enumerate(_DIVIDER_RE.split(file_text)):
+            loc = ""
+            entries: list[tuple[str, str]] = []
+            notices: list[str] = []
+            in_multiline = False
+            can_attach_url = False
+            for line in block_text.splitlines():
+                if in_multiline:
+                    if not line.strip() or line[0] in " \t" or ":" not in line:
+                        continue
+                    if (
+                        line.split(":", 1)[0].strip().upper()
+                        not in _HANDLED_DIRECTIVES
+                    ):
+                        continue
+                    in_multiline = False
+                if ":" not in line:
                     continue
-                if key == "NAME":
-                    package_name = value
+                raw_key, raw_val = line.split(":", 1)
+                key, val = raw_key.strip().upper(), raw_val.strip()
+                if key in _MULTILINE_DIRECTIVES:
+                    can_attach_url, in_multiline = False, True
+                    continue
+                if not val:
+                    continue
+                if key == "NAME" and idx == 0:
+                    package_name = val
+                elif key == "FIRST PARTY" and idx == 0:
+                    first_party = val.lower() == "yes"
+                elif key == "LOCATION":
+                    loc = val
                 elif key == "LICENSE FILE":
-                    flush_license_file()
-                    last_license_file_path = value
-                elif key == "LICENSE FILE URL" and last_license_file_path:
-                    last_license_file_url = value
+                    items = [p.strip() for p in val.split(",") if p.strip()]
+                    entries.extend((item, "") for item in items)
+                    can_attach_url = bool(items)
+                elif key == "LICENSE FILE URL" and can_attach_url:
+                    entries[-1] = (entries[-1][0], val)
                 elif key == "GENERATED NOTICE FILE":
-                    flush_license_file()
-                    notice_dir = (
-                        readme_label.parent_label()
-                        if readme_label.has_parent_label()
-                        else readme_label
+                    can_attach_url = False
+                    notices.extend(
+                        p for s in val.split(",") if (p := s.strip())
                     )
-                    for item in value.split(","):
-                        notice_path = item.strip()
-                        if notice_path:
-                            license_files.append(
-                                notice_dir.create_child_from_str(notice_path)
-                            )
 
-        flush_license_file()
+            target = (
+                applicable_target
+                if idx == 0
+                else _resolve_location(applicable_target, loc)
+            )
+            license_files.extend(
+                target.create_child_from_str(p, url=u) for p, u in entries
+            )
+            if notices:
+                sub = _resolve_location(base_notice_dir, loc)
+                use_sub = (
+                    idx > 0
+                    and sub != base_notice_dir
+                    and (
+                        file_access is None or file_access.directory_exists(sub)
+                    )
+                )
+                notice_dir = sub if use_sub else base_notice_dir
+                license_files.extend(
+                    notice_dir.create_child_from_str(p) for p in notices
+                )
 
         return Readme(
-            readme_label=readme_label,
-            package_name=package_name,
-            license_files=tuple(license_files),
+            readme_label, package_name, tuple(license_files), first_party
         )
 
 
@@ -79,6 +125,9 @@ class ReadmesDB:
     file_access: FileAccess
     cache: dict[GnLabel, Readme | None] = dataclasses.field(
         default_factory=dict
+    )
+    _vendor_readme_roots_cache: tuple[str, ...] | None = dataclasses.field(
+        default=None, init=False, repr=False
     )
 
     _barrier_dir_names: ClassVar[set[str]] = set(
@@ -90,6 +139,21 @@ class ReadmesDB:
             # "contrib", TODO(134885): Also add contrib as a boundary name.
         ]
     )
+
+    def _vendor_readme_roots(self) -> tuple[str, ...]:
+        if self._vendor_readme_roots_cache is None:
+            self._vendor_readme_roots_cache = tuple(
+                root
+                for v in self.file_access.list_subdirectories(
+                    GnLabel.from_path("vendor")
+                )
+                if self.file_access.directory_exists(
+                    GnLabel.from_path(
+                        root := f"vendor/{v}/tools/check-licenses/assets/readmes"
+                    )
+                )
+            )
+        return self._vendor_readme_roots_cache
 
     def find_readme_for_label(self, target_label: GnLabel) -> Readme | None:
         GnLabel.check_type(target_label)
@@ -113,7 +177,10 @@ class ReadmesDB:
             readme_fuchsia_suffix = "README.fuchsia"
 
         potential_readme_files = [
-            f"vendor/google/tools/check-licenses/assets/readmes/{readme_fuchsia_suffix}",
+            *(
+                f"{root}/{readme_fuchsia_suffix}"
+                for root in self._vendor_readme_roots()
+            ),
             f"tools/check-licenses/assets/readmes/{readme_fuchsia_suffix}",
             readme_fuchsia_suffix,
         ]
@@ -125,6 +192,7 @@ class ReadmesDB:
                     readme_label,
                     applicable_target=target_label,
                     file_text=self.file_access.read_text(readme_label),
+                    file_access=self.file_access,
                 )
                 logging.debug(
                     "%s found with name=%s files=%s",
