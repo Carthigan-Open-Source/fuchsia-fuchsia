@@ -33,6 +33,10 @@ from honeydew.transports.adb.adb_server import (
 from honeydew.transports.adb.adb_server import is_tcp_serial as is_tcp_serial
 from honeydew.transports.ffx import ffx
 from honeydew.utils import common, host_shell
+from honeydew.utils.deadline import (
+    deadline_from_timeout,
+    step_timeout,
+)
 
 _ADB_PATH_ENV_VAR = "HONEYDEW_ADB_OVERRIDE"
 
@@ -394,6 +398,8 @@ class Adb(transport.Transport):
             Defaults to "all"; pass "" or "off" to disable ADB server tracing.
 
     Raises:
+        AdbTimeoutError: If `DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS` expires
+            while starting the isolated ADB server.
         NotSupportedError: If ADB transport is not supported on the device.
         AdbInitializationError: If ADB binary is not found or isolated ADB server fails to start.
         AdbConnectionError: If ADB fails to connect to the device.
@@ -447,6 +453,9 @@ class Adb(transport.Transport):
 
             self._adb_binary: str = _get_adb_binary()
 
+            deadline = deadline_from_timeout(
+                DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+            )
             if self._run_isolated_server:
                 try:
                     _LOGGER.info(
@@ -459,20 +468,35 @@ class Adb(transport.Transport):
                         vendor_keys_path=self._vendor_keys_path,
                         adb_trace=self._adb_trace,
                     )
-                    self._adb_server.start()
+                    self._adb_server.start(
+                        timeout=DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+                    )
+                except adb_errors.AdbTimeoutError:
+                    raise
                 except errors.HoneydewError as err:
                     raise adb_errors.AdbInitializationError(
                         f"Failed to start isolated ADB server for {self._device_name}: {err}"
                     ) from err
+                check_timeout = step_timeout(
+                    deadline,
+                    message=(
+                        f"Timed out after "
+                        f"{DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS}s starting "
+                        f"isolated ADB server for {self._device_name}"
+                    ),
+                    exception_type=adb_errors.AdbTimeoutError,
+                )
+            else:
+                check_timeout = DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
 
             # For TCP targets, `check_connection()` invokes `_connect_tcp()`
             # before running `wait-for-device` (both during `__init__` and
             # after device reboots in `on_device_boot()`). Android may still
             # be booting, so only check that ADB connects.
-            self.check_connection(timeout=DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS)
+            self.check_connection(timeout=check_timeout)
             # Cache the remote adbd PID upon initial connection so FFX can kill
             # a wedged adbd out-of-band if ADB later becomes unresponsive.
-            self._cache_adbd_pid()
+            self._cache_adbd_pid(timeout=deadline.remaining_seconds())
             atexit.register(self.close)
         except BaseException:
             self.close()
@@ -549,9 +573,9 @@ class Adb(transport.Transport):
                 `_CACHE_ADBD_PID_TIMEOUT_SECS`). Defaults to
                 `DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS`. If None or positive
                 infinity, no time limit is applied. Must be positive and not
-                NaN. Note that `usb.before_disconnect()`, stopping/starting
-                the host server process, and `usb.after_connect()` are not
-                individually bounded by this timeout.
+                NaN. Note that `usb.before_disconnect()` and
+                `usb.after_connect()` are not individually bounded by this
+                timeout.
 
         Raises:
             ValueError: If `timeout` is NaN or `<= 0`.
@@ -564,7 +588,7 @@ class Adb(transport.Transport):
             UsbError: If re-establishing the device connection fails after
                 the restart.
         """
-        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
+        deadline = deadline_from_timeout(timeout)
         if self._adb_server is None:
             _LOGGER.info(
                 "No isolated ADB server was started for %s during "
@@ -573,24 +597,27 @@ class Adb(transport.Transport):
                 self._device_name,
             )
             return
-        deadline = (
-            None
-            if resolved_timeout is None
-            else time.monotonic() + resolved_timeout
-        )
         _LOGGER.info("Restarting isolated ADB server for %s", self._device_name)
         if self._usb is not None:
             self._usb.before_disconnect()
         self._adb_server.reset_restart_count()
-        self._adb_server.restart()
-        remaining_timeout = (
-            None if deadline is None else deadline - time.monotonic()
-        )
-        if remaining_timeout is not None and remaining_timeout <= 0:
-            raise adb_errors.AdbTimeoutError(
-                f"Timed out after {resolved_timeout}s restarting isolated ADB "
+        restart_timeout = step_timeout(
+            deadline,
+            message=(
+                f"Timed out after {timeout}s before restarting isolated ADB "
                 f"server for {self._device_name}"
-            )
+            ),
+            exception_type=adb_errors.AdbTimeoutError,
+        )
+        self._adb_server.restart(timeout=restart_timeout)
+        remaining_timeout = step_timeout(
+            deadline,
+            message=(
+                f"Timed out after {timeout}s restarting isolated ADB "
+                f"server for {self._device_name}"
+            ),
+            exception_type=adb_errors.AdbTimeoutError,
+        )
         # Same as `__init__()`: for TCP targets, `check_connection()` also
         # reconnects over TCP before running `wait-for-device`. A single
         # attempt, since a retry in `run()` would call `_recover_adb_server()`,
@@ -598,8 +625,7 @@ class Adb(transport.Transport):
         self.check_connection(timeout=remaining_timeout, attempts=1)
         # Re-cache the remote adbd PID so FFX can still kill a wedged adbd
         # out-of-band if ADB later becomes unresponsive.
-        pid_timeout = None if deadline is None else deadline - time.monotonic()
-        self._cache_adbd_pid(timeout=pid_timeout)
+        self._cache_adbd_pid(timeout=deadline.remaining_seconds())
         # Re-open the other host transports in case the USB stack was reset.
         # Only done on success so a failure here never masks a restart error.
         if self._usb is not None:
@@ -940,7 +966,10 @@ class Adb(transport.Transport):
             if self._usb is not None:
                 self._usb.before_disconnect()
             self._restart_adbd()
-            self._adb_server.restart()
+            # Bound server restart until recovery shares the caller's deadline.
+            self._adb_server.restart(
+                timeout=DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+            )
             time.sleep(10)
             if is_tcp_serial(self._serial_number):
                 self._connect_tcp(timeout=_TCP_RECONNECT_TIMEOUT_SECS)

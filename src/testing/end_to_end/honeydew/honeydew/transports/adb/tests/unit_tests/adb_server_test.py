@@ -170,6 +170,66 @@ class AdbServerTests(unittest.TestCase):
 
         mock_sleep.assert_called_once_with(0.1)
 
+    @mock.patch.object(adb_server, "threading", autospec=True)
+    def test_start_invalid_timeout_fails_fast(
+        self, mock_threading: mock.Mock
+    ) -> None:
+        """Test start() rejects non-positive and NaN timeouts before spawning thread."""
+        with self.assertRaises(ValueError):
+            self.server.start(timeout=0)
+        with self.assertRaises(ValueError):
+            self.server.start(timeout=float("nan"))
+        mock_threading.Thread.assert_not_called()
+
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
+    @mock.patch("time.sleep", autospec=True)
+    @mock.patch.object(adb_server, "threading", autospec=True)
+    def test_start_timeout_clamps_sleep_and_stops_on_expiry(
+        self,
+        mock_threading: mock.Mock,
+        mock_sleep: mock.Mock,
+        mock_deadline_time: mock.Mock,
+    ) -> None:
+        """Test start() clamps poll sleep to remaining time and stops server on timeout."""
+        mock_thread = mock.Mock()
+        mock_thread.is_alive.return_value = True
+        mock_threading.Thread.return_value = mock_thread
+        mock_deadline_time.monotonic.side_effect = (10.0, 10.2, 10.25)
+
+        with (
+            mock.patch.object(self.server, "stop", autospec=True) as mock_stop,
+            self.assertRaisesRegex(adb_errors.AdbTimeoutError, r"0\.25s"),
+        ):
+            self.server.start(timeout=0.25)
+
+        mock_sleep.assert_called_once()
+        self.assertAlmostEqual(mock_sleep.call_args.args[0], 0.05)
+        mock_stop.assert_called_once_with()
+
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
+    @mock.patch("time.sleep", autospec=True)
+    @mock.patch.object(adb_server, "threading", autospec=True)
+    def test_start_inf_timeout_waits_unbounded(
+        self,
+        mock_threading: mock.Mock,
+        mock_sleep: mock.Mock,
+        mock_deadline_time: mock.Mock,
+    ) -> None:
+        """Test start(timeout=+inf) behaves as an unbounded wait."""
+        mock_thread = mock.Mock()
+        mock_thread.is_alive.return_value = True
+        mock_threading.Thread.return_value = mock_thread
+
+        with mock.patch.object(
+            self.server._server_is_ready,
+            "is_set",
+            side_effect=[False, False, True],
+        ):
+            self.server.start(timeout=float("inf"))
+
+        mock_deadline_time.monotonic.assert_not_called()
+        mock_sleep.assert_called_once_with(0.1)
+
     @mock.patch("threading.Thread", autospec=True)
     def test_start_server_thread_dies_before_ready_raises_error(
         self, mock_thread_cls: mock.Mock
@@ -316,12 +376,60 @@ class AdbServerTests(unittest.TestCase):
     def test_restart_calls_stop_and_start(self) -> None:
         """Test restart() stops and then starts the server."""
         with (
-            mock.patch.object(self.server, "stop") as mock_stop,
-            mock.patch.object(self.server, "start") as mock_start,
+            mock.patch.object(self.server, "stop", autospec=True) as mock_stop,
+            mock.patch.object(
+                self.server, "start", autospec=True
+            ) as mock_start,
         ):
             self.server.restart()
             mock_stop.assert_called_once_with()
-            mock_start.assert_called_once_with()
+            mock_start.assert_called_once_with(timeout=None)
+
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
+    def test_restart_forwards_remaining_timeout_to_start(
+        self, mock_time: mock.Mock
+    ) -> None:
+        """Test restart(timeout=...) subtracts stop() duration before calling start()."""
+        mock_time.monotonic.side_effect = (10.0, 13.5)
+        with (
+            mock.patch.object(self.server, "stop", autospec=True) as mock_stop,
+            mock.patch.object(
+                self.server, "start", autospec=True
+            ) as mock_start,
+        ):
+            self.server.restart(timeout=10.0)
+            mock_stop.assert_called_once_with()
+            mock_start.assert_called_once_with(timeout=6.5)
+
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
+    def test_restart_raises_when_timeout_expires_during_stop(
+        self, mock_time: mock.Mock
+    ) -> None:
+        """Test restart(timeout=...) raises AdbTimeoutError without calling start() on expiry."""
+        mock_time.monotonic.side_effect = (10.0, 20.0)
+        with (
+            mock.patch.object(self.server, "stop", autospec=True) as mock_stop,
+            mock.patch.object(
+                self.server, "start", autospec=True
+            ) as mock_start,
+        ):
+            with self.assertRaises(adb_errors.AdbTimeoutError):
+                self.server.restart(timeout=10.0)
+            mock_stop.assert_called_once_with()
+            mock_start.assert_not_called()
+
+    def test_restart_non_positive_timeout_fails_fast(self) -> None:
+        """Test restart() rejects non-positive timeouts before stopping the server."""
+        with (
+            mock.patch.object(self.server, "stop", autospec=True) as mock_stop,
+            mock.patch.object(
+                self.server, "start", autospec=True
+            ) as mock_start,
+        ):
+            with self.assertRaises(ValueError):
+                self.server.restart(timeout=0)
+            mock_stop.assert_not_called()
+            mock_start.assert_not_called()
 
     def test_reset_restart_count(self) -> None:
         """Test reset_restart_count() resets _attempt_count to 0 while preserving _server_id."""
@@ -363,6 +471,7 @@ class AdbServerTests(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
+            timeout=adb_server._PGREP_TIMEOUT_SECS,
         )
         self.assertEqual(len(cm.output), 2)
         self.assertIn("[UNSCOPED]", cm.output[0])
@@ -710,6 +819,18 @@ class AdbServerTests(unittest.TestCase):
         self.assertTrue(
             any("pgrep failed with return code 2" in msg for msg in cm.output)
         )
+
+    @mock.patch("subprocess.run", autospec=True)
+    def test_check_for_conflicting_adb_servers_pgrep_timeout(
+        self, mock_run: mock.Mock
+    ) -> None:
+        """Test _check_for_conflicting_adb_servers logs warning if pgrep times out."""
+        mock_run.side_effect = subprocess.TimeoutExpired(
+            cmd=["pgrep"], timeout=adb_server._PGREP_TIMEOUT_SECS
+        )
+        with self.assertLogs(adb_server._LOGGER, level="WARNING") as cm:
+            self.server._check_for_conflicting_adb_servers()
+        self.assertTrue(any("Failed to run pgrep" in msg for msg in cm.output))
 
     @mock.patch("subprocess.run", autospec=True)
     def test_check_for_conflicting_adb_servers_pgrep_exception(

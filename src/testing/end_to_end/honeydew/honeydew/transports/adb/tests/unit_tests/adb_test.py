@@ -259,7 +259,7 @@ class AdbTests(unittest.TestCase):
         # Not the built-in TimeoutError, which is an OSError.
         self.assertNotIsInstance(err, OSError)
 
-    @mock.patch.object(adb, "time", autospec=True)
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
     def test_restart_server(self, mock_time: mock.Mock) -> None:
         """Test restart_server restarts only the host server and reconnects.
 
@@ -303,7 +303,7 @@ class AdbTests(unittest.TestCase):
                     [
                         mock.call.usb.before_disconnect(),
                         mock.call.server.reset_restart_count(),
-                        mock.call.server.restart(),
+                        mock.call.server.restart(timeout=expected_timeout),
                         mock.call.check_connection(
                             timeout=expected_timeout,
                             attempts=1,
@@ -314,7 +314,7 @@ class AdbTests(unittest.TestCase):
                 )
                 mock_restart_adbd.assert_not_called()
 
-    @mock.patch.object(adb, "time", autospec=True)
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
     def test_restart_server_without_usb(self, mock_time: mock.Mock) -> None:
         """Test restart_server still restarts and reconnects when usb is None."""
         mock_time.monotonic.return_value = 100.0
@@ -330,7 +330,9 @@ class AdbTests(unittest.TestCase):
             ) as mock_cache_adbd_pid,
         ):
             self.adb_obj.restart_server()
-        mock_server.restart.assert_called_once_with()
+        mock_server.restart.assert_called_once_with(
+            timeout=adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+        )
         mock_check_connection.assert_called_once_with(
             timeout=adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS,
             attempts=1,
@@ -355,7 +357,7 @@ class AdbTests(unittest.TestCase):
         self.mock_usb.before_disconnect.assert_not_called()
         self.mock_usb.after_connect.assert_not_called()
 
-    @mock.patch.object(adb, "time", autospec=True)
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
     @mock.patch.object(host_shell, "run", autospec=True)
     def test_restart_server_budgets_remaining_timeout(
         self,
@@ -363,11 +365,12 @@ class AdbTests(unittest.TestCase):
         mock_time: mock.Mock,
     ) -> None:
         """Test restart_server budgets remaining time across restart, check_connection, and PID cache."""
-        # Case 1: server.restart() takes 5s and check_connection() takes 7s
-        # out of a 15s budget -> check_connection gets 10s, PID cache gets 3s.
+        # Case 1: before_disconnect() takes 1s, server.restart() takes 4s, and
+        # check_connection() takes 7s out of a 15s budget -> restart gets 14s,
+        # check_connection gets 10s, PID cache gets 3s.
         mock_server = mock.create_autospec(adb_server.AdbServer, instance=True)
         self.adb_obj._adb_server = mock_server
-        mock_time.monotonic.side_effect = [100.0, 105.0, 112.0]
+        mock_time.monotonic.side_effect = [100.0, 101.0, 105.0, 112.0]
         with (
             mock.patch.object(
                 self.adb_obj, "check_connection", autospec=True
@@ -377,6 +380,7 @@ class AdbTests(unittest.TestCase):
             ) as mock_cache_adbd_pid,
         ):
             self.adb_obj.restart_server(timeout=15.0)
+        mock_server.restart.assert_called_once_with(timeout=14.0)
         mock_check_connection.assert_called_once_with(timeout=10.0, attempts=1)
         mock_cache_adbd_pid.assert_called_once_with(timeout=3.0)
         self.mock_usb.after_connect.assert_called_once_with()
@@ -384,7 +388,8 @@ class AdbTests(unittest.TestCase):
         # Case 2: server.restart() exhausts the budget -> fails immediately
         # without running check_connection, _cache_adbd_pid, or after_connect.
         self.mock_usb.reset_mock()
-        mock_time.monotonic.side_effect = [100.0, 120.0]
+        mock_server.restart.reset_mock()
+        mock_time.monotonic.side_effect = [100.0, 101.0, 120.0]
         with (
             mock.patch.object(
                 self.adb_obj, "check_connection", autospec=True
@@ -398,6 +403,7 @@ class AdbTests(unittest.TestCase):
                 f"15\\.0s.*{_DEVICE_NAME}",
             ):
                 self.adb_obj.restart_server(timeout=15.0)
+        mock_server.restart.assert_called_once_with(timeout=14.0)
         mock_check_connection.assert_not_called()
         mock_cache_adbd_pid.assert_not_called()
         self.mock_usb.after_connect.assert_not_called()
@@ -406,12 +412,14 @@ class AdbTests(unittest.TestCase):
         # PID caching skips cleanly without spawning adb, and after_connect()
         # still runs.
         self.mock_usb.reset_mock()
+        mock_server.restart.reset_mock()
         mock_host_shell_run.reset_mock()
-        mock_time.monotonic.side_effect = [100.0, 105.0, 115.0]
+        mock_time.monotonic.side_effect = [100.0, 101.0, 105.0, 115.0]
         with mock.patch.object(
             self.adb_obj, "check_connection", autospec=True
         ) as mock_check_connection:
             self.adb_obj.restart_server(timeout=15.0)
+        mock_server.restart.assert_called_once_with(timeout=14.0)
         mock_check_connection.assert_called_once_with(timeout=10.0, attempts=1)
         mock_host_shell_run.assert_not_called()
         self.mock_usb.after_connect.assert_called_once_with()
@@ -438,7 +446,7 @@ class AdbTests(unittest.TestCase):
             mock_cache_adbd_pid.assert_not_called()
             self.mock_usb.after_connect.assert_not_called()
 
-    @mock.patch.object(adb, "time", autospec=True)
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
     @mock.patch.object(adb.Adb, "_cache_adbd_pid", autospec=True)
     def test_restart_server_propagates_connection_errors(
         self,
@@ -468,7 +476,7 @@ class AdbTests(unittest.TestCase):
                         self.adb_obj.restart_server(timeout=5.0)
                 self.mock_usb.before_disconnect.assert_called_once_with()
                 mock_server.reset_restart_count.assert_called_once_with()
-                mock_server.restart.assert_called_once_with()
+                mock_server.restart.assert_called_once_with(timeout=5.0)
                 mock_check_connection.assert_called_once_with(
                     timeout=5.0, attempts=1
                 )
@@ -492,7 +500,7 @@ class AdbTests(unittest.TestCase):
                     self.adb_obj.restart_server(timeout=5.0)
             self.mock_usb.before_disconnect.assert_called_once_with()
             mock_server.reset_restart_count.assert_called_once_with()
-            mock_server.restart.assert_called_once_with()
+            mock_server.restart.assert_called_once_with(timeout=5.0)
             mock_check_connection.assert_not_called()
             mock_cache_adbd_pid.assert_not_called()
             self.mock_usb.after_connect.assert_not_called()
@@ -653,7 +661,7 @@ class AdbTests(unittest.TestCase):
             self.assertEqual(obj._adb_binary, "/usr/bin/adb")
             self.assertEqual(obj._serial_number, _SERIAL_NUMBER)
             mock_which.assert_called_once_with("adb")
-            mock_cache_pid.assert_called_once_with(obj)
+            mock_cache_pid.assert_called_once_with(obj, timeout=mock.ANY)
 
     @mock.patch.object(adb.Adb, "verify_supported", autospec=True)
     @mock.patch("shutil.which", return_value=None, autospec=True)
@@ -721,8 +729,10 @@ class AdbTests(unittest.TestCase):
             vendor_keys_path="/keys",
             adb_trace="all",
         )
-        mock_server.start.assert_called_once()
-        mock_cache_pid.assert_called_once_with(obj)
+        mock_server.start.assert_called_once_with(
+            timeout=adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+        )
+        mock_cache_pid.assert_called_once_with(obj, timeout=mock.ANY)
         self.assertIsNone(obj._output_dir)
         self.assertIs(obj._adb_server, mock_server)
         obj.close()
@@ -759,7 +769,7 @@ class AdbTests(unittest.TestCase):
             vendor_keys_path="/keys",
             adb_trace="",
         )
-        mock_cache_pid.assert_called_once_with(obj)
+        mock_cache_pid.assert_called_once_with(obj, timeout=mock.ANY)
         obj.close()
 
     @mock.patch.object(adb.Adb, "verify_supported", autospec=True)
@@ -797,8 +807,10 @@ class AdbTests(unittest.TestCase):
             adb_trace="all",
         )
         self.assertEqual(obj._output_dir, Path(custom_output_dir))
-        mock_server.start.assert_called_once()
-        mock_cache_pid.assert_called_once_with(obj)
+        mock_server.start.assert_called_once_with(
+            timeout=adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+        )
+        mock_cache_pid.assert_called_once_with(obj, timeout=mock.ANY)
         self.assertIs(obj._adb_server, mock_server)
         obj.close()
 
@@ -882,7 +894,100 @@ class AdbTests(unittest.TestCase):
         mock_check.assert_called_once_with(
             obj, timeout=adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
         )
-        mock_cache.assert_called_once_with(obj)
+        mock_cache.assert_called_once_with(obj, timeout=mock.ANY)
+
+    @mock.patch.object(adb.Adb, "verify_supported", autospec=True)
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
+    @mock.patch.object(adb, "AdbServer", autospec=True)
+    def test_init_timeout_budgeting(
+        self,
+        mock_adb_server_cls: mock.Mock,
+        mock_time: mock.Mock,
+        _mock_verify_supported: mock.Mock,
+    ) -> None:
+        """Test Adb.__init__() budgets DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS across start, check_connection, and PID cache."""
+        mock_server = mock_adb_server_cls.return_value
+        mock_time.monotonic.side_effect = (100.0, 102.0, 105.0)
+        with (
+            mock.patch.object(
+                adb.Adb, "check_connection", autospec=True
+            ) as mock_check,
+            mock.patch.object(
+                adb.Adb, "_cache_adbd_pid", autospec=True
+            ) as mock_cache,
+        ):
+            adb_obj = adb.Adb(
+                device_name=_DEVICE_NAME,
+                serial_number=_SERIAL_NUMBER,
+                ffx_transport=self.mock_ffx,
+            )
+        self.addCleanup(adb_obj.close)
+        mock_server.start.assert_called_once_with(
+            timeout=adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+        )
+        mock_check.assert_called_once_with(
+            adb_obj, timeout=adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS - 2.0
+        )
+        mock_cache.assert_called_once_with(
+            adb_obj, timeout=adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS - 5.0
+        )
+
+    @mock.patch.object(adb.Adb, "verify_supported", autospec=True)
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
+    @mock.patch.object(adb, "AdbServer", autospec=True)
+    def test_init_timeout_expired_after_server_start(
+        self,
+        mock_adb_server_cls: mock.Mock,
+        mock_time: mock.Mock,
+        _mock_verify_supported: mock.Mock,
+    ) -> None:
+        """Test Adb.__init__() raises AdbTimeoutError when server start consumes the budget."""
+        mock_time.monotonic.side_effect = (
+            100.0,
+            100.0 + adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS,
+        )
+        with (
+            mock.patch.object(
+                adb.Adb, "check_connection", autospec=True
+            ) as mock_check,
+            mock.patch.object(
+                adb.Adb, "_cache_adbd_pid", autospec=True
+            ) as mock_cache,
+            mock.patch.object(adb.Adb, "close", autospec=True) as mock_close,
+            self.assertRaisesRegex(
+                adb_errors.AdbTimeoutError,
+                rf"{adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS}s.*{_DEVICE_NAME}",
+            ),
+        ):
+            adb.Adb(
+                device_name=_DEVICE_NAME,
+                serial_number=_SERIAL_NUMBER,
+                ffx_transport=self.mock_ffx,
+            )
+        mock_adb_server_cls.return_value.start.assert_called_once_with(
+            timeout=adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+        )
+        mock_check.assert_not_called()
+        mock_cache.assert_not_called()
+        mock_close.assert_called_once()
+
+    @mock.patch.object(adb.Adb, "verify_supported", autospec=True)
+    @mock.patch.object(adb, "AdbServer", autospec=True)
+    def test_init_propagates_adb_server_timeout_error(
+        self,
+        mock_adb_server_cls: mock.Mock,
+        _mock_verify_supported: mock.Mock,
+    ) -> None:
+        """Test Adb.__init__() propagates AdbTimeoutError instead of wrapping in AdbInitializationError."""
+        mock_adb_server_cls.return_value.start.side_effect = (
+            adb_errors.AdbTimeoutError("timed out")
+        )
+        with self.assertRaises(adb_errors.AdbTimeoutError):
+            adb.Adb(
+                device_name=_DEVICE_NAME,
+                serial_number=_SERIAL_NUMBER,
+                ffx_transport=self.mock_ffx,
+            )
 
     def test_on_device_boot(self) -> None:
         """Test on_device_boot resets root state, checks connection, and caches adbd PID."""
@@ -2165,7 +2270,9 @@ class AdbTests(unittest.TestCase):
 
                 self.assertEqual(output, "success_output")
                 self.assertEqual(mock_host_shell_run.call_count, 3)
-                mock_server.restart.assert_called_once()
+                mock_server.restart.assert_called_once_with(
+                    timeout=adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+                )
                 mock_sleep.assert_any_call(10)
 
     @mock.patch.object(host_shell, "run", autospec=True)
@@ -2197,7 +2304,9 @@ class AdbTests(unittest.TestCase):
                 ]
                 output = self.adb_obj.run(["shell", "some_cmd"])
                 self.assertEqual(output, "recovered_output")
-                mock_server.restart.assert_called_once()
+                mock_server.restart.assert_called_once_with(
+                    timeout=adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+                )
 
     @mock.patch.object(host_shell, "run", autospec=True)
     @mock.patch("time.sleep", autospec=True)
