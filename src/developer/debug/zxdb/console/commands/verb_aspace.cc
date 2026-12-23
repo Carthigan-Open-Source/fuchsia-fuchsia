@@ -4,6 +4,7 @@
 
 #include "src/developer/debug/zxdb/console/commands/verb_aspace.h"
 
+#include "src/developer/debug/zxdb/client/arch_info.h"
 #include "src/developer/debug/zxdb/client/process.h"
 #include "src/developer/debug/zxdb/client/session.h"
 #include "src/developer/debug/zxdb/client/target.h"
@@ -89,18 +90,6 @@ std::string PrintRegionName(uint64_t depth, const std::string& name) {
   return std::string(depth * 2, ' ') + name;
 }
 
-// Set has_shared if the platform supports this flag.
-std::string PrintRegionMmuFlags(const debug_ipc::AddressRegion& region, bool has_shared) {
-  std::string str;
-  str += region.read ? 'r' : '-';
-  str += region.write ? 'w' : '-';
-  str += region.execute ? 'x' : '-';
-  if (has_shared) {
-    str += region.shared ? 's' : 'p';
-  }
-  return str;
-}
-
 void OnAspaceComplete(const fxl::RefPtr<CommandContext>& cmd_context, const Err& err,
                       const std::vector<debug_ipc::AddressRegion>& map, bool print_totals,
                       std::optional<uint64_t> addr_limit) {
@@ -137,7 +126,7 @@ void OnAspaceComplete(const fxl::RefPtr<CommandContext>& cmd_context, const Err&
     std::vector<std::string> row;
     row.push_back(to_hex_string(region.base));
     row.push_back(to_hex_string(region.base + region.size));
-    row.push_back(PrintRegionMmuFlags(region, has_shared));
+    row.push_back(FormatRegionMmuFlags(region, has_shared));
     row.push_back(PrintRegionSize(region.size));
 
     if (platform == debug::Platform::kFuchsia) {
@@ -146,7 +135,8 @@ void OnAspaceComplete(const fxl::RefPtr<CommandContext>& cmd_context, const Err&
       bool has_koid = region.vmo_koid != 0;
       row.push_back(has_koid ? std::to_string(region.vmo_koid) : std::string());
       row.push_back(has_koid ? to_hex_string(region.vmo_offset) : std::string());
-      row.push_back(has_koid ? std::to_string(region.committed_bytes / page_size) : std::string());
+      row.push_back(has_koid ? std::to_string(GetRegionCommittedPages(region, page_size))
+                             : std::string());
 
       if (has_koid) {
         total_mapped += region.size;
@@ -191,7 +181,7 @@ void OnAspaceComplete(const fxl::RefPtr<CommandContext>& cmd_context, const Err&
     out.Append("\n");
 
     out.Append(Syntax::kHeading, "  Total committed pages: ");
-    out.Append(std::to_string(total_committed / page_size));
+    out.Append(std::to_string(page_size > 0 ? total_committed / page_size : 0));
     out.Append(" = " + std::to_string(total_committed) + " bytes\n");
     out.Append("                         (See \"help aspace\" for what committed pages mean.)\n");
   }
