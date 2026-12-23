@@ -38,12 +38,10 @@ fx_cc_test_binary(
         "global_task_queue_unittest.cc",
         "thread_safe_queue_unittest.cc",
     ],
-    gn_output_name = "audio_services_mixer_common_unittests",
     deps = [
         ":common",
         "//src/lib/fxl/test:gtest_main",
-        # Bazel's gtest target bundles gmock, whereas GN defines gmock separately.
-        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gmock
+        "@com_google_googletest//:gtest",
     ],
 )
 

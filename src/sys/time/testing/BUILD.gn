@@ -14,10 +14,7 @@ group("testing") {
 
 group("tests") {
   testonly = true
-  deps = [
-    "fake-hrtimer:tests",
-    "fidl",
-  ]
+  deps = [ "fidl" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

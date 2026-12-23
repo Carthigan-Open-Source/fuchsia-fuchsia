@@ -150,7 +150,6 @@ hlcpp_visibility = [
   "//src/media/audio/lib/test:*",
   "//src/media/audio/lib/wav:*",
   "//src/media/audio/services/device_registry/testing/fakes:*",
-  "//src/media/audio/services/mixer/mix:*",
   "//src/media/audio/tools/audio_listener:*",
   "//src/media/audio/tools/audio-capture-timestamp-validator:*",
   "//src/media/audio/tools/audio-effects-ctl:*",

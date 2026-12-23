@@ -46,7 +46,6 @@ fx_cc_library(
 fx_cc_test_binary(
     name = "loop-backed-dispatcher-tests-bin",
     srcs = ["loop-backed-dispatcher-test.cc"],
-    gn_output_name = "loop-backed-dispatcher-tests",
     deps = [
         ":loop-backed-dispatcher",
         "//src/devices/testing/mock-ddk",
@@ -90,7 +89,6 @@ fx_cc_library(
 fx_cc_test_binary(
     name = "driver-runtime-backed-dispatcher-tests-bin",
     srcs = ["driver-runtime-backed-dispatcher-test.cc"],
-    gn_output_name = "driver-runtime-backed-dispatcher-tests",
     deps = [
         ":driver-runtime-backed-dispatcher",
         "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_cpp",
