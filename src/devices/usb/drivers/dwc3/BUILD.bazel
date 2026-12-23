@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
@@ -19,8 +18,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# Kept dual-built with GN via bazel2gn until downstream board input bundles and
-# //src/devices/usb:drivers cut over from fuchsia_prebuilt_package and GN.
 dml_outputs(
     name = "dwc3-dml",
     dml = "meta/dwc3.dml",
@@ -39,14 +36,6 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia"],
 )
 
-# Allow dependents to #include transitive public_deps headers without
-# declaring direct dependencies on them.
-# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
-#
-# Includes headers from visibility-restricted internal targets or transitive
-# public_deps.
-# @bazel2gn:raw_attribute:check_includes_strict = false
-# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_library(
     name = "common",
     srcs = [
@@ -146,17 +135,6 @@ fx_package(
     package_name = "dwc3",
     components = [":dwc3-component"],
     package_repository_name = "fuchsia.com",
-    visibility = ["//vendor/google:__subpackages__"],
-)
-
-# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
-# @bazel2gn:skip
-fuchsia_prebuilt_package(
-    name = "dwc3",
-    archive = "@gn_targets//src/devices/usb/drivers/dwc3:package",
-    drivers = [
-        "meta/dwc3.cm",
-    ],
     visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
@@ -170,7 +148,6 @@ fx_cc_test_binary(
         "dwc3-test.cc",
         "dwc3-test-fixture.h",
     ],
-    gn_output_name = "dwc3-test",
     deps = [
         ":common",
         ":dwc3-config",
@@ -203,15 +180,12 @@ fx_cc_test_binary(
     ],
 )
 
-# Internal header is in srcs.
-# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "dwc3-fifo-test-bin",
     srcs = [
         "dwc3-fifo.h",
         "dwc3-fifo-test.cc",
     ],
-    gn_output_name = "dwc3-fifo-test",
     deps = [
         "//sdk/lib/driver/fake-bti/cpp",
         "//sdk/lib/driver/logging/cpp",
@@ -224,8 +198,6 @@ fx_cc_test_binary(
     ],
 )
 
-# Internal headers are in srcs.
-# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "dwc3-trb-fifo-test-bin",
     srcs = [
@@ -234,7 +206,6 @@ fx_cc_test_binary(
         "dwc3-trb-fifo-test.cc",
         "dwc3-types.h",
     ],
-    gn_output_name = "dwc3-trb-fifo-test",
     deps = [
         "//sdk/lib/driver/fake-bti/cpp",
         "//sdk/lib/driver/logging/cpp",
@@ -249,7 +220,6 @@ fx_cc_test_binary(
 fx_cc_test_binary(
     name = "dwc3-metrics-test-bin",
     srcs = ["dwc3-metrics-test.cc"],
-    gn_output_name = "dwc3-metrics-test",
     deps = [
         ":common",
         "//src/lib/fxl/test:gtest_main",

@@ -7,7 +7,6 @@ import("//build/bazel/bazel_test_suite.gni")
 group("drivers") {
   testonly = true
   deps = [
-    "drivers/dwc3:package",
     "drivers/usb-bus",
     "drivers/usb-composite",
     "drivers/usb-hub",
