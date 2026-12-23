@@ -29,7 +29,7 @@ class MockScreenReaderMessageGenerator : public a11y::ScreenReaderMessageGenerat
   // with |message_id|. This value is erased after each call to
   // GenerateUtteranceByMessageId(), so this function must be invoked between
   // successive calls.
-  void set_message(fuchsia::intl::l10n::MessageIds id, UtteranceAndContext message);
+  void set_message(fuchsia_intl_l10n::MessageIds id, UtteranceAndContext message);
 
   // |ScreenReaderMessageGenerator|
   std::vector<UtteranceAndContext> DescribeNode(
@@ -38,14 +38,14 @@ class MockScreenReaderMessageGenerator : public a11y::ScreenReaderMessageGenerat
 
   // |ScreenReaderMessageGenerator|
   UtteranceAndContext GenerateUtteranceByMessageId(
-      fuchsia::intl::l10n::MessageIds message_id, zx::duration delay = zx::msec(0),
+      fuchsia_intl_l10n::MessageIds message_id, zx::duration delay = zx::msec(0),
       const std::vector<std::string>& arg_names = std::vector<std::string>(),
       const std::vector<a11y::i18n::MessageFormatter::ArgValue>& arg_values =
           std::vector<a11y::i18n::MessageFormatter::ArgValue>()) override;
 
  private:
   std::optional<std::vector<UtteranceAndContext>> description_;
-  std::map<fuchsia::intl::l10n::MessageIds, UtteranceAndContext> messages_;
+  std::map<fuchsia_intl_l10n::MessageIds, UtteranceAndContext> messages_;
 };
 
 }  // namespace accessibility_test

@@ -8,7 +8,8 @@
 
 #include "fuchsia/accessibility/semantics/cpp/fidl.h"
 // This header file has been generated from the strings library fuchsia.intl.l10n.
-#include "fuchsia/intl/l10n/cpp/fidl.h"
+#include <fidl/fuchsia.intl.l10n/cpp/fidl.h>
+
 #include "src/lib/fxl/strings/trim.h"
 #include "src/ui/a11y/lib/screen_reader/screen_reader_message_generator.h"
 #include "src/ui/a11y/lib/screen_reader/util/util.h"
@@ -19,7 +20,7 @@ namespace {
 using fuchsia::accessibility::semantics::Node;
 using fuchsia::accessibility::semantics::Role;
 using fuchsia::accessibility::tts::Utterance;
-using fuchsia::intl::l10n::MessageIds;
+using fuchsia_intl_l10n::MessageIds;
 
 static constexpr zx::duration kDefaultDelay = zx::msec(40);
 static constexpr zx::duration kLongDelay = zx::msec(100);
@@ -42,17 +43,17 @@ bool NodeIsClickable(const Node* node) {
 std::optional<MessageIds> RoleToMessageId(Role role) {
   switch (role) {
     case Role::HEADER:
-      return MessageIds::ROLE_HEADER;
+      return MessageIds::kRoleHeader;
     case Role::IMAGE:
-      return MessageIds::ROLE_IMAGE;
+      return MessageIds::kRoleImage;
     case Role::LINK:
-      return MessageIds::ROLE_LINK;
+      return MessageIds::kRoleLink;
     case Role::TEXT_FIELD:
-      return MessageIds::ROLE_TEXT_FIELD;
+      return MessageIds::kRoleTextField;
     case Role::SEARCH_BOX:
-      return MessageIds::ROLE_SEARCH_BOX;
+      return MessageIds::kRoleSearchBox;
     case Role::SLIDER:
-      return MessageIds::ROLE_SLIDER;
+      return MessageIds::kRoleSlider;
     default:
       return std::nullopt;
   }
@@ -63,59 +64,59 @@ std::optional<MessageIds> RoleToMessageId(Role role) {
 ScreenReaderMessageGenerator::ScreenReaderMessageGenerator(
     std::unique_ptr<i18n::MessageFormatter> message_formatter)
     : message_formatter_(std::move(message_formatter)) {
-  character_to_message_id_.insert({"!", MessageIds::EXCLAMATION_SYMBOL_NAME});
-  character_to_message_id_.insert({"?", MessageIds::QUESTION_MARK_SYMBOL_NAME});
-  character_to_message_id_.insert({"_", MessageIds::UNDERSCORE_SYMBOL_NAME});
-  character_to_message_id_.insert({"/", MessageIds::FORWARD_SLASH_SYMBOL_NAME});
-  character_to_message_id_.insert({",", MessageIds::COMMA_SYMBOL_NAME});
-  character_to_message_id_.insert({".", MessageIds::PERIOD_SYMBOL_NAME});
-  character_to_message_id_.insert({"<", MessageIds::LESS_THAN_SYMBOL_NAME});
-  character_to_message_id_.insert({">", MessageIds::GREATER_THAN_SYMBOL_NAME});
-  character_to_message_id_.insert({"@", MessageIds::AT_SYMBOL_NAME});
-  character_to_message_id_.insert({"#", MessageIds::POUND_SYMBOL_NAME});
-  character_to_message_id_.insert({"$", MessageIds::DOLLAR_SYMBOL_NAME});
-  character_to_message_id_.insert({"%", MessageIds::PERCENT_SYMBOL_NAME});
-  character_to_message_id_.insert({"&", MessageIds::AMPERSAND_SYMBOL_NAME});
-  character_to_message_id_.insert({"-", MessageIds::DASH_SYMBOL_NAME});
-  character_to_message_id_.insert({"+", MessageIds::PLUS_SYMBOL_NAME});
-  character_to_message_id_.insert({"=", MessageIds::EQUALS_SYMBOL_NAME});
-  character_to_message_id_.insert({"(", MessageIds::LEFT_PARENTHESIS_SYMBOL_NAME});
-  character_to_message_id_.insert({")", MessageIds::RIGHT_PARENTHESIS_SYMBOL_NAME});
-  character_to_message_id_.insert({"\\", MessageIds::BACKSLASH_SYMBOL_NAME});
-  character_to_message_id_.insert({"*", MessageIds::ASTERISK_SYMBOL_NAME});
-  character_to_message_id_.insert({"\"", MessageIds::DOUBLE_QUOTATION_MARK_SYMBOL_NAME});
-  character_to_message_id_.insert({"'", MessageIds::SINGLE_QUOTATION_MARK_SYMBOL_NAME});
-  character_to_message_id_.insert({":", MessageIds::COLON_SYMBOL_NAME});
-  character_to_message_id_.insert({";", MessageIds::SEMICOLON_SYMBOL_NAME});
-  character_to_message_id_.insert({"~", MessageIds::TILDE_SYMBOL_NAME});
-  character_to_message_id_.insert({"`", MessageIds::GRAVE_ACCENT_SYMBOL_NAME});
-  character_to_message_id_.insert({"|", MessageIds::VERTICAL_LINE_SYMBOL_NAME});
-  character_to_message_id_.insert({"√", MessageIds::SQUARE_ROOT_SYMBOL_NAME});
-  character_to_message_id_.insert({"•", MessageIds::BULLET_SYMBOL_NAME});
-  character_to_message_id_.insert({"◦", MessageIds::WHITE_BULLET_SYMBOL_NAME});
-  character_to_message_id_.insert({"▪", MessageIds::BLACK_SQUARE_SYMBOL_NAME});
-  character_to_message_id_.insert({"‣", MessageIds::TRIANGULAR_BULLET_SYMBOL_NAME});
-  character_to_message_id_.insert({"⁃", MessageIds::HYPHEN_BULLET_SYMBOL_NAME});
-  character_to_message_id_.insert({"✕", MessageIds::MULTIPLICATION_SYMBOL_NAME});
-  character_to_message_id_.insert({"÷", MessageIds::DIVISION_SYMBOL_NAME});
-  character_to_message_id_.insert({"¶", MessageIds::PILCROW_SYMBOL_NAME});
-  character_to_message_id_.insert({"π", MessageIds::PI_SYMBOL_NAME});
-  character_to_message_id_.insert({"∆", MessageIds::DELTA_SYMBOL_NAME});
-  character_to_message_id_.insert({"£", MessageIds::BRITISH_POUND_SYMBOL_NAME});
-  character_to_message_id_.insert({"¢", MessageIds::CENT_SYMBOL_NAME});
-  character_to_message_id_.insert({"€", MessageIds::EURO_SYMBOL_NAME});
-  character_to_message_id_.insert({"¥", MessageIds::YEN_SYMBOL_NAME});
-  character_to_message_id_.insert({"^", MessageIds::CARET_SYMBOL_NAME});
-  character_to_message_id_.insert({"°", MessageIds::DEGREE_SYMBOL_NAME});
-  character_to_message_id_.insert({"{", MessageIds::LEFT_CURLY_BRACKET_SYMBOL_NAME});
-  character_to_message_id_.insert({"}", MessageIds::RIGHT_CURLY_BRACKET_SYMBOL_NAME});
-  character_to_message_id_.insert({"©", MessageIds::COPYRIGHT_SYMBOL_NAME});
-  character_to_message_id_.insert({"®", MessageIds::REGISTERED_TRADEMARK_SYMBOL_NAME});
-  character_to_message_id_.insert({"™", MessageIds::TRADEMARK_SYMBOL_NAME});
-  character_to_message_id_.insert({"[", MessageIds::LEFT_SQUARE_BRACKET_SYMBOL_NAME});
-  character_to_message_id_.insert({"]", MessageIds::RIGHT_SQUARE_BRACKET_SYMBOL_NAME});
-  character_to_message_id_.insert({"¡", MessageIds::INVERTED_EXCLAMATION_POINT_SYMBOL_NAME});
-  character_to_message_id_.insert({"¿", MessageIds::INVERTED_QUESTION_MARK_SYMBOL_NAME});
+  character_to_message_id_.insert({"!", MessageIds::kExclamationSymbolName});
+  character_to_message_id_.insert({"?", MessageIds::kQuestionMarkSymbolName});
+  character_to_message_id_.insert({"_", MessageIds::kUnderscoreSymbolName});
+  character_to_message_id_.insert({"/", MessageIds::kForwardSlashSymbolName});
+  character_to_message_id_.insert({",", MessageIds::kCommaSymbolName});
+  character_to_message_id_.insert({".", MessageIds::kPeriodSymbolName});
+  character_to_message_id_.insert({"<", MessageIds::kLessThanSymbolName});
+  character_to_message_id_.insert({">", MessageIds::kGreaterThanSymbolName});
+  character_to_message_id_.insert({"@", MessageIds::kAtSymbolName});
+  character_to_message_id_.insert({"#", MessageIds::kPoundSymbolName});
+  character_to_message_id_.insert({"$", MessageIds::kDollarSymbolName});
+  character_to_message_id_.insert({"%", MessageIds::kPercentSymbolName});
+  character_to_message_id_.insert({"&", MessageIds::kAmpersandSymbolName});
+  character_to_message_id_.insert({"-", MessageIds::kDashSymbolName});
+  character_to_message_id_.insert({"+", MessageIds::kPlusSymbolName});
+  character_to_message_id_.insert({"=", MessageIds::kEqualsSymbolName});
+  character_to_message_id_.insert({"(", MessageIds::kLeftParenthesisSymbolName});
+  character_to_message_id_.insert({")", MessageIds::kRightParenthesisSymbolName});
+  character_to_message_id_.insert({"\\", MessageIds::kBackslashSymbolName});
+  character_to_message_id_.insert({"*", MessageIds::kAsteriskSymbolName});
+  character_to_message_id_.insert({"\"", MessageIds::kDoubleQuotationMarkSymbolName});
+  character_to_message_id_.insert({"'", MessageIds::kSingleQuotationMarkSymbolName});
+  character_to_message_id_.insert({":", MessageIds::kColonSymbolName});
+  character_to_message_id_.insert({";", MessageIds::kSemicolonSymbolName});
+  character_to_message_id_.insert({"~", MessageIds::kTildeSymbolName});
+  character_to_message_id_.insert({"`", MessageIds::kGraveAccentSymbolName});
+  character_to_message_id_.insert({"|", MessageIds::kVerticalLineSymbolName});
+  character_to_message_id_.insert({"√", MessageIds::kSquareRootSymbolName});
+  character_to_message_id_.insert({"•", MessageIds::kBulletSymbolName});
+  character_to_message_id_.insert({"◦", MessageIds::kWhiteBulletSymbolName});
+  character_to_message_id_.insert({"▪", MessageIds::kBlackSquareSymbolName});
+  character_to_message_id_.insert({"‣", MessageIds::kTriangularBulletSymbolName});
+  character_to_message_id_.insert({"⁃", MessageIds::kHyphenBulletSymbolName});
+  character_to_message_id_.insert({"✕", MessageIds::kMultiplicationSymbolName});
+  character_to_message_id_.insert({"÷", MessageIds::kDivisionSymbolName});
+  character_to_message_id_.insert({"¶", MessageIds::kPilcrowSymbolName});
+  character_to_message_id_.insert({"π", MessageIds::kPiSymbolName});
+  character_to_message_id_.insert({"∆", MessageIds::kDeltaSymbolName});
+  character_to_message_id_.insert({"£", MessageIds::kBritishPoundSymbolName});
+  character_to_message_id_.insert({"¢", MessageIds::kCentSymbolName});
+  character_to_message_id_.insert({"€", MessageIds::kEuroSymbolName});
+  character_to_message_id_.insert({"¥", MessageIds::kYenSymbolName});
+  character_to_message_id_.insert({"^", MessageIds::kCaretSymbolName});
+  character_to_message_id_.insert({"°", MessageIds::kDegreeSymbolName});
+  character_to_message_id_.insert({"{", MessageIds::kLeftCurlyBracketSymbolName});
+  character_to_message_id_.insert({"}", MessageIds::kRightCurlyBracketSymbolName});
+  character_to_message_id_.insert({"©", MessageIds::kCopyrightSymbolName});
+  character_to_message_id_.insert({"®", MessageIds::kRegisteredTrademarkSymbolName});
+  character_to_message_id_.insert({"™", MessageIds::kTrademarkSymbolName});
+  character_to_message_id_.insert({"[", MessageIds::kLeftSquareBracketSymbolName});
+  character_to_message_id_.insert({"]", MessageIds::kRightSquareBracketSymbolName});
+  character_to_message_id_.insert({"¡", MessageIds::kInvertedExclamationPointSymbolName});
+  character_to_message_id_.insert({"¿", MessageIds::kInvertedQuestionMarkSymbolName});
 }
 
 void ScreenReaderMessageGenerator::DescribeContainerChanges(
@@ -124,16 +125,16 @@ void ScreenReaderMessageGenerator::DescribeContainerChanges(
   // Give hints for exited containers.
   for (auto& container : message_context.exited_containers) {
     if (container.has_role() && container.role() == Role::TABLE) {
-      description.emplace_back(GenerateUtteranceByMessageId(MessageIds::EXITED_TABLE));
+      description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kExitedTable));
     } else if (container.has_role() && container.role() == Role::LIST) {
-      description.emplace_back(GenerateUtteranceByMessageId(MessageIds::EXITED_LIST));
+      description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kExitedList));
     }
   }
 
   // Give hints for entered containers.
   for (auto& container : message_context.entered_containers) {
     if (container.has_role() && container.role() == Role::TABLE) {
-      description.emplace_back(GenerateUtteranceByMessageId(MessageIds::ENTERED_TABLE));
+      description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kEnteredTable));
       DescribeTable(container, description);
     } else if (container.has_role() && container.role() == Role::LIST) {
       DescribeEnteredList(container, description);
@@ -235,7 +236,7 @@ void ScreenReaderMessageGenerator::MaybeAddGenericSelectedDescriptor(
   FX_DCHECK(description);
 
   if (node->has_states() && node->states().has_selected() && node->states().selected()) {
-    description->emplace_back(GenerateUtteranceByMessageId(MessageIds::ELEMENT_SELECTED));
+    description->emplace_back(GenerateUtteranceByMessageId(MessageIds::kElementSelected));
   }
 }
 
@@ -253,7 +254,7 @@ void ScreenReaderMessageGenerator::MaybeAddDoubleTapHint(
     }
     auto delay = description.empty() ? zx::msec(0) : kLongDelay;
 
-    description.emplace_back(GenerateUtteranceByMessageId(MessageIds::DOUBLE_TAP_HINT, delay));
+    description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kDoubleTapHint, delay));
   }
 }
 
@@ -261,7 +262,7 @@ void ScreenReaderMessageGenerator::MaybeAddDisabledDescriptor(
     const Node* node, std::vector<UtteranceAndContext>& description) {
   if (node->has_states() && node->states().has_enabled_state() &&
       node->states().enabled_state() == fuchsia::accessibility::semantics::EnabledState::DISABLED) {
-    description.emplace_back(GenerateUtteranceByMessageId(MessageIds::ELEMENT_DISABLED));
+    description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kElementDisabled));
   }
 }
 
@@ -286,7 +287,7 @@ void ScreenReaderMessageGenerator::DescribeButton(
   MaybeAddLabelDescriptor(node, description);
 
   // Announce that the element is a button.
-  description.emplace_back(GenerateUtteranceByMessageId(MessageIds::ROLE_BUTTON));
+  description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kRoleButton));
 
   // Announce the toggled state for the button, if set.
   //
@@ -294,8 +295,8 @@ void ScreenReaderMessageGenerator::DescribeButton(
   if (node->has_states() && node->states().has_toggled_state()) {
     const auto message_id =
         node->states().toggled_state() == fuchsia::accessibility::semantics::ToggledState::ON
-            ? MessageIds::ELEMENT_TOGGLED_ON
-            : MessageIds::ELEMENT_TOGGLED_OFF;
+            ? MessageIds::kElementToggledOn
+            : MessageIds::kElementToggledOff;
     description.emplace_back(GenerateUtteranceByMessageId(message_id));
   }
 
@@ -311,8 +312,8 @@ void ScreenReaderMessageGenerator::DescribeRadioButton(
 
   const auto message_id =
       node->has_states() && node->states().has_selected() && node->states().selected()
-          ? MessageIds::RADIO_BUTTON_SELECTED
-          : MessageIds::RADIO_BUTTON_UNSELECTED;
+          ? MessageIds::kRadioButtonSelected
+          : MessageIds::kRadioButtonUnselected;
   const auto label =
       node->has_attributes() && node->attributes().has_label() ? node->attributes().label() : "";
 
@@ -332,20 +333,20 @@ void ScreenReaderMessageGenerator::DescribeCheckBox(
 
   MaybeAddLabelDescriptor(node, description);
 
-  description.emplace_back(GenerateUtteranceByMessageId(MessageIds::ROLE_CHECKBOX, kDefaultDelay));
+  description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kRoleCheckbox, kDefaultDelay));
 
   if (node->has_states() && node->states().has_checked_state() &&
       node->states().checked_state() != fuchsia::accessibility::semantics::CheckedState::NONE) {
-    MessageIds message_id = MessageIds::ELEMENT_NOT_CHECKED;
+    MessageIds message_id = MessageIds::kElementNotChecked;
     switch (node->states().checked_state()) {
       case fuchsia::accessibility::semantics::CheckedState::CHECKED:
-        message_id = MessageIds::ELEMENT_CHECKED;
+        message_id = MessageIds::kElementChecked;
         break;
       case fuchsia::accessibility::semantics::CheckedState::UNCHECKED:
-        message_id = MessageIds::ELEMENT_NOT_CHECKED;
+        message_id = MessageIds::kElementNotChecked;
         break;
       case fuchsia::accessibility::semantics::CheckedState::MIXED:
-        message_id = MessageIds::ELEMENT_PARTIALLY_CHECKED;
+        message_id = MessageIds::kElementPartiallyChecked;
         break;
       case fuchsia::accessibility::semantics::CheckedState::NONE:
         // When none is present, return without a description of the state.
@@ -382,8 +383,8 @@ void ScreenReaderMessageGenerator::DescribeToggleSwitch(
   const auto message_id =
       node->has_states() && node->states().has_toggled_state() &&
               node->states().toggled_state() == fuchsia::accessibility::semantics::ToggledState::ON
-          ? MessageIds::ELEMENT_TOGGLED_ON
-          : MessageIds::ELEMENT_TOGGLED_OFF;
+          ? MessageIds::kElementToggledOn
+          : MessageIds::kElementToggledOff;
 
   description.emplace_back(GenerateUtteranceByMessageId(message_id));
   MaybeAddDisabledDescriptor(node, description);
@@ -424,7 +425,7 @@ ScreenReaderMessageGenerator::DescribeCharacterForSpelling(const std::string& ch
   // TODO(https://fxbug.dev/42170854): Logic to detect uppercase letters may lead to bugs in non
   // English locales. Checks if this character is uppercase.
   if (character.size() == 1 && std::isupper(character[0])) {
-    return GenerateUtteranceByMessageId(MessageIds::CAPITALIZED_LETTER, zx::msec(0), {"letter"},
+    return GenerateUtteranceByMessageId(MessageIds::kCapitalizedLetter, zx::msec(0), {"letter"},
                                         {character});
   }
 
@@ -473,7 +474,7 @@ void ScreenReaderMessageGenerator::DescribeTable(
         auto num_rows = std::to_string(table_attributes.number_of_rows());
         auto num_columns = std::to_string(table_attributes.number_of_columns());
         description.emplace_back(
-            GenerateUtteranceByMessageId(MessageIds::TABLE_DIMENSIONS, zx::msec(0),
+            GenerateUtteranceByMessageId(MessageIds::kTableDimensions, zx::msec(0),
                                          {"num_rows", "num_columns"}, {num_rows, num_columns}));
       }
     }
@@ -519,14 +520,14 @@ void ScreenReaderMessageGenerator::DescribeTableCell(
       // We only want to speak the row span if it's > 1.
       if (table_cell_attributes.has_row_span() && table_cell_attributes.row_span() > 1) {
         auto row_span = std::to_string(table_cell_attributes.row_span());
-        description.emplace_back(GenerateUtteranceByMessageId(MessageIds::ROW_SPAN, zx::msec(0),
+        description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kRowSpan, zx::msec(0),
                                                               {"row_span"}, {row_span}));
       }
 
       // We only want to speak the column span if it's > 1.
       if (table_cell_attributes.has_column_span() && table_cell_attributes.column_span() > 1) {
         auto column_span = std::to_string(table_cell_attributes.column_span());
-        description.emplace_back(GenerateUtteranceByMessageId(MessageIds::COLUMN_SPAN, zx::msec(0),
+        description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kColumnSpan, zx::msec(0),
                                                               {"column_span"}, {column_span}));
       }
 
@@ -534,14 +535,14 @@ void ScreenReaderMessageGenerator::DescribeTableCell(
         // We want to announce them as 1-indexed.
         auto row_index = std::to_string(table_cell_attributes.row_index() + 1);
         auto column_index = std::to_string(table_cell_attributes.column_index() + 1);
-        description.emplace_back(GenerateUtteranceByMessageId(MessageIds::CELL_SUMMARY, zx::msec(0),
+        description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kCellSummary, zx::msec(0),
                                                               {"row_index", "column_index"},
                                                               {row_index, column_index}));
       }
     }
   }
 
-  description.emplace_back(GenerateUtteranceByMessageId(MessageIds::ROLE_TABLE_CELL));
+  description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kRoleTableCell));
 
   MaybeAddRoleDescriptor(node, description);
   MaybeAddDoubleTapHint(node, description);
@@ -576,7 +577,7 @@ void ScreenReaderMessageGenerator::DescribeRowOrColumnHeader(
         FX_DCHECK(node->role() == fuchsia::accessibility::semantics::Role::ROW_HEADER);
         // We want to announce it as 1-indexed.
         auto row_index = std::to_string(table_cell_attributes.row_index() + 1);
-        description.emplace_back(GenerateUtteranceByMessageId(MessageIds::ROW_SUMMARY, zx::msec(0),
+        description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kRowSummary, zx::msec(0),
                                                               {"row_index"}, {row_index}));
       }
 
@@ -586,28 +587,28 @@ void ScreenReaderMessageGenerator::DescribeRowOrColumnHeader(
         // We want to announce it as 1-indexed.
         auto column_index = std::to_string(table_cell_attributes.column_index() + 1);
         description.emplace_back(GenerateUtteranceByMessageId(
-            MessageIds::COLUMN_SUMMARY, zx::msec(0), {"column_index"}, {column_index}));
+            MessageIds::kColumnSummary, zx::msec(0), {"column_index"}, {column_index}));
       }
 
       // Add the row/column span to the description.
       if (table_cell_attributes.has_row_span() && table_cell_attributes.row_span() > 1) {
         auto row_span = std::to_string(table_cell_attributes.row_span());
-        description.emplace_back(GenerateUtteranceByMessageId(MessageIds::ROW_SPAN, zx::msec(0),
+        description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kRowSpan, zx::msec(0),
                                                               {"row_span"}, {row_span}));
       }
 
       if (table_cell_attributes.has_column_span() && table_cell_attributes.column_span() > 1) {
         auto column_span = std::to_string(table_cell_attributes.column_span());
-        description.emplace_back(GenerateUtteranceByMessageId(MessageIds::COLUMN_SPAN, zx::msec(0),
+        description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kColumnSpan, zx::msec(0),
                                                               {"column_span"}, {column_span}));
       }
     }
   }
 
   if (node->role() == fuchsia::accessibility::semantics::Role::ROW_HEADER) {
-    description.emplace_back(GenerateUtteranceByMessageId(MessageIds::ROLE_TABLE_ROW_HEADER));
+    description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kRoleTableRowHeader));
   } else {
-    description.emplace_back(GenerateUtteranceByMessageId(MessageIds::ROLE_TABLE_COLUMN_HEADER));
+    description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kRoleTableColumnHeader));
   }
 
   MaybeAddRoleDescriptor(node, description);
@@ -622,10 +623,10 @@ void ScreenReaderMessageGenerator::DescribeEnteredList(
   if (node.has_attributes() && node.attributes().has_list_attributes() &&
       node.attributes().list_attributes().has_size()) {
     description.emplace_back(
-        GenerateUtteranceByMessageId(MessageIds::ENTERED_LIST_DETAIL, zx::msec(0), {"num_items"},
+        GenerateUtteranceByMessageId(MessageIds::kEnteredListDetail, zx::msec(0), {"num_items"},
                                      {node.attributes().list_attributes().size()}));
   } else {
-    description.emplace_back(GenerateUtteranceByMessageId(MessageIds::ENTERED_LIST));
+    description.emplace_back(GenerateUtteranceByMessageId(MessageIds::kEnteredList));
   }
 
   // Add the list label to the description, if it's present.

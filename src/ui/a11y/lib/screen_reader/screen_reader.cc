@@ -120,10 +120,10 @@ ScreenReader::ScreenReader(std::unique_ptr<ScreenReaderContext> context,
 
   if (announce_screen_reader_enabled) {
     tts_manager->RegisterTTSEngineReadyCallback(
-        [this]() { SpeakMessage(fuchsia::intl::l10n::MessageIds::SCREEN_READER_ON_HINT); });
+        [this]() { SpeakMessage(fuchsia_intl_l10n::MessageIds::kScreenReaderOnHint); });
   }
 
-  context_->speaker()->set_epitaph(fuchsia::intl::l10n::MessageIds::SCREEN_READER_OFF_HINT);
+  context_->speaker()->set_epitaph(fuchsia_intl_l10n::MessageIds::kScreenReaderOffHint);
 }
 
 ScreenReader::~ScreenReader() {
@@ -348,7 +348,7 @@ bool ScreenReader::ExecuteAction(const std::string& action_name,
   return true;
 }
 
-void ScreenReader::SpeakMessage(fuchsia::intl::l10n::MessageIds message_id) {
+void ScreenReader::SpeakMessage(fuchsia_intl_l10n::MessageIds message_id) {
   auto* speaker = context_->speaker();
   auto promise =
       speaker->SpeakMessageByIdPromise(message_id, {.interrupt = true, .save_utterance = false});

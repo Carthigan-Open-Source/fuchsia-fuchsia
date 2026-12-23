@@ -36,7 +36,7 @@ fpromise::promise<> MockScreenReaderContext::MockSpeaker::SpeakMessagePromise(
 }
 
 fpromise::promise<> MockScreenReaderContext::MockSpeaker::SpeakMessageByIdPromise(
-    fuchsia::intl::l10n::MessageIds message_id, Options options) {
+    fuchsia_intl_l10n::MessageIds message_id, Options options) {
   received_speak_ = true;
   message_ids_.push_back(message_id);
   return fpromise::make_ok_promise();

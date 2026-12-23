@@ -5,6 +5,7 @@
 #ifndef SRC_UI_A11Y_LIB_SCREEN_READER_SCREEN_READER_MESSAGE_GENERATOR_H_
 #define SRC_UI_A11Y_LIB_SCREEN_READER_SCREEN_READER_MESSAGE_GENERATOR_H_
 
+#include <fidl/fuchsia.intl.l10n/cpp/fidl.h>
 #include <fuchsia/accessibility/semantics/cpp/fidl.h>
 #include <fuchsia/accessibility/tts/cpp/fidl.h>
 #include <lib/zx/time.h>
@@ -13,7 +14,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include "fuchsia/intl/l10n/cpp/fidl.h"
 #include "src/ui/a11y/lib/screen_reader/i18n/message_formatter.h"
 
 namespace a11y {
@@ -70,7 +70,7 @@ class ScreenReaderMessageGenerator {
   // named arguments, they must be passed in |arg_names|, with corresponding values in |arg_values|.
   // Please see MessageFormatter for a full documentation on named arguments.
   virtual UtteranceAndContext GenerateUtteranceByMessageId(
-      fuchsia::intl::l10n::MessageIds message_id, zx::duration delay = zx::msec(0),
+      fuchsia_intl_l10n::MessageIds message_id, zx::duration delay = zx::msec(0),
       const std::vector<std::string>& arg_names = std::vector<std::string>(),
       const std::vector<i18n::MessageFormatter::ArgValue>& arg_values =
           std::vector<i18n::MessageFormatter::ArgValue>());
@@ -206,7 +206,7 @@ class ScreenReaderMessageGenerator {
 
   std::unique_ptr<i18n::MessageFormatter> message_formatter_;
 
-  std::unordered_map<std::string, fuchsia::intl::l10n::MessageIds> character_to_message_id_;
+  std::unordered_map<std::string, fuchsia_intl_l10n::MessageIds> character_to_message_id_;
 };
 
 }  // namespace a11y

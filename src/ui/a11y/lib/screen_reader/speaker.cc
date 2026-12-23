@@ -77,7 +77,7 @@ fpromise::promise<> Speaker::SpeakMessagePromise(Utterance utterance, Options op
   return PrepareTask(task, options.interrupt, options.save_utterance);
 }
 
-fpromise::promise<> Speaker::SpeakMessageByIdPromise(fuchsia::intl::l10n::MessageIds message_id,
+fpromise::promise<> Speaker::SpeakMessageByIdPromise(fuchsia_intl_l10n::MessageIds message_id,
                                                      Options options) {
   std::vector<ScreenReaderMessageGenerator::UtteranceAndContext> utterances;
   utterances.emplace_back(

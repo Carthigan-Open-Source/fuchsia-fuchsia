@@ -73,9 +73,9 @@ TEST_F(SpeakerTest, SpeaksAMessage) {
 TEST_F(SpeakerTest, SpeaksAMessageById) {
   a11y::ScreenReaderMessageGenerator::UtteranceAndContext utterance;
   utterance.utterance.set_message("button");
-  mock_screen_reader_message_generator_ptr_->set_message(
-      fuchsia::intl::l10n::MessageIds::ROLE_BUTTON, std::move(utterance));
-  auto task = speaker_->SpeakMessageByIdPromise(fuchsia::intl::l10n::MessageIds::ROLE_BUTTON,
+  mock_screen_reader_message_generator_ptr_->set_message(fuchsia_intl_l10n::MessageIds::kRoleButton,
+                                                         std::move(utterance));
+  auto task = speaker_->SpeakMessageByIdPromise(fuchsia_intl_l10n::MessageIds::kRoleButton,
                                                 {.interrupt = true});
   executor_.schedule_task(std::move(task));
   RunLoopUntilIdle();
@@ -299,8 +299,8 @@ TEST_F(SpeakerTest, SpeaksEpitaph) {
   a11y::ScreenReaderMessageGenerator::UtteranceAndContext utterance;
   utterance.utterance.set_message("turning off");
   mock_screen_reader_message_generator_ptr_->set_message(
-      fuchsia::intl::l10n::MessageIds::SCREEN_READER_OFF_HINT, std::move(utterance));
-  speaker_->set_epitaph(fuchsia::intl::l10n::MessageIds::SCREEN_READER_OFF_HINT);
+      fuchsia_intl_l10n::MessageIds::kScreenReaderOffHint, std::move(utterance));
+  speaker_->set_epitaph(fuchsia_intl_l10n::MessageIds::kScreenReaderOffHint);
   speaker_.reset();
   RunLoopUntilIdle();
   EXPECT_TRUE(mock_tts_engine_.ReceivedSpeak());
