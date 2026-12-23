@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <future>
+#include <utility>
 
 #include "src/lib/util/datetime_util.h"
 #include "src/public/lib/status.h"
@@ -22,9 +23,13 @@ const uint32_t kExponentialBackoffMicroseconds = 1000000;  // 1000000 usec = 1 s
 
 AggregateAndUploadImpl::AggregateAndUploadImpl(
     CobaltServiceInterface* cobalt_service,
-    MetricEventLoggerFactoryImpl* metric_event_logger_factory_impl)
+    MetricEventLoggerFactoryImpl* metric_event_logger_factory_impl,
+    fit::function<void()> on_shutdown_loggers)
     : cobalt_service_(cobalt_service),
-      metric_event_logger_factory_impl_(metric_event_logger_factory_impl) {}
+      metric_event_logger_factory_impl_(metric_event_logger_factory_impl),
+      on_shutdown_loggers_(std::move(on_shutdown_loggers)) {
+  FX_CHECK(on_shutdown_loggers_ != nullptr);
+}
 
 void AggregateAndUploadImpl::AggregateAndUploadMetricEvents(
     AggregateAndUploadMetricEventsCallback callback) {
@@ -105,6 +110,7 @@ void AggregateAndUploadImpl::ShutdownLoggersAndBackgroundAggregators() {
   // Shutdown logger
   FX_LOGS(INFO) << "Shutting down running loggers.";
   metric_event_logger_factory_impl_->ShutDown();
+  on_shutdown_loggers_();
   FX_LOGS(INFO) << "Running loggers have been shut down.";
 
   // Shutdown background aggregator threads

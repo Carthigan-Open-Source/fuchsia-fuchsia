@@ -29,6 +29,7 @@ metrics_registry(
 metrics_registry(
     name = "internal_metrics_registry",
     customer_id = 2147483647,
+    features = ["testing"],
     generate_cc = True,
     namespace = "cobalt_internal_registry",
     # This must match the IDs of our Cobalt project as specified in:
