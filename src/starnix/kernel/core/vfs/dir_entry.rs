@@ -907,41 +907,15 @@ impl DirEntry {
             let _mount_write_guard = mount.try_add_writer()?;
 
             let parent_key_gen_before = self.node.unlocked_fscrypt_generation(&self.node.info());
-            if child_to_unlink.has_nokey_name() && parent_key_gen_before.is_ok() {
-                return error!(ENOENT);
-            }
-
-            // On Linux, a trailing slash on `unlink(2)` (without `AT_REMOVEDIR`) fails by entry
-            // type before parent-write and sticky-bit checks (`ENOTDIR` for non-directories
-            // including symlinks, `EISDIR` for directories), whereas `rmdir(2)` checks parent write
-            // and sticky bit first.
-            if kind == UnlinkKind::NonDirectory && directory_mode == DirectoryMode::MustBeDirectory
-            {
-                if child_to_unlink.node.is_dir() {
-                    return error!(EISDIR);
-                }
-                return error!(ENOTDIR);
-            }
-
-            // Check parent write access (including its LSM permission check) and sticky-bit
-            // ownership before entry-type mismatches (`ENOTDIR`/`EISDIR`), mountpoint (`EBUSY`),
-            // and the unlink/rmdir LSM hooks in `unlink_checked`, matching Linux.
-            self.node.check_unlink_access(current_task, mount, name, &child_to_unlink.node)?;
-
-            match kind {
-                UnlinkKind::Directory => {
-                    if !child_to_unlink.node.is_dir() {
-                        return error!(ENOTDIR);
-                    }
-                }
-                UnlinkKind::NonDirectory => {
-                    if child_to_unlink.node.is_dir() {
-                        return error!(EISDIR);
-                    }
-                }
-            }
-
-            child_to_unlink.require_no_mounts(mount)?;
+            self.validate_unlink(
+                current_task,
+                mount,
+                name,
+                &child_to_unlink,
+                &parent_key_gen_before,
+                kind,
+                directory_mode,
+            )?;
 
             // Serialize removing a directory with concurrent creations or renames on this
             // `DirEntry` by holding its `children` write lock across the underlying unlink and
@@ -961,7 +935,8 @@ impl DirEntry {
                     None
                 };
 
-            self.node.unlink_checked(current_task, name, &child_to_unlink.node)?;
+            self.node.ops().unlink(&self.node, current_task, name, &child_to_unlink.node)?;
+            self.node.update_ctime_mtime();
             if child_to_unlink.node.is_dir() {
                 child_to_unlink.node.mark_dead_dir();
             }
@@ -986,6 +961,69 @@ impl DirEntry {
         }
 
         Ok(())
+    }
+
+    /// Runs the `unlink`/`rmdir` validation checks (nokey name, trailing slash, write/sticky
+    /// access, entry type, mountpoint, and LSM hooks) in Linux error-precedence order.
+    #[allow(clippy::too_many_arguments)]
+    fn validate_unlink(
+        &self,
+        current_task: &CurrentTask,
+        mount: &MountInfo,
+        name: &FsStr,
+        child_to_unlink: &DirEntryHandle,
+        parent_key_gen_before: &Result<Option<u64>, Errno>,
+        kind: UnlinkKind,
+        directory_mode: DirectoryMode,
+    ) -> Result<(), Errno> {
+        if child_to_unlink.has_nokey_name() && parent_key_gen_before.is_ok() {
+            return error!(ENOENT);
+        }
+
+        // On Linux, a trailing slash on `unlink(2)` (without `AT_REMOVEDIR`) fails by entry
+        // type before parent-write and sticky-bit checks (`ENOTDIR` for non-directories
+        // including symlinks, `EISDIR` for directories), whereas `rmdir(2)` checks parent write
+        // and sticky bit first.
+        if kind == UnlinkKind::NonDirectory && directory_mode == DirectoryMode::MustBeDirectory {
+            if child_to_unlink.node.is_dir() {
+                return error!(EISDIR);
+            }
+            return error!(ENOTDIR);
+        }
+
+        // Check parent write access (including its LSM permission check) and sticky-bit
+        // ownership before entry-type mismatches (`ENOTDIR`/`EISDIR`), mountpoint (`EBUSY`),
+        // and the unlink/rmdir LSM hooks, matching Linux.
+        self.node.check_unlink_access(current_task, mount, name, &child_to_unlink.node)?;
+
+        match kind {
+            UnlinkKind::Directory => {
+                if !child_to_unlink.node.is_dir() {
+                    return error!(ENOTDIR);
+                }
+            }
+            UnlinkKind::NonDirectory => {
+                if child_to_unlink.node.is_dir() {
+                    return error!(EISDIR);
+                }
+            }
+        }
+
+        child_to_unlink.require_no_mounts(mount)?;
+        match kind {
+            UnlinkKind::Directory => security::check_fs_node_rmdir_access(
+                current_task,
+                &self.node,
+                &child_to_unlink.node,
+                name,
+            ),
+            UnlinkKind::NonDirectory => security::check_fs_node_unlink_access(
+                current_task,
+                &self.node,
+                &child_to_unlink.node,
+                name,
+            ),
+        }
     }
 
     /// Evicts this directory entry and any cached descendants from filesystem caches (draining
@@ -1653,6 +1691,26 @@ impl DirEntry {
             }
         }
 
+        Self::notify_rename(
+            current_task,
+            old_parent,
+            old_basename,
+            new_parent,
+            new_basename,
+            &renamed,
+        );
+
+        Ok(())
+    }
+
+    fn notify_rename(
+        current_task: &CurrentTask,
+        old_parent: &DirEntryHandle,
+        old_basename: &FsStr,
+        new_parent: &DirEntryHandle,
+        new_basename: &FsStr,
+        renamed: &DirEntryHandle,
+    ) {
         // Renaming a file updates its ctime.
         renamed.node.update_ctime();
 
@@ -1665,8 +1723,6 @@ impl DirEntry {
             new_parent.node.notify(InotifyMask::MOVE_TO, cookie, new_basename, mode, false);
             renamed.node.notify(InotifyMask::MOVE_SELF, 0, Default::default(), mode, false);
         }
-
-        Ok(())
     }
 
     pub(super) fn get_children<F, T>(&self, callback: F) -> T
@@ -2457,6 +2513,11 @@ pub enum CreationStatus {
     Existed,
 }
 
+enum PrepareGetOrCreate {
+    Hit(DirEntryHandle),
+    Create { parent_key_gen_before: Result<Option<u64>, Errno>, known_absent: bool },
+}
+
 impl<'a> DirEntryLockedChildren<'a> {
     fn seed_negative(&mut self, name: &FsStr, negative_purge: &mut NegativePurgeGuard<'_>) {
         let key = self.children.insert_negative(name);
@@ -2499,20 +2560,12 @@ impl<'a> DirEntryLockedChildren<'a> {
         Ok(node)
     }
 
-    fn get_or_create_child(
+    fn prepare_get_or_create_child(
         &mut self,
         current_task: &CurrentTask,
-        mount: &MountInfo,
         name: &FsStr,
         mode: LookupMode,
-        negative_purge: &mut NegativePurgeGuard<'_>,
-        create_fn: impl FnOnce(
-            &DirEntryHandle,
-            &MountInfo,
-            &FsStr,
-            bool,
-        ) -> Result<(FsNodeHandle, CreationStatus), Errno>,
-    ) -> Result<(DirEntryHandle, CreationStatus), Errno> {
+    ) -> Result<PrepareGetOrCreate, Errno> {
         if self.entry.node.is_dead_dir() {
             return error!(ENOENT);
         }
@@ -2522,7 +2575,7 @@ impl<'a> DirEntryLockedChildren<'a> {
                 debug_assert!(!self.entry.is_evicted());
                 // Do not cache a child in a locked, evicted, or dead directory.
                 child.record_dcache_use(|| self.entry.can_cache_children(current_task));
-                return Ok((child, CreationStatus::Existed));
+                return Ok(PrepareGetOrCreate::Hit(child));
             }
             CachedChild::Negative => {
                 debug_assert!(!self.entry.is_evicted());
@@ -2553,34 +2606,29 @@ impl<'a> DirEntryLockedChildren<'a> {
             }
             self.children.remove(name);
         }
-        let known_absent = mode == LookupMode::Create && can_use_negative;
+        Ok(PrepareGetOrCreate::Create {
+            parent_key_gen_before,
+            known_absent: mode == LookupMode::Create && can_use_negative,
+        })
+    }
 
-        let (node, status) = match create_fn(self.entry, mount, name, known_absent) {
-            Ok(res) => res,
-            Err(err) => {
-                if err == ENOENT
-                    && mode == LookupMode::Lookup
-                    && !self.entry.is_uncached()
-                    && self.entry.node.fs().can_cache_negative_dentries()
-                    && self
-                        .entry
-                        .node
-                        .fscrypt_unlocked_since(&self.entry.node.info(), &parent_key_gen_before)
-                {
-                    self.seed_negative(name, negative_purge);
-                }
-                return Err(err);
-            }
-        };
-
+    fn finish_get_or_create_child(
+        &mut self,
+        current_task: &CurrentTask,
+        name: &FsStr,
+        node: FsNodeHandle,
+        status: CreationStatus,
+        parent_key_gen_before: &Result<Option<u64>, Errno>,
+    ) -> Result<(DirEntryHandle, CreationStatus), Errno> {
         let node_mode = node.info().mode;
         assert!(
             node_mode & FileMode::IFMT != FileMode::EMPTY,
             "FsNode initialization did not populate the FileMode in FsNodeInfo."
         );
 
+        let parent_unlocked_before = parent_key_gen_before.is_ok();
         let parent_unlocked =
-            self.entry.node.fscrypt_unlocked_since(&self.entry.node.info(), &parent_key_gen_before);
+            self.entry.node.fscrypt_unlocked_since(&self.entry.node.info(), parent_key_gen_before);
         let parent_uncached = self.entry.is_uncached();
 
         let is_nokey_lookup = !parent_unlocked_before
@@ -2659,6 +2707,49 @@ impl<'a> DirEntryLockedChildren<'a> {
         }
 
         Ok((child, status))
+    }
+
+    fn get_or_create_child(
+        &mut self,
+        current_task: &CurrentTask,
+        mount: &MountInfo,
+        name: &FsStr,
+        mode: LookupMode,
+        negative_purge: &mut NegativePurgeGuard<'_>,
+        create_fn: impl FnOnce(
+            &DirEntryHandle,
+            &MountInfo,
+            &FsStr,
+            bool,
+        ) -> Result<(FsNodeHandle, CreationStatus), Errno>,
+    ) -> Result<(DirEntryHandle, CreationStatus), Errno> {
+        let (parent_key_gen_before, known_absent) =
+            match self.prepare_get_or_create_child(current_task, name, mode)? {
+                PrepareGetOrCreate::Hit(child) => return Ok((child, CreationStatus::Existed)),
+                PrepareGetOrCreate::Create { parent_key_gen_before, known_absent } => {
+                    (parent_key_gen_before, known_absent)
+                }
+            };
+
+        let (node, status) = match create_fn(self.entry, mount, name, known_absent) {
+            Ok(res) => res,
+            Err(err) => {
+                if err == ENOENT
+                    && mode == LookupMode::Lookup
+                    && !self.entry.is_uncached()
+                    && self.entry.node.fs().can_cache_negative_dentries()
+                    && self
+                        .entry
+                        .node
+                        .fscrypt_unlocked_since(&self.entry.node.info(), &parent_key_gen_before)
+                {
+                    self.seed_negative(name, negative_purge);
+                }
+                return Err(err);
+            }
+        };
+
+        self.finish_get_or_create_child(current_task, name, node, status, &parent_key_gen_before)
     }
 }
 
@@ -2835,25 +2926,26 @@ impl<'a> RenameGuard<'a> {
 /// A context that holds the locked children and info of the parents during a
 /// rename operation.
 ///
-/// The context is constructed by locking the parent directories
-/// (`old_parent`, `new_parent`) for write. These parent locks are held for
-/// the duration of the context's lifetime, preventing concurrent
-/// modifications to the parents.
+/// The context write-locks the parent directories' `children` (`old_parent`,
+/// `new_parent`) and holds parent `FsNodeInfo` locks using guard `G`
+/// (defaulting to a write guard). These parent locks are held for the duration
+/// of the context's lifetime, preventing concurrent modifications to the
+/// parents.
 ///
 /// Child nodes (`renamed` and `replaced`) are *not* locked upon
 /// construction. To query properties of the children (like whether they are
 /// directories) without risking deadlocks, use the provided helper methods
 /// (`renamed_is_dir`, `replaced_is_dir`) instead of locking them directly.
-pub struct RenameContext<'a> {
+pub struct RenameContext<'a, G = LockDepWriteGuard<'a, crate::vfs::FsNodeInfo>> {
     pub renamed: &'a DirEntryHandle,
     pub replaced: Option<&'a DirEntryHandle>,
     old_parent_guard: DirEntryLockedChildren<'a>,
     new_parent_guard: Option<DirEntryLockedChildren<'a>>,
-    old_parent_info_guard: LockDepWriteGuard<'a, crate::vfs::FsNodeInfo>,
-    new_parent_info_guard: Option<LockDepWriteGuard<'a, crate::vfs::FsNodeInfo>>,
+    old_parent_info_guard: G,
+    new_parent_info_guard: Option<G>,
 }
 
-impl<'a> RenameContext<'a> {
+impl<'a, G: Deref<Target = crate::vfs::FsNodeInfo>> RenameContext<'a, G> {
     /// Returns whether the renamed child node is a directory.
     ///
     /// This method safely handles child info locking under the parent locks.
@@ -2892,23 +2984,6 @@ impl<'a> RenameContext<'a> {
         self.new_parent_guard.as_ref().map(|g| g.entry).unwrap_or(self.old_parent_guard.entry)
     }
 
-    /// Returns mutable references to the `FsNodeInfo` of both parent
-    /// directories.
-    ///
-    /// The references are returned as a tuple to allow them to be borrowed
-    /// mutably at the same time (e.g., to update link counts in both).
-    ///
-    /// If `new_parent` shares the same `FsNode` as `old_parent`, the second
-    /// element of the tuple will be `None` to prevent mutable aliasing of the
-    /// same guard.
-    pub fn parent_infos_mut(
-        &mut self,
-    ) -> (&mut crate::vfs::FsNodeInfo, Option<&mut crate::vfs::FsNodeInfo>) {
-        let old = &mut *self.old_parent_info_guard;
-        let new = self.new_parent_info_guard.as_mut().map(|g| &mut **g);
-        (old, new)
-    }
-
     /// Returns a shared reference to the `FsNodeInfo` of the old parent
     /// directory.
     pub fn old_parent_info(&self) -> &crate::vfs::FsNodeInfo {
@@ -2942,6 +3017,25 @@ impl<'a> RenameContext<'a> {
             let _token = allow_subclass();
             node.is_dir()
         }
+    }
+}
+
+impl<'a> RenameContext<'a> {
+    /// Returns mutable references to the `FsNodeInfo` of both parent
+    /// directories.
+    ///
+    /// The references are returned as a tuple to allow them to be borrowed
+    /// mutably at the same time (e.g., to update link counts in both).
+    ///
+    /// If `new_parent` shares the same `FsNode` as `old_parent`, the second
+    /// element of the tuple will be `None` to prevent mutable aliasing of the
+    /// same guard.
+    pub fn parent_infos_mut(
+        &mut self,
+    ) -> (&mut crate::vfs::FsNodeInfo, Option<&mut crate::vfs::FsNodeInfo>) {
+        let old = &mut *self.old_parent_info_guard;
+        let new = self.new_parent_info_guard.as_mut().map(|g| &mut **g);
+        (old, new)
     }
 }
 
