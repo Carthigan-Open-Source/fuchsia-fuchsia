@@ -3980,23 +3980,498 @@ TEST_F(IcmpPingSocket, SetInvalid) {
 }
 
 TEST(InetSocket, BindToDevice) {
-  if (!test_helper::HasCapability(CAP_NET_RAW)) {
-    GTEST_SKIP() << "Need CAP_NET_RAW to access SO_BINDTODEVICE";
+  const int lo_index = static_cast<int>(if_nametoindex("lo"));
+  ASSERT_GT(lo_index, 0) << strerror(errno);
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([lo_index] {
+    test_helper::DropAllCapabilities();
+
+    constexpr char kLoopback[] = "lo";
+    constexpr char kMissing[] = "no_such_dev";
+    constexpr char kEmpty[] = "";
+    const int kZeroIndex = 0;
+
+    for (int domain : {AF_INET, AF_INET6}) {
+      for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+        SCOPED_TRACE(fxl::StringPrintf("domain=%d type=%d", domain, type));
+
+        fbl::unique_fd sock(socket(domain, type, 0));
+        ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+
+        // Clearing an unbound socket does not require CAP_NET_RAW.
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kEmpty, 0),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kEmpty, sizeof(kEmpty)),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, nullptr, 0),
+                    SyscallSucceeds());
+        EXPECT_THAT(
+            setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &kZeroIndex, sizeof(kZeroIndex)),
+            SyscallSucceeds());
+
+        // Failed bind on an unbound socket must return ENODEV and leave it unbound.
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kMissing, sizeof(kMissing)),
+                    SyscallFailsWithErrno(ENODEV));
+
+        // Binding an unbound socket with a non-NUL-terminated device name succeeds without
+        // CAP_NET_RAW and marks the socket as bound.
+        fbl::unique_fd sock_unterminated(socket(domain, type, 0));
+        ASSERT_TRUE(sock_unterminated.is_valid()) << strerror(errno);
+        ASSERT_THAT(setsockopt(sock_unterminated.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback,
+                               sizeof(kLoopback) - 1),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(sock_unterminated.get(), SOL_SOCKET, SO_BINDTODEVICE, kEmpty, 0),
+                    SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(setsockopt(sock_unterminated.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback,
+                               sizeof(kLoopback) - 1),
+                    SyscallFailsWithErrno(EPERM));
+
+        // Binding an unbound socket via SO_BINDTODEVICE succeeds without CAP_NET_RAW (Linux 5.7+).
+        ASSERT_THAT(
+            setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+            SyscallSucceeds());
+
+        // Once bound, rebinding (even to the same device) or clearing requires CAP_NET_RAW.
+        EXPECT_THAT(
+            setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+            SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kEmpty, sizeof(kEmpty)),
+                    SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, nullptr, 0),
+                    SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(
+            setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index, sizeof(lo_index)),
+            SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(
+            setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &kZeroIndex, sizeof(kZeroIndex)),
+            SyscallFailsWithErrno(EPERM));
+
+        // Argument validation errors (EINVAL/EFAULT) take precedence over EPERM.
+        uint16_t short_idx = 0;
+        EXPECT_THAT(
+            setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &short_idx, sizeof(short_idx)),
+            SyscallFailsWithErrno(EINVAL));
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, nullptr, 4),
+                    SyscallFailsWithErrno(EFAULT));
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, nullptr, sizeof(int)),
+                    SyscallFailsWithErrno(EFAULT));
+
+        // Binding a fresh unbound socket via SO_BINDTOIFINDEX also succeeds without CAP_NET_RAW,
+        // and subsequently requires CAP_NET_RAW to rebind or clear.
+        fbl::unique_fd sock_by_index(socket(domain, type, 0));
+        ASSERT_TRUE(sock_by_index.is_valid()) << strerror(errno);
+        ASSERT_THAT(setsockopt(sock_by_index.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index,
+                               sizeof(lo_index)),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(sock_by_index.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index,
+                               sizeof(lo_index)),
+                    SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(setsockopt(sock_by_index.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &kZeroIndex,
+                               sizeof(kZeroIndex)),
+                    SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(setsockopt(sock_by_index.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback,
+                               sizeof(kLoopback)),
+                    SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(
+            setsockopt(sock_by_index.get(), SOL_SOCKET, SO_BINDTODEVICE, kEmpty, sizeof(kEmpty)),
+            SyscallFailsWithErrno(EPERM));
+      }
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+void StartLoopbackTcpListenerAndConnect(const char* bind_device, bool reuse_addr,
+                                        fbl::unique_fd& listener, fbl::unique_fd& client) {
+  listener.reset(socket(AF_INET, SOCK_STREAM, 0));
+  ASSERT_TRUE(listener.is_valid()) << strerror(errno);
+
+  if (reuse_addr) {
+    int one = 1;
+    ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)),
+                SyscallSucceeds());
   }
-  if (!test_helper::IsStarnix()) {
-    GTEST_SKIP() << "This test verifies behavior specific to Starnix";
+
+  if (bind_device != nullptr) {
+    ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, bind_device,
+                           static_cast<socklen_t>(strlen(bind_device) + 1)),
+                SyscallSucceeds());
   }
 
-  test_helper::UnsetCapabilityEffective(CAP_NET_RAW);
+  sockaddr_in addr = {
+      .sin_family = AF_INET,
+      .sin_port = 0,
+      .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)},
+  };
+  ASSERT_THAT(bind(listener.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+              SyscallSucceeds());
+  socklen_t addr_len = sizeof(addr);
+  ASSERT_THAT(getsockname(listener.get(), reinterpret_cast<sockaddr*>(&addr), &addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
 
-  fbl::unique_fd sock;
-  ASSERT_TRUE(sock = fbl::unique_fd(socket(AF_INET, SOCK_STREAM, 0))) << strerror(errno);
+  client.reset(socket(AF_INET, SOCK_STREAM, 0));
+  ASSERT_TRUE(client.is_valid()) << strerror(errno);
+  ASSERT_THAT(HANDLE_EINTR(connect(client.get(), reinterpret_cast<sockaddr*>(&addr), addr_len)),
+              SyscallSucceeds());
 
-  char iface[] = "lo";
-  EXPECT_EQ(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, iface, sizeof(iface)), -1);
-  EXPECT_EQ(errno, EPERM);
+  pollfd pfd = {.fd = listener.get(), .events = POLLIN, .revents = 0};
+  ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, 5000)), SyscallSucceedsWithValue(1));
+  ASSERT_NE(static_cast<unsigned int>(pfd.revents) & static_cast<unsigned int>(POLLIN), 0u);
+}
 
-  test_helper::SetCapabilityEffective(CAP_NET_RAW);
+void CreateAcceptedLoopbackTcpSocket(const char* bind_device, fbl::unique_fd& listener,
+                                     fbl::unique_fd& client, fbl::unique_fd& accepted) {
+  ASSERT_NO_FATAL_FAILURE(
+      StartLoopbackTcpListenerAndConnect(bind_device, /*reuse_addr=*/false, listener, client));
+  accepted.reset(HANDLE_EINTR(accept(listener.get(), nullptr, nullptr)));
+  ASSERT_TRUE(accepted.is_valid()) << strerror(errno);
+}
+
+TEST(InetSocket, BindToDeviceLengthCappedAtIfnamsiz) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::DropAllCapabilities();
+
+    // Non-NUL-terminated buffer of length >= IFNAMSIZ (e.g. a struct ifreq without a NUL byte in
+    // the first IFNAMSIZ bytes) must be truncated to IFNAMSIZ - 1 and fail with ENODEV rather
+    // than EINVAL.
+    char non_nul[IFNAMSIZ + 4];
+    memset(non_nul, 'a', sizeof(non_nul));
+    for (int type : {SOCK_DGRAM, SOCK_STREAM}) {
+      SCOPED_TRACE(type);
+      fbl::unique_fd sock(socket(AF_INET, type, 0));
+      ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+      EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, non_nul, IFNAMSIZ),
+                  SyscallFailsWithErrno(ENODEV));
+      EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, non_nul, sizeof(non_nul)),
+                  SyscallFailsWithErrno(ENODEV));
+    }
+
+    // optlen > IFNAMSIZ with "lo\0" placed exactly IFNAMSIZ - 1 readable bytes before a PROT_NONE
+    // guard page must clamp the read to IFNAMSIZ - 1 and succeed without EFAULT.
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    auto mapping_res = test_helper::ScopedMMap::MMapAnon(2 * page_size);
+    ASSERT_TRUE(mapping_res.is_ok()) << strerror(mapping_res.error_value());
+    test_helper::ScopedMMap mapping = std::move(mapping_res.value());
+    ASSERT_THAT(mprotect(static_cast<char*>(mapping.mapping()) + page_size, page_size, PROT_NONE),
+                SyscallSucceeds());
+
+    char* near_end = static_cast<char*>(mapping.mapping()) + page_size - (IFNAMSIZ - 1);
+    memset(near_end, 0, IFNAMSIZ - 1);
+    memcpy(near_end, "lo", 3);
+
+    for (int type : {SOCK_DGRAM, SOCK_STREAM}) {
+      SCOPED_TRACE(type);
+      fbl::unique_fd sock(socket(AF_INET, type, 0));
+      ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+      ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, near_end, IFNAMSIZ + 16),
+                  SyscallSucceeds());
+      EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                  SyscallFailsWithErrno(EPERM));
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(InetSocket, BindToDeviceAcceptedSocketInheritsBinding) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::DropAllCapabilities();
+
+    constexpr char kLoopback[] = "lo";
+    fbl::unique_fd listener;
+    fbl::unique_fd client;
+    fbl::unique_fd accepted;
+    ASSERT_NO_FATAL_FAILURE(CreateAcceptedLoopbackTcpSocket(kLoopback, listener, client, accepted));
+
+    // Accepted sockets inherit the listener's device binding, so modifying or clearing it requires
+    // CAP_NET_RAW.
+    const int kZeroIndex = 0;
+    EXPECT_THAT(setsockopt(accepted.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(
+        setsockopt(accepted.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+        SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(
+        setsockopt(accepted.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &kZeroIndex, sizeof(kZeroIndex)),
+        SyscallFailsWithErrno(EPERM));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(InetSocket, BindToDeviceQueuedAcceptPreservesSynTimeBinding) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_NET_RAW}));
+
+  constexpr char kLoopback[] = "lo";
+
+  // 1. Listener bound to "lo", connection queued, then listener cleared before accept(): accepted
+  //    socket remains bound to "lo", so an unprivileged caller cannot clear or rebind it.
+  //    Enable SO_REUSEADDR so Netstack3 permits updating the listener's bound device while a
+  //    queued connection shares the same (addr, port).
+  {
+    fbl::unique_fd listener;
+    fbl::unique_fd client;
+    ASSERT_NO_FATAL_FAILURE(
+        StartLoopbackTcpListenerAndConnect(kLoopback, /*reuse_addr=*/true, listener, client));
+    ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallSucceeds());
+
+    fbl::unique_fd accepted(HANDLE_EINTR(accept(listener.get(), nullptr, nullptr)));
+    ASSERT_TRUE(accepted.is_valid()) << strerror(errno);
+
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([fd = accepted.get(), kLoopback] {
+      test_helper::DropAllCapabilities();
+      EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                  SyscallFailsWithErrno(EPERM));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  // 2. Listener unbound, connection queued, then listener bound to "lo" before accept(): accepted
+  //    socket remains unbound, so an unprivileged caller can bind it once.
+  {
+    fbl::unique_fd listener;
+    fbl::unique_fd client;
+    ASSERT_NO_FATAL_FAILURE(
+        StartLoopbackTcpListenerAndConnect(nullptr, /*reuse_addr=*/true, listener, client));
+    ASSERT_THAT(
+        setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+        SyscallSucceeds());
+
+    fbl::unique_fd accepted(HANDLE_EINTR(accept(listener.get(), nullptr, nullptr)));
+    ASSERT_TRUE(accepted.is_valid()) << strerror(errno);
+
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([fd = accepted.get(), kLoopback] {
+      test_helper::DropAllCapabilities();
+      ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                  SyscallSucceeds());
+      EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallFailsWithErrno(EPERM));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+}
+
+TEST(InetSocket, BindToDeviceWithCapNetRawCanRebindAndClear) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_NET_RAW}));
+
+  const int lo_index = static_cast<int>(if_nametoindex("lo"));
+  ASSERT_GT(lo_index, 0) << strerror(errno);
+
+  constexpr char kLoopback[] = "lo";
+  constexpr char kMissing[] = "no_such_dev";
+  const int kZeroIndex = 0;
+
+  for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+    SCOPED_TRACE(type);
+
+    fbl::unique_fd sock(socket(AF_INET, type, 0));
+    ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+
+    // Bind, rebind, and fail to rebind to a missing device with CAP_NET_RAW.
+    ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                SyscallSucceeds());
+    EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                SyscallSucceeds());
+    EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index, sizeof(lo_index)),
+                SyscallSucceeds());
+    EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kMissing, sizeof(kMissing)),
+                SyscallFailsWithErrno(ENODEV));
+
+    // After a failed privileged bind, the socket remains bound so an unprivileged child still gets
+    // EPERM when attempting to clear it.
+    {
+      test_helper::ForkHelper helper;
+      helper.RunInForkedProcess([fd = sock.get()] {
+        test_helper::DropAllCapabilities();
+        EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                    SyscallFailsWithErrno(EPERM));
+      });
+      ASSERT_TRUE(helper.WaitForChildren());
+    }
+
+    // Clear via SO_BINDTODEVICE with CAP_NET_RAW; an unprivileged child can now bind it again.
+    ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallSucceeds());
+    {
+      test_helper::ForkHelper helper;
+      helper.RunInForkedProcess([fd = sock.get(), kLoopback] {
+        test_helper::DropAllCapabilities();
+        ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                    SyscallFailsWithErrno(EPERM));
+      });
+      ASSERT_TRUE(helper.WaitForChildren());
+    }
+
+    // Clear via SO_BINDTOIFINDEX(0) with CAP_NET_RAW; an unprivileged child can bind by index.
+    ASSERT_THAT(
+        setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &kZeroIndex, sizeof(kZeroIndex)),
+        SyscallSucceeds());
+    {
+      test_helper::ForkHelper helper;
+      helper.RunInForkedProcess([fd = sock.get(), lo_index] {
+        test_helper::DropAllCapabilities();
+        ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index, sizeof(lo_index)),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index, sizeof(lo_index)),
+                    SyscallFailsWithErrno(EPERM));
+      });
+      ASSERT_TRUE(helper.WaitForChildren());
+    }
+  }
+
+  // With CAP_NET_RAW, clearing an inherited device binding on an accepted TCP socket succeeds and
+  // allows a subsequent unprivileged bind.
+  fbl::unique_fd listener;
+  fbl::unique_fd client;
+  fbl::unique_fd accepted;
+  ASSERT_NO_FATAL_FAILURE(CreateAcceptedLoopbackTcpSocket(kLoopback, listener, client, accepted));
+
+  ASSERT_THAT(setsockopt(accepted.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallSucceeds());
+  {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([fd = accepted.get(), kLoopback] {
+      test_helper::DropAllCapabilities();
+      ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                  SyscallSucceeds());
+      EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallFailsWithErrno(EPERM));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+}
+
+TEST(InetSocket, BindToDeviceConcurrentUnprivilegedBind) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::DropAllCapabilities();
+
+    constexpr char kLoopback[] = "lo";
+    for (int type : {SOCK_DGRAM, SOCK_STREAM}) {
+      SCOPED_TRACE(type);
+      for (int iter = 0; iter < 20; ++iter) {
+        fbl::unique_fd sock(socket(AF_INET, type, 0));
+        ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+
+        std::atomic<int> ready{0};
+        std::atomic<bool> start{false};
+        int res[2] = {-1, -1};
+        int err[2] = {0, 0};
+
+        auto worker = [&](int idx) {
+          ready.fetch_add(1, std::memory_order_acq_rel);
+          while (!start.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+          }
+          res[idx] =
+              setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback));
+          err[idx] = res[idx] == 0 ? 0 : errno;
+        };
+
+        std::thread t0(worker, 0);
+        std::thread t1(worker, 1);
+        auto cleanup_threads = fit::defer([&] {
+          start.store(true, std::memory_order_release);
+          if (t0.joinable()) {
+            t0.join();
+          }
+          if (t1.joinable()) {
+            t1.join();
+          }
+        });
+        while (ready.load(std::memory_order_acquire) < 2) {
+          std::this_thread::yield();
+        }
+        cleanup_threads.call();
+
+        int successes = (res[0] == 0 ? 1 : 0) + (res[1] == 0 ? 1 : 0);
+        int eperms = ((res[0] == -1 && err[0] == EPERM) ? 1 : 0) +
+                     ((res[1] == -1 && err[1] == EPERM) ? 1 : 0);
+        EXPECT_EQ(successes, 1) << "res=[" << res[0] << "," << res[1] << "] err=[" << err[0] << ","
+                                << err[1] << "]";
+        EXPECT_EQ(eperms, 1) << "res=[" << res[0] << "," << res[1] << "] err=[" << err[0] << ","
+                             << err[1] << "]";
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                    SyscallFailsWithErrno(EPERM));
+      }
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(InetSocket, BindToDeviceConcurrentPrivilegedAndUnprivileged) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_NET_RAW}));
+
+  constexpr char kLoopback[] = "lo";
+  for (int type : {SOCK_DGRAM, SOCK_STREAM}) {
+    SCOPED_TRACE(type);
+    fbl::unique_fd sock(socket(AF_INET, type, 0));
+    ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+
+    test_helper::Rendezvous unpriv_ready = test_helper::MakeRendezvous();
+    std::atomic<bool> stop{false};
+    std::atomic<int> unexpected_errno{0};
+
+    std::thread unpriv_thread([fd = sock.get(), kLoopback, poker = std::move(unpriv_ready.poker),
+                               &stop, &unexpected_errno] mutable {
+      test_helper::DropAllCapabilities();
+      poker.poke();
+      int i = 0;
+      while (!stop.load(std::memory_order_acquire)) {
+        int rc = (i++ % 2 == 0)
+                     ? setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0)
+                     : setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback));
+        if (rc != 0 && errno != EPERM) {
+          unexpected_errno.store(errno, std::memory_order_release);
+          break;
+        }
+      }
+    });
+    auto cleanup_unpriv = fit::defer([&] {
+      stop.store(true, std::memory_order_release);
+      if (unpriv_thread.joinable()) {
+        unpriv_thread.join();
+      }
+    });
+
+    unpriv_ready.holder.hold();
+    for (int i = 0; i < 50; ++i) {
+      ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                  SyscallSucceeds());
+      ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallSucceeds());
+    }
+    cleanup_unpriv.call();
+    ASSERT_EQ(unexpected_errno.load(std::memory_order_acquire), 0);
+
+    // Verify tracked state remains consistent with the socket after concurrent bind/clear traffic.
+    ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                SyscallSucceeds());
+    {
+      test_helper::ForkHelper helper;
+      helper.RunInForkedProcess([fd = sock.get()] {
+        test_helper::DropAllCapabilities();
+        EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                    SyscallFailsWithErrno(EPERM));
+      });
+      ASSERT_TRUE(helper.WaitForChildren());
+    }
+
+    ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallSucceeds());
+    {
+      test_helper::ForkHelper helper;
+      helper.RunInForkedProcess([fd = sock.get(), kLoopback] {
+        test_helper::DropAllCapabilities();
+        ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                    SyscallFailsWithErrno(EPERM));
+      });
+      ASSERT_TRUE(helper.WaitForChildren());
+    }
+  }
 }
 
 class ReusePortSharingTest : public testing::Test {

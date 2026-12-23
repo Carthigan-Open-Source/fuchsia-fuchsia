@@ -375,6 +375,7 @@ lock_ordering! {
     Unlocked => FuseFsRenameLevel,
     Unlocked => TaskCredsLock,
     Unlocked => UninterruptibleLock,
+    Unlocked => ZxioSocketBindToDeviceLock,
     UsbfsDeviceStateLock => UsbfsEndpointStateLock,
     UsbfsDeviceStateLock => UsbfsEndpointTransferLock,
     UsbfsDeviceStateLock => UsbfsEndpointsLock,
@@ -389,6 +390,8 @@ lock_ordering! {
     WaitQueueImplLock => PortWaiterWaitQueuesLock,
     WaitQueueImplLock => SeLinuxQueryCacheResetLock,
     WaiterEventHandlerLock => EpollWaitableStateLock,
+    ZxioSocketBindToDeviceLock => SeLinuxQueryCacheResetLock,
+    ZxioSocketBindToDeviceLock => UninterruptibleLock,
     // keep-sorted end
 
     // Terminal Levels. No lock level should ever be defined after this.
