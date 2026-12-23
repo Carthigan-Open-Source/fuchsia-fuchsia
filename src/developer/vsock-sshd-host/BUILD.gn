@@ -95,6 +95,7 @@ cc_test_executable("test") {
   output_name = "vsock-sshd-host-test"
   sources = [ "test.cc" ]
   deps = [
+    ":data_dir",
     ":service",
     "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
     "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp_testing",

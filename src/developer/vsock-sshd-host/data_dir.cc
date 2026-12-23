@@ -51,7 +51,7 @@ void sshkey_auto_free(struct sshkey** key) { sshkey_free(*key); }
 void sshbuf_auto_free(struct sshbuf** key) { sshbuf_free(*key); }
 
 fbl::RefPtr<fs::VmoFile> GenerateHostKeys() {
-  constexpr char key_type[] = "ed25519";
+  constexpr char key_type[] = "ssh-ed25519";
 
   __attribute__((cleanup(sshkey_auto_free))) struct sshkey* private_key = nullptr;
   __attribute__((cleanup(sshkey_auto_free))) struct sshkey* public_key = nullptr;
@@ -71,7 +71,8 @@ fbl::RefPtr<fs::VmoFile> GenerateHostKeys() {
     FX_LOGS(FATAL) << "sshbuf_new failed";
   }
 
-  if (int r = sshkey_private_to_fileblob(private_key, private_key_blob, "", "", 1, nullptr, 0);
+  if (int r = sshkey_private_to_fileblob(private_key, private_key_blob, "", "",
+                                         SSHKEY_PRIVATE_OPENSSH, nullptr, 0);
       r != 0) {
     FX_LOGS(FATAL) << "Serializing key failed: " << ssh_err(r);
   }
