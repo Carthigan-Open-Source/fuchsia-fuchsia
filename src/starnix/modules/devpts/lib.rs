@@ -19,7 +19,10 @@ use starnix_core::vfs::{
     FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, MountInfo, NamespaceNode,
     SpecialNode,
 };
-use starnix_core::{fileops_impl_nonseekable, fileops_impl_noop_sync, fs_node_impl_dir_readonly};
+use starnix_core::{
+    fileops_impl_nonseekable, fileops_impl_noop_sync, fs_node_impl_dir_readonly,
+    fs_node_impl_not_dir,
+};
 use starnix_logging::track_stub;
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::vfs::default_statfs;
@@ -184,6 +187,24 @@ impl DevPtsFs {
     }
 }
 
+struct DevPtsReplicaNode {
+    terminal: Weak<Terminal>,
+}
+
+impl FsNodeOps for DevPtsReplicaNode {
+    fs_node_impl_not_dir!();
+
+    fn create_file_ops(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _flags: OpenFlags,
+    ) -> Result<Box<dyn FileOps>, Errno> {
+        // PTY replica nodes are character devices opened via `open_dev_pts_device`.
+        error!(ENOTSUP)
+    }
+}
+
 struct DevPtsRootDir {
     state: Arc<TtyState>,
 }
@@ -242,7 +263,9 @@ impl FsNodeOps for DevPtsRootDir {
             let node = fs.create_node(PTMX_NODE_ID, SpecialNode, info);
             return Ok(node);
         }
-        if let Ok(id) = name.parse::<u32>() {
+        if matches!(name.as_bytes(), [b'0'] | [b'1'..=b'9', ..])
+            && let Ok(id) = name.parse::<u32>()
+        {
             let terminal = self.state.terminals.read().get(&id).and_then(Weak::upgrade);
             if let Some(terminal) = terminal {
                 if !terminal.read().is_main_closed() {
@@ -251,7 +274,11 @@ impl FsNodeOps for DevPtsRootDir {
                         FsNodeInfo::new(mode!(IFCHR, devptsfs.mode), terminal.fscred.clone());
                     info.rdev = get_device_type_for_pts(id);
                     info.blksize = BLOCK_SIZE;
-                    let node = fs.create_node(ino, SpecialNode, info);
+                    let node = fs.create_node(
+                        ino,
+                        DevPtsReplicaNode { terminal: Arc::downgrade(&terminal) },
+                        info,
+                    );
                     return Ok(node);
                 }
             }
@@ -329,20 +356,19 @@ fn open_dev_pts_device(
         // /dev/pts/??
         _ => {
             let fs = node.entry.node.fs();
-            let Some(devpts_fs) = fs.downcast_ops::<DevPtsFs>() else {
+            if fs.downcast_ops::<DevPtsFs>().is_none() {
                 return error!(ENOTSUP);
+            }
+            let Some(replica) = node.entry.node.downcast_ops::<DevPtsReplicaNode>() else {
+                return error!(EIO);
             };
-            let pts_id = (id.major() - DEVPTS_FIRST_MAJOR) * 256 + id.minor();
-            let terminal = devpts_fs
-                .state
-                .terminals
-                .read()
-                .get(&pts_id)
-                .and_then(Weak::upgrade)
-                .ok_or_else(|| errno!(EIO))?;
-            // Check `is_dead()` after looking up `terminal` so a reused `pts_id` cannot race
-            // past the dead-entry check via a stale bind mount or `O_PATH` handle.
-            if node.entry.is_dead() || terminal.read().line_discipline.locked {
+            let terminal = replica.terminal.upgrade().ok_or_else(|| errno!(EIO))?;
+            // Reject mismatched device IDs, dead directory entries, or locked terminals before
+            // opening the replica side.
+            if terminal.device() != id
+                || node.entry.is_dead()
+                || terminal.read().line_discipline.locked
+            {
                 return error!(EIO);
             }
             let file = TtyFile::new(terminal.clone()).map_err(|_| errno!(EIO))?;
@@ -2580,6 +2606,163 @@ mod tests {
             std::mem::drop(ptmx);
             init.trigger_delayed_releaser();
             assert!(state.terminals.read().is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_non_canonical_pts_lookup_returns_enoent() {
+        const NON_CANONICAL_NAMES: &[&str] = &["00", "000", "+0", "-0", " 0", "0 ", "01", "+1"];
+
+        spawn_kernel_and_run(async |task| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+            let fs = new_pts_fs(kernel);
+
+            let ptmx0 = open_ptmx_and_unlock(task, &fs).expect("open ptmx 0");
+            let _ptmx1 = open_ptmx_and_unlock(task, &fs).expect("open ptmx 1");
+            assert_eq!(ioctl::<u32>(task, &ptmx0, TIOCGPTN, &0), Ok(0));
+
+            lookup_node(task, &fs, "0".into()).expect("canonical 0 lookup");
+            lookup_node(task, &fs, "1".into()).expect("canonical 1 lookup");
+            for &name in NON_CANONICAL_NAMES {
+                assert_eq!(
+                    lookup_node(task, &fs, name.into()).map(|_| ()),
+                    error!(ENOENT),
+                    "expected ENOENT for non-canonical name {name:?}"
+                );
+            }
+
+            // Close PTY 0 and verify both canonical and non-canonical lookups fail with ENOENT.
+            std::mem::drop(ptmx0);
+            task.trigger_delayed_releaser();
+            assert_eq!(lookup_node(task, &fs, "0".into()).map(|_| ()), error!(ENOENT));
+            for &name in NON_CANONICAL_NAMES {
+                assert_eq!(
+                    lookup_node(task, &fs, name.into()).map(|_| ()),
+                    error!(ENOENT),
+                    "expected ENOENT after close for non-canonical name {name:?}"
+                );
+            }
+
+            // Reuse PTY 0 and verify canonical lookup succeeds while non-canonical names fail.
+            let ptmx0_reused = open_ptmx_and_unlock(task, &fs).expect("reopen ptmx 0");
+            assert_eq!(ioctl::<u32>(task, &ptmx0_reused, TIOCGPTN, &0), Ok(0));
+            lookup_node(task, &fs, "0".into()).expect("reused canonical 0 lookup");
+            lookup_node(task, &fs, "1".into()).expect("canonical 1 lookup");
+            for &name in NON_CANONICAL_NAMES {
+                assert_eq!(
+                    lookup_node(task, &fs, name.into()).map(|_| ()),
+                    error!(ENOENT),
+                    "expected ENOENT after reuse for non-canonical name {name:?}"
+                );
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_open_replica_rejects_mismatched_terminal_binding_even_if_not_dead() {
+        spawn_kernel_and_run(async |task| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+            let fs = new_pts_fs(kernel);
+            let devpts_fs = fs.downcast_ops::<DevPtsFs>().expect("DevPtsFs");
+
+            // Open and unlock terminal A (pts_id = 0), then bind an unrooted (non-dead) DirEntry
+            // directly to terminal A so `is_dead()` remains false after terminal A closes.
+            let ptmx_a = open_ptmx_and_unlock(task, &fs).expect("open ptmx A");
+            assert_eq!(ioctl::<u32>(task, &ptmx_a, TIOCGPTN, &0), Ok(0));
+            let terminal_a = devpts_fs
+                .state
+                .terminals
+                .read()
+                .get(&0)
+                .and_then(Weak::upgrade)
+                .expect("terminal A registered");
+
+            let mut stale_info = FsNodeInfo::new(mode!(IFCHR, 0o600), FsCred::root());
+            stale_info.rdev = get_device_type_for_pts(0);
+            stale_info.blksize = BLOCK_SIZE;
+            let stale_fs_node = fs.create_node(
+                FIRST_PTS_NODE_ID,
+                DevPtsReplicaNode { terminal: Arc::downgrade(&terminal_a) },
+                stale_info,
+            );
+            let stale_node = NamespaceNode::new_anonymous(DirEntry::new_unrooted(stale_fs_node));
+            assert!(!stale_node.entry.is_dead());
+
+            // While terminal A is live and unlocked, opening via `stale_node` with its matching
+            // device ID succeeds, whereas opening with a mismatched device ID returns EIO even if
+            // that other PTY index is also live and unlocked.
+            let ptmx_other = open_ptmx_and_unlock(task, &fs).expect("open ptmx 1");
+            assert_eq!(ioctl::<u32>(task, &ptmx_other, TIOCGPTN, &0), Ok(1));
+            assert_eq!(
+                open_dev_pts_device(task, get_device_type_for_pts(1), &stale_node, OpenFlags::RDWR)
+                    .map(|_| ()),
+                error!(EIO)
+            );
+            let live_replica = stale_node
+                .open(task, OpenFlags::RDWR | OpenFlags::NOCTTY)
+                .expect("open matching terminal A");
+            std::mem::drop(live_replica);
+            task.trigger_delayed_releaser();
+
+            // Closing the main side while `terminal_a` is still alive rejects reopening via the
+            // non-dead `stale_node` with EIO.
+            std::mem::drop(ptmx_a);
+            task.trigger_delayed_releaser();
+            assert!(!stale_node.entry.is_dead());
+            assert_eq!(
+                open_dev_pts_device(task, get_device_type_for_pts(0), &stale_node, OpenFlags::RDWR)
+                    .map(|_| ()),
+                error!(EIO)
+            );
+
+            // Drop terminal A so pts_id = 0 is released, then allocate and unlock terminal B
+            // reusing pts_id = 0.
+            std::mem::drop(terminal_a);
+            task.trigger_delayed_releaser();
+
+            let ptmx_b = open_ptmx_and_unlock(task, &fs).expect("open ptmx B");
+            assert_eq!(ioctl::<u32>(task, &ptmx_b, TIOCGPTN, &0), Ok(0));
+            assert!(!stale_node.entry.is_dead());
+
+            // Defense-in-depth: `open_dev_pts_device` upgrades `replica.terminal` directly and
+            // rejects the dropped terminal with EIO even though `stale_node.entry.is_dead()` is
+            // false and pts_id = 0 has been reused.
+            assert_eq!(
+                open_dev_pts_device(task, get_device_type_for_pts(0), &stale_node, OpenFlags::RDWR)
+                    .map(|_| ()),
+                error!(EIO)
+            );
+            assert_eq!(
+                stale_node.open(task, OpenFlags::RDWR | OpenFlags::NOCTTY).map(|_| ()),
+                error!(EIO)
+            );
+
+            // A devpts node without `DevPtsReplicaNode` ops is also rejected with EIO.
+            let mut wrong_ops_info = FsNodeInfo::new(mode!(IFCHR, 0o600), FsCred::root());
+            wrong_ops_info.rdev = get_device_type_for_pts(0);
+            wrong_ops_info.blksize = BLOCK_SIZE;
+            let wrong_ops_node = NamespaceNode::new_anonymous(DirEntry::new_unrooted(
+                fs.create_node(FIRST_PTS_NODE_ID, SpecialNode, wrong_ops_info),
+            ));
+            assert_eq!(
+                open_dev_pts_device(
+                    task,
+                    get_device_type_for_pts(0),
+                    &wrong_ops_node,
+                    OpenFlags::RDWR
+                )
+                .map(|_| ()),
+                error!(EIO)
+            );
+
+            // Opening the canonical replica for terminal B still succeeds.
+            let _replica_b =
+                open_file_with_flags(task, &fs, "0".into(), OpenFlags::RDWR | OpenFlags::NOCTTY)
+                    .expect("open canonical replica B");
         })
         .await;
     }

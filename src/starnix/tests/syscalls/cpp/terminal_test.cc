@@ -729,6 +729,30 @@ class DevPtsCredsTest : public testing::Test {
     ASSERT_THAT(out->dir_fd.get(), SyscallSucceeds());
   }
 
+  static void OpenMainAndUnlock(int dir_fd, fbl::unique_fd* main_fd_out, int* pty_id_out) {
+    fbl::unique_fd main_fd(openat(dir_fd, "ptmx", O_RDWR | O_NOCTTY));
+    ASSERT_THAT(main_fd.get(), SyscallSucceeds());
+
+    int unlock = 0;
+    ASSERT_THAT(ioctl(main_fd.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+
+    int pty_id = -1;
+    ASSERT_THAT(ioctl(main_fd.get(), TIOCGPTN, &pty_id), SyscallSucceeds());
+
+    *main_fd_out = std::move(main_fd);
+    *pty_id_out = pty_id;
+  }
+
+  static void ReadExact(int fd, char* buf, size_t len) {
+    size_t total = 0;
+    while (total < len) {
+      ssize_t n = HANDLE_EINTR(read(fd, buf + total, len - total));
+      ASSERT_THAT(n, SyscallSucceeds());
+      ASSERT_GT(n, 0);
+      total += static_cast<size_t>(n);
+    }
+  }
+
   static void OpenMainAndStatReplica(int dir_fd, fbl::unique_fd* main_fd_out,
                                      std::string* replica_name_out, struct stat* stat_out) {
     fbl::unique_fd main_fd(openat(dir_fd, "ptmx", O_RDWR | O_NOCTTY));
@@ -913,6 +937,268 @@ TEST_F(DevPtsCredsTest, SecondaryMountDoesNotResetReplicaPermissions) {
   EXPECT_EQ(primary_st.st_mode & 07777u, 0640u);
   EXPECT_EQ(primary_st.st_uid, 1000u);
   EXPECT_EQ(primary_st.st_gid, 2001u);
+}
+
+// Verifies canonical PTY I/O works and that a stale canonical O_PATH handle
+// cannot reopen a reused PTY index via /proc/self/fd/<fd>.
+TEST_F(DevPtsCredsTest, CanonicalPtyIoAndStaleOPathReopenRejected) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  fbl::unique_fd main_fd;
+  int pty_id = -1;
+  ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &main_fd, &pty_id));
+  ASSERT_EQ(pty_id, 0);
+
+  fbl::unique_fd replica_fd(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+  ASSERT_THAT(replica_fd.get(), SyscallSucceeds());
+
+  struct termios tio = {};
+  ASSERT_THAT(tcgetattr(replica_fd.get(), &tio), SyscallSucceeds());
+  cfmakeraw(&tio);
+  ASSERT_THAT(tcsetattr(replica_fd.get(), TCSANOW, &tio), SyscallSucceeds());
+
+  constexpr char kMainToReplica[] = "ping";
+  ASSERT_THAT(write(main_fd.get(), kMainToReplica, sizeof(kMainToReplica) - 1),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kMainToReplica) - 1)));
+  char replica_buf[sizeof(kMainToReplica) - 1] = {};
+  ASSERT_NO_FATAL_FAILURE(ReadExact(replica_fd.get(), replica_buf, sizeof(replica_buf)));
+  EXPECT_EQ(memcmp(replica_buf, kMainToReplica, sizeof(replica_buf)), 0);
+
+  constexpr char kReplicaToMain[] = "pong";
+  ASSERT_THAT(write(replica_fd.get(), kReplicaToMain, sizeof(kReplicaToMain) - 1),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kReplicaToMain) - 1)));
+  char main_buf[sizeof(kReplicaToMain) - 1] = {};
+  ASSERT_NO_FATAL_FAILURE(ReadExact(main_fd.get(), main_buf, sizeof(main_buf)));
+  EXPECT_EQ(memcmp(main_buf, kReplicaToMain, sizeof(main_buf)), 0);
+
+  fbl::unique_fd stale_opath(openat(pts.fd(), "0", O_PATH | O_NOCTTY));
+  ASSERT_THAT(stale_opath.get(), SyscallSucceeds());
+  const std::string reopen_path = "/proc/self/fd/" + std::to_string(stale_opath.get());
+  {
+    fbl::unique_fd live_reopen(open(reopen_path.c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(live_reopen.get(), SyscallSucceeds());
+  }
+
+  replica_fd.reset();
+  main_fd.reset();
+
+  fbl::unique_fd reused_main_fd;
+  int reused_pty_id = -1;
+  ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &reused_main_fd, &reused_pty_id));
+  ASSERT_EQ(reused_pty_id, 0);
+
+  fbl::unique_fd stale_reopen(open(reopen_path.c_str(), O_RDWR | O_NOCTTY));
+  EXPECT_THAT(stale_reopen.get(), SyscallFailsWithErrno(EIO));
+
+  fbl::unique_fd fresh_replica_fd(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+  EXPECT_THAT(fresh_replica_fd.get(), SyscallSucceeds());
+}
+
+// Verifies that non-canonical PTY replica names return ENOENT for stat/fstatat
+// and openat (both O_PATH and O_RDWR) while live and after close and reuse.
+TEST_F(DevPtsCredsTest, NonCanonicalReplicaAliasesReturnEnoent) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  auto expect_enoent = [&](const char* name) {
+    SCOPED_TRACE(name);
+    struct stat st = {};
+    EXPECT_THAT(fstatat(pts.fd(), name, &st, 0), SyscallFailsWithErrno(ENOENT));
+
+    std::string full_path = pts.path() + "/" + name;
+    EXPECT_THAT(stat(full_path.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+
+    fbl::unique_fd opath_fd(openat(pts.fd(), name, O_PATH | O_NOCTTY));
+    EXPECT_THAT(opath_fd.get(), SyscallFailsWithErrno(ENOENT));
+
+    fbl::unique_fd rdwr_fd(openat(pts.fd(), name, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(rdwr_fd.get(), SyscallFailsWithErrno(ENOENT));
+  };
+
+  auto assert_aliases_enoent = [&] {
+    constexpr const char* kAliases[] = {"00", "000", "+0", "-0", " 0"};
+    for (const char* alias : kAliases) {
+      expect_enoent(alias);
+    }
+  };
+
+  auto assert_canonical_live = [&] {
+    struct stat st = {};
+    ASSERT_THAT(fstatat(pts.fd(), "0", &st, 0), SyscallSucceeds());
+    EXPECT_TRUE(S_ISCHR(st.st_mode));
+
+    std::string full_path = pts.path() + "/0";
+    ASSERT_THAT(stat(full_path.c_str(), &st), SyscallSucceeds());
+
+    fbl::unique_fd opath_fd(openat(pts.fd(), "0", O_PATH | O_NOCTTY));
+    ASSERT_THAT(opath_fd.get(), SyscallSucceeds());
+
+    fbl::unique_fd rdwr_fd(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+    ASSERT_THAT(rdwr_fd.get(), SyscallSucceeds());
+  };
+
+  fbl::unique_fd main_fd;
+  int pty_id = -1;
+  ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &main_fd, &pty_id));
+  ASSERT_EQ(pty_id, 0);
+
+  ASSERT_NO_FATAL_FAILURE(assert_canonical_live());
+  assert_aliases_enoent();
+
+  main_fd.reset();
+
+  expect_enoent("0");
+  assert_aliases_enoent();
+
+  fbl::unique_fd reused_main_fd;
+  int reused_pty_id = -1;
+  ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &reused_main_fd, &reused_pty_id));
+  ASSERT_EQ(reused_pty_id, 0);
+
+  ASSERT_NO_FATAL_FAILURE(assert_canonical_live());
+  assert_aliases_enoent();
+}
+
+// Verifies that an unprivileged user cannot open a non-canonical O_PATH alias
+// or reuse an O_PATH handle to hijack another UID's reused 0600 PTY 0.
+TEST_F(DevPtsCredsTest, UnprivilegedCrossUidOPathHijackPrevented) {
+  constexpr uid_t kAttackerUid = 10001;
+  constexpr gid_t kAttackerGid = 10001;
+  constexpr uid_t kVictimUid = 10002;
+  constexpr gid_t kVictimGid = 10002;
+  constexpr auto kSyncTimeout = std::chrono::seconds(10);
+
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts, "newinstance,ptmxmode=0666,mode=0600"));
+
+  test_helper::ForkHelper helper;
+  test_helper::Rendezvous attacker_closed = test_helper::MakeRendezvous();
+  test_helper::Rendezvous victim_ready = test_helper::MakeRendezvous();
+  test_helper::Rendezvous attacker_done = test_helper::MakeRendezvous();
+
+  helper.RunInForkedProcess([&] {
+    attacker_closed.holder = {};
+    victim_ready.poker = {};
+    attacker_done.holder = {};
+
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kAttackerUid, kAttackerGid));
+    ASSERT_THAT(prctl(PR_SET_DUMPABLE, 1, 0, 0, 0), SyscallSucceeds());
+
+    fbl::unique_fd main_fd;
+    int pty_id = -1;
+    ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &main_fd, &pty_id));
+    ASSERT_EQ(pty_id, 0);
+
+    fbl::unique_fd alias_opath(openat(pts.fd(), "00", O_PATH | O_NOCTTY));
+    EXPECT_THAT(alias_opath.get(), SyscallFailsWithErrno(ENOENT));
+
+    fbl::unique_fd canonical_opath(openat(pts.fd(), "0", O_PATH | O_NOCTTY));
+    ASSERT_THAT(canonical_opath.get(), SyscallSucceeds());
+    const std::string reopen_path = "/proc/self/fd/" + std::to_string(canonical_opath.get());
+    {
+      fbl::unique_fd own_reopen(open(reopen_path.c_str(), O_RDWR | O_NOCTTY));
+      ASSERT_THAT(own_reopen.get(), SyscallSucceeds());
+    }
+
+    main_fd.reset();
+    attacker_closed.poker.poke();
+
+    ASSERT_TRUE(victim_ready.holder.hold(kSyncTimeout));
+
+    fbl::unique_fd reused_alias_opath(openat(pts.fd(), "00", O_PATH | O_NOCTTY));
+    EXPECT_THAT(reused_alias_opath.get(), SyscallFailsWithErrno(ENOENT));
+
+    fbl::unique_fd reused_alias_rdwr(openat(pts.fd(), "00", O_RDWR | O_NOCTTY));
+    EXPECT_THAT(reused_alias_rdwr.get(), SyscallFailsWithErrno(ENOENT));
+
+    fbl::unique_fd victim_canonical_rdwr(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+    EXPECT_THAT(victim_canonical_rdwr.get(), SyscallFailsWithErrno(EACCES));
+
+    fbl::unique_fd hijack_reopen(open(reopen_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(hijack_reopen.get(), SyscallFailsWithErrno(EIO));
+
+    attacker_done.poker.poke();
+  });
+
+  attacker_closed.poker = {};
+  attacker_done.poker = {};
+
+  ASSERT_TRUE(attacker_closed.holder.hold(kSyncTimeout));
+
+  helper.RunInForkedProcess([&] {
+    victim_ready.holder = {};
+
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kVictimUid, kVictimGid));
+
+    fbl::unique_fd main_fd;
+    int pty_id = -1;
+    ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &main_fd, &pty_id));
+    ASSERT_EQ(pty_id, 0);
+
+    struct stat st = {};
+    ASSERT_THAT(fstatat(pts.fd(), "0", &st, 0), SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, kVictimUid);
+    EXPECT_EQ(st.st_gid, kVictimGid);
+    EXPECT_EQ(st.st_mode & 07777u, 0600u);
+
+    victim_ready.poker.poke();
+    ASSERT_TRUE(attacker_done.holder.hold(kSyncTimeout));
+
+    fbl::unique_fd victim_replica(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+    EXPECT_THAT(victim_replica.get(), SyscallSucceeds());
+  });
+
+  victim_ready.poker = {};
+  victim_ready.holder = {};
+  attacker_done.holder = {};
+
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that chmod(0000) on canonical "0" blocks canonical open with EACCES
+// and cannot be bypassed via non-canonical aliases such as "+0".
+TEST_F(DevPtsCredsTest, LiveChmodZeroNotBypassedByNonCanonicalAlias) {
+  constexpr uid_t kOwnerUid = 10001;
+  constexpr gid_t kOwnerGid = 10001;
+
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts, "newinstance,ptmxmode=0666,mode=0600"));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kOwnerUid, kOwnerGid));
+
+    fbl::unique_fd main_fd;
+    int pty_id = -1;
+    ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &main_fd, &pty_id));
+    ASSERT_EQ(pty_id, 0);
+
+    {
+      fbl::unique_fd initial_replica(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+      ASSERT_THAT(initial_replica.get(), SyscallSucceeds());
+    }
+
+    ASSERT_THAT(fchmodat(pts.fd(), "0", 0000, 0), SyscallSucceeds());
+    struct stat st = {};
+    ASSERT_THAT(fstatat(pts.fd(), "0", &st, 0), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & 07777u, 0000u);
+
+    fbl::unique_fd canonical_denied(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+    EXPECT_THAT(canonical_denied.get(), SyscallFailsWithErrno(EACCES));
+
+    constexpr const char* kAliases[] = {"+0", "00", "000", "-0", " 0"};
+    for (const char* alias : kAliases) {
+      SCOPED_TRACE(alias);
+      fbl::unique_fd alias_open(openat(pts.fd(), alias, O_RDWR | O_NOCTTY));
+      EXPECT_THAT(alias_open.get(), SyscallFailsWithErrno(ENOENT));
+    }
+
+    ASSERT_THAT(fchmodat(pts.fd(), "0", 0600, 0), SyscallSucceeds());
+    fbl::unique_fd restored_replica(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+    EXPECT_THAT(restored_replica.get(), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 TEST_F(Pty, SessionLeaderExitSendsSighup) {
