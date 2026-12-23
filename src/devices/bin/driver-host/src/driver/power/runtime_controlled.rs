@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::{DriverPowerState, PowerElementHandles, PowerElementState};
+use super::{DriverPowerState, PowerElementHandles, PowerElementState, PowerHookState};
 use crate::driver::{Driver, DriverClient};
 use crate::utils::basename;
 use fdf::OnDispatcher;
@@ -15,6 +15,17 @@ use futures::channel::oneshot;
 use std::sync::Arc;
 
 const MAX_LEASE_NAME_LEN: usize = 64;
+
+struct PowerHookGuard<'a>(&'a Driver);
+
+impl Drop for PowerHookGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.0.inner.lock();
+        if inner.power_hook_state == PowerHookState::InFlight {
+            inner.power_hook_state = PowerHookState::Idle;
+        }
+    }
+}
 
 pub fn prepare_stop(driver: &Arc<Driver>, resume_sender: oneshot::Sender<()>) {
     // Note: We first have to completely resume the driver
@@ -62,7 +73,7 @@ pub fn start_power_element_runner(
         let weak_self = Arc::downgrade(driver);
         let resume_requester = fdf_env::ResumeRequester::new(move || {
             if let Some(driver) = weak_self.upgrade() {
-                driver.request_power_lease();
+                driver.request_resume_power_lease();
                 Ok(())
             } else {
                 Err(zx::Status::PEER_CLOSED)
@@ -87,12 +98,23 @@ impl Driver {
     ///
     /// If the power element is not in `RuntimeControlled` state, or the driver is already resuming
     /// or resumed, this function will do nothing.
+    fn request_resume_power_lease(self: &Arc<Self>) {
+        self.request_power_lease_inner(true);
+    }
+
     fn request_power_lease(self: &Arc<Self>) {
+        self.request_power_lease_inner(false);
+    }
+
+    fn request_power_lease_inner(self: &Arc<Self>, skip_if_stopping: bool) {
         let self_clone = self.clone();
         let remote_token;
         let dispatcher;
         {
             let mut inner = self.inner.lock();
+            if skip_if_stopping && inner.stop_requested {
+                return;
+            }
             let PowerElementState::RuntimeControlled(..) = &inner.power_element else {
                 return;
             };
@@ -222,6 +244,9 @@ impl Driver {
     async fn handle_resume_transition(self: &Arc<Self>, client: &DriverClient) -> Result<(), ()> {
         let lease = {
             let mut inner = self.inner.lock();
+            if inner.power_hook_state == PowerHookState::Draining {
+                return Err(());
+            }
 
             // Skip resume transition if the driver is already resumed or resume requested.
             if inner.power_state == DriverPowerState::Resumed
@@ -231,9 +256,11 @@ impl Driver {
             }
 
             inner.power_state = DriverPowerState::ResumeRequested;
+            inner.power_hook_state = PowerHookState::InFlight;
             inner.active_lease.take()
         };
 
+        let _hook_guard = PowerHookGuard(self);
         if self.resume_driver(client, lease).await.is_err() {
             self.signal_shutdown_fallbacks();
             return Err(());
@@ -241,6 +268,10 @@ impl Driver {
 
         {
             let mut inner = self.inner.lock();
+            if inner.power_hook_state == PowerHookState::Draining {
+                return Err(());
+            }
+            inner.power_hook_state = PowerHookState::Idle;
             inner.power_state = DriverPowerState::Resumed;
             if let Some(sender) = inner.resume_sender.take() {
                 sender.send(()).ok();
@@ -322,23 +353,38 @@ impl Driver {
             .expect("driver must have a runtime handle")
             .driver_suspend(completer);
 
-        match completer_receiver.await {
-            Ok(()) => match client.suspend().await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => {
-                    log::error!("Driver suspend application error for {}: {:?}", self.url, e,);
-                    Err(())
-                }
-                Err(e) => {
-                    log::error!("Driver suspend FIDL error for {}: {:?}", self.url, e);
-                    Err(())
-                }
-            },
-            Err(_) => {
-                log::error!("Failed to receive suspend completion for {}", self.url);
+        completer_receiver.await.map_err(|_| {
+            log::error!("Failed to receive suspend completion for {}", self.url);
+        })?;
+
+        {
+            let mut inner = self.inner.lock();
+            if inner.stop_requested || inner.power_hook_state == PowerHookState::Draining {
+                log::info!(
+                    "Not calling suspend hook for {} because it was asked to stop",
+                    self.url
+                );
+                return Err(());
+            }
+            inner.power_hook_state = PowerHookState::InFlight;
+        }
+        let hook_guard = PowerHookGuard(self);
+        let result = match client.suspend().await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                log::error!("Driver suspend application error for {}: {:?}", self.url, e,);
                 Err(())
             }
+            Err(e) => {
+                log::error!("Driver suspend FIDL error for {}: {:?}", self.url, e);
+                Err(())
+            }
+        };
+        drop(hook_guard);
+        if self.inner.lock().power_hook_state == PowerHookState::Draining {
+            return Err(());
         }
+        result
     }
 
     async fn resume_driver(
@@ -363,6 +409,9 @@ impl Driver {
                 return Err(());
             }
         }
+        if self.inner.lock().power_hook_state == PowerHookState::Draining {
+            return Err(());
+        }
 
         self.runtime_handle
             .lock()
@@ -376,17 +425,30 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::hooks::Hooks;
     use crate::driver::tests::{
         create_driver_client, create_test_driver, create_unanswered_driver_client,
         shutdown_test_driver,
     };
     use fdf::{OnDriverDispatcher, WakeVectorRegistration};
+    use fidl_fuchsia_driver_framework as fidl_fdf;
+    use fidl_fuchsia_driver_host as fdh;
+    use fidl_fuchsia_power_broker::LeaseError;
+    use fidl_next::{Request, Responder, ServerDispatcher, ServerEnd as NextServerEnd};
+    use fidl_next_fuchsia_driver_framework as fidl_next_fdf;
+    use fidl_next_fuchsia_driver_framework::{DriverServerHandler, driver};
     use fuchsia_sync::Mutex;
     use futures::FutureExt;
     use libasync::OnSignals;
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::num::NonZero;
     use std::pin::Pin;
-    use std::sync::mpsc;
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{LazyLock, Weak, mpsc};
     use std::task::{Context, Wake, Waker};
+    use zx::Status;
 
     /// A waker that blocks the thread that wakes it until it is released.
     struct BlockingWaker {
@@ -553,6 +615,15 @@ mod tests {
             assert!(lease.is_some(), "took no lease while {state:?}");
         }
 
+        // Once stop has been requested, the runtime resume requester must not take a lease even
+        // while power_state remains SuspendRequested or Suspended on failure-teardown paths.
+        driver.inner.lock().stop_requested = true;
+        for state in [DriverPowerState::SuspendRequested, DriverPowerState::Suspended] {
+            driver.inner.lock().power_state = state;
+            driver.request_resume_power_lease();
+            assert!(driver.inner.lock().active_lease.is_none(), "took a lease after stop");
+        }
+
         shutdown_test_driver(driver, fuchsia_async::Scope::new()).await;
     }
 
@@ -583,5 +654,356 @@ mod tests {
         ran_receiver.await.expect("task did not run");
 
         shutdown_test_driver(driver, scope).await;
+    }
+
+    type StopTestTransport = fdf_fidl::DriverChannel<fdf::AsyncDispatcher>;
+
+    #[derive(Clone, Copy)]
+    enum StopTestFailure {
+        Suspend,
+        Resume,
+        Lease,
+        NeverSuspend,
+    }
+
+    #[derive(Default)]
+    struct StopTestControl {
+        stop_called: AtomicBool,
+        hook_in_flight: AtomicBool,
+        hook_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    }
+
+    static STOP_TEST_CONTROLS: LazyLock<Mutex<HashMap<String, Arc<StopTestControl>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static NEXT_STOP_TEST_ID: AtomicUsize = AtomicUsize::new(0);
+
+    /// A mock `fuchsia.driver.framework/Driver` server whose `Stop` handler requires the regular
+    /// (power-managed) dispatcher to execute a task before closing the server channel, mirroring
+    /// drivers that tear down async resources on their default dispatcher during `Stop`.
+    struct StopNeedsDispatcherHandler {
+        root_dispatcher: fdf::AsyncDispatcher,
+        always_on: fdf::AsyncDispatcher,
+        fidl_server: fidl_next::Server<fidl_next_fdf::Driver, StopTestTransport>,
+        failure: StopTestFailure,
+        control: Arc<StopTestControl>,
+    }
+
+    impl StopNeedsDispatcherHandler {
+        fn spawn_gated_hook(
+            &self,
+            (entered, release): (oneshot::Sender<()>, oneshot::Receiver<()>),
+            respond: impl std::future::Future<Output = ()> + Send + 'static,
+        ) {
+            let control = self.control.clone();
+            self.always_on.spawn(async move {
+                control.hook_in_flight.store(true, Ordering::SeqCst);
+                let _ = entered.send(());
+                let _ = release.await;
+                control.hook_in_flight.store(false, Ordering::SeqCst);
+                respond.await;
+            });
+        }
+    }
+
+    impl DriverServerHandler<StopTestTransport> for StopNeedsDispatcherHandler {
+        async fn start(
+            &mut self,
+            request: Request<driver::Start, StopTestTransport>,
+            responder: Responder<driver::Start, StopTestTransport>,
+        ) {
+            let payload = request.payload();
+            let url = payload.start_args.url.as_deref().expect("test driver url");
+            self.control = STOP_TEST_CONTROLS.lock().remove(url).expect("test control");
+            let mode = url.split_once(':').map_or(url, |(m, _)| m);
+            self.failure = match mode {
+                "fail-suspend" => StopTestFailure::Suspend,
+                "fail-resume" => StopTestFailure::Resume,
+                "fail-lease" => StopTestFailure::Lease,
+                "never-suspend" => StopTestFailure::NeverSuspend,
+                other => panic!("unexpected test driver url: {other:?}"),
+            };
+            let _ = responder.respond(()).await;
+        }
+
+        async fn stop(&mut self) {
+            assert!(
+                !self.control.hook_in_flight.load(Ordering::SeqCst),
+                "Driver.Stop overlapped with in-flight Suspend/Resume hook"
+            );
+            self.control.stop_called.store(true, Ordering::SeqCst);
+            let (ran_tx, ran_rx) = oneshot::channel();
+            self.root_dispatcher.spawn(async move {
+                let _ = ran_tx.send(());
+            });
+            ran_rx.await.expect("regular dispatcher did not run task during Stop");
+            self.fidl_server.close();
+        }
+
+        async fn suspend(&mut self, responder: Responder<driver::Suspend, StopTestTransport>) {
+            if let Some(gate) = self.control.hook_gate.lock().take() {
+                self.spawn_gated_hook(gate, async move {
+                    let _ = responder.respond(()).await;
+                });
+                return;
+            }
+            match self.failure {
+                StopTestFailure::Suspend => {
+                    let _ = responder.respond_err(Status::INTERNAL).await;
+                }
+                StopTestFailure::Resume | StopTestFailure::Lease => {
+                    let _ = responder.respond(()).await;
+                }
+                StopTestFailure::NeverSuspend => {
+                    unreachable!("suspend hook must not be called after Stop during driver_suspend")
+                }
+            }
+        }
+
+        async fn resume(
+            &mut self,
+            _request: Request<driver::Resume, StopTestTransport>,
+            responder: Responder<driver::Resume, StopTestTransport>,
+        ) {
+            if let Some(gate) = self.control.hook_gate.lock().take() {
+                self.spawn_gated_hook(gate, async move {
+                    let _ = responder.respond(()).await;
+                });
+                return;
+            }
+            match self.failure {
+                StopTestFailure::Resume => {
+                    let _ = responder.respond_err(Status::INTERNAL).await;
+                }
+                StopTestFailure::Suspend
+                | StopTestFailure::Lease
+                | StopTestFailure::NeverSuspend => {
+                    unreachable!("resume hook must not be called on failed suspend/lease teardown");
+                }
+            }
+        }
+
+        async fn health_check(
+            &mut self,
+            _request: Request<driver::HealthCheck, StopTestTransport>,
+            responder: Responder<driver::HealthCheck, StopTestTransport>,
+        ) {
+            let _ = responder.respond_err(fidl_next_fdf::HealthCheckError::NotSupported).await;
+        }
+    }
+
+    unsafe extern "C" fn stop_test_initialize(server_handle: fdf_sys::fdf_handle_t) -> *mut c_void {
+        // SAFETY: Called on a driver runtime dispatcher with a valid driver channel handle.
+        let root_dispatcher =
+            NonNull::new(unsafe { fdf_sys::fdf_dispatcher_get_current_dispatcher() })
+                .expect("Non-null current dispatcher");
+        // SAFETY: `server_handle` is a valid non-zero driver transport handle passed by the host.
+        let channel = unsafe {
+            fdf::Channel::<[fidl_next::Chunk]>::from_driver_handle(
+                fdf::DriverHandle::new_unchecked(
+                    NonZero::new(server_handle).expect("valid driver handle"),
+                ),
+            )
+        };
+        // SAFETY: `root_dispatcher` remains valid for the lifetime of this mock driver.
+        let root_dispatcher = unsafe { fdf::DriverDispatcherRef::from_raw(root_dispatcher) };
+        let regular = fdf::AsyncDispatcher::new(&root_dispatcher);
+        let always_on = fdf::AsyncDispatcher::new(&root_dispatcher.always_on_dispatcher());
+        let server_end: NextServerEnd<fidl_next_fdf::Driver, StopTestTransport> =
+            NextServerEnd::from_untyped(fdf_fidl::DriverChannel::new_with_dispatcher(
+                always_on.clone(),
+                channel,
+            ));
+        let dispatcher = ServerDispatcher::new(server_end);
+        let handler = StopNeedsDispatcherHandler {
+            root_dispatcher: regular,
+            always_on: always_on.clone(),
+            fidl_server: dispatcher.server(),
+            failure: StopTestFailure::Suspend,
+            control: Arc::new(StopTestControl::default()),
+        };
+        always_on.spawn(async move {
+            let _ = dispatcher.run(handler).await;
+        });
+        std::ptr::dangling_mut()
+    }
+
+    unsafe extern "C" fn stop_test_destroy(_token: *mut c_void) {}
+
+    static STOP_TEST_REGISTRATION: fdf_sys::DriverRegistration = fdf_sys::DriverRegistration {
+        version: fdf_sys::DRIVER_REGISTRATION_VERSION_MAX,
+        v1: fdf_sys::DriverRegistration_driver_registration_v1 {
+            initialize: Some(stop_test_initialize),
+            destroy: Some(stop_test_destroy),
+        },
+    };
+
+    struct StopTestDriver {
+        driver: Arc<Driver>,
+        power_broker: crate::driver::tests::FakePowerBroker,
+        proxy: fdh::DriverProxy,
+        shutdown_rx: oneshot::Receiver<Weak<Driver>>,
+        control: Arc<StopTestControl>,
+        scope: fuchsia_async::Scope,
+    }
+
+    impl StopTestDriver {
+        async fn start(env: &fdf_env::Environment, mode: &str) -> Self {
+            let scope = fuchsia_async::Scope::new();
+            let (driver, power_broker) = create_test_driver(env);
+            // `Hooks::new` only reads through the registration pointer, so casting away const is
+            // sound.
+            driver.inner.lock().hooks =
+                Hooks::new((&raw const STOP_TEST_REGISTRATION) as *mut _).unwrap();
+            let (proxy, driver_server_end) = fidl::endpoints::create_proxy::<fdh::DriverMarker>();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let control = Arc::new(StopTestControl::default());
+            let url = format!("{mode}:{}", NEXT_STOP_TEST_ID.fetch_add(1, Ordering::Relaxed));
+            STOP_TEST_CONTROLS.lock().insert(url.clone(), control.clone());
+            driver
+                .start(
+                    fidl_fdf::DriverStartArgs { url: Some(url), ..Default::default() },
+                    driver_server_end,
+                    shutdown_tx,
+                    &scope,
+                )
+                .await
+                .unwrap();
+            Self { driver, power_broker, proxy, shutdown_rx, control, scope }
+        }
+
+        async fn finish(self, env: fdf_env::Environment) {
+            let weak_driver = self
+                .shutdown_rx
+                .await
+                .expect("driver shutdown hung waiting for Stop on suspended dispatcher");
+            assert!(self.control.stop_called.load(Ordering::SeqCst), "Driver.Stop was not invoked");
+            self.scope.abort().await;
+            drop(self.power_broker);
+            drop(self.driver);
+            while weak_driver.strong_count() > 0 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicDuration::from_millis(1)).await;
+            }
+            env.destroy_all_dispatchers();
+        }
+
+        async fn assert_lease_failure_waits_for_hook(
+            mut self,
+            level: u8,
+            env: fdf_env::Environment,
+            hook: &str,
+            send_stop: bool,
+        ) {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            *self.control.hook_gate.lock() = Some((entered_tx, release_rx));
+            let mut set_level = self.power_broker.runner.set_level(level);
+            entered_rx.await.unwrap_or_else(|_| panic!("{hook} hook did not start"));
+
+            let dispatcher =
+                self.driver.inner.lock().dispatcher.as_ref().unwrap().as_async_dispatcher();
+            let (probe_tx, mut probe_rx) = oneshot::channel();
+            dispatcher.spawn(async move {
+                let _ = probe_tx.send(());
+            });
+
+            if send_stop {
+                self.proxy.stop().unwrap();
+            }
+            self.power_broker.expect_lease_err(LeaseError::Internal).await;
+            fuchsia_async::Timer::new(fuchsia_async::MonotonicDuration::from_millis(20)).await;
+            assert!(probe_rx.try_recv().unwrap().is_none(), "dispatchers resumed during {hook}");
+            assert!(!self.control.stop_called.load(Ordering::SeqCst), "Stop ran during {hook}");
+            assert!((&mut set_level).now_or_never().is_none(), "runner closed during {hook}");
+
+            release_tx.send(()).unwrap();
+            assert!(set_level.await.is_err());
+            probe_rx.await.unwrap_or_else(|_| panic!("dispatchers did not resume after {hook}"));
+            self.finish(env).await;
+        }
+    }
+
+    // When `Driver.Suspend` fails after the driver runtime has already suspended dispatchers,
+    // `driver-host` must resume the runtime dispatchers before calling `Driver.Stop` (without
+    // invoking `Driver.Resume`).
+    #[fuchsia::test]
+    async fn failed_suspend_resumes_dispatchers_before_stop() {
+        let env = fdf_env::Environment::start(0).unwrap();
+        let test = StopTestDriver::start(&env, "fail-suspend").await;
+        assert!(test.power_broker.runner.set_level(0).await.is_err());
+        test.finish(env).await;
+    }
+
+    // When `Driver.Resume` fails, the runtime dispatchers are still suspended and must be resumed
+    // before `Driver.Stop` is called.
+    #[fuchsia::test]
+    async fn failed_resume_resumes_dispatchers_before_stop() {
+        let env = fdf_env::Environment::start(0).unwrap();
+        let test = StopTestDriver::start(&env, "fail-resume").await;
+        test.power_broker.runner.set_level(0).await.expect("suspend should succeed");
+        assert!(test.power_broker.runner.set_level(1).await.is_err());
+        test.finish(env).await;
+    }
+
+    // When `Stop` arrives while suspended and acquiring the resume lease fails, `driver-host` must
+    // still resume runtime dispatchers before calling `Driver.Stop` (without invoking
+    // `Driver.Resume`).
+    #[fuchsia::test]
+    async fn stop_with_failed_lease_resumes_dispatchers_before_stop() {
+        let env = fdf_env::Environment::start(0).unwrap();
+        let mut test = StopTestDriver::start(&env, "fail-lease").await;
+        test.power_broker.runner.set_level(0).await.expect("suspend should succeed");
+        test.proxy.stop().unwrap();
+        test.power_broker.expect_lease_err(LeaseError::Internal).await;
+        test.finish(env).await;
+    }
+
+    // A lease failure arriving while `Driver.Suspend` is in flight must wait for `Suspend` to
+    // return before closing `ElementRunner`, resuming dispatchers, or sending `Driver.Stop`.
+    #[fuchsia::test]
+    async fn lease_failure_mid_suspend_waits_for_suspend_hook_before_stop() {
+        let env = fdf_env::Environment::start(0).unwrap();
+        let test = StopTestDriver::start(&env, "fail-lease").await;
+        test.assert_lease_failure_waits_for_hook(0, env, "Suspend", true).await;
+    }
+
+    // A lease failure arriving while `Driver.Resume` is in flight must wait for `Resume` to
+    // return before closing `ElementRunner`, resuming dispatchers, or sending `Driver.Stop`.
+    #[fuchsia::test]
+    async fn lease_failure_mid_resume_waits_for_resume_hook_before_stop() {
+        let env = fdf_env::Environment::start(0).unwrap();
+        let test = StopTestDriver::start(&env, "fail-lease").await;
+        test.power_broker.runner.set_level(0).await.expect("suspend should succeed");
+        test.driver.request_power_lease();
+        test.assert_lease_failure_waits_for_hook(1, env, "Resume", false).await;
+    }
+
+    // When `Stop` arrives while `driver_suspend` is waiting on an in-flight dispatcher task,
+    // `suspend_driver` must abort before invoking `Driver.Suspend`.
+    #[fuchsia::test]
+    async fn stop_during_driver_suspend_skips_suspend_hook() {
+        let env = fdf_env::Environment::start(0).unwrap();
+        let test = StopTestDriver::start(&env, "never-suspend").await;
+        let dispatcher =
+            test.driver.inner.lock().dispatcher.as_ref().unwrap().as_async_dispatcher();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        dispatcher.spawn(async move {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx.await.expect("dispatcher task did not start");
+
+        let set_level_0 = test.power_broker.runner.set_level(0);
+        while test.driver.inner.lock().power_state != DriverPowerState::SuspendRequested {
+            fuchsia_async::Timer::new(fuchsia_async::MonotonicDuration::from_millis(1)).await;
+        }
+        test.proxy.stop().unwrap();
+        while !test.driver.inner.lock().stop_requested {
+            fuchsia_async::Timer::new(fuchsia_async::MonotonicDuration::from_millis(1)).await;
+        }
+
+        release_tx.send(()).unwrap();
+        assert!(set_level_0.await.is_err());
+        test.finish(env).await;
     }
 }
