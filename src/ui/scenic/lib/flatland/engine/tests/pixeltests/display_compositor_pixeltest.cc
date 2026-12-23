@@ -18,7 +18,9 @@
 #include <zircon/types.h>
 
 #include <cstdint>
+#include <cstring>
 #include <span>
+#include <tuple>
 
 #include <fbl/algorithm.h>
 
@@ -31,6 +33,7 @@
 #include "src/ui/lib/escher/impl/vulkan_utils.h"
 #include "src/ui/lib/escher/renderer/batch_gpu_uploader.h"
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
+#include "src/ui/lib/escher/util/fuchsia_utils.h"
 #include "src/ui/lib/escher/util/image_utils.h"
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/allocation/id.h"
@@ -273,6 +276,52 @@ static std::vector<uint8_t> FillVmoWithColor(
                  });
 
   return pixels;
+}
+
+// Probes whether the Vulkan ICD itself accepts `fuchsia.images2/PixelFormat::kYv12` in
+// `vkSetBufferCollectionImageConstraintsFUCHSIA`, independent of `VkRenderer`'s format list.
+bool DeviceSupportsSysmemYv12(escher::Escher* escher,
+                              fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator) {
+  auto [token_client, token_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  fidl::Arena arena;
+  if (!sysmem_allocator
+           ->AllocateSharedCollection(
+               fuchsia_sysmem2::wire::AllocatorAllocateSharedCollectionRequest::Builder(arena)
+                   .token_request(std::move(token_server))
+                   .Build())
+           .ok()) {
+    return false;
+  }
+  if (!fidl::WireCall(token_client)->Sync().ok()) {
+    return false;
+  }
+
+  vk::Device vk_device = escher->vk_device();
+  const auto& vk_loader = escher->device()->dispatch_loader();
+  vk::BufferCollectionCreateInfoFUCHSIA bc_create_info;
+  bc_create_info.collectionToken = token_client.TakeChannel().release();
+  auto create_res = vk_device.createBufferCollectionFUCHSIA(bc_create_info, nullptr, vk_loader);
+  if (create_res.result != vk::Result::eSuccess) {
+    return false;
+  }
+  vk::BufferCollectionFUCHSIA vk_collection = create_res.value;
+  auto destroy_collection = fit::defer(
+      [&] { vk_device.destroyBufferCollectionFUCHSIA(vk_collection, nullptr, vk_loader); });
+
+  vk::ImageCreateInfo image_create_info = escher::RectangleCompositor::GetDefaultImageConstraints(
+      vk::Format::eG8B8R83Plane420Unorm, escher::RectangleCompositor::kTextureUsageFlags);
+  vk::ImageFormatConstraintsInfoFUCHSIA format_info =
+      escher::GetDefaultImageFormatConstraintsInfo(image_create_info);
+  format_info.setSysmemPixelFormat(fidl::ToUnderlying(fuchsia_images2::PixelFormat::kYv12));
+  vk::ImageConstraintsInfoFUCHSIA constraints_info;
+  constraints_info.setFormatConstraintsCount(1)
+      .setPFormatConstraints(&format_info)
+      .setBufferCollectionConstraints(
+          vk::BufferCollectionConstraintsInfoFUCHSIA().setMinBufferCount(1u));
+
+  return vk_device.setBufferCollectionImageConstraintsFUCHSIA(vk_collection, constraints_info,
+                                                              vk_loader) == vk::Result::eSuccess;
 }
 
 }  // namespace
@@ -1317,7 +1366,8 @@ class DisplayCompositorFallbackParameterizedPixelTest
 VK_TEST_P(DisplayCompositorFallbackParameterizedPixelTest, SoftwareRenderingTest) {
   SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
   if (GetParam() == fuchsia_images2::PixelFormat::kNv12 ||
-      GetParam() == fuchsia_images2::PixelFormat::kI420) {
+      GetParam() == fuchsia_images2::PixelFormat::kI420 ||
+      GetParam() == fuchsia_images2::PixelFormat::kYv12) {
     // TODO(https://fxbug.dev/321072153)
     SKIP_TEST_IF_ESCHER_USES_DEVICE(SoftwareGpu);
   }
@@ -1359,6 +1409,10 @@ VK_TEST_P(DisplayCompositorFallbackParameterizedPixelTest, SoftwareRenderingTest
 
   // Use the VK renderer here so we can make use of software rendering.
   auto [escher, renderer] = NewVkRenderer();
+  if (GetParam() == fuchsia_images2::PixelFormat::kYv12 &&
+      !DeviceSupportsSysmemYv12(escher.get(), sysmem_allocator_)) {
+    GTEST_SKIP() << "Vulkan ICD does not support sysmem YV12.";
+  }
   auto bundle = CreateCompositor(renderer);
   auto& image_importer = bundle.image_importer;
   auto& display_compositor = bundle.display_compositor;
@@ -1374,54 +1428,77 @@ VK_TEST_P(DisplayCompositorFallbackParameterizedPixelTest, SoftwareRenderingTest
   // Write to the two textures. Make the first blue and the second red.
   const uint32_t num_pixels = kTextureWidth * kTextureHeight;
   for (uint32_t i = 0; i < 2; i++) {
-    MapHostPointer(texture_collection_info, /*vmo_index*/ i, HostPointerAccessMode::kWriteOnly,
-                   [i](uint8_t* vmo_host, uint32_t num_bytes) {
-                     switch (GetParam()) {
-                       case fuchsia_images2::PixelFormat::kB8G8R8A8: {
-                         const uint8_t kBlueBgraValues[] = {255U, 0U, 0U, 255U};
-                         const uint8_t kRedBgraValues[] = {0U, 0U, 255U, 255U};
-                         const uint8_t* cols = i == 0 ? kBlueBgraValues : kRedBgraValues;
-                         for (uint32_t p = 0; p < num_pixels * 4; ++p)
-                           vmo_host[p] = cols[p % 4];
-                         break;
-                       }
-                       case fuchsia_images2::PixelFormat::kR8G8B8A8: {
-                         const uint8_t kBlueRgbaValues[] = {0U, 0U, 255U, 255U};
-                         const uint8_t kRedRgbaValues[] = {255U, 0U, 0U, 255U};
-                         const uint8_t* cols = i == 0 ? kBlueRgbaValues : kRedRgbaValues;
-                         for (uint32_t p = 0; p < num_pixels * 4; ++p)
-                           vmo_host[p] = cols[p % 4];
-                         break;
-                       }
-                       case fuchsia_images2::PixelFormat::kNv12: {
-                         const uint8_t kBlueYuvValues[] = {29U, 255U, 107U};
-                         const uint8_t kRedYuvValues[] = {76U, 84U, 255U};
-                         const uint8_t* cols = i == 0 ? kBlueYuvValues : kRedYuvValues;
-                         for (uint32_t p = 0; p < num_pixels; ++p)
-                           vmo_host[p] = cols[0];
-                         for (uint32_t p = num_pixels; p < num_pixels + num_pixels / 2; p += 2) {
-                           vmo_host[p] = cols[1];
-                           vmo_host[p + 1] = cols[2];
-                         }
-                         break;
-                       }
-                       case fuchsia_images2::PixelFormat::kI420: {
-                         const uint8_t kBlueYuvValues[] = {29U, 255U, 107U};
-                         const uint8_t kRedYuvValues[] = {76U, 84U, 255U};
-                         const uint8_t* cols = i == 0 ? kBlueYuvValues : kRedYuvValues;
-                         for (uint32_t p = 0; p < num_pixels; ++p)
-                           vmo_host[p] = cols[0];
-                         for (uint32_t p = num_pixels; p < num_pixels + num_pixels / 4; ++p)
-                           vmo_host[p] = cols[1];
-                         for (uint32_t p = num_pixels + num_pixels / 4;
-                              p < num_pixels + num_pixels / 2; ++p)
-                           vmo_host[p] = cols[2];
-                         break;
-                       }
-                       default:
-                         FX_NOTREACHED();
-                     }
-                   });
+    MapHostPointer(
+        texture_collection_info, /*vmo_index*/ i, HostPointerAccessMode::kWriteOnly,
+        [i, &texture_collection_info](uint8_t* vmo_host, uint32_t num_bytes) {
+          switch (GetParam()) {
+            case fuchsia_images2::PixelFormat::kB8G8R8A8: {
+              const uint8_t kBlueBgraValues[] = {255U, 0U, 0U, 255U};
+              const uint8_t kRedBgraValues[] = {0U, 0U, 255U, 255U};
+              const uint8_t* cols = i == 0 ? kBlueBgraValues : kRedBgraValues;
+              for (uint32_t p = 0; p < num_pixels * 4; ++p)
+                vmo_host[p] = cols[p % 4];
+              break;
+            }
+            case fuchsia_images2::PixelFormat::kR8G8B8A8: {
+              const uint8_t kBlueRgbaValues[] = {0U, 0U, 255U, 255U};
+              const uint8_t kRedRgbaValues[] = {255U, 0U, 0U, 255U};
+              const uint8_t* cols = i == 0 ? kBlueRgbaValues : kRedRgbaValues;
+              for (uint32_t p = 0; p < num_pixels * 4; ++p)
+                vmo_host[p] = cols[p % 4];
+              break;
+            }
+            case fuchsia_images2::PixelFormat::kNv12: {
+              const uint8_t kBlueYuvValues[] = {29U, 255U, 107U};
+              const uint8_t kRedYuvValues[] = {76U, 84U, 255U};
+              const uint8_t* cols = i == 0 ? kBlueYuvValues : kRedYuvValues;
+              for (uint32_t p = 0; p < num_pixels; ++p)
+                vmo_host[p] = cols[0];
+              for (uint32_t p = num_pixels; p < num_pixels + num_pixels / 2; p += 2) {
+                vmo_host[p] = cols[1];
+                vmo_host[p + 1] = cols[2];
+              }
+              break;
+            }
+            case fuchsia_images2::PixelFormat::kI420: {
+              const uint8_t kBlueYuvValues[] = {29U, 255U, 107U};
+              const uint8_t kRedYuvValues[] = {76U, 84U, 255U};
+              const uint8_t* cols = i == 0 ? kBlueYuvValues : kRedYuvValues;
+              for (uint32_t p = 0; p < num_pixels; ++p)
+                vmo_host[p] = cols[0];
+              for (uint32_t p = num_pixels; p < num_pixels + num_pixels / 4; ++p)
+                vmo_host[p] = cols[1];
+              for (uint32_t p = num_pixels + num_pixels / 4; p < num_pixels + num_pixels / 2; ++p)
+                vmo_host[p] = cols[2];
+              break;
+            }
+            case fuchsia_images2::PixelFormat::kYv12: {
+              const uint8_t kBlueYuvValues[] = {29U, 255U, 107U};
+              const uint8_t kRedYuvValues[] = {76U, 84U, 255U};
+              const uint8_t* cols = i == 0 ? kBlueYuvValues : kRedYuvValues;
+              const size_t bytes_per_row =
+                  utils::GetBytesPerRow(texture_collection_info.settings().value(), kTextureWidth);
+              const size_t uv_bytes_per_row = (bytes_per_row + 1) / 2;
+              const size_t uv_height = (kTextureHeight + 1) / 2;
+              const size_t v_plane_offset = bytes_per_row * kTextureHeight;
+              const size_t u_plane_offset = v_plane_offset + (uv_bytes_per_row * uv_height);
+              ASSERT_GE(num_bytes, u_plane_offset + (uv_bytes_per_row * uv_height));
+              for (size_t y = 0; y < kTextureHeight; ++y) {
+                std::memset(vmo_host + (y * bytes_per_row), cols[0], kTextureWidth);
+              }
+              // `YV12` stores V in plane 1 and U in plane 2.
+              for (size_t y = 0; y < uv_height; ++y) {
+                std::memset(vmo_host + v_plane_offset + (y * uv_bytes_per_row), cols[2],
+                            (kTextureWidth + 1) / 2);
+                std::memset(vmo_host + u_plane_offset + (y * uv_bytes_per_row), cols[1],
+                            (kTextureWidth + 1) / 2);
+              }
+              break;
+            }
+            default:
+              FX_NOTREACHED();
+          }
+        });
   }
 
   // We now have to import the textures to the engine and the renderer.
@@ -1542,7 +1619,8 @@ INSTANTIATE_TEST_SUITE_P(PixelFormats, DisplayCompositorFallbackParameterizedPix
                          ::testing::Values(fuchsia_images2::PixelFormat::kB8G8R8A8,
                                            fuchsia_images2::PixelFormat::kR8G8B8A8,
                                            fuchsia_images2::PixelFormat::kNv12,
-                                           fuchsia_images2::PixelFormat::kI420));
+                                           fuchsia_images2::PixelFormat::kI420,
+                                           fuchsia_images2::PixelFormat::kYv12));
 
 class DisplayCompositorTransparencyPixelTest : public DisplayCompositorPixelTest,
                                                public ::testing::WithParamInterface<BlendMode> {};

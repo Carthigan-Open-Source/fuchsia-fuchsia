@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <span>
 
 #include "src/lib/fidl/contrib/fpromise/client.h"
 #include "src/ui/lib/escher/escher.h"
@@ -50,24 +51,25 @@ using allocation::BufferCollectionUsage;
 // * RGBA is the only supported format for AFBC on mali. Should be the default in production.
 // * BGRA is the only format that allows screen capture and testing on mali. It is also used as
 // default on screenshots.
-const std::vector<vk::Format> kSupportedRenderTargetImageFormats = {vk::Format::eR8G8B8A8Srgb,
-                                                                    vk::Format::eB8G8R8A8Srgb};
+constexpr std::array<VulkanSysmemFormat, 2> kSupportedRenderTargetImageFormats = {{
+    {.vk_format = vk::Format::eR8G8B8A8Srgb},
+    {.vk_format = vk::Format::eB8G8R8A8Srgb},
+}};
 
-const std::vector<vk::Format> kSupportedReadbackImageFormats = {vk::Format::eR8G8B8A8Srgb,
-                                                                vk::Format::eB8G8R8A8Srgb};
+constexpr std::array<VulkanSysmemFormat, 2> kSupportedReadbackImageFormats = {{
+    {.vk_format = vk::Format::eR8G8B8A8Srgb},
+    {.vk_format = vk::Format::eB8G8R8A8Srgb},
+}};
 
-const std::vector<vk::Format>& GetSupportedImageFormatsForBufferCollectionUsage(
+std::span<const VulkanSysmemFormat> GetSupportedImageFormatsForBufferCollectionUsage(
     BufferCollectionUsage usage) {
   switch (usage) {
     case BufferCollectionUsage::kClientImage:
       return SupportedClientImageFormats();
-      break;
     case BufferCollectionUsage::kRenderTarget:
       return kSupportedRenderTargetImageFormats;
-      break;
     case BufferCollectionUsage::kReadback:
       return kSupportedReadbackImageFormats;
-      break;
   }
 }
 
@@ -188,15 +190,22 @@ CreateBufferCollectionPtrWithEmptyConstraints(
 
 std::vector<vk::ImageFormatConstraintsInfoFUCHSIA> GetVulkanImageFormatConstraints(
     const BufferCollectionUsage usage, const std::optional<fuchsia_math::SizeU> size) {
+  const auto supported_formats = GetSupportedImageFormatsForBufferCollectionUsage(usage);
   std::vector<vk::ImageFormatConstraintsInfoFUCHSIA> constraint_infos;
-  for (const auto& format : GetSupportedImageFormatsForBufferCollectionUsage(usage)) {
-    vk::ImageCreateInfo create_info =
-        escher::RectangleCompositor::GetDefaultImageConstraints(format, GetImageUsageFlags(usage));
+  constraint_infos.reserve(supported_formats.size());
+  for (const auto& format : supported_formats) {
+    vk::ImageCreateInfo create_info = escher::RectangleCompositor::GetDefaultImageConstraints(
+        format.vk_format, GetImageUsageFlags(usage));
     if (size.has_value() && size.value().width() && size.value().height()) {
       create_info.extent = vk::Extent3D{size.value().width(), size.value().height(), 1};
     }
 
-    constraint_infos.push_back(escher::GetDefaultImageFormatConstraintsInfo(create_info));
+    vk::ImageFormatConstraintsInfoFUCHSIA format_info =
+        escher::GetDefaultImageFormatConstraintsInfo(create_info);
+    if (format.sysmem_pixel_format != fuchsia_images2::PixelFormat::kInvalid) {
+      format_info.setSysmemPixelFormat(fidl::ToUnderlying(format.sysmem_pixel_format));
+    }
+    constraint_infos.push_back(format_info);
   }
 
   return constraint_infos;
@@ -444,15 +453,17 @@ struct VkRenderer::VkGpuImage final : public Renderer::GpuImage {
   VkGpuImage(vk::Device vk_device, GlobalImageId image_id,
              const async_dispatcher_t* main_dispatcher, vk::Image vk_image,
              escher::GpuMemPtr gpu_mem, escher::ImageInfo image_info,
-             vk::ImageLayout initial_layout, bool is_protected)
-      : vk_device(vk_device),
+             vk::ImageLayout initial_layout, bool is_protected,
+             vk::ComponentMapping ycbcr_components)
+      : initial_layout(initial_layout),
+        image_info(image_info),
+        is_protected(is_protected),
+        vk_device(vk_device),
         image_id(image_id),
         main_dispatcher(main_dispatcher),
         vk_image(vk_image),
         gpu_mem(std::move(gpu_mem)),
-        image_info(image_info),
-        initial_layout(initial_layout),
-        is_protected(is_protected) {}
+        ycbcr_components(ycbcr_components) {}
 
   ~VkGpuImage() override {
     if (texture) {
@@ -479,16 +490,19 @@ struct VkRenderer::VkGpuImage final : public Renderer::GpuImage {
     return static_cast<bool>(texture);
   }
 
+  // Ordered to eliminate padding and keep per-frame render fields (`texture`, `is_protected`,
+  // `layout_transitioned`) in the first cache line.
+  escher::TexturePtr texture;
+  const vk::ImageLayout initial_layout;
+  const escher::ImageInfo image_info;
+  const bool is_protected;
+  bool layout_transitioned = false;
   const vk::Device vk_device;
   const GlobalImageId image_id;
   const async_dispatcher_t* const main_dispatcher;
   vk::Image vk_image;
   escher::GpuMemPtr gpu_mem;
-  const escher::ImageInfo image_info;
-  const vk::ImageLayout initial_layout;
-  const bool is_protected;
-  escher::TexturePtr texture;
-  bool layout_transitioned = false;
+  const vk::ComponentMapping ycbcr_components;
 };
 
 VkRenderer::VkRenderer(escher::EscherWeakPtr escher)
@@ -624,13 +638,13 @@ fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> VkRenderer::C
   // The same list of formats was provided when specifying constraints in
   // `CreateGpuCollection()`; `createInfoIndex` is the index into that list, in
   // the same order that it was provided.
-  const auto& supported_formats = SupportedClientImageFormats();
+  const auto supported_formats = SupportedClientImageFormats();
   if (properties.createInfoIndex >= supported_formats.size()) {
     FX_LOGS(ERROR) << "Buffer collection createInfoIndex out of bounds: "
                    << properties.createInfoIndex;
     return fit::error(ImportImageError::kGpuImportFailed);
   }
-  const vk::Format pixel_format = supported_formats[properties.createInfoIndex];
+  const vk::Format pixel_format = supported_formats[properties.createInfoIndex].vk_format;
   vk::ImageCreateInfo create_info = escher::RectangleCompositor::GetDefaultImageConstraints(
       pixel_format, escher::RectangleCompositor::kTextureUsageFlags);
   create_info.extent = vk::Extent3D{metadata.width, metadata.height, 1};
@@ -734,10 +748,16 @@ fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> VkRenderer::C
   escher_image_info.color_space = escher::FromSysmemColorSpace(
       static_cast<fuchsia_images2::ColorSpace>(properties.sysmemColorSpaceIndex.colorSpace));
 
+  // Preserve the ICD-reported YCbCr component swizzle (for example, `r`/`b` swapped for `YV12`)
+  // so `WrapGpuImage()` selects the matching immutable sampler.
+  const vk::ComponentMapping ycbcr_components = escher::image_utils::IsYuvFormat(create_info.format)
+                                                    ? properties.samplerYcbcrConversionComponents
+                                                    : vk::ComponentMapping{};
+
   destroy_image_on_error.cancel();
-  return fit::ok(std::make_unique<VkGpuImage>(vk_device_, metadata.identifier, main_dispatcher_,
-                                              image, std::move(gpu_mem), escher_image_info,
-                                              create_info.initialLayout, is_protected));
+  return fit::ok(std::make_unique<VkGpuImage>(
+      vk_device_, metadata.identifier, main_dispatcher_, image, std::move(gpu_mem),
+      escher_image_info, create_info.initialLayout, is_protected, ycbcr_components));
 }
 
 std::optional<vk::BufferCollectionFUCHSIA>
@@ -1223,12 +1243,13 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
   collection_image_info.index = metadata.vmo_index;
 
   // Setup the create info.
-  const auto& kSupportedImageFormats = GetSupportedImageFormatsForBufferCollectionUsage(bc_usage);
+  const auto kSupportedImageFormats = GetSupportedImageFormatsForBufferCollectionUsage(bc_usage);
 
-  // The same list of formats was provided when specifying constraints in ImportBufferCollection();
-  // |createInfoIndex| is the index into the list, in the same order that it was provided.
-  FX_DCHECK(properties.createInfoIndex < std::size(kSupportedImageFormats));
-  const auto pixel_format = kSupportedImageFormats[properties.createInfoIndex];
+  // The same list of formats was provided when specifying constraints in
+  // `ImportBufferCollection()`; `createInfoIndex` is the index into the list, in the same order
+  // that it was provided.
+  FX_DCHECK(properties.createInfoIndex < kSupportedImageFormats.size());
+  const vk::Format pixel_format = kSupportedImageFormats[properties.createInfoIndex].vk_format;
   vk::ImageCreateInfo create_info =
       escher::RectangleCompositor::GetDefaultImageConstraints(pixel_format, image_usage);
   create_info.extent = vk::Extent3D{metadata.width, metadata.height, 1};
@@ -1705,10 +1726,10 @@ fuchsia_images2::PixelFormat VkRenderer::ChoosePreferredRenderTargetFormat(
     const std::vector<fuchsia_images2::PixelFormat>& available_formats) const {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
 
-  for (auto preferred_format : kSupportedRenderTargetImageFormats) {
+  for (const auto& preferred_format : kSupportedRenderTargetImageFormats) {
     for (fuchsia_images2::PixelFormat format : available_formats) {
       const vk::Format vk_format = ConvertToVkFormat(format);
-      if (vk_format == preferred_format) {
+      if (vk_format == preferred_format.vk_format) {
         return format;
       }
     }
@@ -1751,11 +1772,11 @@ void VkRenderer::WrapGpuImage(VkGpuImage& slot, GlobalImageId id) {
       slot.initial_layout);
   slot.vk_image = nullptr;
 
-  escher::SamplerPtr sampler =
-      escher::image_utils::IsYuvFormat(escher_image->format())
-          ? escher_->sampler_cache()->ObtainYuvSampler(escher_image->format(), kDefaultFilter,
-                                                       escher_image->color_space())
-          : escher_->sampler_cache()->ObtainSampler(kDefaultFilter);
+  escher::SamplerPtr sampler = escher::image_utils::IsYuvFormat(escher_image->format())
+                                   ? escher_->sampler_cache()->ObtainYuvSampler(
+                                         escher_image->format(), kDefaultFilter,
+                                         escher_image->color_space(), slot.ycbcr_components)
+                                   : escher_->sampler_cache()->ObtainSampler(kDefaultFilter);
   FX_DCHECK(escher::image_utils::IsYuvFormat(escher_image->format()) ? sampler->is_immutable()
                                                                      : !sampler->is_immutable());
   slot.texture = fxl::MakeRefCounted<escher::Texture>(escher_->resource_recycler(),
@@ -1803,18 +1824,16 @@ bool VkRenderer::WaitIdle() {
 void VkRenderer::WarmPipelineCache() {
   TRACE_DURATION("gfx", "VkRenderer::WarmPipelineCache");
 
-  for (auto output_format : kSupportedRenderTargetImageFormats) {
-    auto depth_format = escher_->device()->caps().GetMatchingDepthStencilFormat().value;
-
-    auto immutable_samplers = utils::ImmutableSamplersForShaderWarmup(escher_, kDefaultFilter);
-
+  const auto depth_format = escher_->device()->caps().GetMatchingDepthStencilFormat().value;
+  const auto immutable_samplers = utils::ImmutableSamplersForShaderWarmup(escher_, kDefaultFilter);
+  for (const auto& output_format : kSupportedRenderTargetImageFormats) {
     // Depending on the memory types provided by the Vulkan implementation, separate versions of the
     // render-passes (and therefore pipelines) may be required for protected/non-protected memory.
     // Or not; if not, then the second call will simply use the ones that are already cached.
-    compositor_.WarmPipelineCache(output_format, vk::ImageLayout::eColorAttachmentOptimal,
+    compositor_.WarmPipelineCache(output_format.vk_format, vk::ImageLayout::eColorAttachmentOptimal,
                                   depth_format, immutable_samplers,
                                   /* use_protected_memory= */ true);
-    compositor_.WarmPipelineCache(output_format, vk::ImageLayout::eColorAttachmentOptimal,
+    compositor_.WarmPipelineCache(output_format.vk_format, vk::ImageLayout::eColorAttachmentOptimal,
                                   depth_format, immutable_samplers,
                                   /* use_protected_memory= */ false);
   }
