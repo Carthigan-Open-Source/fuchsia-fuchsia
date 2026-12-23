@@ -2048,7 +2048,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     }
 
     /// Reads a slot's `OCS`, re-reading while it is still `Invalid` in case the controller's
-    /// descriptor write is not yet visible.
+    /// descriptor write is not yet visible, and issuing a read barrier once a valid `OCS` is
+    /// observed so subsequent UCD response loads cannot be ordered ahead of it.
     fn read_ocs(&self, list: &RequestList, slot: u8) -> u8 {
         let offset = slot as usize * size_of::<TransferRequestDescriptor>() + OCS_OFFSET;
         let read = || match list.io_buffer().read_struct::<u32>(offset) {
@@ -2063,6 +2064,11 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             spin_loop();
             self.controller.with_mmio(|mmio| mmio.read_barrier());
             ocs = read();
+        }
+        if ocs != OverallCommandStatus::Invalid as u8 {
+            // Ensure the valid OCS load completes before subsequent Response UPIU / Sense Data
+            // loads in the UCD (especially on ARM64 with `io_coherent_dma`).
+            self.controller.with_mmio(|mmio| mmio.read_barrier());
         }
         ocs
     }
@@ -3058,6 +3064,32 @@ mod tests {
         utp.clear_doorbell(0);
         assert!(processor.process_slot_completion(0));
         assert_eq!(slot_state(&processor, 0), SlotState::Free);
+        assert_eq!(delivered(&mut rx), Err(zx::Status::IO));
+    }
+
+    #[fuchsia::test]
+    async fn test_read_ocs_issues_post_load_read_barrier() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let barriers = || processor.controller().with_mmio(|m| m.read_barriers());
+
+        // Valid OCS on the first read: `read_doorbell()` issues 1 barrier and `read_ocs()` issues
+        // 1 post-load barrier before decoding the response UPIU.
+        let mut rx = submit_tur(&processor, 0);
+        utp.write_completion(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        let before = barriers();
+        assert!(processor.process_slot_completion(0));
+        assert_eq!(barriers() - before, 2);
+        assert_eq!(delivered(&mut rx), Ok(()));
+
+        // OCS stays `Invalid` through all retries: `read_doorbell()` issues 1 barrier and the
+        // retry loop issues `OCS_RETRIES - 1` inter-retry barriers, with no post-load barrier
+        // because no response UPIU is read.
+        let mut rx = submit_tur(&processor, 0);
+        utp.clear_doorbell(0);
+        let before = barriers();
+        assert!(processor.process_slot_completion(0));
+        assert_eq!(barriers() - before, OCS_RETRIES);
         assert_eq!(delivered(&mut rx), Err(zx::Status::IO));
     }
 
