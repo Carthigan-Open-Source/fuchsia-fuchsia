@@ -21182,7 +21182,7 @@ rustc_library("signal-hook-v0_3_18") {
 
   deps = []
   deps += [ ":libc-v0_2_191" ]
-  deps += [ ":signal-hook-registry-v1_4_8" ]
+  deps += [ ":signal-hook-registry-v1_4_9" ]
 
   rustenv = []
 
@@ -21219,7 +21219,7 @@ rustc_library("signal-hook-v0_4_6") {
 
   deps = []
   deps += [ ":libc-v0_2_191" ]
-  deps += [ ":signal-hook-registry-v1_4_8" ]
+  deps += [ ":signal-hook-registry-v1_4_9" ]
 
   rustenv = []
 
@@ -21278,19 +21278,19 @@ rustc_library("signal-hook-mio-v0_2_5") {
   applicable_licenses = [ ":signal-hook-mio-v0_2_5.license" ]
 }
 
-license("signal-hook-registry-v1_4_8.license") {
+license("signal-hook-registry-v1_4_9.license") {
   public_package_name = "signal_hook_registry"
   license_files = [
-    "//third_party/rust_crates/vendor/signal-hook-registry-1.4.8/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/signal-hook-registry-1.4.8/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/signal-hook-registry-1.4.9/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/signal-hook-registry-1.4.9/LICENSE-MIT",
   ]
 }
 
-rustc_library("signal-hook-registry-v1_4_8") {
+rustc_library("signal-hook-registry-v1_4_9") {
   crate_name = "signal_hook_registry"
   source_root =
-      "//third_party/rust_crates/vendor/signal-hook-registry-1.4.8/src/lib.rs"
-  output_name = "signal_hook_registry-917164b134a02268"
+      "//third_party/rust_crates/vendor/signal-hook-registry-1.4.9/src/lib.rs"
+  output_name = "signal_hook_registry-290ba27d516c40df"
   edition = "2015"
   disable_clippy = true
   enforce_source_listing = false
@@ -21304,13 +21304,13 @@ rustc_library("signal-hook-registry-v1_4_8") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=917164b134a02268",
-    "-Cextra-filename=-917164b134a02268",
+    "-Cmetadata=290ba27d516c40df",
+    "-Cextra-filename=-290ba27d516c40df",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":signal-hook-registry-v1_4_8.license" ]
+  applicable_licenses = [ ":signal-hook-registry-v1_4_9.license" ]
 }
 
 license("signature-v3_0_0.license") {
@@ -23157,7 +23157,7 @@ rustc_library("tokio-v1_54_1") {
     deps += [ ":memchr-v2_8_3" ]
     deps += [ ":mio-v1_2_5" ]
     deps += [ ":num_cpus-v1_17_0" ]
-    deps += [ ":signal-hook-registry-v1_4_8" ]
+    deps += [ ":signal-hook-registry-v1_4_9" ]
     deps += [ ":socket2-v0_6_5" ]
   }
 

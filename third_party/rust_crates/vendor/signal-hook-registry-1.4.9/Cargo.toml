@@ -12,12 +12,23 @@
 [package]
 rust-version = "1.26"
 name = "signal-hook-registry"
-version = "1.4.8"
+version = "1.4.9"
 authors = [
     "Michal 'vorner' Vaner <vorner@vorner.cz>",
     "Masaki Hara <ackie.h.gmai@gmail.com>",
 ]
 build = false
+include = [
+    "CHANGELOG.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "README.md",
+    "build.rs",
+    "src/**/*.rs",
+    "src/**/*.c",
+    "tests/**/*.rs",
+    "examples/**/*.rs",
+]
 autolib = false
 autobins = false
 autoexamples = false
@@ -55,7 +66,7 @@ version = ">=0.2, <0.4"
 version = "^0.2"
 
 [dev-dependencies.signal-hook]
-version = "~0.3"
+version = "~0.4"
 
 [lints.clippy]
 unnecessary_clippy_cfg = "allow"

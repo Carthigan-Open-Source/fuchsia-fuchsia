@@ -1351,7 +1351,7 @@ deps = [
   ":memchr-v2_8_3",
   ":mio-v1_2_5",
   ":num_cpus-v1_17_0",
-  ":signal-hook-registry-v1_4_8",
+  ":signal-hook-registry-v1_4_9",
   ":socket2-v0_6_5",
 ]
 rustflags = [

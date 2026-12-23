@@ -538,7 +538,7 @@ CRATE_ANNOTATIONS = {
                         "//third_party/rust_crates/vendor/bytes-1.12.2:bytes",
                         "//third_party/rust_crates/vendor/mio-1.2.5:mio",
                         "//third_party/rust_crates/vendor/num_cpus-1.17.0:num_cpus",
-                        "//third_party/rust_crates/vendor/signal-hook-registry-1.4.8:signal_hook_registry",
+                        "//third_party/rust_crates/vendor/signal-hook-registry-1.4.9:signal_hook_registry",
                         "//third_party/rust_crates/vendor/socket2-0.6.5:socket2",
                     ],
                     "@rules_rust//rust/platform:aarch64-unknown-linux-gnu": [
@@ -547,7 +547,7 @@ CRATE_ANNOTATIONS = {
                         "//third_party/rust_crates/vendor/bytes-1.12.2:bytes",
                         "//third_party/rust_crates/vendor/mio-1.2.5:mio",
                         "//third_party/rust_crates/vendor/num_cpus-1.17.0:num_cpus",
-                        "//third_party/rust_crates/vendor/signal-hook-registry-1.4.8:signal_hook_registry",
+                        "//third_party/rust_crates/vendor/signal-hook-registry-1.4.9:signal_hook_registry",
                         "//third_party/rust_crates/vendor/socket2-0.6.5:socket2",
                     ],
                 },
