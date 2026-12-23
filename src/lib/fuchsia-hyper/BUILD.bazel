@@ -150,21 +150,15 @@ fx_test_component(
     deps = [":fuchsia-hyper_test_packaged_bin"],
 )
 
-# GN copy is hand-written in BUILD.gn because it depends on `//src/connectivity/network/netstack3:component-for-tests`, which has no Bazel build yet.
-# @bazel2gn:skip
 fx_package(
     name = "fuchsia-hyper-tests-pkg",
     package_name = "fuchsia-hyper-tests",
     testonly = True,
+    subpackages = ["//src/connectivity/network/netstack3:package-for-tests"],
     test_components = [":fuchsia-hyper-lib-test"],
 )
 
-# `build_only = True` until
-# `//src/connectivity/network/netstack3:component-for-tests` is migrated to
-# Bazel; the test runs via the GN `fuchsia_test_package("fuchsia-hyper-tests")`
-# target in `BUILD.gn`.
 fx_test(
     name = "fuchsia-hyper-tests",
-    build_only = True,
     package = ":fuchsia-hyper-tests-pkg",
 )

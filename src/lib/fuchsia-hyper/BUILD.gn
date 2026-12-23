@@ -2,31 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
-# Kept in GN for `fuchsia-hyper-tests` because the Bazel `fx_package` is
-# skipped by `bazel2gn` (see below), so its test component isn't generated.
-fuchsia_test_component("fuchsia-hyper-lib-test") {
-  manifest = "meta/fuchsia_hyper_lib_test.cml"
-  deps = [ ":fuchsia_hyper_lib_test" ]
-  test_type = "system"
-}
-
-# Kept in GN because `//src/connectivity/network/netstack3:package-for-tests`
-# has no Bazel build yet.
-fuchsia_test_package("fuchsia-hyper-tests") {
-  package_name = "fuchsia-hyper-tests-gn"
-  test_components = [ ":fuchsia-hyper-lib-test" ]
-
-  # `//src/connectivity/network/netstack3:package-for-tests` has not been
-  # migrated to Bazel yet.
-  subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
-}
-
 group("tests") {
   testonly = true
   deps = [
-    ":fuchsia-hyper-tests",
+    ":fuchsia-hyper-tests-pkg",
     ":fuchsia_hyper_lib_test($host_toolchain)",
   ]
 }
@@ -185,4 +164,22 @@ rustc_test("fuchsia_hyper_lib_test") {
   } else {
     deps += [ "//third_party/rust_crates:anyhow" ]
   }
+}
+
+fuchsia_component_manifest("fuchsia-hyper-lib-test-manifest") {
+  testonly = true
+  component_name = "fuchsia-hyper-lib-test"
+  manifest = "meta/fuchsia_hyper_lib_test.cml"
+}
+
+fuchsia_test_component("fuchsia-hyper-lib-test") {
+  cm_label = ":fuchsia-hyper-lib-test-manifest"
+  test_type = "system"
+  deps = [ ":fuchsia_hyper_lib_test" ]
+}
+
+fuchsia_test_package("fuchsia-hyper-tests-pkg") {
+  package_name = "fuchsia-hyper-tests-gn"
+  test_components = [ ":fuchsia-hyper-lib-test" ]
+  subpackages = [ "//src/connectivity/network/netstack3:package-for-tests" ]
 }
