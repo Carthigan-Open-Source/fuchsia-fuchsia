@@ -631,19 +631,6 @@ impl Ffx {
             root.insert("log".into(), serde_json::Value::Object(log_map));
             ffx_config::api::value::merge_map(&mut runtime_args, &root);
         }
-        let is_agent = agents::is_invoked_by_agent(&env_vars);
-        if self.direct || is_agent {
-            if is_agent && !self.direct {
-                log::info!("ffx is invoked by an agent, enabling direct connection mode");
-            }
-            // If "-d" is passed, insert "connectivity.direct=true"
-            // Note: "--direct" will take precedence over "-c connectivity.direct=false"
-            let mut connectivity = serde_json::Map::new();
-            connectivity.insert("direct".into(), true.into());
-            let mut root = serde_json::Map::new();
-            let _ = root.insert("connectivity".into(), serde_json::Value::Object(connectivity));
-            ffx_config::api::value::merge_map(&mut runtime_args, &root);
-        }
         let env_path = self.env.as_ref().map(PathBuf::from);
         let current_dir = std::env::current_dir().bug_context("Failed to get working directory")?;
 
@@ -856,7 +843,6 @@ mod test {
 
     use assert_matches::assert_matches;
     use ffx_config::environment::EnvironmentKind;
-    use ffx_config::keys::DIRECT_CONNECTIONS;
     use std::io::Write;
     use tempfile::{TempDir, tempdir};
 
@@ -1636,86 +1622,6 @@ mod test {
         let args = ["test/things/ffx", "--machine", "json", "--machine", "foo"].map(String::from);
         let res = FfxCommandLine::new(Some("tools/ffx"), &args);
         assert!(res.is_err());
-    }
-
-    #[test]
-    fn direct_updates_runtime_config() {
-        let isolate_dir = tempdir().expect("isolate dir");
-
-        // Defaults to true
-        let args = ["ffx"].map(String::from);
-        let mut cmd_line =
-            FfxCommandLine::new(Some("ffx"), &args).expect("Command line should parse");
-        cmd_line.global.isolate_dir = Some(isolate_dir.path().to_owned());
-        let context = cmd_line.global.load_context(ExecutableKind::Test).expect("load_context");
-        let direct: Option<bool> = context.get(DIRECT_CONNECTIONS).unwrap_or_default();
-        assert!(direct.unwrap_or(true));
-
-        // Gets overridden to true
-        let args = ["ffx", "--direct"].map(String::from);
-        let mut cmd_line =
-            FfxCommandLine::new(Some("ffx"), &args).expect("Command line should parse");
-        cmd_line.global.isolate_dir = Some(isolate_dir.path().to_owned());
-        let context = cmd_line.global.load_context(ExecutableKind::Test).expect("load_context");
-        let direct: bool = context.get(DIRECT_CONNECTIONS).expect("config get");
-        assert!(direct);
-
-        // Gets overridden to true even with command line.
-        let args = ["ffx", "--direct", "-c", "connectivity.direct=false"].map(String::from);
-        let mut cmd_line =
-            FfxCommandLine::new(Some("ffx"), &args).expect("Command line should parse");
-        cmd_line.global.isolate_dir = Some(isolate_dir.path().to_owned());
-        let context = cmd_line.global.load_context(ExecutableKind::Test).expect("load_context");
-        let direct: bool = context.get(DIRECT_CONNECTIONS).expect("config get");
-        assert!(direct);
-
-        // Gets overridden to true and leaves other items alone.
-        let args = [
-            "ffx",
-            "--direct",
-            "-c",
-            "connectivity.direct=false",
-            "-c",
-            "connectivity.teletechternacon=false",
-        ]
-        .map(String::from);
-        let mut cmd_line =
-            FfxCommandLine::new(Some("ffx"), &args).expect("Command line should parse");
-        cmd_line.global.isolate_dir = Some(isolate_dir.path().to_owned());
-        let context = cmd_line.global.load_context(ExecutableKind::Test).expect("load_context");
-        let direct: bool = context.get(DIRECT_CONNECTIONS).expect("config get");
-        assert!(direct);
-        let teletechternacon: bool =
-            context.get("connectivity.teletechternacon").expect("config get");
-        assert!(!teletechternacon);
-    }
-
-    #[test]
-    fn agent_env_updates_runtime_config() {
-        let isolate_dir = tempdir().expect("isolate dir");
-
-        // Defaults to true
-        let args = ["ffx"].map(String::from);
-        let mut cmd_line =
-            FfxCommandLine::new(Some("ffx"), &args).expect("Command line should parse");
-        cmd_line.global.isolate_dir = Some(isolate_dir.path().to_owned());
-        let context = cmd_line.global.load_context(ExecutableKind::Test).expect("load_context");
-        let direct: Option<bool> = context.get(DIRECT_CONNECTIONS).unwrap_or_default();
-        assert!(direct.unwrap_or(true));
-
-        // Gets overridden to true when agent env var is set
-        let args = ["ffx"].map(String::from);
-        let mut cmd_line =
-            FfxCommandLine::new(Some("ffx"), &args).expect("Command line should parse");
-        cmd_line.global.isolate_dir = Some(isolate_dir.path().to_owned());
-
-        let env_vars = HashMap::from_iter([("ANTIGRAVITY_AGENT".to_owned(), "1".to_owned())]);
-        let context = cmd_line
-            .global
-            .load_context_with_env(ExecutableKind::Test, env_vars)
-            .expect("load_context");
-        let direct: bool = context.get(DIRECT_CONNECTIONS).expect("config get");
-        assert!(direct);
     }
 
     #[test]

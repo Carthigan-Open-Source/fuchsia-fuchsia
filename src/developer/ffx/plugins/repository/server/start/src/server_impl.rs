@@ -1126,9 +1126,7 @@ mod test {
     }
 
     fn get_test_env_builder() -> ffx_config::environment::TestEnvBuilder {
-        ffx_config::test_env()
-            .runtime_config("connectivity.direct", false)
-            .runtime_config("connectivity.enable_network", false)
+        ffx_config::test_env().runtime_config("connectivity.enable_network", false)
     }
 
     fn make_target_connector(client: Arc<fdomain_client::Client>) -> TargetConnector {

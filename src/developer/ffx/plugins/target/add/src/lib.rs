@@ -106,11 +106,8 @@ mod test {
     }
 
     #[fuchsia::test]
-    async fn test_add_in_direct_mode_nowait() {
-        let env = ffx_config::test_env()
-            .runtime_config(ffx_config::keys::DIRECT_CONNECTIONS, true)
-            .build()
-            .expect("test_env build");
+    async fn test_add_nowait() {
+        let env = ffx_config::test_env().build().expect("test_env build");
         let tool = AddTool {
             cmd: AddCommand { addr: "127.0.0.1:8022".into(), nowait: true },
             context: env.context.clone(),
