@@ -46,6 +46,7 @@ bazel_action("target_tests") {
     # TODO(https://fxbug.dev/427976639): Remove once `zither_golden_files` is
     # migrated to Bazel.
     "//sdk/fidl/zbi:zbi.c.checked-in.bazel_input",
+    "//src/bringup/tests:bazel_bootfs_test_inputs($default_toolchain)",
   ]
 
   copy_outputs = [

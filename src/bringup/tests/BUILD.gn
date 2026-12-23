@@ -21,6 +21,15 @@ bazel_test_suite("bazel_bootfs_tests") {
   tests = [ "//src/bringup/tests/bootfs_test:running-on-bootfs-test" ]
 }
 
+# GN inputs for the Bazel BootFS tests, shared by direct test builds and
+# bringup products that install the tests.
+group("bazel_bootfs_test_inputs") {
+  testonly = true
+  deps = [
+    "//zircon/kernel/lib/userabi:vdso-code.h.bazel_input($default_toolchain)",
+  ]
+}
+
 group("bootfs-tests") {
   testonly = true
 
