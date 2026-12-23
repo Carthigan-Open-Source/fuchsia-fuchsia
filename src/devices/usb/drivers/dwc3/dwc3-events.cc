@@ -427,6 +427,7 @@ void Dwc3::StopEvents() {
         --ep->stale_starts_to_end;
         CmdEpEndTransfer(*ep, DEPEVT_CMD_CMPLT_RSRC_ID(event), /*cmd_ioc=*/false);
         if (ep->stale_starts_to_end == 0 && ep->stale_cancels_to_ignore == 0 && !ep->enabled) {
+          ep->ClearStallState();
           EpEnable(*ep, false);
         }
       }
@@ -442,6 +443,7 @@ void Dwc3::StopEvents() {
     const bool had_stale = ep->stale_starts_to_end > 0;
     ep->stale_starts_to_end = 0;
     ep->sync_failed_start_events = 0;
+    ep->ClearStallState();
     if (had_stale && !ep->enabled) {
       EpEnable(*ep, false);
     }
@@ -454,6 +456,7 @@ void Dwc3::StopEvents() {
     uep.ep.stale_starts_to_end = 0;
     uep.ep.stale_cancels_to_ignore = 0;
     uep.ep.sync_failed_start_events = 0;
+    uep.ep.ClearStallState();
     if (had_stale && !uep.ep.enabled) {
       EpEnable(uep.ep, false);
     }

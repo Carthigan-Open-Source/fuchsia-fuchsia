@@ -78,6 +78,7 @@ class Dwc3TestHelper {
   }
   static uint64_t GetEp0SetupGeneration(const Dwc3& drv) { return drv.ep0_.setup_generation; }
   static void StopEvents(Dwc3& drv) { drv.StopEvents(); }
+  static void QuiesceCore(Dwc3& drv) { drv.QuiesceCore(); }
   static void ResetUserEndpoints(Dwc3& drv) { drv.ResetUserEndpoints(); }
   static void StopActiveTransfers(Dwc3& drv) { drv.StopActiveTransfers(); }
   // Parks `callback` behind the user-endpoint idle barrier exactly like HandleResetEvent() /
@@ -115,6 +116,9 @@ class Dwc3TestHelper {
   }
   static void SetConnectionSpeed(Dwc3& drv, fuchsia_hardware_usb_descriptor::UsbSpeed speed) {
     drv.connection_speed_ = speed;
+  }
+  static void SetSupportsClearPendIn(Dwc3& drv, bool supported) {
+    drv.supports_clear_pend_in_ = supported;
   }
   static void SetDriverStopping(Dwc3& drv, bool driver_stopping) {
     // Stubbed out: driver_stopping_ is not in production yet.

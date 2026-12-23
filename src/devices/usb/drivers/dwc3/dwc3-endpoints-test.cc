@@ -1236,8 +1236,10 @@ TEST_F(Dwc3EndpointsTestBase, EndpointStallAndClear) {
   const uint8_t ep_num = UsbAddressToEpNum(ep_address);
 
   SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
-  dut_.RunInDriverContext(
-      [&](Dwc3& drv) { Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kSuper); });
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::SetSupportsClearPendIn(drv, true);
+    Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kSuper);
+  });
 
   auto last_depcmd = std::make_shared<std::atomic<uint32_t>>(0);
   auto write_called = std::make_shared<std::atomic<bool>>(false);
@@ -1253,12 +1255,21 @@ TEST_F(Dwc3EndpointsTestBase, EndpointStallAndClear) {
     });
   });
 
-  // Clearing stall when the endpoint is not stalled is a no-op.
+  // Clearing stall when the endpoint is not stalled still issues DEPCSTALL to reset the hardware
+  // data toggle / sequence number (USB 2.0 §9.4.5).
   fidl::WireResult clear_unstalled_res = dci_->EndpointClearStall(ep_address);
   ASSERT_OK(clear_unstalled_res.status());
   ASSERT_TRUE(clear_unstalled_res.value().is_ok());
-  EXPECT_FALSE(write_called->load());
+  EXPECT_TRUE(write_called->load());
+  const auto clear_unstalled_cmd = DEPCMD::Get(ep_num).FromValue(last_depcmd->load());
+  EXPECT_EQ(clear_unstalled_cmd.CMDTYP(), DEPCMD::DEPCSTALL);
+  EXPECT_EQ(clear_unstalled_cmd.CMDIOC(), 0u);
+  EXPECT_EQ(clear_unstalled_cmd.CLEARPENDIN(), 1u);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { EXPECT_FALSE(GetUserEndpoint(drv, ep_num).ep.stalled); });
 
+  write_called->store(false);
+  last_depcmd->store(0);
   fidl::WireResult stall_res = dci_->EndpointSetStall(ep_address);
   ASSERT_OK(stall_res.status());
   ASSERT_TRUE(stall_res.value().is_ok());
@@ -1267,6 +1278,15 @@ TEST_F(Dwc3EndpointsTestBase, EndpointStallAndClear) {
   const auto set_stall_cmd = DEPCMD::Get(ep_num).FromValue(last_depcmd->load());
   EXPECT_EQ(set_stall_cmd.CMDTYP(), DEPCMD::DEPSSTALL);
   EXPECT_EQ(set_stall_cmd.CMDIOC(), 0u);
+  dut_.RunInDriverContext([&](Dwc3& drv) { EXPECT_TRUE(GetUserEndpoint(drv, ep_num).ep.stalled); });
+
+  // Setting stall when already stalled is a no-op (no duplicate DEPSSTALL).
+  write_called->store(false);
+  last_depcmd->store(0);
+  fidl::WireResult stall_again_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall_again_res.status());
+  ASSERT_TRUE(stall_again_res.value().is_ok());
+  EXPECT_FALSE(write_called->load());
   dut_.RunInDriverContext([&](Dwc3& drv) { EXPECT_TRUE(GetUserEndpoint(drv, ep_num).ep.stalled); });
 
   write_called->store(false);
@@ -5292,8 +5312,8 @@ TEST_P(Dwc3EndpointsTest, HandleResetEventWhenEndTransferTimesOutDrainsActiveReq
   // while EP0 (0 and 1) commands succeed normally.
   auto ep_depcmd_writes = std::make_shared<std::atomic<uint32_t>>(0);
   auto ep_depcmd_val = std::make_shared<std::atomic<uint32_t>>(0);
-  auto dalepena_val =
-      std::make_shared<std::atomic<uint32_t>>((1u << 0) | (1u << 1) | (1u << ep_num));
+  const uint32_t initial_dalepena = (1u << 0u) | (1u << 1u) | (1u << ep_num);
+  auto dalepena_val = std::make_shared<std::atomic<uint32_t>>(initial_dalepena);
   auto ep_dalepena_disabled = std::make_shared<std::atomic<bool>>(false);
   dut_.RunInEnvironmentTypeContext([ep_num, ep_depcmd_writes, ep_depcmd_val, dalepena_val,
                                     ep_dalepena_disabled](Environment& env) {
@@ -5367,8 +5387,8 @@ TEST_P(Dwc3EndpointsTest, DisconnectWithoutDciEndsLeftoverTransferSynchronouslyA
 
   auto ep_depcmd_writes = std::make_shared<std::atomic<uint32_t>>(0);
   auto ep_depcmd_last_val = std::make_shared<std::atomic<uint32_t>>(0);
-  auto dalepena_val =
-      std::make_shared<std::atomic<uint32_t>>((1u << 0) | (1u << 1) | (1u << ep_num));
+  const uint32_t initial_dalepena = (1u << 0u) | (1u << 1u) | (1u << ep_num);
+  auto dalepena_val = std::make_shared<std::atomic<uint32_t>>(initial_dalepena);
   auto ep_dalepena_disabled_after_end_transfer = std::make_shared<std::atomic<bool>>(false);
   dut_.RunInEnvironmentTypeContext([ep_num, ep_depcmd_writes, ep_depcmd_last_val, dalepena_val,
                                     ep_dalepena_disabled_after_end_transfer](Environment& env) {
@@ -7224,51 +7244,102 @@ TEST_F(Dwc3EndpointsTestBase, DisableEndpointWhileCancelingUpgradesPendingCancel
   EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
 }
 
-TEST_F(Dwc3EndpointsTestBase,
-       EndpointClearStallSkipsActiveTransferWhenUnstalledAndCancelsWhenStalled) {
+TEST_F(Dwc3EndpointsTestBase, EndpointClearStallResetsUnstalledAndPreservesParkedWhenStalled) {
   const uint8_t ep_address = 0x82;
   const uint8_t ep_num = UsbAddressToEpNum(ep_address);
   fidl::WireSharedClient<fdci::UsbDci> async_dci;
   ASSERT_NO_FATAL_FAILURE(SetupBulkEndpointForActiveTransfer(ep_address, async_dci, 1024,
                                                              fdescriptor::UsbSpeed::kSuper));
+  dut_.RunInDriverContext([](Dwc3& drv) { Dwc3TestHelper::SetSupportsClearPendIn(drv, true); });
 
   auto clear_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto set_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
   auto last_clear_stall_val = std::make_shared<std::atomic<uint32_t>>(0);
   auto end_xfer_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto update_xfer_cmds = std::make_shared<std::atomic<uint32_t>>(0);
   auto cleanup = DeferClearDepcmdCallbacks(ep_num);
 
-  dut_.RunInEnvironmentTypeContext(
-      [ep_num, clear_stall_cmds, last_clear_stall_val, end_xfer_cmds](Environment& env) {
-        auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
-        depcmd.SetReadCallback([]() -> uint32_t { return 0; });
-        depcmd.SetWriteCallback(
-            [ep_num, clear_stall_cmds, last_clear_stall_val, end_xfer_cmds](uint64_t val_raw) {
-              const auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
-              if (cmd.CMDTYP() == DEPCMD::DEPCSTALL) {
-                last_clear_stall_val->store(cmd.reg_value(), std::memory_order_relaxed);
-                clear_stall_cmds->fetch_add(1, std::memory_order_relaxed);
-              } else if (cmd.CMDTYP() == DEPCMD::DEPENDXFER) {
-                end_xfer_cmds->fetch_add(1, std::memory_order_relaxed);
-              }
-            });
-      });
+  dut_.RunInEnvironmentTypeContext([ep_num, clear_stall_cmds, set_stall_cmds, last_clear_stall_val,
+                                    end_xfer_cmds, update_xfer_cmds](Environment& env) {
+    auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+    depcmd.SetReadCallback([] -> uint32_t { return 0; });
+    depcmd.SetWriteCallback([ep_num, clear_stall_cmds, set_stall_cmds, last_clear_stall_val,
+                             end_xfer_cmds, update_xfer_cmds](uint64_t val_raw) {
+      const auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
+      if (cmd.CMDTYP() == DEPCMD::DEPCSTALL) {
+        last_clear_stall_val->store(cmd.reg_value(), std::memory_order_relaxed);
+        clear_stall_cmds->fetch_add(1, std::memory_order_relaxed);
+      } else if (cmd.CMDTYP() == DEPCMD::DEPSSTALL) {
+        set_stall_cmds->fetch_add(1, std::memory_order_relaxed);
+      } else if (cmd.CMDTYP() == DEPCMD::DEPENDXFER) {
+        end_xfer_cmds->fetch_add(1, std::memory_order_relaxed);
+      } else if (cmd.CMDTYP() == DEPCMD::DEPUPDXFER) {
+        update_xfer_cmds->fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  });
 
+  // 1. Even when !ep.stalled, EndpointClearStall ends an active transfer (ZX_ERR_IO_REFUSED) and
+  // issues DEPCSTALL (with CLEARPENDIN on SuperSpeed+ IN) to reset the hardware data toggle.
   ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address, 1024));
 
-  // 1. When !ep.stalled, EndpointClearStall returns immediately without cancelling active transfers
-  // (such as Bulk OUT RX requests queued before UsbPeripheral::SetConfiguration clears stalls).
-  fidl::WireResult clear_unstalled_res = dci_->EndpointClearStall(ep_address);
-  ASSERT_OK(clear_unstalled_res.status());
-  ASSERT_TRUE(clear_unstalled_res.value().is_ok());
-  EXPECT_EQ(end_xfer_cmds->load(), 0u);
+  auto clear_unstalled_done = std::make_shared<libsync::Completion>();
+  async_dci->EndpointClearStall(ep_address)
+      .ThenExactlyOnce(
+          [clear_unstalled_done](fidl::WireUnownedResult<fdci::UsbDci::EndpointClearStall>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            clear_unstalled_done->Signal();
+          });
+
+  WaitForState(ep_num, TransferState::kCanceling);
+  EXPECT_EQ(end_xfer_cmds->load(), 1u);
   EXPECT_EQ(clear_stall_cmds->load(), 0u);
+  EXPECT_FALSE(clear_unstalled_done->signaled());
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  WaitForState(ep_num, TransferState::kIdle);
+  dut_.runtime().RunUntil([&] { return clear_unstalled_done->signaled(); });
+
+  EXPECT_EQ(clear_stall_cmds->load(), 1u);
+  EXPECT_EQ(DEPCMD::Get(ep_num).FromValue(last_clear_stall_val->load()).CLEARPENDIN(), 1u);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { EXPECT_FALSE(GetUserEndpoint(drv, ep_num).ep.stalled); });
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_REFUSED);
+
+  // 2. When stalled while a transfer is active, EndpointSetStall holds the active request and
+  // parks newly queued requests; EndpointClearStall aborts ONLY the pre-halt active request with
+  // ZX_ERR_IO_REFUSED, issues DEPCSTALL, and starts the preserved parked request.
+  QueueRequest(1, 0, 1024, fdescriptor::EndpointType::kBulk);
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId + 1); });
   WaitForState(ep_num, TransferState::kActiveOngoing);
   WaitForActiveCount(ep_num, 1u);
 
-  // 2. When ep.stalled is true while a transfer is active, EndpointClearStall ends the active
-  // transfer first (ZX_ERR_IO_REFUSED) and waits for DEPENDXFER completion before issuing
-  // DEPCSTALL.
-  dut_.RunInDriverContext([&](Dwc3& drv) { GetUserEndpoint(drv, ep_num).ep.stalled = true; });
+  fidl::WireResult stall_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall_res.status());
+  ASSERT_TRUE(stall_res.value().is_ok());
+  EXPECT_EQ(set_stall_cmds->load(), 1u);
+  EXPECT_EQ(end_xfer_cmds->load(), 1u);  // No DEPENDXFER on EndpointSetStall.
+  EXPECT_EQ(event_handler_.completion_count(), 0u);
+
+  // Queue a post-halt request while stalled; it must stay parked in queued_reqs without issuing
+  // DEPUPDXFER.
+  QueueRequest(1, 1024, 1024, fdescriptor::EndpointType::kBulk);
+  WaitForQueuedCount(ep_num, 1u);
+  EXPECT_EQ(update_xfer_cmds->load(), 0u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.ep.stalled);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kActiveOngoing);
+    EXPECT_EQ(uep.server->active_reqs.size(), 1u);
+    EXPECT_EQ(uep.server->queued_reqs.size(), 1u);
+  });
 
   auto clear_active_done = std::make_shared<libsync::Completion>();
   async_dci->EndpointClearStall(ep_address)
@@ -7282,21 +7353,48 @@ TEST_F(Dwc3EndpointsTestBase,
           });
 
   WaitForState(ep_num, TransferState::kCanceling);
-  EXPECT_EQ(end_xfer_cmds->load(), 1u);
-  EXPECT_EQ(clear_stall_cmds->load(), 0u);
+  EXPECT_EQ(end_xfer_cmds->load(), 2u);
+  EXPECT_EQ(clear_stall_cmds->load(), 1u);
   EXPECT_FALSE(clear_active_done->signaled());
+  // Parked post-halt request must NOT be drained by EndpointClearStall.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.server->active_reqs.size(), 1u);
+    EXPECT_EQ(uep.server->queued_reqs.size(), 1u);
+  });
 
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
-  WaitForState(ep_num, TransferState::kIdle);
   dut_.runtime().RunUntil([&]() { return clear_active_done->signaled(); });
 
-  EXPECT_EQ(clear_stall_cmds->load(), 1u);
+  EXPECT_EQ(clear_stall_cmds->load(), 2u);
   EXPECT_EQ(DEPCMD::Get(ep_num).FromValue(last_clear_stall_val->load()).CLEARPENDIN(), 1u);
-  dut_.RunInDriverContext(
-      [&](Dwc3& drv) { EXPECT_FALSE(GetUserEndpoint(drv, ep_num).ep.stalled); });
-  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+
+  // Pre-halt active request (offset 0) completed with ZX_ERR_IO_REFUSED; parked post-halt request
+  // (offset 1024) immediately started after DEPCSTALL.
+  completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1UL);
   EXPECT_EQ(completions[0].status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(completions[0].offset, 0UL);
+
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.stalled);
+    EXPECT_EQ(uep.server->active_reqs.size(), 1u);
+    EXPECT_TRUE(uep.server->queued_reqs.empty());
+  });
+
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId + 2); });
+  WaitForState(ep_num, TransferState::kActiveOngoing);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+  WaitForActiveCount(ep_num, 0u);
+
+  completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_OK(completions[0].status);
+  EXPECT_EQ(completions[0].offset, 1024UL);
+  EXPECT_EQ(completions[0].transfer_size, 1024UL);
 }
 
 TEST_F(Dwc3EndpointsTestBase, DciCancelAllWaitsForActiveTransferEnd) {
@@ -7316,9 +7414,9 @@ TEST_F(Dwc3EndpointsTestBase, DciCancelAllWaitsForActiveTransferEnd) {
         cancel_done->Signal();
       });
 
-  // UsbDci::CancelAll must wait for DEPENDXFER completion before replying so callers (such as
-  // UsbPeripheral::CommonControl SET_FEATURE(ENDPOINT_HALT)) do not race DEPSSTALL or EP0 Status
-  // stage completion against an active hardware transfer.
+  // UsbDci::CancelAll must wait for DEPENDXFER completion before replying so callers do not race
+  // subsequent endpoint commands or EP0 Status stage completion against an active hardware
+  // transfer.
   WaitForState(ep_num, TransferState::kCanceling);
   dut_.runtime().RunUntilIdle();
   EXPECT_FALSE(cancel_done->signaled());
@@ -7332,67 +7430,107 @@ TEST_F(Dwc3EndpointsTestBase, DciCancelAllWaitsForActiveTransferEnd) {
   EXPECT_EQ(completions[0].status, ZX_ERR_IO_REFUSED);
 }
 
-TEST_F(Dwc3EndpointsTestBase, EndpointSetStallCancelsActiveTransferBeforeStalling) {
+TEST_F(Dwc3EndpointsTestBase, EndpointSetStallIsSynchronousWhileTransferStartingOrActive) {
   const uint8_t ep_address = 0x82;
   const uint8_t ep_num = UsbAddressToEpNum(ep_address);
   fidl::WireSharedClient<fdci::UsbDci> async_dci;
   ASSERT_NO_FATAL_FAILURE(SetupBulkEndpointForActiveTransfer(ep_address, async_dci));
 
   auto set_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto clear_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
   auto end_xfer_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto update_xfer_cmds = std::make_shared<std::atomic<uint32_t>>(0);
   auto cleanup = DeferClearDepcmdCallbacks(ep_num);
 
-  dut_.RunInEnvironmentTypeContext([ep_num, set_stall_cmds, end_xfer_cmds](Environment& env) {
+  dut_.RunInEnvironmentTypeContext([ep_num, set_stall_cmds, clear_stall_cmds, end_xfer_cmds,
+                                    update_xfer_cmds](Environment& env) {
     auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
     depcmd.SetReadCallback([]() -> uint32_t { return 0; });
-    depcmd.SetWriteCallback([ep_num, set_stall_cmds, end_xfer_cmds](uint64_t val_raw) {
+    depcmd.SetWriteCallback([ep_num, set_stall_cmds, clear_stall_cmds, end_xfer_cmds,
+                             update_xfer_cmds](uint64_t val_raw) {
       const auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
       if (cmd.CMDTYP() == DEPCMD::DEPSSTALL) {
         set_stall_cmds->fetch_add(1, std::memory_order_relaxed);
+      } else if (cmd.CMDTYP() == DEPCMD::DEPCSTALL) {
+        clear_stall_cmds->fetch_add(1, std::memory_order_relaxed);
       } else if (cmd.CMDTYP() == DEPCMD::DEPENDXFER) {
         end_xfer_cmds->fetch_add(1, std::memory_order_relaxed);
+      } else if (cmd.CMDTYP() == DEPCMD::DEPUPDXFER) {
+        update_xfer_cmds->fetch_add(1, std::memory_order_relaxed);
       }
     });
   });
 
-  ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address));
+  // Start a transfer so the endpoint is in kStartingOngoing (DEPSTRTXFER issued, no
+  // DEPEVT_XFER_STARTED yet).
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForState(ep_num, TransferState::kStartingOngoing);
 
-  auto stall_done = std::make_shared<libsync::Completion>();
-  async_dci->EndpointSetStall(ep_address)
-      .ThenExactlyOnce([stall_done](fidl::WireUnownedResult<fdci::UsbDci::EndpointSetStall>& res) {
-        EXPECT_OK(res.status());
-        if (res.ok()) {
-          EXPECT_TRUE(res.value().is_ok());
-        }
-        stall_done->Signal();
-      });
+  // EndpointSetStall must issue DEPSSTALL synchronously without DEPENDXFER or completions.
+  fidl::WireResult stall_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall_res.status());
+  ASSERT_TRUE(stall_res.value().is_ok());
+  EXPECT_EQ(set_stall_cmds->load(), 1u);
+  EXPECT_EQ(end_xfer_cmds->load(), 0u);
+  EXPECT_EQ(event_handler_.completion_count(), 0u);
 
-  WaitForState(ep_num, TransferState::kCanceling);
-  EXPECT_EQ(end_xfer_cmds->load(), 1u);
-  EXPECT_EQ(set_stall_cmds->load(), 0u);
-  EXPECT_FALSE(stall_done->signaled());
-
-  // Queue another request while cancellation is still in flight; it must remain parked in
-  // queued_reqs once DEPSSTALL takes effect inside NotifyEndpointIdle() rather than starting a
-  // new transfer while the endpoint is halted.
+  // Queue another request while stalled; it must park in queued_reqs and remain parked even when
+  // the pre-halt DEPEVT_XFER_STARTED arrives.
   QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
   WaitForQueuedCount(ep_num, 1u);
 
-  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
-  WaitForState(ep_num, TransferState::kIdle);
-  dut_.runtime().RunUntil([&]() { return stall_done->signaled(); });
-
-  EXPECT_EQ(set_stall_cmds->load(), 1u);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, TransferState::kActiveOngoing);
+  EXPECT_EQ(update_xfer_cmds->load(), 0u);
   dut_.RunInDriverContext([&](Dwc3& drv) {
-    auto& uep = GetUserEndpoint(drv, ep_num);
+    const auto& uep = GetUserEndpoint(drv, ep_num);
     EXPECT_TRUE(uep.ep.stalled);
-    EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kActiveOngoing);
+    EXPECT_EQ(uep.server->active_reqs.size(), 1u);
     EXPECT_EQ(uep.server->queued_reqs.size(), 1u);
   });
+
+  // Calling EndpointSetStall again while already stalled and active is an idempotent no-op.
+  fidl::WireResult stall_again_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall_again_res.status());
+  ASSERT_TRUE(stall_again_res.value().is_ok());
+  EXPECT_EQ(set_stall_cmds->load(), 1u);
+  EXPECT_EQ(end_xfer_cmds->load(), 0u);
+
+  // EndpointClearStall ends ONLY the pre-halt active request (offset 0) with ZX_ERR_IO_REFUSED,
+  // issues DEPCSTALL, and starts the parked request (offset 512).
+  auto clear_done = std::make_shared<libsync::Completion>();
+  async_dci->EndpointClearStall(ep_address)
+      .ThenExactlyOnce(
+          [clear_done](fidl::WireUnownedResult<fdci::UsbDci::EndpointClearStall>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            clear_done->Signal();
+          });
+  WaitForState(ep_num, TransferState::kCanceling);
+  EXPECT_EQ(end_xfer_cmds->load(), 1u);
+  EXPECT_EQ(clear_stall_cmds->load(), 0u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  dut_.runtime().RunUntil([&] { return clear_done->signaled(); });
+  EXPECT_EQ(clear_stall_cmds->load(), 1u);
 
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1UL);
   EXPECT_EQ(completions[0].status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(completions[0].offset, 0UL);
+
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.stalled);
+    EXPECT_EQ(uep.server->active_reqs.size(), 1u);
+    EXPECT_TRUE(uep.server->queued_reqs.empty());
+  });
 }
 
 TEST_F(Dwc3EndpointsTestBase, PipelinedClearStallAndSetStallWhileCancelingKeepsEndpointHalted) {
@@ -7404,28 +7542,42 @@ TEST_F(Dwc3EndpointsTestBase, PipelinedClearStallAndSetStallWhileCancelingKeepsE
   auto clear_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
   auto set_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
   auto start_xfer_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto stall_cmd_order = std::make_shared<std::vector<uint32_t>>();
   auto cleanup = DeferClearDepcmdCallbacks(ep_num);
 
-  dut_.RunInEnvironmentTypeContext(
-      [ep_num, clear_stall_cmds, set_stall_cmds, start_xfer_cmds](Environment& env) {
-        auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
-        depcmd.SetReadCallback([]() -> uint32_t { return 0; });
-        depcmd.SetWriteCallback(
-            [ep_num, clear_stall_cmds, set_stall_cmds, start_xfer_cmds](uint64_t val_raw) {
-              const auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
-              if (cmd.CMDTYP() == DEPCMD::DEPCSTALL) {
-                clear_stall_cmds->fetch_add(1, std::memory_order_relaxed);
-              } else if (cmd.CMDTYP() == DEPCMD::DEPSSTALL) {
-                set_stall_cmds->fetch_add(1, std::memory_order_relaxed);
-              } else if (cmd.CMDTYP() == DEPCMD::DEPSTRTXFER) {
-                start_xfer_cmds->fetch_add(1, std::memory_order_relaxed);
-              }
-            });
-      });
+  dut_.RunInEnvironmentTypeContext([ep_num, clear_stall_cmds, set_stall_cmds, start_xfer_cmds,
+                                    stall_cmd_order](Environment& env) {
+    auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+    depcmd.SetReadCallback([] -> uint32_t { return 0; });
+    depcmd.SetWriteCallback([ep_num, clear_stall_cmds, set_stall_cmds, start_xfer_cmds,
+                             stall_cmd_order](uint64_t val_raw) {
+      const auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
+      if (cmd.CMDTYP() == DEPCMD::DEPCSTALL) {
+        clear_stall_cmds->fetch_add(1, std::memory_order_relaxed);
+        stall_cmd_order->push_back(DEPCMD::DEPCSTALL);
+      } else if (cmd.CMDTYP() == DEPCMD::DEPSSTALL) {
+        set_stall_cmds->fetch_add(1, std::memory_order_relaxed);
+        stall_cmd_order->push_back(DEPCMD::DEPSSTALL);
+      } else if (cmd.CMDTYP() == DEPCMD::DEPSTRTXFER) {
+        start_xfer_cmds->fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  });
 
   ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address));
   EXPECT_EQ(start_xfer_cmds->load(), 1u);
-  dut_.RunInDriverContext([&](Dwc3& drv) { GetUserEndpoint(drv, ep_num).ep.stalled = true; });
+
+  fidl::WireResult initial_stall_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(initial_stall_res.status());
+  ASSERT_TRUE(initial_stall_res.value().is_ok());
+  EXPECT_EQ(set_stall_cmds->load(), 1u);
+  set_stall_cmds->store(0, std::memory_order_relaxed);
+  dut_.RunInDriverContext([stall_cmd_order](Dwc3&) { stall_cmd_order->clear(); });
+
+  // Park Request 2 (offset 512) while stalled; it is post-halt relative to the first stall, but
+  // pre-halt relative to the pipelined EndpointSetStall below.
+  QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
+  WaitForQueuedCount(ep_num, 1u);
 
   auto clear_done = std::make_shared<libsync::Completion>();
   async_dci->EndpointClearStall(ep_address)
@@ -7440,9 +7592,11 @@ TEST_F(Dwc3EndpointsTestBase, PipelinedClearStallAndSetStallWhileCancelingKeepsE
 
   WaitForState(ep_num, TransferState::kCanceling);
 
-  // Pipeline EndpointSetStall and then queue a new request while DEPENDXFER is still in flight.
+  // Pipeline EndpointSetStall and then queue Request 3 (offset 1024) while DEPENDXFER is still in
+  // flight. EndpointSetStall must defer behind the in-flight EndpointClearStall in issue order,
   // EndpointClearStall's NotifyEndpointIdle callback must not start a transfer mid-batch before
-  // EndpointSetStall's callback runs.
+  // EndpointSetStall's callback runs, and EndpointSetStall must move Request 2 (queued before it)
+  // into halted_reqs while keeping Request 3 (queued after it) parked in queued_reqs.
   auto set_done = std::make_shared<libsync::Completion>();
   async_dci->EndpointSetStall(ep_address)
       .ThenExactlyOnce([set_done](fidl::WireUnownedResult<fdci::UsbDci::EndpointSetStall>& res) {
@@ -7452,32 +7606,62 @@ TEST_F(Dwc3EndpointsTestBase, PipelinedClearStallAndSetStallWhileCancelingKeepsE
         }
         set_done->Signal();
       });
-  dut_.runtime().RunUntil([&]() {
+  dut_.runtime().RunUntil([&] {
     return dut_.RunInDriverContext<bool>(
         [&](Dwc3& drv) { return GetUserEndpoint(drv, ep_num).on_idle_callbacks.size() == 2u; });
   });
+  EXPECT_EQ(clear_stall_cmds->load(), 0u);
+  EXPECT_EQ(set_stall_cmds->load(), 0u);
 
-  QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
-  WaitForQueuedCount(ep_num, 1u);
+  QueueRequest(1, 1024, 512, fdescriptor::EndpointType::kBulk);
+  WaitForQueuedCount(ep_num, 2u);
 
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
   WaitForState(ep_num, TransferState::kIdle);
-  dut_.runtime().RunUntil([&]() { return clear_done->signaled() && set_done->signaled(); });
+  dut_.runtime().RunUntil([&] { return clear_done->signaled() && set_done->signaled(); });
 
   EXPECT_EQ(clear_stall_cmds->load(), 1u);
   EXPECT_EQ(set_stall_cmds->load(), 1u);
   EXPECT_EQ(start_xfer_cmds->load(), 1u);
   dut_.RunInDriverContext([&](Dwc3& drv) {
+    ASSERT_EQ(stall_cmd_order->size(), 2u);
+    EXPECT_EQ((*stall_cmd_order)[0], DEPCMD::DEPCSTALL);
+    EXPECT_EQ((*stall_cmd_order)[1], DEPCMD::DEPSSTALL);
     auto& uep = GetUserEndpoint(drv, ep_num);
     EXPECT_TRUE(uep.ep.stalled);
     EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
     EXPECT_TRUE(uep.server->active_reqs.empty());
+    EXPECT_EQ(uep.server->halted_reqs.size(), 1u);
     EXPECT_EQ(uep.server->queued_reqs.size(), 1u);
   });
 
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1UL);
   EXPECT_EQ(completions[0].status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(completions[0].offset, 0UL);
+
+  // Clearing the second stall must abort Request 2 (pre-halt for the pipelined stall) with
+  // ZX_ERR_IO_REFUSED and start Request 3 (post-halt for the pipelined stall).
+  fidl::WireResult clear2_res = dci_->EndpointClearStall(ep_address);
+  ASSERT_OK(clear2_res.status());
+  ASSERT_TRUE(clear2_res.value().is_ok());
+
+  completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(completions[0].offset, 512UL);
+
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId + 1); });
+  WaitForState(ep_num, TransferState::kActiveOngoing);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+  WaitForActiveCount(ep_num, 0u);
+
+  completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_OK(completions[0].status);
+  EXPECT_EQ(completions[0].offset, 1024UL);
 }
 
 TEST_F(Dwc3EndpointsTestBase, PendingStallAndCancelCallbacksAbortOnDisableOrBusReset) {
@@ -7486,25 +7670,32 @@ TEST_F(Dwc3EndpointsTestBase, PendingStallAndCancelCallbacksAbortOnDisableOrBusR
   fidl::WireSharedClient<fdci::UsbDci> async_dci;
   ASSERT_NO_FATAL_FAILURE(SetupBulkEndpointForActiveTransfer(ep_address, async_dci));
 
-  auto stall_or_clear_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto clear_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto set_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
   auto cleanup = DeferClearDepcmdCallbacks(ep_num);
 
-  dut_.RunInEnvironmentTypeContext([ep_num, stall_or_clear_cmds](Environment& env) {
+  dut_.RunInEnvironmentTypeContext([ep_num, clear_stall_cmds, set_stall_cmds](Environment& env) {
     auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
     depcmd.SetReadCallback([]() -> uint32_t { return 0; });
-    depcmd.SetWriteCallback([ep_num, stall_or_clear_cmds](uint64_t val_raw) {
+    depcmd.SetWriteCallback([ep_num, clear_stall_cmds, set_stall_cmds](uint64_t val_raw) {
       const auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
-      if (cmd.CMDTYP() == DEPCMD::DEPCSTALL || cmd.CMDTYP() == DEPCMD::DEPSSTALL) {
-        stall_or_clear_cmds->fetch_add(1, std::memory_order_relaxed);
+      if (cmd.CMDTYP() == DEPCMD::DEPCSTALL) {
+        clear_stall_cmds->fetch_add(1, std::memory_order_relaxed);
+      } else if (cmd.CMDTYP() == DEPCMD::DEPSSTALL) {
+        set_stall_cmds->fetch_add(1, std::memory_order_relaxed);
       }
     });
   });
 
   // 1. DisableEndpoint invalidates configure_generation while DEPENDXFER is in flight; pending
-  // EndpointClearStall and EndpointSetStall callbacks must fail with ZX_ERR_IO_NOT_PRESENT without
-  // issuing DEPCSTALL or DEPSSTALL.
+  // EndpointClearStall and EndpointSetStall callbacks must fail with ZX_ERR_IO_NOT_PRESENT, and
+  // DisableEndpoint itself must defer DEPCSTALL until DEPENDXFER completes before disabling
+  // DALEPENA.
   ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address));
-  dut_.RunInDriverContext([&](Dwc3& drv) { GetUserEndpoint(drv, ep_num).ep.stalled = true; });
+  fidl::WireResult stall_res1 = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall_res1.status());
+  ASSERT_TRUE(stall_res1.value().is_ok());
+  set_stall_cmds->store(0, std::memory_order_relaxed);
 
   auto clear_disabled_done = std::make_shared<libsync::Completion>();
   async_dci->EndpointClearStall(ep_address)
@@ -7543,9 +7734,9 @@ TEST_F(Dwc3EndpointsTestBase, PendingStallAndCancelCallbacksAbortOnDisableOrBusR
         disable_done->Signal();
       });
   WaitForHardwareIdleCallback(ep_num);
-  // DisableEndpoint itself clears ep.stalled via EpSetStall(false); reset the counter so we verify
-  // the aborted on_idle_callbacks issue neither DEPCSTALL nor DEPSSTALL on TransferEnded.
-  stall_or_clear_cmds->store(0, std::memory_order_relaxed);
+  // DisableEndpoint must not issue DEPCSTALL while DEPENDXFER is still in flight.
+  EXPECT_EQ(clear_stall_cmds->load(), 0u);
+  EXPECT_EQ(set_stall_cmds->load(), 0u);
 
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
   WaitForState(ep_num, TransferState::kIdle);
@@ -7553,17 +7744,26 @@ TEST_F(Dwc3EndpointsTestBase, PendingStallAndCancelCallbacksAbortOnDisableOrBusR
     return disable_done->signaled() && clear_disabled_done->signaled() &&
            set_disabled_done->signaled();
   });
-  EXPECT_EQ(stall_or_clear_cmds->load(), 0u);
+  // Exactly one DEPCSTALL from deferred EpEnable(false); zero DEPSSTALL from aborted callbacks.
+  EXPECT_EQ(clear_stall_cmds->load(), 1u);
+  EXPECT_EQ(set_stall_cmds->load(), 0u);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { EXPECT_FALSE(GetUserEndpoint(drv, ep_num).ep.stalled); });
 
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1UL);
   EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
 
   // 2. Bus reset (CancelAllEndpointIdleCallbacks with idle=false) aborts pending
-  // EndpointClearStall, EndpointSetStall, and CancelAll callbacks with ZX_ERR_IO_NOT_PRESENT.
+  // EndpointClearStall, EndpointSetStall, and CancelAll callbacks with ZX_ERR_IO_NOT_PRESENT, and
+  // EpReset defers DEPCSTALL until DEPENDXFER completes.
+  clear_stall_cmds->store(0, std::memory_order_relaxed);
   ConfigureEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
   ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address));
-  dut_.RunInDriverContext([&](Dwc3& drv) { GetUserEndpoint(drv, ep_num).ep.stalled = true; });
+  fidl::WireResult stall_res2 = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall_res2.status());
+  ASSERT_TRUE(stall_res2.value().is_ok());
+  set_stall_cmds->store(0, std::memory_order_relaxed);
 
   auto clear_reset_done = std::make_shared<libsync::Completion>();
   async_dci->EndpointClearStall(ep_address)
@@ -7613,18 +7813,1202 @@ TEST_F(Dwc3EndpointsTestBase, PendingStallAndCancelCallbacksAbortOnDisableOrBusR
     return clear_reset_done->signaled() && set_reset_done->signaled() &&
            cancel_reset_done->signaled();
   });
-  // EpReset during HandleResetEvent clears ep.stalled via EpSetStall(false) (1 DEPCSTALL, 0
-  // DEPSSTALL); reset the counter before TransferEnded to verify no further stall commands run.
-  EXPECT_EQ(stall_or_clear_cmds->load(), 1u);
-  stall_or_clear_cmds->store(0, std::memory_order_relaxed);
+  // EpReset during HandleResetEvent must defer DEPCSTALL while DEPENDXFER is still in flight.
+  EXPECT_EQ(clear_stall_cmds->load(), 0u);
+  EXPECT_EQ(set_stall_cmds->load(), 0u);
 
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
   WaitForState(ep_num, TransferState::kIdle);
-  EXPECT_EQ(stall_or_clear_cmds->load(), 0u);
+  // Exactly one DEPCSTALL from deferred EpEnable(false) once DEPENDXFER ends; zero DEPSSTALL.
+  EXPECT_EQ(clear_stall_cmds->load(), 1u);
+  EXPECT_EQ(set_stall_cmds->load(), 0u);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { EXPECT_FALSE(GetUserEndpoint(drv, ep_num).ep.stalled); });
 
   completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1UL);
   EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_F(Dwc3EndpointsTestBase, CancelAllAndDisableOnStalledEndpointWithActiveAndParkedRequests) {
+  const uint8_t ep_address = 0x82;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  fidl::WireSharedClient<fdci::UsbDci> async_dci;
+  ASSERT_NO_FATAL_FAILURE(SetupBulkEndpointForActiveTransfer(ep_address, async_dci));
+
+  auto clear_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup = DeferClearDepcmdCallbacks(ep_num);
+  dut_.RunInEnvironmentTypeContext([ep_num, clear_stall_cmds](Environment& env) {
+    auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+    depcmd.SetReadCallback([] -> uint32_t { return 0; });
+    depcmd.SetWriteCallback([ep_num, clear_stall_cmds](uint64_t val_raw) {
+      const auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
+      if (cmd.CMDTYP() == DEPCMD::DEPCSTALL) {
+        clear_stall_cmds->fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  auto setup_stalled_with_three_reqs = [&](uint32_t resource_id) {
+    QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+    WaitForState(ep_num, TransferState::kStartingOngoing);
+    QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
+    WaitForQueuedCount(ep_num, 1u);
+    fidl::WireResult stall_res = dci_->EndpointSetStall(ep_address);
+    ASSERT_OK(stall_res.status());
+    ASSERT_TRUE(stall_res.value().is_ok());
+    dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, resource_id); });
+    WaitForState(ep_num, TransferState::kActiveOngoing);
+    QueueRequest(1, 1024, 512, fdescriptor::EndpointType::kBulk);
+    WaitForQueuedCount(ep_num, 1u);
+    dut_.RunInDriverContext([&](Dwc3& drv) {
+      const auto& uep = GetUserEndpoint(drv, ep_num);
+      EXPECT_EQ(uep.server->active_reqs.size(), 1u);
+      EXPECT_EQ(uep.server->halted_reqs.size(), 1u);
+      EXPECT_EQ(uep.server->queued_reqs.size(), 1u);
+    });
+  };
+
+  // 1. Endpoint.CancelAll on a stalled endpoint drains active (offset 0), pre-halt halted
+  // (offset 512), and post-halt parked (offset 1024) requests with ZX_ERR_CANCELED while keeping
+  // ep.stalled == true. Non-teardown CancelTransfer drains halted_reqs and queued_reqs immediately
+  // in FIFO order before DEPENDXFER completes active_reqs.
+  ASSERT_NO_FATAL_FAILURE(setup_stalled_with_three_reqs(kResourceId));
+
+  auto ep_cancel_done = std::make_shared<libsync::Completion>();
+  ep_client_->CancelAll().Then([ep_cancel_done](fidl::Result<fendpoint::Endpoint::CancelAll>& res) {
+    EXPECT_TRUE(res.is_ok());
+    ep_cancel_done->Signal();
+  });
+  WaitForState(ep_num, TransferState::kCanceling);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.server->halted_reqs.empty());
+    EXPECT_TRUE(uep.server->queued_reqs.empty());
+  });
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(2);
+  ASSERT_EQ(completions.size(), 2UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_CANCELED);
+  EXPECT_EQ(completions[0].offset, 512UL);
+  EXPECT_EQ(completions[1].status, ZX_ERR_CANCELED);
+  EXPECT_EQ(completions[1].offset, 1024UL);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  WaitForState(ep_num, TransferState::kIdle);
+  dut_.runtime().RunUntil([&] { return ep_cancel_done->signaled(); });
+
+  completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_CANCELED);
+  EXPECT_EQ(completions[0].offset, 0UL);
+  dut_.RunInDriverContext([&](Dwc3& drv) { EXPECT_TRUE(GetUserEndpoint(drv, ep_num).ep.stalled); });
+
+  // Clear stall synchronously now that the endpoint is idle.
+  fidl::WireResult clear1_res = dci_->EndpointClearStall(ep_address);
+  ASSERT_OK(clear1_res.status());
+  ASSERT_TRUE(clear1_res.value().is_ok());
+  EXPECT_EQ(clear_stall_cmds->load(), 1u);
+
+  // 2. UsbDci.CancelAll on a stalled endpoint drains active (offset 0), pre-halt halted
+  // (offset 512), and post-halt parked (offset 1024) requests with ZX_ERR_IO_REFUSED while keeping
+  // ep.stalled == true.
+  ASSERT_NO_FATAL_FAILURE(setup_stalled_with_three_reqs(kResourceId + 1));
+
+  auto dci_cancel_done = std::make_shared<libsync::Completion>();
+  async_dci->CancelAll(ep_address)
+      .ThenExactlyOnce([dci_cancel_done](fidl::WireUnownedResult<fdci::UsbDci::CancelAll>& res) {
+        EXPECT_OK(res.status());
+        if (res.ok()) {
+          EXPECT_TRUE(res.value().is_ok());
+        }
+        dci_cancel_done->Signal();
+      });
+  WaitForState(ep_num, TransferState::kCanceling);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.server->halted_reqs.empty());
+    EXPECT_TRUE(uep.server->queued_reqs.empty());
+  });
+  completions = event_handler_.WaitForCompletions(2);
+  ASSERT_EQ(completions.size(), 2UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(completions[0].offset, 512UL);
+  EXPECT_EQ(completions[1].status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(completions[1].offset, 1024UL);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  WaitForState(ep_num, TransferState::kIdle);
+  dut_.runtime().RunUntil([&] { return dci_cancel_done->signaled(); });
+
+  completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(completions[0].offset, 0UL);
+  dut_.RunInDriverContext([&](Dwc3& drv) { EXPECT_TRUE(GetUserEndpoint(drv, ep_num).ep.stalled); });
+
+  fidl::WireResult clear2_res = dci_->EndpointClearStall(ep_address);
+  ASSERT_OK(clear2_res.status());
+  ASSERT_TRUE(clear2_res.value().is_ok());
+  EXPECT_EQ(clear_stall_cmds->load(), 2u);
+
+  // 3. DisableEndpoint on a stalled endpoint with active (offset 0), pre-halt queued/halted
+  // (offset 512, queued during kStartingOngoing), and post-halt parked (offset 1024) requests
+  // defers DEPCSTALL until DEPENDXFER completes and completes all three in FIFO order with
+  // ZX_ERR_IO_NOT_PRESENT.
+  ASSERT_NO_FATAL_FAILURE(setup_stalled_with_three_reqs(kResourceId + 2));
+
+  auto disable_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce([disable_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+        EXPECT_OK(res.status());
+        if (res.ok()) {
+          EXPECT_TRUE(res.value().is_ok());
+        }
+        disable_done->Signal();
+      });
+  WaitForState(ep_num, TransferState::kCanceling);
+  WaitForHardwareIdleCallback(ep_num);
+  EXPECT_EQ(clear_stall_cmds->load(), 2u);
+  EXPECT_EQ(event_handler_.completion_count(), 0u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  WaitForState(ep_num, TransferState::kIdle);
+  dut_.runtime().RunUntil([&] { return disable_done->signaled(); });
+  EXPECT_EQ(clear_stall_cmds->load(), 3u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.enabled);
+    EXPECT_FALSE(uep.ep.stalled);
+    EXPECT_TRUE(uep.server->active_reqs.empty());
+    EXPECT_TRUE(uep.server->halted_reqs.empty());
+    EXPECT_TRUE(uep.server->queued_reqs.empty());
+  });
+
+  completions = event_handler_.WaitForCompletions(3);
+  ASSERT_EQ(completions.size(), 3UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(completions[0].offset, 0UL);
+  EXPECT_EQ(completions[1].status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(completions[1].offset, 512UL);
+  EXPECT_EQ(completions[2].status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(completions[2].offset, 1024UL);
+}
+
+TEST_F(Dwc3EndpointsTestBase,
+       EndpointClearStallOnOngoingEndpointWithNoActiveRequestsEndsTransferAndStartsParked) {
+  const uint8_t ep_address = 0x82;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  fidl::WireSharedClient<fdci::UsbDci> async_dci;
+  ASSERT_NO_FATAL_FAILURE(SetupBulkEndpointForActiveTransfer(ep_address, async_dci));
+
+  auto clear_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto end_xfer_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup = DeferClearDepcmdCallbacks(ep_num);
+  dut_.RunInEnvironmentTypeContext([ep_num, clear_stall_cmds, end_xfer_cmds](Environment& env) {
+    auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+    depcmd.SetReadCallback([] -> uint32_t { return 0; });
+    depcmd.SetWriteCallback([ep_num, clear_stall_cmds, end_xfer_cmds](uint64_t val_raw) {
+      const auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
+      if (cmd.CMDTYP() == DEPCMD::DEPCSTALL) {
+        clear_stall_cmds->fetch_add(1, std::memory_order_relaxed);
+      } else if (cmd.CMDTYP() == DEPCMD::DEPENDXFER) {
+        end_xfer_cmds->fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  });
+
+  // Start and complete Request 1 via XferInProgress so the endpoint stays in kActiveOngoing with
+  // active_reqs empty (an open ongoing transfer resource with no armed TRBs).
+  ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address));
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+  WaitForActiveCount(ep_num, 0u);
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_OK(completions[0].status);
+
+  // Stall synchronously, then park Request 2.
+  fidl::WireResult stall_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall_res.status());
+  ASSERT_TRUE(stall_res.value().is_ok());
+  QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
+  WaitForQueuedCount(ep_num, 1u);
+
+  // EndpointClearStall must end the open ongoing transfer resource (DEPENDXFER), emit no spurious
+  // error completions, issue DEPCSTALL, and start Request 2.
+  auto clear_done = std::make_shared<libsync::Completion>();
+  async_dci->EndpointClearStall(ep_address)
+      .ThenExactlyOnce(
+          [clear_done](fidl::WireUnownedResult<fdci::UsbDci::EndpointClearStall>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            clear_done->Signal();
+          });
+  WaitForState(ep_num, TransferState::kCanceling);
+  EXPECT_EQ(end_xfer_cmds->load(), 1u);
+  EXPECT_EQ(clear_stall_cmds->load(), 0u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  dut_.runtime().RunUntil([&] { return clear_done->signaled(); });
+  EXPECT_EQ(clear_stall_cmds->load(), 1u);
+  EXPECT_EQ(event_handler_.completion_count(), 0u);
+
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId + 1); });
+  WaitForState(ep_num, TransferState::kActiveOngoing);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+  WaitForActiveCount(ep_num, 0u);
+
+  completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_OK(completions[0].status);
+  EXPECT_EQ(completions[0].offset, 512UL);
+}
+
+TEST_F(Dwc3EndpointsTestBase,
+       PreHaltQueuedRequestsBeforeNotReadyAbortOnClearStallWhilePostHaltStayParked) {
+  TriggerConnection();
+
+  // Before first XferNotReady (got_not_ready == false), pre-halt requests sit in queued_reqs on
+  // an idle endpoint. EndpointSetStall must move them to halted_reqs; duplicate EndpointSetStall
+  // must not reclassify post-halt requests; EndpointClearStall must abort only pre-halt requests
+  // with ZX_ERR_IO_REFUSED while preserving post-halt requests.
+  const uint8_t ep_address = 0x82;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForQueuedCount(ep_num, 1u);
+
+  fidl::WireResult stall_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall_res.status());
+  ASSERT_TRUE(stall_res.value().is_ok());
+
+  QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
+  WaitForQueuedCount(ep_num, 1u);
+
+  // Idempotent duplicate EndpointSetStall must keep the post-halt request in queued_reqs.
+  fidl::WireResult stall_dup_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall_dup_res.status());
+  ASSERT_TRUE(stall_dup_res.value().is_ok());
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.ep.stalled);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
+    EXPECT_EQ(uep.server->halted_reqs.size(), 1u);
+    EXPECT_EQ(uep.server->queued_reqs.size(), 1u);
+  });
+
+  fidl::WireResult clear_res = dci_->EndpointClearStall(ep_address);
+  ASSERT_OK(clear_res.status());
+  ASSERT_TRUE(clear_res.value().is_ok());
+
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(completions[0].offset, 0UL);
+
+  // Post-halt request (offset 512) remains queued until XferNotReady arrives, then starts.
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, TransferState::kActiveOngoing);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+  WaitForActiveCount(ep_num, 0u);
+
+  completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_OK(completions[0].status);
+  EXPECT_EQ(completions[0].offset, 512UL);
+}
+
+TEST_F(Dwc3EndpointsTestBase,
+       PreHaltQueuedRequestsOnInterruptEndpointAbortInFifoOrderOnClearStall) {
+  TriggerConnection();
+
+  // Single-transfer Interrupt endpoint: Request 1 is active, Request 2 is pre-halt queued, and
+  // Request 3 is queued while stalled. EndpointClearStall must abort Requests 1 and 2 in FIFO
+  // order with ZX_ERR_IO_REFUSED and start Request 3 after DEPCSTALL.
+  const uint8_t ep_address = 0x83;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kInterrupt, 64);
+  RegisterVmo(2, 4096);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(2, 0, 64, fdescriptor::EndpointType::kInterrupt);
+  WaitForState(ep_num, TransferState::kStartingSingle);
+  QueueRequest(2, 64, 64, fdescriptor::EndpointType::kInterrupt);
+  WaitForQueuedCount(ep_num, 1u);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId + 1); });
+  WaitForState(ep_num, TransferState::kActiveSingle);
+
+  fidl::WireResult stall_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall_res.status());
+  ASSERT_TRUE(stall_res.value().is_ok());
+
+  QueueRequest(2, 128, 64, fdescriptor::EndpointType::kInterrupt);
+  WaitForQueuedCount(ep_num, 1u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.server->active_reqs.size(), 1u);
+    EXPECT_EQ(uep.server->halted_reqs.size(), 1u);
+    EXPECT_EQ(uep.server->queued_reqs.size(), 1u);
+  });
+
+  fidl::WireSharedClient<fdci::UsbDci> async_dci = ConnectAsyncDci();
+  auto clear_done = std::make_shared<libsync::Completion>();
+  async_dci->EndpointClearStall(ep_address)
+      .ThenExactlyOnce(
+          [clear_done](fidl::WireUnownedResult<fdci::UsbDci::EndpointClearStall>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            clear_done->Signal();
+          });
+  WaitForState(ep_num, TransferState::kCanceling);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  dut_.runtime().RunUntil([&] { return clear_done->signaled(); });
+
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(2);
+  ASSERT_EQ(completions.size(), 2UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(completions[0].offset, 0UL);
+  EXPECT_EQ(completions[1].status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(completions[1].offset, 64UL);
+
+  WaitForState(ep_num, TransferState::kStartingSingle);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId + 2); });
+  WaitForState(ep_num, TransferState::kActiveSingle);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferComplete(drv, ep_num); });
+  WaitForState(ep_num, TransferState::kIdle);
+
+  completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_OK(completions[0].status);
+  EXPECT_EQ(completions[0].offset, 128UL);
+}
+
+TEST_F(Dwc3EndpointsTestBase,
+       DeferredDisableClearsStallBeforeDalepenaAndHandlesTimeoutOrStuckCmdAct) {
+  const uint8_t ep_address = 0x82;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  fidl::WireSharedClient<fdci::UsbDci> async_dci;
+  ASSERT_NO_FATAL_FAILURE(SetupBulkEndpointForActiveTransfer(ep_address, async_dci));
+
+  enum class RegEvent : uint8_t { kClearStall, kDalepenaDisable };
+  auto events = std::make_shared<std::vector<RegEvent>>();
+  auto dalepena_val = std::make_shared<std::atomic<uint32_t>>(1u << ep_num);
+  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(false);
+  auto latch_on_clear_stall = std::make_shared<std::atomic<bool>>(false);
+  auto fail_clear_stall = std::make_shared<std::atomic<bool>>(false);
+  auto last_cmd_status = std::make_shared<std::atomic<uint32_t>>(0u);
+
+  auto cleanup_depcmd = DeferClearDepcmdCallbacks(ep_num);
+  auto cleanup_dalepena = fit::defer([this] {
+    dut_.RunInEnvironmentTypeContext([](Environment& env) {
+      env.reg_region()[DALEPENA::Get().addr()].SetReadCallback([] -> uint64_t { return 0; });
+      env.reg_region()[DALEPENA::Get().addr()].SetWriteCallback([](uint64_t) {});
+    });
+  });
+
+  dut_.RunInEnvironmentTypeContext([ep_num, events, dalepena_val, cmdact_stuck,
+                                    latch_on_clear_stall, fail_clear_stall,
+                                    last_cmd_status](Environment& env) {
+    auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+    depcmd.SetReadCallback([ep_num, cmdact_stuck, last_cmd_status] -> uint32_t {
+      return DEPCMD::Get(ep_num)
+          .FromValue(0)
+          .set_CMDACT(cmdact_stuck->load() ? 1 : 0)
+          .set_CMDSTATUS(last_cmd_status->load())
+          .reg_value();
+    });
+    depcmd.SetWriteCallback([ep_num, events, cmdact_stuck, latch_on_clear_stall, fail_clear_stall,
+                             last_cmd_status](uint64_t val_raw) {
+      const auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
+      if (cmd.CMDTYP() == DEPCMD::DEPCSTALL) {
+        events->push_back(RegEvent::kClearStall);
+        last_cmd_status->store(fail_clear_stall->load() ? 3u : 0u);
+        if (latch_on_clear_stall->load()) {
+          cmdact_stuck->store(true);
+        }
+      } else {
+        last_cmd_status->store(0u);
+      }
+    });
+
+    auto& dalepena = env.reg_region()[DALEPENA::Get().addr()];
+    dalepena.SetReadCallback([dalepena_val] -> uint64_t { return dalepena_val->load(); });
+    dalepena.SetWriteCallback([ep_num, events, dalepena_val](uint64_t val_raw) {
+      const uint32_t prev = dalepena_val->exchange(static_cast<uint32_t>(val_raw));
+      if ((prev & (1u << ep_num)) != 0 && (static_cast<uint32_t>(val_raw) & (1u << ep_num)) == 0) {
+        events->push_back(RegEvent::kDalepenaDisable);
+      }
+    });
+  });
+
+  // 1. Deferred DisableEndpoint on an active stalled endpoint must issue DEPCSTALL strictly
+  // before clearing the DALEPENA bit once DEPENDXFER completes.
+  ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address));
+  fidl::WireResult stall1_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall1_res.status());
+  ASSERT_TRUE(stall1_res.value().is_ok());
+
+  auto disable1_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce(
+          [disable1_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            disable1_done->Signal();
+          });
+  WaitForState(ep_num, TransferState::kCanceling);
+  WaitForHardwareIdleCallback(ep_num);
+  dut_.RunInDriverContext([events](Dwc3&) { EXPECT_TRUE(events->empty()); });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  WaitForState(ep_num, TransferState::kIdle);
+  dut_.runtime().RunUntil([&] { return disable1_done->signaled(); });
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    ASSERT_EQ(events->size(), 2u);
+    EXPECT_EQ((*events)[0], RegEvent::kClearStall);
+    EXPECT_EQ((*events)[1], RegEvent::kDalepenaDisable);
+    EXPECT_FALSE(GetUserEndpoint(drv, ep_num).ep.stalled);
+  });
+  ASSERT_EQ(event_handler_.WaitForCompletions(1).size(), 1UL);
+
+  // 2. When deferred DEPCSTALL times out (CMDACT stays latched), EpEnable(ep, false) must NOT
+  // clear DALEPENA while CMDACT is active, and must still clear ep.stalled.
+  dut_.RunInDriverContext([events](Dwc3&) { events->clear(); });
+  ConfigureEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address));
+  fidl::WireResult stall2_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall2_res.status());
+  ASSERT_TRUE(stall2_res.value().is_ok());
+
+  latch_on_clear_stall->store(true);
+  auto disable2_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce(
+          [disable2_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            disable2_done->Signal();
+          });
+  WaitForState(ep_num, TransferState::kCanceling);
+  WaitForHardwareIdleCallback(ep_num);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  WaitForState(ep_num, TransferState::kIdle);
+  dut_.runtime().RunUntil([&] { return disable2_done->signaled(); });
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    ASSERT_EQ(events->size(), 1u);
+    EXPECT_EQ((*events)[0], RegEvent::kClearStall);
+    EXPECT_NE(dalepena_val->load() & (1u << ep_num), 0u);
+    EXPECT_FALSE(GetUserEndpoint(drv, ep_num).ep.stalled);
+  });
+  ASSERT_EQ(event_handler_.WaitForCompletions(1).size(), 1UL);
+
+  // 3. When deferred DEPCSTALL fails with non-zero CMDSTATUS (not a timeout), EpEnable(ep, false)
+  // must still clear ep.stalled and disable DALEPENA.
+  latch_on_clear_stall->store(false);
+  cmdact_stuck->store(false);
+  fail_clear_stall->store(false);
+  last_cmd_status->store(0u);
+  dut_.RunInDriverContext([events](Dwc3&) { events->clear(); });
+  ConfigureEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address));
+  fidl::WireResult stall3_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall3_res.status());
+  ASSERT_TRUE(stall3_res.value().is_ok());
+
+  fail_clear_stall->store(true);
+  auto disable3_done = std::make_shared<libsync::Completion>();
+  async_dci->DisableEndpoint(ep_address)
+      .ThenExactlyOnce(
+          [disable3_done](fidl::WireUnownedResult<fdci::UsbDci::DisableEndpoint>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            disable3_done->Signal();
+          });
+  WaitForState(ep_num, TransferState::kCanceling);
+  WaitForHardwareIdleCallback(ep_num);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  WaitForState(ep_num, TransferState::kIdle);
+  dut_.runtime().RunUntil([&] { return disable3_done->signaled(); });
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    ASSERT_EQ(events->size(), 2u);
+    EXPECT_EQ((*events)[0], RegEvent::kClearStall);
+    EXPECT_EQ((*events)[1], RegEvent::kDalepenaDisable);
+    EXPECT_EQ(dalepena_val->load() & (1u << ep_num), 0u);
+    EXPECT_FALSE(GetUserEndpoint(drv, ep_num).ep.stalled);
+  });
+  ASSERT_EQ(event_handler_.WaitForCompletions(1).size(), 1UL);
+
+  // 4. When CMDACT is already stuck before EpReset on an idle stalled endpoint, EpEnable(ep,
+  // false) must skip MMIO writes AND clear ep.stalled so a subsequent EpReset after CMDACT clears
+  // does not issue a stray DEPCSTALL to the unconfigured endpoint.
+  fail_clear_stall->store(false);
+  last_cmd_status->store(0u);
+  dut_.RunInDriverContext([events](Dwc3&) { events->clear(); });
+  ConfigureEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  fidl::WireResult stall4_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall4_res.status());
+  ASSERT_TRUE(stall4_res.value().is_ok());
+
+  cmdact_stuck->store(true);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    Dwc3TestHelper::EpReset(drv, uep.ep);
+    EXPECT_FALSE(uep.ep.enabled);
+    EXPECT_FALSE(uep.ep.stalled);
+    EXPECT_TRUE(events->empty());
+  });
+
+  // Once CMDACT clears, a follow-up EpReset must disable DALEPENA without issuing DEPCSTALL.
+  cmdact_stuck->store(false);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    Dwc3TestHelper::EpReset(drv, uep.ep);
+    ASSERT_EQ(events->size(), 1u);
+    EXPECT_EQ((*events)[0], RegEvent::kDalepenaDisable);
+  });
+}
+
+TEST_F(Dwc3EndpointsTestBase,
+       EndpointClearStallWhileIdleUnpinsDeferredVmosAndUpdatesInspectHaltedCount) {
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x82;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  // Queue a pre-halt request before XferNotReady and stall while idle so it moves into halted_reqs.
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForQueuedCount(ep_num, 1u);
+
+  fidl::WireResult stall_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall_res.status());
+  ASSERT_TRUE(stall_res.value().is_ok());
+
+  // UnregisterVmos() while halted_reqs is non-empty must defer unpinning because
+  // HasPendingRequests() includes halted_reqs.
+  {
+    uint64_t id = 1;
+    fidl::WireResult unreg_res =
+        ep_client_.wire_sync()->UnregisterVmos(fidl::VectorView<uint64_t>::FromExternal(&id, 1));
+    ASSERT_OK(unreg_res.status());
+    EXPECT_TRUE(unreg_res->failed_vmo_ids.empty());
+  }
+
+  const std::string ep_node_name = std::format("endpoint-0x{:02x}", ep_num);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.server->halted_reqs.size(), 1u);
+    EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+    EXPECT_GT(uep.server->GetTotalPinnedBytes(), 0u);
+
+    inspect::Inspector inspector = Dwc3TestHelper::RecordMetrics(drv);
+    auto hierarchy = inspect::ReadFromVmo(inspector.DuplicateVmo()).take_value();
+    const auto* ep_node = hierarchy.GetByPath({"endpoints", ep_node_name});
+    ASSERT_NE(ep_node, nullptr);
+    const auto* halted =
+        ep_node->node().get_property<inspect::UintPropertyValue>("halted_reqs_count");
+    ASSERT_NE(halted, nullptr);
+    EXPECT_EQ(halted->value(), 1u);
+  });
+
+  // Clearing stall while idle must abort halted_reqs, update Inspect to 0, and call
+  // OnEndpointIdle() to unpin the deferred VMO.
+  fidl::WireResult clear_res = dci_->EndpointClearStall(ep_address);
+  ASSERT_OK(clear_res.status());
+  ASSERT_TRUE(clear_res.value().is_ok());
+
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(completions[0].offset, 0UL);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.server->halted_reqs.empty());
+    EXPECT_FALSE(uep.server->HasDeferredUnpinVmos());
+    EXPECT_EQ(uep.server->GetTotalPinnedBytes(), 0u);
+
+    inspect::Inspector inspector = Dwc3TestHelper::RecordMetrics(drv);
+    auto hierarchy = inspect::ReadFromVmo(inspector.DuplicateVmo()).take_value();
+    const auto* ep_node = hierarchy.GetByPath({"endpoints", ep_node_name});
+    ASSERT_NE(ep_node, nullptr);
+    const auto* halted =
+        ep_node->node().get_property<inspect::UintPropertyValue>("halted_reqs_count");
+    ASSERT_NE(halted, nullptr);
+    EXPECT_EQ(halted->value(), 0u);
+  });
+
+  // Endpoint.CancelAll on an idle stalled endpoint takes the CancelTransfer idle path and must
+  // also release deferred VMO pins and update Inspect once halted_reqs empties.
+  auto stall_and_defer_vmo = [&](uint8_t vmo_id) {
+    RegisterVmo(vmo_id, 4096);
+    QueueRequest(vmo_id, 0, 512, fdescriptor::EndpointType::kBulk);
+    WaitForQueuedCount(ep_num, 1u);
+
+    fidl::WireResult s_res = dci_->EndpointSetStall(ep_address);
+    ASSERT_OK(s_res.status());
+    ASSERT_TRUE(s_res.value().is_ok());
+
+    uint64_t id = vmo_id;
+    fidl::WireResult unreg_res =
+        ep_client_.wire_sync()->UnregisterVmos(fidl::VectorView<uint64_t>::FromExternal(&id, 1));
+    ASSERT_OK(unreg_res.status());
+    EXPECT_TRUE(unreg_res->failed_vmo_ids.empty());
+
+    dut_.RunInDriverContext([&](Dwc3& drv) {
+      const auto& uep = GetUserEndpoint(drv, ep_num);
+      EXPECT_EQ(uep.server->halted_reqs.size(), 1u);
+      EXPECT_TRUE(uep.server->HasDeferredUnpinVmos());
+      EXPECT_GT(uep.server->GetTotalPinnedBytes(), 0u);
+    });
+  };
+
+  ASSERT_NO_FATAL_FAILURE(stall_and_defer_vmo(2));
+  auto ep_cancel_done = std::make_shared<libsync::Completion>();
+  ep_client_->CancelAll().Then([ep_cancel_done](fidl::Result<fendpoint::Endpoint::CancelAll>& res) {
+    EXPECT_TRUE(res.is_ok());
+    ep_cancel_done->Signal();
+  });
+  dut_.runtime().RunUntil([&] { return ep_cancel_done->signaled(); });
+  completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_CANCELED);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.ep.stalled);
+    EXPECT_TRUE(uep.server->halted_reqs.empty());
+    EXPECT_FALSE(uep.server->HasDeferredUnpinVmos());
+    EXPECT_EQ(uep.server->GetTotalPinnedBytes(), 0u);
+  });
+
+  // Clear stall and verify UsbDci.CancelAll on an idle stalled endpoint also unpins deferred VMOs.
+  fidl::WireResult clear2_res = dci_->EndpointClearStall(ep_address);
+  ASSERT_OK(clear2_res.status());
+  ASSERT_TRUE(clear2_res.value().is_ok());
+  ASSERT_NO_FATAL_FAILURE(stall_and_defer_vmo(3));
+  fidl::WireResult dci_cancel_res = dci_->CancelAll(ep_address);
+  ASSERT_OK(dci_cancel_res.status());
+  ASSERT_TRUE(dci_cancel_res.value().is_ok());
+  completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_REFUSED);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.ep.stalled);
+    EXPECT_TRUE(uep.server->halted_reqs.empty());
+    EXPECT_FALSE(uep.server->HasDeferredUnpinVmos());
+    EXPECT_EQ(uep.server->GetTotalPinnedBytes(), 0u);
+  });
+}
+
+TEST_F(Dwc3EndpointsTestBase,
+       EndpointClearStallDuringInFlightStartWaitsForStartAndEndBeforeClearStall) {
+  const uint8_t ep_address = 0x82;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  fidl::WireSharedClient<fdci::UsbDci> async_dci;
+  ASSERT_NO_FATAL_FAILURE(SetupBulkEndpointForActiveTransfer(ep_address, async_dci));
+
+  auto clear_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto end_xfer_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup = DeferClearDepcmdCallbacks(ep_num);
+  dut_.RunInEnvironmentTypeContext([ep_num, clear_stall_cmds, end_xfer_cmds](Environment& env) {
+    auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+    depcmd.SetReadCallback([] -> uint32_t { return 0; });
+    depcmd.SetWriteCallback([ep_num, clear_stall_cmds, end_xfer_cmds](uint64_t val_raw) {
+      const auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
+      if (cmd.CMDTYP() == DEPCMD::DEPCSTALL) {
+        clear_stall_cmds->fetch_add(1, std::memory_order_relaxed);
+      } else if (cmd.CMDTYP() == DEPCMD::DEPENDXFER) {
+        end_xfer_cmds->fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  });
+
+  // Queue Request 1 (starts kStartingOngoing) and pre-halt Request 2, stall synchronously, then
+  // park post-halt Request 3 while DEPSTRTXFER has not yet completed.
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
+  WaitForQueuedCount(ep_num, 1u);
+
+  fidl::WireResult stall_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall_res.status());
+  ASSERT_TRUE(stall_res.value().is_ok());
+
+  QueueRequest(1, 1024, 512, fdescriptor::EndpointType::kBulk);
+  WaitForQueuedCount(ep_num, 1u);
+
+  // EndpointClearStall during kStartingOngoing must transition to kPendingCancel without issuing
+  // DEPENDXFER or DEPCSTALL yet.
+  auto clear_done = std::make_shared<libsync::Completion>();
+  async_dci->EndpointClearStall(ep_address)
+      .ThenExactlyOnce(
+          [clear_done](fidl::WireUnownedResult<fdci::UsbDci::EndpointClearStall>& res) {
+            EXPECT_OK(res.status());
+            if (res.ok()) {
+              EXPECT_TRUE(res.value().is_ok());
+            }
+            clear_done->Signal();
+          });
+  WaitForState(ep_num, TransferState::kPendingCancel);
+  EXPECT_EQ(end_xfer_cmds->load(), 0u);
+  EXPECT_EQ(clear_stall_cmds->load(), 0u);
+  EXPECT_FALSE(clear_done->signaled());
+
+  // Completing DEPSTRTXFER must issue DEPENDXFER (kCanceling) and still defer DEPCSTALL.
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, TransferState::kCanceling);
+  EXPECT_EQ(end_xfer_cmds->load(), 1u);
+  EXPECT_EQ(clear_stall_cmds->load(), 0u);
+  EXPECT_FALSE(clear_done->signaled());
+
+  // Completing DEPENDXFER must abort Requests 1 & 2 in FIFO order with ZX_ERR_IO_REFUSED, issue
+  // DEPCSTALL, reply ZX_OK, and start parked Request 3.
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  dut_.runtime().RunUntil([&] { return clear_done->signaled(); });
+  EXPECT_EQ(clear_stall_cmds->load(), 1u);
+
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(2);
+  ASSERT_EQ(completions.size(), 2UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(completions[0].offset, 0UL);
+  EXPECT_EQ(completions[1].status, ZX_ERR_IO_REFUSED);
+  EXPECT_EQ(completions[1].offset, 512UL);
+
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId + 1); });
+  WaitForState(ep_num, TransferState::kActiveOngoing);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferInProgress(drv, ep_num); });
+  WaitForActiveCount(ep_num, 0u);
+
+  completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1UL);
+  EXPECT_OK(completions[0].status);
+  EXPECT_EQ(completions[0].offset, 1024UL);
+}
+
+TEST_F(Dwc3EndpointsTestBase, QuiesceCoreSkipsClearStallOnStalledEndpointsWithUnconfirmedTransfer) {
+  const uint8_t ep_address = 0x82;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  fidl::WireSharedClient<fdci::UsbDci> async_dci;
+  ASSERT_NO_FATAL_FAILURE(SetupBulkEndpointForActiveTransfer(ep_address, async_dci));
+
+  auto clear_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto end_xfer_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  const uint32_t initial_dalepena = (1u << 0u) | (1u << 1u) | (1u << ep_num);
+  auto dalepena_val = std::make_shared<std::atomic<uint32_t>>(initial_dalepena);
+  auto pending_evntcount = std::make_shared<std::atomic<uint32_t>>(0);
+
+  auto cleanup_depcmd = DeferClearDepcmdCallbacks(ep_num);
+  auto cleanup_ep0 = DeferClearDepcmdCallbacks(0);
+  auto cleanup_ep1 = DeferClearDepcmdCallbacks(1);
+  auto cleanup_regs = fit::defer([this] {
+    dut_.RunInEnvironmentTypeContext([](Environment& env) {
+      env.reg_region()[DALEPENA::Get().addr()].SetReadCallback([] -> uint64_t { return 0; });
+      env.reg_region()[DALEPENA::Get().addr()].SetWriteCallback([](uint64_t) {});
+      env.reg_region()[GEVNTCOUNT::Get(0).addr()].SetReadCallback([] -> uint64_t { return 0; });
+      env.reg_region()[GEVNTCOUNT::Get(0).addr()].SetWriteCallback([](uint64_t) {});
+    });
+  });
+
+  dut_.RunInEnvironmentTypeContext([ep_num, clear_stall_cmds, end_xfer_cmds, dalepena_val,
+                                    pending_evntcount](Environment& env) {
+    for (uint8_t ep : {uint8_t{0}, uint8_t{1}}) {
+      env.reg_region()[DEPCMD::Get(ep).addr()].SetReadCallback([] -> uint32_t { return 0; });
+    }
+    auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+    depcmd.SetReadCallback([] -> uint32_t { return 0; });
+    depcmd.SetWriteCallback([ep_num, clear_stall_cmds, end_xfer_cmds](uint64_t val_raw) {
+      const auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
+      if (cmd.CMDTYP() == DEPCMD::DEPCSTALL) {
+        clear_stall_cmds->fetch_add(1, std::memory_order_relaxed);
+      } else if (cmd.CMDTYP() == DEPCMD::DEPENDXFER) {
+        end_xfer_cmds->fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+
+    auto& dalepena = env.reg_region()[DALEPENA::Get().addr()];
+    dalepena.SetReadCallback([dalepena_val] -> uint64_t { return dalepena_val->load(); });
+    dalepena.SetWriteCallback(
+        [dalepena_val](uint64_t val_raw) { dalepena_val->store(static_cast<uint32_t>(val_raw)); });
+
+    auto& gevntcount = env.reg_region()[GEVNTCOUNT::Get(0).addr()];
+    gevntcount.SetReadCallback(
+        [pending_evntcount] -> uint64_t { return pending_evntcount->load(); });
+    gevntcount.SetWriteCallback([pending_evntcount](uint64_t val_raw) {
+      const uint32_t ack = GEVNTCOUNT::Get(0).FromValue(static_cast<uint32_t>(val_raw)).EVNTCOUNT();
+      uint32_t cur = pending_evntcount->load();
+      pending_evntcount->store(ack >= cur ? 0u : cur - ack);
+    });
+  });
+
+  // 1. Stalled endpoint with unconfirmed start (kStartingOngoing), a held pre-halt request in
+  // halted_reqs, and empty event ring: QuiesceCore() -> StopEvents() latches
+  // dma_quiesce_uncertain, skips DEPCSTALL, clears ep.stalled, disables DALEPENA, and returns the
+  // active request (offset 0) followed by the held pre-halt request (offset 512), both with
+  // ZX_ERR_IO_NOT_PRESENT.
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
+  WaitForQueuedCount(ep_num, 1u);
+  fidl::WireResult stall1_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall1_res.status());
+  ASSERT_TRUE(stall1_res.value().is_ok());
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.server->active_reqs.size(), 1u);
+    EXPECT_EQ(uep.server->halted_reqs.size(), 1u);
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::QuiesceCore(drv);
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.enabled);
+    EXPECT_FALSE(uep.ep.stalled);
+    EXPECT_TRUE(uep.ep.dma_quiesce_uncertain);
+    EXPECT_TRUE(uep.server->active_reqs.empty());
+    EXPECT_TRUE(uep.server->halted_reqs.empty());
+    EXPECT_EQ(clear_stall_cmds->load(), 0u);
+    EXPECT_EQ(dalepena_val->load() & (1u << ep_num), 0u);
+  });
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(2);
+  ASSERT_EQ(completions.size(), 2UL);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(completions[0].offset, 0UL);
+  EXPECT_EQ(completions[1].status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(completions[1].offset, 512UL);
+
+  // 2. Stalled endpoint with unconfirmed cancel (kCanceling): QuiesceCore() -> StopEvents()
+  // skips DEPCSTALL, clears ep.stalled, sets dma_quiesce_uncertain, and disables DALEPENA.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    GetUserEndpoint(drv, ep_num).ep.dma_quiesce_uncertain = false;
+    Dwc3TestHelper::SetControllerStarted(drv, true);
+  });
+  ConfigureEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address));
+  fidl::WireResult stall2_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall2_res.status());
+  ASSERT_TRUE(stall2_res.value().is_ok());
+
+  auto cancel_done = std::make_shared<libsync::Completion>();
+  ep_client_->CancelAll().Then(
+      [cancel_done](fidl::Result<fendpoint::Endpoint::CancelAll>&) { cancel_done->Signal(); });
+  WaitForState(ep_num, TransferState::kCanceling);
+  dalepena_val->store(initial_dalepena);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::QuiesceCore(drv);
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.enabled);
+    EXPECT_FALSE(uep.ep.stalled);
+    EXPECT_TRUE(uep.ep.dma_quiesce_uncertain);
+    EXPECT_EQ(clear_stall_cmds->load(), 0u);
+    EXPECT_EQ(dalepena_val->load() & (1u << ep_num), 0u);
+  });
+  dut_.runtime().RunUntil([&] { return cancel_done->signaled(); });
+  ASSERT_EQ(event_handler_.WaitForCompletions(1).size(), 1UL);
+
+  // 3. Stalled endpoint with pending DEPSTRTXFER completion in the event ring during StopEvents():
+  // StopEvents() issues DEPENDXFER (CMDIOC=0), clears ep.stalled without issuing DEPCSTALL, and
+  // disables DALEPENA.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    GetUserEndpoint(drv, ep_num).ep.dma_quiesce_uncertain = false;
+    Dwc3TestHelper::SetControllerStarted(drv, true);
+  });
+  ConfigureEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForState(ep_num, TransferState::kStartingOngoing);
+  fidl::WireResult stall3_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall3_res.status());
+  ASSERT_TRUE(stall3_res.value().is_ok());
+
+  end_xfer_cmds->store(0);
+  dalepena_val->store(initial_dalepena);
+  const uint32_t start_cmplt_event =
+      Dwc3TestHelper::MakeDepCmdCmpltEvent(ep_num, DEPCMD::DEPSTRTXFER, 0, kResourceId);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::PushEventToEventFifo(drv, start_cmplt_event);
+    pending_evntcount->store(sizeof(uint32_t));
+    Dwc3TestHelper::QuiesceCore(drv);
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.enabled);
+    EXPECT_FALSE(uep.ep.stalled);
+    EXPECT_EQ(end_xfer_cmds->load(), 1u);
+    EXPECT_EQ(clear_stall_cmds->load(), 0u);
+    EXPECT_EQ(dalepena_val->load() & (1u << ep_num), 0u);
+  });
+  ASSERT_EQ(event_handler_.WaitForCompletions(1).size(), 1UL);
+}
+
+TEST_F(Dwc3EndpointsTestBase, FailedEndTransferSkipsClearStallInDisableAndEndpointClearStall) {
+  const uint8_t ep_address = 0x82;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  fidl::WireSharedClient<fdci::UsbDci> async_dci;
+  ASSERT_NO_FATAL_FAILURE(SetupBulkEndpointForActiveTransfer(ep_address, async_dci));
+
+  auto clear_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto fail_end_xfer = std::make_shared<std::atomic<bool>>(false);
+  auto last_cmd_status = std::make_shared<std::atomic<uint32_t>>(0);
+  auto dalepena_val = std::make_shared<std::atomic<uint32_t>>(1u << ep_num);
+
+  auto cleanup_depcmd = DeferClearDepcmdCallbacks(ep_num);
+  auto cleanup_dalepena = fit::defer([this] {
+    dut_.RunInEnvironmentTypeContext([](Environment& env) {
+      env.reg_region()[DALEPENA::Get().addr()].SetReadCallback([] -> uint64_t { return 0; });
+      env.reg_region()[DALEPENA::Get().addr()].SetWriteCallback([](uint64_t) {});
+    });
+  });
+
+  dut_.RunInEnvironmentTypeContext(
+      [ep_num, clear_stall_cmds, fail_end_xfer, last_cmd_status, dalepena_val](Environment& env) {
+        auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+        depcmd.SetReadCallback([ep_num, last_cmd_status] -> uint32_t {
+          return DEPCMD::Get(ep_num)
+              .FromValue(0)
+              .set_CMDACT(0)
+              .set_CMDSTATUS(last_cmd_status->load())
+              .reg_value();
+        });
+        depcmd.SetWriteCallback(
+            [ep_num, clear_stall_cmds, fail_end_xfer, last_cmd_status](uint64_t val_raw) {
+              const auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
+              if (cmd.CMDTYP() == DEPCMD::DEPENDXFER && fail_end_xfer->load()) {
+                last_cmd_status->store(3);
+              } else {
+                last_cmd_status->store(0);
+              }
+              if (cmd.CMDTYP() == DEPCMD::DEPCSTALL) {
+                clear_stall_cmds->fetch_add(1, std::memory_order_relaxed);
+              }
+            });
+
+        auto& dalepena = env.reg_region()[DALEPENA::Get().addr()];
+        dalepena.SetReadCallback([dalepena_val] -> uint64_t { return dalepena_val->load(); });
+        dalepena.SetWriteCallback([dalepena_val](uint64_t val_raw) {
+          dalepena_val->store(static_cast<uint32_t>(val_raw));
+        });
+      });
+
+  // 1. When DEPENDXFER fails with non-zero CMDSTATUS during EndpointClearStall,
+  // dma_quiesce_uncertain is set and EndpointClearStall must return ZX_ERR_IO without issuing
+  // DEPCSTALL.
+  ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address));
+  fidl::WireResult stall1_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall1_res.status());
+  ASSERT_TRUE(stall1_res.value().is_ok());
+
+  fail_end_xfer->store(true);
+  fidl::WireResult clear_fail_res = dci_->EndpointClearStall(ep_address);
+  ASSERT_OK(clear_fail_res.status());
+  ASSERT_TRUE(clear_fail_res.value().is_error());
+  EXPECT_STATUS(clear_fail_res.value().error_value(), ZX_ERR_IO);
+  EXPECT_EQ(clear_stall_cmds->load(), 0u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.ep.dma_quiesce_uncertain);
+    EXPECT_TRUE(uep.ep.stalled);
+  });
+  ASSERT_EQ(event_handler_.WaitForCompletions(1).size(), 1UL);
+
+  // A follow-up EndpointClearStall while idle with dma_quiesce_uncertain still set must also
+  // return ZX_ERR_IO without issuing DEPCSTALL.
+  fidl::WireResult clear_idle_fail_res = dci_->EndpointClearStall(ep_address);
+  ASSERT_OK(clear_idle_fail_res.status());
+  ASSERT_TRUE(clear_idle_fail_res.value().is_error());
+  EXPECT_STATUS(clear_idle_fail_res.value().error_value(), ZX_ERR_IO);
+  EXPECT_EQ(clear_stall_cmds->load(), 0u);
+
+  // 2. DisableEndpoint on that stalled endpoint while dma_quiesce_uncertain is set must skip
+  // DEPCSTALL, clear ep.stalled, and disable DALEPENA.
+  fidl::WireResult disable1_res = dci_->DisableEndpoint(ep_address);
+  ASSERT_OK(disable1_res.status());
+  ASSERT_TRUE(disable1_res.value().is_ok());
+  EXPECT_EQ(clear_stall_cmds->load(), 0u);
+  EXPECT_EQ(dalepena_val->load() & (1u << ep_num), 0u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.enabled);
+    EXPECT_FALSE(uep.ep.stalled);
+  });
+
+  // 3. When DEPENDXFER fails directly during DisableEndpoint on an active stalled endpoint,
+  // EpEnable(ep, false) must skip DEPCSTALL, clear ep.stalled, and disable DALEPENA.
+  dut_.RunInDriverContext(
+      [&](Dwc3& drv) { GetUserEndpoint(drv, ep_num).ep.dma_quiesce_uncertain = false; });
+  fail_end_xfer->store(false);
+  dalepena_val->store(1u << ep_num);
+  ConfigureEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address));
+  fidl::WireResult stall2_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall2_res.status());
+  ASSERT_TRUE(stall2_res.value().is_ok());
+
+  fail_end_xfer->store(true);
+  fidl::WireResult disable2_res = dci_->DisableEndpoint(ep_address);
+  ASSERT_OK(disable2_res.status());
+  ASSERT_TRUE(disable2_res.value().is_ok());
+  EXPECT_EQ(clear_stall_cmds->load(), 0u);
+  EXPECT_EQ(dalepena_val->load() & (1u << ep_num), 0u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.ep.dma_quiesce_uncertain);
+    EXPECT_FALSE(uep.ep.enabled);
+    EXPECT_FALSE(uep.ep.stalled);
+  });
+  ASSERT_EQ(event_handler_.WaitForCompletions(1).size(), 1UL);
+}
+
+TEST_F(Dwc3EndpointsTestBase, DeferredClearStallPreservesClearPendInAcrossBusResetAndDisconnect) {
+  const uint8_t ep_address = 0x82;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  fidl::WireSharedClient<fdci::UsbDci> async_dci;
+  ASSERT_NO_FATAL_FAILURE(SetupBulkEndpointForActiveTransfer(ep_address, async_dci));
+
+  auto clear_stall_cmds = std::make_shared<std::atomic<uint32_t>>(0);
+  auto last_clear_stall_val = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup = DeferClearDepcmdCallbacks(ep_num);
+  auto cleanup_ep0 = DeferClearDepcmdCallbacks(0);
+  dut_.RunInEnvironmentTypeContext(
+      [ep_num, clear_stall_cmds, last_clear_stall_val](Environment& env) {
+        env.reg_region()[DEPCMD::Get(0).addr()].SetReadCallback([] -> uint32_t { return 0; });
+        auto& depcmd = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+        depcmd.SetReadCallback([] -> uint32_t { return 0; });
+        depcmd.SetWriteCallback([ep_num, clear_stall_cmds, last_clear_stall_val](uint64_t val_raw) {
+          const auto cmd = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw));
+          if (cmd.CMDTYP() == DEPCMD::DEPCSTALL) {
+            clear_stall_cmds->fetch_add(1, std::memory_order_relaxed);
+            last_clear_stall_val->store(static_cast<uint32_t>(val_raw), std::memory_order_relaxed);
+          }
+        });
+      });
+
+  // 1. Bus reset while a stalled SuperSpeed IN endpoint has an active transfer on a core that
+  // supports CLEARPENDIN (DWC_usb3 >= 2.60a / DWC_usb31): HandleResetEvent() clears
+  // connection_speed_ before DEPENDXFER completes, so deferred DEPCSTALL must preserve
+  // CLEARPENDIN=1 via the latched SuperSpeed flag.
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    Dwc3TestHelper::SetSupportsClearPendIn(drv, true);
+    Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kSuper);
+  });
+  ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address));
+  fidl::WireResult stall1_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall1_res.status());
+  ASSERT_TRUE(stall1_res.value().is_ok());
+
+  dut_.RunInDriverContext([](Dwc3& drv) { Dwc3TestHelper::HandleResetEvent(drv); });
+  WaitForState(ep_num, TransferState::kCanceling);
+  EXPECT_EQ(clear_stall_cmds->load(), 0u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    EXPECT_EQ(Dwc3TestHelper::GetConnectionSpeed(drv), fdescriptor::UsbSpeed::kUndefined);
+    EXPECT_TRUE(GetUserEndpoint(drv, ep_num).ep.deferred_clear_pend_in);
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  WaitForState(ep_num, TransferState::kIdle);
+  EXPECT_EQ(clear_stall_cmds->load(), 1u);
+  EXPECT_EQ(DEPCMD::Get(ep_num).FromValue(last_clear_stall_val->load()).CLEARPENDIN(), 1u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.stalled);
+    EXPECT_FALSE(uep.ep.deferred_clear_pend_in);
+  });
+  ASSERT_EQ(event_handler_.WaitForCompletions(1).size(), 1UL);
+
+  // 2. Disconnect event while a stalled EnhancedSuperSpeed IN endpoint has an active transfer:
+  // HandleDisconnectedEvent() clears connection_speed_ before DEPENDXFER completes, so deferred
+  // DEPCSTALL must also preserve CLEARPENDIN=1.
+  ConfigureEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 1024);
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kEnhancedSuper);
+  });
+  ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address, 1024));
+  fidl::WireResult stall2_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall2_res.status());
+  ASSERT_TRUE(stall2_res.value().is_ok());
+
+  last_clear_stall_val->store(0);
+  dut_.RunInDriverContext([](Dwc3& drv) { Dwc3TestHelper::HandleDisconnectedEvent(drv); });
+  WaitForState(ep_num, TransferState::kCanceling);
+  EXPECT_EQ(clear_stall_cmds->load(), 1u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    EXPECT_EQ(Dwc3TestHelper::GetConnectionSpeed(drv), fdescriptor::UsbSpeed::kUndefined);
+    EXPECT_TRUE(GetUserEndpoint(drv, ep_num).ep.deferred_clear_pend_in);
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  WaitForState(ep_num, TransferState::kIdle);
+  EXPECT_EQ(clear_stall_cmds->load(), 2u);
+  EXPECT_EQ(DEPCMD::Get(ep_num).FromValue(last_clear_stall_val->load()).CLEARPENDIN(), 1u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.stalled);
+    EXPECT_FALSE(uep.ep.deferred_clear_pend_in);
+  });
+  ASSERT_EQ(event_handler_.WaitForCompletions(1).size(), 1UL);
+
+  // 3. On DWC_usb3 < 2.60a (!supports_clear_pend_in), deferred DEPCSTALL across a bus reset must
+  // neither latch deferred_clear_pend_in nor set CLEARPENDIN=1.
+  ConfigureEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 1024);
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    Dwc3TestHelper::SetSupportsClearPendIn(drv, false);
+    Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kSuper);
+  });
+  ASSERT_NO_FATAL_FAILURE(StartActiveBulkTransfer(ep_address, 1024));
+  fidl::WireResult stall3_res = dci_->EndpointSetStall(ep_address);
+  ASSERT_OK(stall3_res.status());
+  ASSERT_TRUE(stall3_res.value().is_ok());
+
+  last_clear_stall_val->store(0);
+  dut_.RunInDriverContext([](Dwc3& drv) { Dwc3TestHelper::HandleResetEvent(drv); });
+  WaitForState(ep_num, TransferState::kCanceling);
+  EXPECT_EQ(clear_stall_cmds->load(), 2u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    EXPECT_EQ(Dwc3TestHelper::GetConnectionSpeed(drv), fdescriptor::UsbSpeed::kUndefined);
+    EXPECT_FALSE(GetUserEndpoint(drv, ep_num).ep.deferred_clear_pend_in);
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  WaitForState(ep_num, TransferState::kIdle);
+  EXPECT_EQ(clear_stall_cmds->load(), 3u);
+  EXPECT_EQ(DEPCMD::Get(ep_num).FromValue(last_clear_stall_val->load()).CLEARPENDIN(), 0u);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.stalled);
+    EXPECT_FALSE(uep.ep.deferred_clear_pend_in);
+  });
+  ASSERT_EQ(event_handler_.WaitForCompletions(1).size(), 1UL);
 }
 
 TEST_F(Dwc3EndpointsTestBase, QueueRequestsValidationRejectsOverflow) {
@@ -7746,24 +9130,38 @@ TEST_F(Dwc3EndpointsTestBase, EndpointSetAndClearStallPropagatesCommandError) {
     });
   });
 
-  // DEPSSTALL failure must return the command error and leave ep.stalled == false.
+  // DEPSSTALL failure must return the command error, leave ep.stalled == false, and leave queued
+  // requests unheld in queued_reqs (not moved to halted_reqs).
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForQueuedCount(ep_num, 1u);
+
   fidl::WireResult fail_set_res = dci_->EndpointSetStall(ep_address);
   ASSERT_OK(fail_set_res.status());
   ASSERT_TRUE(fail_set_res.value().is_error());
   EXPECT_STATUS(fail_set_res.value().error_value(), ZX_ERR_NO_RESOURCES);
-  dut_.RunInDriverContext(
-      [&](Dwc3& drv) { EXPECT_FALSE(GetUserEndpoint(drv, ep_num).ep.stalled); });
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(uep.ep.stalled);
+    EXPECT_TRUE(uep.server->halted_reqs.empty());
+    EXPECT_EQ(uep.server->queued_reqs.size(), 1u);
+  });
 
-  // A subsequent DEPSSTALL succeeds and marks ep.stalled == true.
+  // A subsequent DEPSSTALL succeeds, marks ep.stalled == true, and moves the pre-halt queued
+  // request into halted_reqs.
   mock_cmd_status->store(0);
   fidl::WireResult set_res = dci_->EndpointSetStall(ep_address);
   ASSERT_OK(set_res.status());
   ASSERT_TRUE(set_res.value().is_ok());
-  dut_.RunInDriverContext([&](Dwc3& drv) { EXPECT_TRUE(GetUserEndpoint(drv, ep_num).ep.stalled); });
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_TRUE(uep.ep.stalled);
+    EXPECT_EQ(uep.server->halted_reqs.size(), 1u);
+    EXPECT_TRUE(uep.server->queued_reqs.empty());
+  });
 
-  // DEPCSTALL failure must return the command error, keep ep.stalled == true, and not start
-  // queued transfers onto the still-stalled endpoint.
-  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  // DEPCSTALL failure must return the command error, keep ep.stalled == true, leave halted_reqs
+  // un-aborted, and not start queued transfers onto the still-stalled endpoint.
+  QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
   WaitForQueuedCount(ep_num, 1u);
 
   mock_cmd_status->store(3);
@@ -7775,6 +9173,8 @@ TEST_F(Dwc3EndpointsTestBase, EndpointSetAndClearStallPropagatesCommandError) {
     const UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
     EXPECT_TRUE(uep.ep.stalled);
     EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
+    EXPECT_EQ(uep.server->halted_reqs.size(), 1u);
+    EXPECT_EQ(uep.server->queued_reqs.size(), 1u);
     EXPECT_TRUE(uep.ep.command_failures > 0);
   });
 }

@@ -17,17 +17,49 @@ void Dwc3::EpEnable(Endpoint& ep, bool enable) {
   auto* mmio = get_mmio();
 
   if (enable) {
+    ep.deferred_clear_pend_in = false;
     DALEPENA::Get().ReadFrom(mmio).EnableEp(ep.ep_num).WriteTo(mmio);
-  } else if (power_on_ && ep.transfer_state != Endpoint::TransferState::kPendingCancel &&
-             ep.transfer_state != Endpoint::TransferState::kCanceling &&
-             ep.stale_starts_to_end == 0 && ep.stale_cancels_to_ignore == 0 &&
-             !DEPCMD::Get(ep.ep_num).ReadFrom(mmio).CMDACT()) {
-    // Do not clear DALEPENA while a transfer command (DEPSTRTXFER / DEPENDXFER)
+  } else if (power_on_ && !ep.HasTransferDrainInFlight()) {
+    // Do not clear stall or DALEPENA while a transfer command (DEPSTRTXFER / DEPENDXFER)
     // is active or pending cancel on the endpoint. If transfer_state is
     // kPendingCancel or kCanceling, or a stale DEPSTRTXFER / DEPENDXFER completion
     // is still in flight, HandleEpTransferStartedEvent / HandleEpTransferEndedEvent
-    // (or StopEvents()) will clear DALEPENA once the transfer has ended.
+    // will clear stall (when DMA quiescence is certain) and DALEPENA once the transfer has ended.
+    // StopEvents() clears the software stall flag without issuing DEPCSTALL and only clears
+    // DALEPENA during teardown before core reset or power-down.
+    if (DEPCMD::Get(ep.ep_num).ReadFrom(mmio).CMDACT()) {
+      // No drain is in flight to retry cleanup later; clear the software stall flag so a
+      // subsequent reset or disable after CMDACT clears cannot issue a stray DEPCSTALL to an
+      // unconfigured endpoint.
+      ep.ClearStallState();
+      return;
+    }
+    if (ep.stalled) {
+      if (ep.ep_num > kEp0In && !disconnect_in_flight_ && !ep.dma_quiesce_uncertain) {
+        const zx_status_t status = CmdEpClearStall(ep);
+        ep.ClearStallState();
+        if (status == ZX_ERR_TIMED_OUT) {
+          fdf::warn("Dwc3::EpEnable ep {}: CmdEpClearStall timed out; skipping DALEPENA disable",
+                    ep.ep_num);
+          return;
+        }
+        if (status != ZX_OK) {
+          fdf::warn("Dwc3::EpEnable ep {}: CmdEpClearStall failed ({}); disabling DALEPENA",
+                    ep.ep_num, zx_status_get_string(status));
+        }
+      } else {
+        // Skip DEPCSTALL when DMA quiescence is uncertain (e.g., failed DEPENDXFER or teardown),
+        // on EP0, or during disconnect, while still clearing the software stall state so a later
+        // disable cannot issue a stray DEPCSTALL.
+        ep.ClearStallState();
+      }
+    }
     DALEPENA::Get().ReadFrom(mmio).DisableEp(ep.ep_num).WriteTo(mmio);
+  } else if (power_on_ && ep.stalled && ep.ep_num > kEp0In && ep.IsInput() &&
+             supports_clear_pend_in_ && IsSuperSpeed()) {
+    // Deferring DEPCSTALL across a transfer drain: latch ClearPendIN now before
+    // HandleResetEvent() / HandleDisconnectedEvent() clears connection_speed_.
+    ep.deferred_clear_pend_in = true;
   }
 }
 
@@ -68,7 +100,12 @@ zx_status_t Dwc3::EpSetStall(Endpoint& ep, bool stall) {
     }
   }
 
-  ep.stalled = stall;
+  if (stall) {
+    ep.stalled = true;
+    ep.deferred_clear_pend_in = false;
+  } else {
+    ep.ClearStallState();
+  }
   return ZX_OK;
 }
 
@@ -127,7 +164,7 @@ void Dwc3::EpServer::FlushCancelCompleters(zx_status_t status) {
 void Dwc3::EpServer::RemoveRequests(zx_status_t reason) {
   TRACE_DURATION("dwc3", "Dwc3::EpServer::RemoveRequests", "ep_num", uep_->ep.ep_num, "reason",
                  reason);
-  if (!active_reqs.empty() || !queued_reqs.empty()) {
+  if (!active_reqs.empty() || !halted_reqs.empty() || !queued_reqs.empty()) {
     if (dwc3_->is_active() && !dwc3_->link_connected_) {
       // Physical unplug: the link is already gone and usb-peripheral has not been told yet, so a
       // busy endpoint is the normal case. End the transfer synchronously and return the requests;
@@ -135,33 +172,36 @@ void Dwc3::EpServer::RemoveRequests(zx_status_t reason) {
       // find the endpoint idle.
       fdf::debug(
           "Dwc3::EpServer::RemoveRequests ep {}: link gone with endpoint busy (state={}); "
-          "ending transfer and returning {} active and {} queued requests",
-          uep_->ep.ep_num, uep_->ep.transfer_state, active_reqs.size(), queued_reqs.size());
+          "ending transfer and returning {} active, {} halted, and {} queued requests",
+          uep_->ep.ep_num, uep_->ep.transfer_state, active_reqs.size(), halted_reqs.size(),
+          queued_reqs.size());
     } else if (dwc3_->is_active()) {
       // The core is still running with the link up (StopController() or driver stop), so a
       // function driver left this endpoint busy instead of disabling it before the controller was
       // stopped. End the transfer synchronously and return the requests.
       fdf::info(
           "Dwc3::EpServer::RemoveRequests ep {}: endpoint still busy at teardown (state={}); "
-          "ending transfer and returning {} active and {} queued requests",
-          uep_->ep.ep_num, uep_->ep.transfer_state, active_reqs.size(), queued_reqs.size());
+          "ending transfer and returning {} active, {} halted, and {} queued requests",
+          uep_->ep.ep_num, uep_->ep.transfer_state, active_reqs.size(), halted_reqs.size(),
+          queued_reqs.size());
     } else if (dwc3_->disconnect_in_flight_ || dwc3_->stopping_) {
       // Normal disconnect or stop teardown while the core is unpowered or inactive.
       // Log at info rather than warn so expected teardown does not emit spurious warnings.
       fdf::info(
           "Dwc3::EpServer::RemoveRequests ep {}: core inactive during teardown (power_on={}, "
-          "controller_started={}, disconnect_in_flight={}, stopping={}, state={}); returning {} active and {} queued requests",
+          "controller_started={}, disconnect_in_flight={}, stopping={}, state={}); returning {} "
+          "active, {} halted, and {} queued requests",
           uep_->ep.ep_num, dwc3_->power_on_, dwc3_->controller_started_,
           dwc3_->disconnect_in_flight_, dwc3_->stopping_, uep_->ep.transfer_state,
-          active_reqs.size(), queued_reqs.size());
+          active_reqs.size(), halted_reqs.size(), queued_reqs.size());
     } else {
       // Requests were still outstanding when the core stopped or lost power outside of normal
       // teardown: keep this at WARN so an unexpected teardown order remains visible.
       fdf::warn(
           "Dwc3::EpServer::RemoveRequests ep {}: core inactive (power_on={}, "
-          "controller_started={}, state={}); returning {} active and {} queued requests",
+          "controller_started={}, state={}); returning {} active, {} halted, and {} queued requests",
           uep_->ep.ep_num, dwc3_->power_on_, dwc3_->controller_started_, uep_->ep.transfer_state,
-          active_reqs.size(), queued_reqs.size());
+          active_reqs.size(), halted_reqs.size(), queued_reqs.size());
     }
   }
 
@@ -193,10 +233,7 @@ void Dwc3::EpServer::RemoveRequests(zx_status_t reason) {
     RequestComplete(reason, 0, std::move(request_state.request), /*send_now=*/false);
     active_reqs.pop();
   }
-  while (!queued_reqs.empty()) {
-    RequestComplete(reason, 0, std::move(queued_reqs.front()), /*send_now=*/false);
-    queued_reqs.pop();
-  }
+  DrainHaltedAndQueuedRequests(reason);
 
   size_t active_count = uep_->fifo.GetActiveCount();
   ZX_DEBUG_ASSERT_MSG(active_count == pending_trbs, "%zu == %zu", active_count, pending_trbs);
@@ -221,11 +258,52 @@ void Dwc3::EpServer::RemoveRequests(zx_status_t reason) {
 }
 
 void Dwc3::EpServer::CancelAll(zx_status_t reason) {
-  TRACE_DURATION("dwc3", "Dwc3::EpServer::CancelAll", "ep_num", uep_->ep.ep_num, "reason", reason);
+  CancelTransfer(reason, /*cancel_queued=*/true);
+}
+
+void Dwc3::EpServer::CancelActive(zx_status_t reason) {
+  CancelTransfer(reason, /*cancel_queued=*/false);
+}
+
+void Dwc3::EpServer::HoldPreHaltRequests(uint64_t halt_seq) {
+  while (!queued_reqs.empty() && queued_reqs.front().seq < halt_seq) {
+    halted_reqs.push(std::move(queued_reqs.front().request));
+    queued_reqs.pop();
+  }
+}
+
+void Dwc3::EpServer::AbortPreHaltRequests(zx_status_t reason) {
+  if (halted_reqs.empty()) {
+    return;
+  }
+  while (!halted_reqs.empty()) {
+    RequestComplete(reason, 0, std::move(halted_reqs.front()), /*send_now=*/false);
+    halted_reqs.pop();
+  }
+  SendCompletions();
+  OnEndpointIdle();
+}
+
+void Dwc3::EpServer::DrainHaltedAndQueuedRequests(zx_status_t reason) {
+  while (!halted_reqs.empty()) {
+    RequestComplete(reason, 0, std::move(halted_reqs.front()), /*send_now=*/false);
+    halted_reqs.pop();
+  }
+  while (!queued_reqs.empty()) {
+    RequestComplete(reason, 0, std::move(queued_reqs.front().request), /*send_now=*/false);
+    queued_reqs.pop();
+  }
+}
+
+void Dwc3::EpServer::CancelTransfer(zx_status_t reason, bool cancel_queued) {
+  TRACE_DURATION("dwc3", "Dwc3::EpServer::CancelTransfer", "ep_num", uep_->ep.ep_num, "reason",
+                 reason, "cancel_queued", cancel_queued);
   fdf::debug(
-      "Dwc3::EpServer::CancelAll ep {} reason {} reqs = ({}, {}), controller={}, power_on={}",
-      uep_->ep.ep_num, zx_status_get_string(reason), active_reqs.size(), queued_reqs.size(),
-      dwc3_->controller_started_, dwc3_->power_on_);
+      "Dwc3::EpServer::CancelTransfer ep {} reason {} cancel_queued={} "
+      "reqs=(active={}, halted={}, queued={}), "
+      "controller={}, power_on={}",
+      uep_->ep.ep_num, zx_status_get_string(reason), cancel_queued, active_reqs.size(),
+      halted_reqs.size(), queued_reqs.size(), dwc3_->controller_started_, dwc3_->power_on_);
 
   if (!dwc3_->is_active()) {
     // With the core stopped or unpowered no transfer can be ended and no event can arrive; just
@@ -236,22 +314,24 @@ void Dwc3::EpServer::CancelAll(zx_status_t reason) {
 
   // For idle endpoints, or non-teardown cancellations (ZX_ERR_CANCELED / ZX_ERR_IO_REFUSED)
   // when no endpoint-disable/reset teardown (ZX_ERR_IO_NOT_PRESENT) is already in flight,
-  // return queued_reqs immediately so callers can pipeline new QueueRequests before
-  // DEPEVT_CMD_CMPLT arrives. For endpoint-disable/reset teardown (ZX_ERR_IO_NOT_PRESENT)
-  // on active endpoints, defer queued_reqs to HandleEpTransferEndedEvent so active_reqs
-  // and queued_reqs complete in FIFO order in one batch.
+  // return halted_reqs and queued_reqs immediately so callers can pipeline new QueueRequests
+  // before DEPEVT_CMD_CMPLT arrives. For endpoint-disable/reset teardown (ZX_ERR_IO_NOT_PRESENT)
+  // on active endpoints, defer halted_reqs and queued_reqs to HandleEpTransferEndedEvent so
+  // active_reqs, halted_reqs, and queued_reqs complete in FIFO order in one batch.
+  // When `cancel_queued` is false (EndpointClearStall), preserve `queued_reqs` so requests parked
+  // while stalled start immediately once DEPCSTALL completes (and let EndpointClearStall complete
+  // `halted_reqs` after `active_reqs` and DEPCSTALL).
   const bool teardown_in_flight =
       pending_cancel_reason.has_value() && *pending_cancel_reason == ZX_ERR_IO_NOT_PRESENT;
-  if (uep_->ep.transfer_state == Endpoint::TransferState::kIdle ||
-      (reason != ZX_ERR_IO_NOT_PRESENT && !teardown_in_flight)) {
-    for (; !queued_reqs.empty(); queued_reqs.pop()) {
-      RequestComplete(reason, 0, std::move(queued_reqs.front()), /*send_now=*/false);
-    }
+  if (cancel_queued && (uep_->ep.transfer_state == Endpoint::TransferState::kIdle ||
+                        (reason != ZX_ERR_IO_NOT_PRESENT && !teardown_in_flight))) {
+    DrainHaltedAndQueuedRequests(reason);
     SendCompletions();
   }
 
   switch (uep_->ep.transfer_state) {
     case Endpoint::TransferState::kIdle:
+      OnEndpointIdle();
       return;
     case Endpoint::TransferState::kCanceling:
     case Endpoint::TransferState::kPendingCancel:
@@ -265,8 +345,9 @@ void Dwc3::EpServer::CancelAll(zx_status_t reason) {
       uep_->ep.transfer_state = Endpoint::TransferState::kCanceling;
       if (!dwc3_->CmdEpEndTransfer(uep_->ep)) {
         fdf::error(
-            "Dwc3::EpServer::CancelAll ep {}: CmdEpEndTransfer failed; returning {} active and {} queued requests",
-            uep_->ep.ep_num, active_reqs.size(), queued_reqs.size());
+            "Dwc3::EpServer::CancelTransfer ep {}: CmdEpEndTransfer failed; returning {} "
+            "active, {} halted, and {} queued requests",
+            uep_->ep.ep_num, active_reqs.size(), halted_reqs.size(), queued_reqs.size());
         // The command never completed, so no DEPEVT_CMD_CMPLT is owed: leave kCanceling before
         // RemoveRequests() so it does not record a stale cancel that would swallow the next real
         // cancel completion on this endpoint.
@@ -324,7 +405,7 @@ Dwc3::QueueRequestResult Dwc3::QueueNextRequest(UserEndpoint& uep, bool is_singl
     return fit::error(QueueRequestError::kEmpty);
   }
 
-  usb::RequestVariant& pending_req = uep.server->queued_reqs.front();
+  usb::RequestVariant& pending_req = uep.server->queued_reqs.front().request;
 
   zx::result result = uep.server->get_iter(pending_req, TRB_BUFSIZ(~0u));
   if (result.is_error()) {
@@ -734,10 +815,15 @@ void Dwc3::HandleEpTransferStartedEvent(uint8_t ep_num, uint32_t rsrc_id) {
   if (uep->ep.stale_starts_to_end > 0) {
     uep->ep.stale_starts_to_end--;
     CmdEpEndTransfer(uep->ep, rsrc_id, /*cmd_ioc=*/false);
-    if (uep->ep.stale_starts_to_end == 0 && !uep->ep.enabled) {
-      EpEnable(uep->ep, false);
+    if (uep->ep.stale_starts_to_end == 0) {
+      if (!uep->ep.enabled) {
+        EpEnable(uep->ep, false);
+      }
+      NotifyEndpointIdle(*uep);
+      if (uep->server) {
+        UserEpQueueNext(*uep);
+      }
     }
-    NotifyEndpointIdle(*uep);
     return;
   }
   uep->ep.rsrc_id = rsrc_id;
@@ -761,8 +847,10 @@ void Dwc3::HandleEpTransferStartedEvent(uint8_t ep_num, uint32_t rsrc_id) {
       if (!CmdEpEndTransfer(uep->ep)) {
         if (uep->server.has_value()) {
           fdf::error(
-              "Dwc3::HandleEpTransferStartedEvent ep {}: CmdEpEndTransfer failed; returning {} active and {} queued requests",
-              ep_num, uep->server->active_reqs.size(), uep->server->queued_reqs.size());
+              "Dwc3::HandleEpTransferStartedEvent ep {}: CmdEpEndTransfer failed; returning {} "
+              "active, {} halted, and {} queued requests",
+              ep_num, uep->server->active_reqs.size(), uep->server->halted_reqs.size(),
+              uep->server->queued_reqs.size());
           // As in CancelAll(): the failed command owes no completion, so do not record a stale
           // cancel for it.
           uep->ep.transfer_state = Endpoint::TransferState::kIdle;
@@ -841,10 +929,15 @@ void Dwc3::HandleEpTransferStartFailedEvent(uint8_t ep_num, uint32_t cmd_status)
   }
   if (uep->ep.stale_starts_to_end > 0) {
     uep->ep.stale_starts_to_end--;
-    if (uep->ep.stale_starts_to_end == 0 && !uep->ep.enabled) {
-      EpEnable(uep->ep, false);
+    if (uep->ep.stale_starts_to_end == 0) {
+      if (!uep->ep.enabled) {
+        EpEnable(uep->ep, false);
+      }
+      NotifyEndpointIdle(*uep);
+      if (uep->server) {
+        UserEpQueueNext(*uep);
+      }
     }
-    NotifyEndpointIdle(*uep);
     return;
   }
   switch (uep->ep.transfer_state) {
@@ -881,11 +974,7 @@ void Dwc3::FinishCancelledTransfer(UserEndpoint& uep, zx_status_t default_reason
       uep.server->active_reqs.pop();
     }
     if (reason == ZX_ERR_IO_NOT_PRESENT) {
-      while (!uep.server->queued_reqs.empty()) {
-        uep.server->RequestComplete(reason, 0, std::move(uep.server->queued_reqs.front()),
-                                    /*send_now=*/false);
-        uep.server->queued_reqs.pop();
-      }
+      uep.server->DrainHaltedAndQueuedRequests(reason);
     }
     uep.server->SendCompletions();
     size_t active_count = uep.fifo.GetActiveCount();
