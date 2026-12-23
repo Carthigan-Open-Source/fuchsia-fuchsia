@@ -496,10 +496,11 @@ Per-object `RemoteVolume` RPCs must observe prior FIFO mutations targeting `obje
 creating a newly opened file), but draining the whole FIFO unconditionally on every RPC stalls
 unrelated data operations behind queued metadata traffic.
 
-Scanning queued FIFO entries first (`drain_batch_if_any_match`) lets RPCs targeting untouched
-objects skip draining altogether while draining bounded prefix chunks in FIFO order whenever a
-queued entry matches (until no matching pre-existing entry remains). Directory `Sync` (`syncfs`)
-still drains volume-wide.
+Scanning queued FIFO entries first (`drain_batch_if_any_match`, checking mutation key object IDs
+plus child, graveyard, and purge target object IDs) lets RPCs targeting untouched objects skip
+draining altogether while draining bounded prefix chunks in FIFO order whenever a queued entry
+matches (until no matching pre-existing entry remains). Directory `Sync` (`syncfs`) escalates to a
+volume-wide drain after confirming the target is a directory.
 
 ### Trimmed FIFO validation and hardened graveyard cleanup
 

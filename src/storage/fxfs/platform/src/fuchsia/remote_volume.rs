@@ -35,8 +35,8 @@ use fxfs::object_store::allocator::Reservation;
 use fxfs::object_store::journal::ExtraJournalSpaceGuard;
 use fxfs::object_store::object_manager::reserved_space_from_journal_usage;
 use fxfs::object_store::object_record::{
-    AttributeId, AttributeKey, ExtendedAttributeValue, ObjectKey, ObjectKeyData, ObjectKind,
-    ObjectValue, ProjectProperty,
+    AttributeId, AttributeKey, ExtendedAttributeValue, ObjectItem, ObjectKey, ObjectKeyData,
+    ObjectKind, ObjectValue, ProjectProperty,
 };
 use fxfs::object_store::transaction::{
     LockKey, LockKeys, Mutation, ObjectStoreMutation, Operation, Options, ReservationOptions,
@@ -138,10 +138,53 @@ enum DrainMode {
     /// Synchronous RPC barrier (`drain_all_pending`); drains all currently pending entries and
     /// returns `Err(zx::Status::BAD_STATE)` if the FIFO is closed.
     Barrier,
+    /// Per-object RPC barrier (`drain_for_object`); drains currently pending entries if at least
+    /// one queued command touches the target object, failing with `Err(zx::Status::BAD_STATE)` if
+    /// the FIFO is closed.
+    ForObject(u64),
     /// Teardown drain (`stop_consumer_and_drain_inner`); drains all currently pending entries in
     /// a single batch and closes the FIFO, failing with `Err(zx::Status::BAD_STATE)` if the peer
     /// enqueued new entries concurrently during close.
     Close,
+}
+
+/// Returns any secondary `object_id` referenced by `item` (e.g. a directory child target or
+/// graveyard target object ID).
+pub(super) fn item_referenced_object_id(item: &ObjectItem) -> Option<u64> {
+    match &item.key.data {
+        ObjectKeyData::Child { .. }
+        | ObjectKeyData::CasefoldChild { .. }
+        | ObjectKeyData::LegacyCasefoldChild(_)
+        | ObjectKeyData::EncryptedChild(_)
+        | ObjectKeyData::EncryptedCasefoldChild(_) => match &item.value {
+            ObjectValue::Child(child) => Some(child.object_id),
+            _ => None,
+        },
+        ObjectKeyData::GraveyardEntry { object_id }
+        | ObjectKeyData::GraveyardAttributeEntry { object_id, .. }
+        | ObjectKeyData::GraveyardTrimEntry { object_id } => Some(*object_id),
+        ObjectKeyData::Object
+        | ObjectKeyData::Keys
+        | ObjectKeyData::Attribute(..)
+        | ObjectKeyData::Project { .. }
+        | ObjectKeyData::ExtendedAttribute { .. }
+        | ObjectKeyData::PosixOwner { .. }
+        | ObjectKeyData::AllocatedSize => None,
+    }
+}
+
+/// Returns `true` if `cmd` directly mutates, links, or purges `object_id`.
+fn command_touches_object(cmd: &WireCommand, object_id: u64) -> bool {
+    match cmd {
+        WireCommand::Purge { object_id: oid, .. } => *oid == object_id,
+        WireCommand::Transaction(tx) => tx.mutations.iter().any(|mutation| match mutation {
+            Mutation::ObjectStore(ObjectStoreMutation { item, .. }) => {
+                item.key.object_id == object_id
+                    || item_referenced_object_id(item) == Some(object_id)
+            }
+            _ => false,
+        }),
+    }
 }
 
 enum SyncTarget {
@@ -1235,7 +1278,7 @@ impl FxRemoteVolume {
             let max_items = match mode {
                 DrainMode::Close => usize::MAX,
                 DrainMode::Consumer => chunk_cap,
-                DrainMode::Barrier => {
+                DrainMode::Barrier | DrainMode::ForObject(_) => {
                     let rem = *remaining_barrier.get_or_insert_with(|| {
                         self.state.lock().reader.pending_transactions_count()
                     });
@@ -1244,7 +1287,14 @@ impl FxRemoteVolume {
             };
 
             let drain_res: Result<usize, Error> = async {
-                let batch = self.state.lock().reader.drain_batch(max_items)?;
+                let batch = match mode {
+                    DrainMode::ForObject(object_id) => {
+                        self.state.lock().reader.drain_batch_if_any_match(max_items, |cmd| {
+                            command_touches_object(cmd, object_id)
+                        })?
+                    }
+                    _ => self.state.lock().reader.drain_batch(max_items)?,
+                };
                 match batch {
                     Some(batch) => {
                         let count = batch.len();
@@ -1302,6 +1352,11 @@ impl FxRemoteVolume {
     /// Drains all pending FIFO entries currently visible across the volume.
     async fn drain_all_pending(&self) -> Result<(), zx::Status> {
         self.drain_fifo(DrainMode::Barrier).await
+    }
+
+    /// Drains pending FIFO entries if at least one currently queued command touches `object_id`.
+    async fn drain_for_object(&self, object_id: u64) -> Result<(), zx::Status> {
+        self.drain_fifo(DrainMode::ForObject(object_id)).await
     }
 
     async fn fifo_consumer_loop(self: Arc<Self>) {
@@ -1465,7 +1520,7 @@ impl FxRemoteVolume {
             return Err(zx::Status::ACCESS_DENIED);
         }
         self.validate_remote_object_id(object_id)?;
-        self.drain_all_pending().await?;
+        self.drain_for_object(object_id).await?;
         let scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
         let vmo = loop {
             match self.try_get_or_load_vmo_locked_inner(object_id, Some(verity_error)).await? {
@@ -1552,7 +1607,7 @@ impl FxRemoteVolume {
         flags: fio::VmoFlags,
     ) -> Result<zx::Vmo, zx::Status> {
         self.validate_remote_object_id(object_id)?;
-        self.drain_all_pending().await?;
+        self.drain_for_object(object_id).await?;
 
         let Some(_scope_guard) = self.pager_scope.try_active_guard() else {
             return Err(zx::Status::BAD_STATE);
@@ -1656,7 +1711,7 @@ impl FxRemoteVolume {
         if value.len() > MAX_XATTR_VALUE_SIZE {
             return Err(map_to_status(FxfsError::TooBig.into()));
         }
-        self.drain_all_pending().await?;
+        self.drain_for_object(object_id).await?;
         let _scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
         let reserved = self.reserve_node_waiting_for_verity(object_id).await?;
 
@@ -1726,7 +1781,7 @@ impl FxRemoteVolume {
         if value.len() > fxfs_crypto::MAX_SYMLINK_LEN {
             return Err(map_to_status(FxfsError::BadPath.into()));
         }
-        self.drain_all_pending().await?;
+        self.drain_for_object(object_id).await?;
         let _scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
         let _reserved = self.reserve_node_waiting_for_verity(object_id).await?;
 
@@ -1809,7 +1864,7 @@ impl FxRemoteVolume {
         if attr_id != AttributeId::DATA && !attr_id.is_xattr() {
             return Err(zx::Status::INVALID_ARGS);
         }
-        self.drain_all_pending().await?;
+        self.drain_for_object(object_id).await?;
         let _scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
         let reserved = self.reserve_node_waiting_for_verity(object_id).await?;
 
@@ -1964,7 +2019,7 @@ impl FxRemoteVolume {
     #[trace("oid" => object_id)]
     async fn handle_sync(&self, object_id: u64, mode: ffxfs::SyncMode) -> Result<(), zx::Status> {
         self.validate_remote_object_id(object_id)?;
-        self.drain_all_pending().await?;
+        self.drain_for_object(object_id).await?;
         let scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
         let target = loop {
             match self.node_cache.get_if_cached(object_id)? {
@@ -2000,6 +2055,11 @@ impl FxRemoteVolume {
         }
         let flush_device = match target {
             SyncTarget::Directory => {
+                // `syncfs` must drain all pending FIFO mutations volume-wide before flushing.
+                self.drain_all_pending().await?;
+                if self.node_cache.is_purging(object_id) {
+                    return Err(zx::Status::NOT_FOUND);
+                }
                 self.sync_all_cached_files().await;
                 true
             }

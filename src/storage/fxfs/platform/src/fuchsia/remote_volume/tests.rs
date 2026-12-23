@@ -6861,3 +6861,230 @@ async fn test_extra_journal_space_released_on_unmount_and_chunked_drain() {
 
     env.close_and_fsck().await;
 }
+
+#[fuchsia::test(threads = 4)]
+async fn test_per_object_fifo_drain_skips_unrelated_and_drains_matching() {
+    let env = {
+        let (fs, mapper) = format_test_fs_with_driver_pager(32768).await;
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store =
+            root_vol.new_volume("remote_test_vol", NewChildStoreOptions::default()).await.unwrap();
+        let mut env = TestEnv::from_store_with_config(
+            fs,
+            store,
+            None,
+            Some((16, 16 * TRANSACTION_METADATA_MAX_AMOUNT)),
+            false,
+        )
+        .await;
+        env.mapper = Some(mapper);
+        env
+    };
+
+    let file_a = env.create_file("file_a").await;
+    let file_b = env.create_file("file_b").await;
+    let verity_a = env.create_file("verity_a").await;
+    env.write_file_bytes_and_sync(verity_a, &[0xab; 4096]).await;
+    let sub_dir = env.create_dir("sub_dir").await;
+    let attr_a = env.write_xattr(file_a, &[0x11; 512]).await.unwrap();
+    let (sym_a, _) = env.stage_non_inline_symlink(None).await;
+
+    let pending = || env.remote_vol.state.lock().reader.pending_transactions_count();
+    let queue_unrelated = || {
+        env.client.write_tx(&env.client.make_update_attributes_tx(file_b)).unwrap();
+    };
+
+    // 1. Per-object RPCs on `file_a` / `sym_a` skip unrelated pending transactions for `file_b`.
+    queue_unrelated();
+    assert_eq!(pending(), 1);
+    let _vmo = env.get_vmo(file_a, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+    assert_eq!(pending(), 1);
+    assert_eq!(env.read_attr(file_a, attr_a).await.unwrap(), vec![0x11; 512]);
+    assert_eq!(pending(), 1);
+    let extra_attr = env.write_xattr(file_a, &[0x22; 512]).await.unwrap();
+    assert_eq!(pending(), 1);
+    env.write_symlink_data(sym_a, &[b's'; 300]).await.unwrap();
+    assert_eq!(pending(), 1);
+    env.proxy.truncate(file_a, 4096).await.unwrap().unwrap();
+    assert_eq!(pending(), 1);
+    env.proxy.allocate(file_a, 0, 4096, fio::AllocateMode::empty()).await.unwrap().unwrap();
+    assert_eq!(pending(), 1);
+    env.sync_data_only(file_a).await.unwrap();
+    assert_eq!(pending(), 1);
+    drop(_vmo);
+    env.proxy
+        .enable_verity(
+            verity_a,
+            &fio::VerificationOptions {
+                hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+                salt: Some(vec![1; 8]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending(), 1);
+
+    // 2. Directory `Sync` (`syncfs`) drains all pending FIFO entries across the volume.
+    env.sync_data_only(sub_dir).await.unwrap();
+    assert_eq!(pending(), 0);
+
+    // 3. Queued direct object mutation on `file_a` behind an unrelated entry triggers drain.
+    queue_unrelated();
+    env.client.write_tx(&env.client.make_update_attributes_tx(file_a)).unwrap();
+    assert_eq!(pending(), 2);
+    env.sync_data_only(file_a).await.unwrap();
+    assert_eq!(pending(), 0);
+
+    // 4. Child reference pointing to `file_a` triggers drain (rename `file_a` into `sub_dir`).
+    queue_unrelated();
+    env.client
+        .write_tx(&wire_tx(vec![
+            Mutation::replace_or_insert_object(
+                ObjectKey::child(env.client.root_dir_id, "file_a", DirType::Normal),
+                ObjectValue::None,
+            ),
+            Mutation::replace_or_insert_object(
+                ObjectKey::child(sub_dir, "link_a", DirType::Normal),
+                ObjectValue::Child(ChildValue {
+                    object_id: file_a,
+                    object_descriptor: ObjectDescriptor::File,
+                }),
+            ),
+        ]))
+        .unwrap();
+    assert_eq!(pending(), 2);
+    assert_eq!(env.read_attr(file_a, attr_a).await.unwrap(), vec![0x11; 512]);
+    assert_eq!(pending(), 0);
+
+    // 5. Isolated `GraveyardAttributeEntry`, isolated `GraveyardEntry`, and `Purge`
+    // referencing `file_a` / `extra_attr` each trigger drain on their own.
+    queue_unrelated();
+    env.client
+        .write_tx(&wire_tx(vec![
+            Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(file_a, b"user.extra".to_vec()),
+                ObjectValue::extended_attribute(extra_attr),
+            ),
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_attribute_entry(
+                    env.client.graveyard_dir_id,
+                    file_a,
+                    extra_attr,
+                ),
+                ObjectValue::None,
+            ),
+        ]))
+        .unwrap();
+    assert_eq!(pending(), 2);
+    assert_eq!(env.read_attr(file_a, attr_a).await.unwrap(), vec![0x11; 512]);
+    assert_eq!(pending(), 0);
+
+    // Queue an isolated `GraveyardAttributeEntry` (no `file_a` key in the mutation) behind an
+    // unrelated entry and confirm an RPC on `file_a` drains it.
+    queue_unrelated();
+    env.client
+        .write_tx(&borrowed_tx(vec![Mutation::replace_or_insert_object(
+            ObjectKey::graveyard_attribute_entry(env.client.graveyard_dir_id, file_a, extra_attr),
+            ObjectValue::Some,
+        )]))
+        .unwrap();
+    assert_eq!(pending(), 2);
+    assert_eq!(env.read_attr(file_a, attr_a).await.unwrap(), vec![0x11; 512]);
+    assert_eq!(pending(), 0);
+
+    // Adopt the xattr back, then mark it back in graveyard and purge it.
+    env.client
+        .write_tx(&wire_tx(vec![Mutation::replace_or_insert_object(
+            ObjectKey::graveyard_attribute_entry(env.client.graveyard_dir_id, file_a, extra_attr),
+            ObjectValue::None,
+        )]))
+        .unwrap();
+    env.client
+        .write_tx(&borrowed_tx(vec![
+            Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(file_a, b"user.extra".to_vec()),
+                ObjectValue::None,
+            ),
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_attribute_entry(
+                    env.client.graveyard_dir_id,
+                    file_a,
+                    extra_attr,
+                ),
+                ObjectValue::Some,
+            ),
+        ]))
+        .unwrap();
+    env.sync_data_only(file_a).await.unwrap();
+
+    queue_unrelated();
+    env.client.write_purge_attr(file_a, extra_attr).unwrap();
+    assert_eq!(pending(), 2);
+    assert_eq!(env.read_attr(file_a, attr_a).await.unwrap(), vec![0x11; 512]);
+    assert_eq!(pending(), 0);
+
+    // 6. Isolated `GraveyardEntry` (without `Purge` or target key) and subsequent `Purge`
+    // targeting a doomed file both trigger drain.
+    let doomed_id = env.create_file("doomed_for_object_drain").await;
+    queue_unrelated();
+    env.client
+        .write_tx(&borrowed_tx(vec![Mutation::replace_or_insert_object(
+            ObjectKey::graveyard_entry(env.client.graveyard_dir_id, doomed_id),
+            ObjectValue::Some,
+        )]))
+        .unwrap();
+    assert_eq!(pending(), 2);
+    env.sync_data_only(doomed_id).await.unwrap();
+    assert_eq!(pending(), 0);
+    env.client
+        .write_tx(&wire_tx(vec![Mutation::replace_or_insert_object(
+            ObjectKey::graveyard_entry(env.client.graveyard_dir_id, doomed_id),
+            ObjectValue::None,
+        )]))
+        .unwrap();
+    env.sync_data_only(doomed_id).await.unwrap();
+
+    env.client
+        .write_tx(&env.client.make_unlink_file_tx(doomed_id, "doomed_for_object_drain"))
+        .unwrap();
+    env.sync_data_only(doomed_id).await.unwrap();
+
+    queue_unrelated();
+    env.client.write_purge(doomed_id).unwrap();
+    assert_eq!(pending(), 2);
+    assert_eq!(env.sync_data_only(doomed_id).await, Err(zx::Status::NOT_FOUND));
+    assert_eq!(pending(), 0);
+    env.wait_object_missing(doomed_id).await;
+
+    // 7. Purge staged `sym_a`, then verify corrupt slot payload closes FIFO even for an
+    // unrelated object RPC.
+    env.client.write_purge(sym_a).unwrap();
+    env.sync(sub_dir).await.unwrap();
+    env.wait_object_missing(sym_a).await;
+    env.fs.graveyard().flush().await;
+    env.sync(env.client.root_dir_id).await.unwrap();
+
+    let (snapshot, _, _) = env.close_and_take_device().await;
+    snapshot.reopen(false);
+    let fs = new_test_fs_builder().open(snapshot).await.unwrap();
+    let corrupt_env = {
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store = root_vol.volume("remote_test_vol", StoreOptions::default()).await.unwrap();
+        TestEnv::from_store_with_config(
+            fs,
+            store,
+            None,
+            Some((16, 16 * TRANSACTION_METADATA_MAX_AMOUNT)),
+            false,
+        )
+        .await
+    };
+    corrupt_env.client.write_tx(&corrupt_env.client.make_update_attributes_tx(file_b)).unwrap();
+    corrupt_env.client.fifo_vmo.write(&0xFFFF_FFFFu32.to_ne_bytes(), HEADER_SIZE as u64).unwrap();
+    assert_eq!(corrupt_env.sync_data_only(file_a).await, Err(zx::Status::IO_DATA_INTEGRITY));
+    assert!(corrupt_env.remote_vol.is_closed());
+    assert_eq!(corrupt_env.sync_data_only(file_a).await, Err(zx::Status::BAD_STATE));
+    corrupt_env.close_and_fsck().await;
+}
