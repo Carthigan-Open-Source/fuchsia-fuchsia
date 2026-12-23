@@ -101,6 +101,7 @@ rustc_library("core") {
     "mm/private_anonymous_memory_manager.rs",
     "mm/procfs.rs",
     "mm/protection_flags.rs",
+    "mm/smaps_accounting.rs",
     "mm/syscalls.rs",
     "mm/userfault.rs",
     "mm/vmex_resource.rs",

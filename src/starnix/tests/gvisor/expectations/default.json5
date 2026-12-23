@@ -1467,10 +1467,6 @@
 
                 // TODO(https://fxbug.dev/594424337): Return partial byte count for READV that faults after copying data.
                 "IOUringTest.READVPartialReadThenFault",
-
-                // TODO(https://fxbug.dev/594897971): Report copy-on-write shared pages as Shared in /proc/[pid]/smaps.
-                "ProcPidSmapsTest.ForkCopyOnWrite",
-                "ProcPidSmapsTest.ForkCopyOnWriteLocked",
             ],
         },
         {

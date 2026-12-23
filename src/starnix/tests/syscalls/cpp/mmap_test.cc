@@ -922,51 +922,46 @@ TEST_F(MMapProcTest, SmapsRssSplitMappingsStrict) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
   const size_t kSize = 5 * page_size;
 
-  int flags = MAP_ANON | MAP_PRIVATE;
-  // Map 5 pages.
-  void* mapped = mmap(nullptr, kSize, PROT_READ | PROT_WRITE, flags, -1, 0);
-  ASSERT_NE(mapped, nullptr) << "errno=" << errno << ", " << strerror(errno);
+  // Verify committing any single sub-mapping (first, middle, or last) attributes RSS only to that
+  // mapping, so proportional whole-page rounding cannot pass by coincidence for just one position.
+  for (size_t committed_page = 1; committed_page <= 3; ++committed_page) {
+    SCOPED_TRACE(committed_page);
+    // Map 5 pages.
+    auto mapped = test_helper::ScopedMMap::MMapAnon(kSize, PROT_READ | PROT_WRITE);
+    ASSERT_THAT(mapped, SyscallResultIsOk());
+    char* base = mapped->as<char>();
 
-  // Mark pages 0 and 4 as non-readable/non-writable. They act as guard pages to avoid coalescing.
-  SAFE_SYSCALL(mprotect(mapped, page_size, PROT_NONE));
-  SAFE_SYSCALL(
-      mprotect(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(mapped) + (4 * page_size)),
-               page_size, PROT_NONE));
+    // Mark pages 0 and 4 as non-readable/non-writable. They act as guard pages to avoid
+    // coalescing.
+    SAFE_SYSCALL(mprotect(base, page_size, PROT_NONE));
+    SAFE_SYSCALL(mprotect(base + (4 * page_size), page_size, PROT_NONE));
 
-  // Add some attribute that is invisible to Zircon. That will make Starnix see 3 separate mappings
-  // where Zircon will only see one.
-  SAFE_SYSCALL(
-      madvise(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(mapped) + (2 * page_size)),
-              page_size, MADV_WIPEONFORK));
+    // Add some attribute that is invisible to Zircon. That will make Starnix see 3 separate
+    // mappings where Zircon will only see one.
+    SAFE_SYSCALL(madvise(base + (2 * page_size), page_size, MADV_WIPEONFORK));
 
-  // Commit the middle page by writing some data.
-  volatile char* data = reinterpret_cast<char*>(mapped) + (2 * page_size);
-  data[0] = 42;
+    // Commit only `committed_page` by writing some data.
+    volatile char* data = base + (committed_page * page_size);
+    data[0] = 42;
 
-  std::string smaps;
-  ASSERT_TRUE(files::ReadFileToString(proc_path() + "/self/smaps", &smaps));
+    std::string smaps;
+    ASSERT_TRUE(files::ReadFileToString(proc_path() + "/self/smaps", &smaps));
 
-  // Check that all the mappings (pages 1-3) are present in smaps, with a non-zero Rss.
-  auto first_mapping =
-      test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(mapped) + page_size, smaps);
-  ASSERT_NE(first_mapping, std::nullopt);
-  EXPECT_EQ(first_mapping->end - first_mapping->start, page_size);
-  // First mapping is uncommitted
-  EXPECT_EQ(first_mapping->rss, 0u);
-  auto middle_mapping = test_helper::find_memory_mapping_ext(
-      reinterpret_cast<uintptr_t>(mapped) + (2 * page_size), smaps);
-  ASSERT_NE(middle_mapping, std::nullopt);
-  EXPECT_EQ(middle_mapping->end - middle_mapping->start, page_size);
-  // Second mapping is committed.
-  EXPECT_GT(middle_mapping->rss, 0u);
-  auto last_mapping = test_helper::find_memory_mapping_ext(
-      reinterpret_cast<uintptr_t>(mapped) + (3 * page_size), smaps);
-  ASSERT_NE(last_mapping, std::nullopt);
-  EXPECT_EQ(last_mapping->end - last_mapping->start, page_size);
-  // Third mapping is uncommitted.
-  EXPECT_EQ(last_mapping->rss, 0u);
-
-  SAFE_SYSCALL(munmap(mapped, kSize));
+    // Check that all the mappings (pages 1-3) are present in smaps and only the committed page
+    // reports non-zero Rss.
+    for (size_t page = 1; page <= 3; ++page) {
+      SCOPED_TRACE(page);
+      auto mapping = test_helper::find_memory_mapping_ext(
+          reinterpret_cast<uintptr_t>(base + (page * page_size)), smaps);
+      ASSERT_TRUE(mapping.has_value());
+      EXPECT_EQ(mapping->end - mapping->start, page_size);
+      if (page == committed_page) {
+        EXPECT_GT(mapping->rss, 0u);
+      } else {
+        EXPECT_EQ(mapping->rss, 0u);
+      }
+    }
+  }
 }
 
 TEST_F(MMapProcTest, UncommittedProtNoneAndAccessibleMappingsOnFork) {

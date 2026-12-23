@@ -5,9 +5,13 @@
 //! Sources for the memory-related `/proc/[pid]` files: `maps`, `smaps`, `smaps_rollup` and
 //! `pagemap`.
 
+use crate::mm::smaps_accounting::{
+    MappingAccounting, MappingClassification, VmoShareInfo, ZxMappingSlice,
+    memory_user_share_count, shifted_pss_to_kb,
+};
 use crate::mm::{
     Mapping, MappingBacking, MappingFlags, MappingNameRef, MemoryManager, MemoryManagerState,
-    PAGE_SIZE, StatsCacheMode,
+    MlockShadowProcess, PAGE_SIZE, StatsCacheMode,
 };
 use crate::security;
 use crate::task::{CurrentTask, Task, TaskContainer};
@@ -253,24 +257,24 @@ impl ProcSmapsFile {
         DynamicFile::new(Self { mm, target })
     }
 
-    /// Compute the commited bytes in each memory mapping, using the `zx_mappings`.
-    /// `zx_mappings` must be in base-pointer order, which is guaranteed if obtained from
-    /// ZX_INFO_VMAR_MAPS from
+    /// Computes per-mapping resident, proportional, private, and swap byte counts from
+    /// `zx_mappings`. `zx_mappings` must be in base-pointer order, which is guaranteed when
+    /// obtained from `ZX_INFO_VMAR_MAPS` via
     /// [zx_object_get_info](https://fuchsia.dev/reference/syscalls/object_get_info).
-    fn compute_committed_bytes(
+    fn compute_entry_slices(
         mm: &MemoryManager,
         state: &MemoryManagerState,
         zx_mappings: &[zx::MapInfo],
-    ) -> Vec<u64> {
-        let mut committed_bytes_vec = Vec::with_capacity(zx_mappings.len());
+    ) -> Vec<ZxMappingSlice> {
+        let mut slices_vec = Vec::with_capacity(state.mappings.len());
         let mut zx_idx = 0;
         for (mm_range, mm_mapping) in state.mappings.iter() {
             let mm_start = mm_range.start.ptr();
             let mm_end = mm_range.end.ptr();
-            let mut committed_bytes = 0;
+            let mut entry = ZxMappingSlice::default();
             while let Some(zx_mapping) = zx_mappings.get(zx_idx) {
                 let details = zx_mapping.details();
-                // Non-mappings have no committed bytes, we can skip.
+                // Non-mappings have no committed or populated bytes, so skip them.
                 let Some(zx_details) = details.as_mapping() else {
                     zx_idx += 1;
                     continue;
@@ -282,23 +286,19 @@ impl ProcSmapsFile {
                     "Zircon mapping that isn't mapped from starnix: {zx_details:?}"
                 );
                 if zx_start >= mm_end {
-                    // This mapping starts in a later MemoryManager mapping
+                    // This mapping starts in a later MemoryManager mapping.
                     break;
                 }
 
-                // TODO(https://fxbug.dev/419882465): It can happen that the same Zircon mapping
-                // is covered by more than one Starnix mapping. In this case we don't have
-                // enough granularity to answer the question of how many committed bytes belong
-                // to one mapping or another. Make a best-effort approximation by dividing the
-                // committed bytes of a Zircon mapping proportionally.
-                let intersect_size =
-                    std::cmp::min(mm_end, zx_end) - std::cmp::max(mm_start, zx_start);
-                committed_bytes += if intersect_size != zx_mapping.size {
-                    let part = intersect_size as f32 / zx_mapping.size as f32;
-                    (part * zx_details.committed_bytes as f32) as u64
-                } else {
-                    zx_details.committed_bytes as u64
-                };
+                let intersect_start = std::cmp::max(mm_start, zx_start);
+                let intersect_size = std::cmp::min(mm_end, zx_end) - intersect_start;
+                entry += ZxMappingSlice::from_zx_details(
+                    zx_details,
+                    intersect_start - zx_start,
+                    intersect_size,
+                    zx_mapping.size,
+                );
+
                 assert_eq!(
                     match state.get_mapping_backing(mm_mapping) {
                         MappingBacking::Memory(m) => m.memory().get_koid(),
@@ -314,44 +314,52 @@ impl ProcSmapsFile {
                     break;
                 }
             }
-            committed_bytes_vec.push(committed_bytes);
+            slices_vec.push(entry);
         }
-        committed_bytes_vec
+        slices_vec
     }
 }
 
-const ESTIMATED_SMAPS_ENTRY_BYTES: usize = 512;
+const ESTIMATED_SMAPS_ENTRY_BYTES: usize = 640;
 const INITIAL_SHARE_COUNT_CACHE_CAPACITY: usize = 128;
 const SMAPS_METRIC_LINE_LEN: usize = 28;
 const SMAPS_VALUE_COL: usize = 16;
 const SMAPS_VALUE_WIDTH: usize = 8;
 // The largest value that fits in the `SMAPS_VALUE_WIDTH` digits of a template value slot.
 const SMAPS_MAX_INLINE_KB: u64 = 10u64.pow(SMAPS_VALUE_WIDTH as u32) - 1;
-const SMAPS_BUF_LEN: usize = 384;
+const SMAPS_BUF_LEN: usize = 512;
 
 const SMAPS_LINE_SIZE: usize = 0;
 const SMAPS_LINE_RSS: usize = 1;
 const SMAPS_LINE_PSS: usize = 2;
-const SMAPS_LINE_SHARED_CLEAN: usize = 3;
-const SMAPS_LINE_SHARED_DIRTY: usize = 4;
-const SMAPS_LINE_PRIVATE_CLEAN: usize = 5;
-const SMAPS_LINE_PRIVATE_DIRTY: usize = 6;
-const SMAPS_LINE_ANONYMOUS: usize = 7;
-const SMAPS_LINE_KERNEL_PAGE_SIZE: usize = 8;
-const SMAPS_LINE_MMU_PAGE_SIZE: usize = 9;
-const SMAPS_LINE_LOCKED: usize = 10;
+const SMAPS_LINE_PSS_DIRTY: usize = 3;
+const SMAPS_LINE_SHARED_CLEAN: usize = 4;
+const SMAPS_LINE_SHARED_DIRTY: usize = 5;
+const SMAPS_LINE_PRIVATE_CLEAN: usize = 6;
+const SMAPS_LINE_PRIVATE_DIRTY: usize = 7;
+const SMAPS_LINE_REFERENCED: usize = 8;
+const SMAPS_LINE_ANONYMOUS: usize = 9;
+const SMAPS_LINE_SWAP: usize = 10;
+const SMAPS_LINE_SWAP_PSS: usize = 11;
+const SMAPS_LINE_KERNEL_PAGE_SIZE: usize = 12;
+const SMAPS_LINE_MMU_PAGE_SIZE: usize = 13;
+const SMAPS_LINE_LOCKED: usize = 14;
 
-// Each of the 11 metric lines is 28 bytes (16-byte label, 8-byte right-aligned value, " kB\n"),
+// Each of the 15 metric lines is 28 bytes (16-byte label, 8-byte right-aligned value, " kB\n"),
 // followed by "VmFlags: " (9 bytes).
-const SMAPS_ZERO_TEMPLATE: &[u8; 317] = b"\
+const SMAPS_ZERO_TEMPLATE: &[u8; 429] = b"\
 Size:                  0 kB\n\
 Rss:                   0 kB\n\
 Pss:                   0 kB\n\
+Pss_Dirty:             0 kB\n\
 Shared_Clean:          0 kB\n\
 Shared_Dirty:          0 kB\n\
 Private_Clean:         0 kB\n\
 Private_Dirty:         0 kB\n\
+Referenced:            0 kB\n\
 Anonymous:             0 kB\n\
+Swap:                  0 kB\n\
+SwapPss:               0 kB\n\
 KernelPageSize:        4 kB\n\
 MMUPageSize:           4 kB\n\
 Locked:                0 kB\n\
@@ -364,11 +372,15 @@ struct SmapsEntryStats {
     size_kb: u64,
     rss_kb: u64,
     pss_kb: u64,
+    pss_dirty_kb: u64,
     shared_clean_kb: u64,
     shared_dirty_kb: u64,
     private_clean_kb: u64,
     private_dirty_kb: u64,
+    referenced_kb: u64,
     anonymous_kb: u64,
+    swap_kb: u64,
+    swap_pss_kb: u64,
     locked_kb: u64,
 }
 
@@ -404,18 +416,22 @@ fn write_smaps_stats(
     stats: &SmapsEntryStats,
     mapping: &Mapping,
 ) -> Result<(), Errno> {
-    let rss_fields = [
+    let metric_fields = [
         (SMAPS_LINE_RSS, stats.rss_kb),
         (SMAPS_LINE_PSS, stats.pss_kb),
+        (SMAPS_LINE_PSS_DIRTY, stats.pss_dirty_kb),
         (SMAPS_LINE_SHARED_CLEAN, stats.shared_clean_kb),
         (SMAPS_LINE_SHARED_DIRTY, stats.shared_dirty_kb),
         (SMAPS_LINE_PRIVATE_CLEAN, stats.private_clean_kb),
         (SMAPS_LINE_PRIVATE_DIRTY, stats.private_dirty_kb),
+        (SMAPS_LINE_REFERENCED, stats.referenced_kb),
         (SMAPS_LINE_ANONYMOUS, stats.anonymous_kb),
+        (SMAPS_LINE_SWAP, stats.swap_kb),
+        (SMAPS_LINE_SWAP_PSS, stats.swap_pss_kb),
         (SMAPS_LINE_LOCKED, stats.locked_kb),
     ];
     let mut max_val = stats.size_kb.max(page_size_kb);
-    for &(_, val) in &rss_fields {
+    for &(_, val) in &metric_fields {
         max_val = max_val.max(val);
     }
     // Fast path: when every field fits in the fixed 8-digit column, copy the pre-formatted
@@ -430,7 +446,7 @@ fn write_smaps_stats(
         if stats.size_kb != 0 {
             patch_smaps_kb(&mut buf, SMAPS_LINE_SIZE, stats.size_kb);
         }
-        for (line_idx, val) in rss_fields {
+        for (line_idx, val) in metric_fields {
             if val != 0 {
                 patch_smaps_kb(&mut buf, line_idx, val);
             }
@@ -454,11 +470,15 @@ fn write_smaps_stats(
         "Size:           {:>8} kB\n\
          Rss:            {:>8} kB\n\
          Pss:            {:>8} kB\n\
+         Pss_Dirty:      {:>8} kB\n\
          Shared_Clean:   {:>8} kB\n\
          Shared_Dirty:   {:>8} kB\n\
          Private_Clean:  {:>8} kB\n\
          Private_Dirty:  {:>8} kB\n\
+         Referenced:     {:>8} kB\n\
          Anonymous:      {:>8} kB\n\
+         Swap:           {:>8} kB\n\
+         SwapPss:        {:>8} kB\n\
          KernelPageSize: {:>8} kB\n\
          MMUPageSize:    {:>8} kB\n\
          Locked:         {:>8} kB\n\
@@ -466,11 +486,15 @@ fn write_smaps_stats(
         stats.size_kb,
         stats.rss_kb,
         stats.pss_kb,
+        stats.pss_dirty_kb,
         stats.shared_clean_kb,
         stats.shared_dirty_kb,
         stats.private_clean_kb,
         stats.private_dirty_kb,
+        stats.referenced_kb,
         stats.anonymous_kb,
+        stats.swap_kb,
+        stats.swap_pss_kb,
         page_size_kb,
         page_size_kb,
         stats.locked_kb,
@@ -498,19 +522,23 @@ impl DynamicFileSource for ProcSmapsFile {
         if mm.is_torn_down() {
             return Ok(());
         }
-        let committed_bytes_vec = mm.with_zx_mappings(current_task, |zx_mappings| {
-            Self::compute_committed_bytes(&mm, &state, zx_mappings)
+        let entry_slices_vec = mm.with_zx_mappings(current_task, |zx_mappings| {
+            Self::compute_entry_slices(&mm, &state, zx_mappings)
         });
-        sink.reserve(committed_bytes_vec.len() * ESTIMATED_SMAPS_ENTRY_BYTES);
+        sink.reserve(entry_slices_vec.len() * ESTIMATED_SMAPS_ENTRY_BYTES);
 
-        let mut share_count_cache: FxHashMap<zx::Koid, u64> = FxHashMap::with_capacity_and_hasher(
-            INITIAL_SHARE_COUNT_CACHE_CAPACITY,
-            Default::default(),
-        );
+        let mut share_count_cache: FxHashMap<zx::Koid, VmoShareInfo> =
+            FxHashMap::with_capacity_and_hasher(
+                INITIAL_SHARE_COUNT_CACHE_CAPACITY,
+                Default::default(),
+            );
+        let shadow_process = MlockShadowProcess::peek(current_task.kernel());
         let mut file_path_cache = FilePathCache::default();
+        let mut any_rss = false;
+        let mut any_stub_shared_writable_file = false;
 
-        for ((mm_range, mm_mapping), committed_bytes) in
-            state.mappings.iter().zip(committed_bytes_vec.into_iter())
+        for ((mm_range, mm_mapping), slice) in
+            state.mappings.iter().zip(entry_slices_vec.into_iter())
         {
             write_map(
                 &task,
@@ -523,58 +551,57 @@ impl DynamicFileSource for ProcSmapsFile {
             )?;
 
             let size_kb = ((mm_range.end.ptr() - mm_range.start.ptr()) / 1024) as u64;
-            let rss_kb = committed_bytes / 1024;
+            let rss_kb = slice.committed_bytes / 1024;
+            let swap_kb = slice.swap_bytes / 1024;
 
-            let stats = if rss_kb == 0 {
+            let stats = if rss_kb == 0 && swap_kb == 0 {
                 SmapsEntryStats { size_kb, ..Default::default() }
             } else {
-                // TODO(https://fxbug.dev/419882465): With the shadow process pin flavor, the mlock
-                // shadow process maps the VMOs it pins, which adds one to their share count, and
-                // so lowers the PSS (and `Locked:`) of the locked mappings. Don't count it.
-                let share_count = match state.get_mapping_backing(mm_mapping) {
-                    MappingBacking::Memory(backing) => {
-                        let memory = backing.memory();
-                        let koid = memory.get_koid();
-                        if let Some(count) = share_count_cache.get(&koid) {
-                            *count
-                        } else {
-                            let count = if memory.is_clock() {
-                                // Clock memory mappings are not shared in a meaningful way.
-                                1
-                            } else {
-                                let memory_info = memory.info()?;
-                                memory_info.share_count as u64
-                            };
-                            let _ = share_count_cache.insert(koid, count);
-                            count
-                        }
-                    }
-                    MappingBacking::PrivateAnonymous => {
-                        1 // Private mapping
-                    }
+                let class = MappingClassification::from_mapping(mm_mapping);
+                let vmo_info = if !class.needs_vmo_share_count() {
+                    VmoShareInfo::default()
+                } else if let MappingBacking::Memory(backing) =
+                    state.get_mapping_backing(mm_mapping)
+                {
+                    memory_user_share_count(
+                        shadow_process.as_deref(),
+                        backing.memory(),
+                        &mut share_count_cache,
+                    )?
+                } else {
+                    VmoShareInfo::default()
                 };
 
-                let is_shared = share_count > 1;
-                let pss_kb = if is_shared { rss_kb / share_count } else { rss_kb };
+                let acc = MappingAccounting::compute(slice, vmo_info, class);
+                any_stub_shared_writable_file |= acc.stub_shared_writable_file;
 
-                track_stub!(TODO("https://fxbug.dev/322874967"), "smaps dirty pages");
-                let (shared_dirty_kb, private_dirty_kb) = (0, 0);
-                let shared_clean_kb = if is_shared { rss_kb } else { 0 };
-                let private_clean_kb = if is_shared { 0 } else { rss_kb };
+                let pss_kb = shifted_pss_to_kb(acc.pss_shifted).min(rss_kb);
+                let pss_dirty_kb = shifted_pss_to_kb(acc.pss_dirty_shifted).min(pss_kb);
+                let dirty_kb =
+                    ((acc.private_dirty_bytes + acc.shared_dirty_bytes) / 1024).min(rss_kb);
+                let clean_kb = rss_kb - dirty_kb;
+                let private_dirty_kb = (acc.private_dirty_bytes / 1024).min(dirty_kb);
+                let shared_dirty_kb = dirty_kb - private_dirty_kb;
+                let private_clean_kb = (acc.private_clean_bytes / 1024).min(clean_kb);
+                let shared_clean_kb = clean_kb - private_clean_kb;
+                let anonymous_kb = (acc.anonymous_bytes / 1024).min(rss_kb);
+                let swap_pss_kb = shifted_pss_to_kb(acc.swap_pss_shifted).min(swap_kb);
+                let locked_kb = shifted_pss_to_kb(acc.locked_pss_shifted).min(pss_kb);
 
-                let anonymous_kb = if mm_mapping.private_anonymous() { rss_kb } else { 0 };
-                let locked_kb =
-                    if mm_mapping.flags().contains(MappingFlags::LOCKED) { pss_kb } else { 0 };
-
+                any_rss |= rss_kb > 0;
                 SmapsEntryStats {
                     size_kb,
                     rss_kb,
                     pss_kb,
+                    pss_dirty_kb,
                     shared_clean_kb,
                     shared_dirty_kb,
                     private_clean_kb,
                     private_dirty_kb,
+                    referenced_kb: rss_kb,
                     anonymous_kb,
+                    swap_kb,
+                    swap_pss_kb,
                     locked_kb,
                 }
             };
@@ -582,6 +609,20 @@ impl DynamicFileSource for ProcSmapsFile {
             write_smaps_stats(sink, page_size_kb, &stats, mm_mapping)?;
 
             track_stub!(TODO("https://fxbug.dev/297444691"), "optional smaps fields");
+        }
+
+        if any_stub_shared_writable_file {
+            track_stub!(
+                TODO("https://fxbug.dev/322874967"),
+                "smaps dirty pages on shared writable file mappings"
+            );
+        }
+        if any_rss {
+            // Zircon does not expose per-page accessed bits; approximate `Referenced` as `Rss`.
+            track_stub!(
+                TODO("https://fxbug.dev/322874967"),
+                "smaps Referenced accessed-bit tracking"
+            );
         }
 
         Ok(())
@@ -1287,11 +1328,15 @@ mod tests {
             size_kb: 4096,
             rss_kb: 2048,
             pss_kb: 1024,
+            pss_dirty_kb: 768,
             shared_clean_kb: 512,
             shared_dirty_kb: 256,
             private_clean_kb: 128,
             private_dirty_kb: 96,
+            referenced_kb: 1536,
             anonymous_kb: 48,
+            swap_kb: 32,
+            swap_pss_kb: 16,
             locked_kb: 24,
         };
 
@@ -1345,11 +1390,15 @@ mod tests {
                 "Size:           {:>8} kB\n\
                  Rss:            {:>8} kB\n\
                  Pss:            {:>8} kB\n\
+                 Pss_Dirty:      {:>8} kB\n\
                  Shared_Clean:   {:>8} kB\n\
                  Shared_Dirty:   {:>8} kB\n\
                  Private_Clean:  {:>8} kB\n\
                  Private_Dirty:  {:>8} kB\n\
+                 Referenced:     {:>8} kB\n\
                  Anonymous:      {:>8} kB\n\
+                 Swap:           {:>8} kB\n\
+                 SwapPss:        {:>8} kB\n\
                  KernelPageSize: {:>8} kB\n\
                  MMUPageSize:    {:>8} kB\n\
                  Locked:         {:>8} kB\n\
@@ -1357,11 +1406,15 @@ mod tests {
                 stats.size_kb,
                 stats.rss_kb,
                 stats.pss_kb,
+                stats.pss_dirty_kb,
                 stats.shared_clean_kb,
                 stats.shared_dirty_kb,
                 stats.private_clean_kb,
                 stats.private_dirty_kb,
+                stats.referenced_kb,
                 stats.anonymous_kb,
+                stats.swap_kb,
+                stats.swap_pss_kb,
                 page_size_kb,
                 page_size_kb,
                 stats.locked_kb,
@@ -1631,6 +1684,10 @@ mod tests {
                 assert!(content.contains("Size:"));
                 assert!(content.contains("Rss:                   0 kB"));
                 assert!(content.contains(&format!("Rss:            {page_kb:>8} kB")));
+                assert!(content.contains(&format!("Private_Dirty:  {page_kb:>8} kB")));
+                assert!(content.contains(&format!("Pss_Dirty:      {page_kb:>8} kB")));
+                assert!(content.contains("Swap:                  0 kB"));
+                assert!(content.contains("SwapPss:               0 kB"));
                 assert!(content.contains("VmFlags:"));
             },
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },

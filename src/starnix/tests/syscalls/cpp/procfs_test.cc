@@ -5082,6 +5082,259 @@ TEST(ProcfsMemoryStatsTest, MemoryStatsStayConsistentWhileMappingsChange) {
   EXPECT_EQ(churn_failures.load(), 0);
 }
 
+TEST_F(ProcTestBase, SmapsPrivateAnonAndForkCowAccounting) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  const size_t page_kb = page_size / 1024;
+  constexpr size_t kPages = 4;
+  const size_t map_size = kPages * page_size;
+
+  // Surround with PROT_NONE guard pages so neighboring anonymous VMAs cannot merge with `buf`.
+  auto guarded = test_helper::ScopedMMap::MMapAnon(map_size + (2 * page_size), PROT_NONE);
+  ASSERT_THAT(guarded, SyscallResultIsOk());
+  auto* buf = guarded->at<uint8_t>(page_size);
+  ASSERT_THAT(mprotect(buf, map_size, PROT_READ | PROT_WRITE), SyscallSucceeds());
+  std::memset(buf, 0x41, map_size);
+
+  auto parent_entry = FindMemoryMappingExt(buf);
+  ASSERT_TRUE(parent_entry.has_value());
+  EXPECT_EQ(parent_entry->rss, kPages * page_kb);
+  EXPECT_EQ(parent_entry->pss, kPages * page_kb);
+  EXPECT_EQ(parent_entry->pss_dirty, kPages * page_kb);
+  EXPECT_EQ(parent_entry->private_dirty, kPages * page_kb);
+  EXPECT_EQ(parent_entry->shared_dirty, 0u);
+  EXPECT_EQ(parent_entry->private_clean, 0u);
+  EXPECT_EQ(parent_entry->shared_clean, 0u);
+  EXPECT_EQ(parent_entry->referenced, kPages * page_kb);
+  EXPECT_EQ(parent_entry->anonymous, kPages * page_kb);
+
+  // Fork and verify `/proc/self/smaps` before touching any pages (exercising lazy-mapping
+  // materialization on Starnix), then modify 1 of the 4 pages in the child while the parent
+  // remains alive: 1 page becomes Private_Dirty and 3 pages remain CoW-shared (Shared_Dirty) with
+  // PSS = 1p + 3p / 2.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    auto pre_touch = FindMemoryMappingExt(buf);
+    ASSERT_TRUE(pre_touch.has_value());
+    EXPECT_EQ(pre_touch->rss, kPages * page_kb);
+    EXPECT_EQ(pre_touch->private_dirty, 0u);
+    EXPECT_EQ(pre_touch->shared_dirty, kPages * page_kb);
+    EXPECT_EQ(pre_touch->pss, (kPages * page_kb) / 2);
+    EXPECT_EQ(pre_touch->pss_dirty, pre_touch->pss);
+    EXPECT_EQ(pre_touch->anonymous, kPages * page_kb);
+
+    uint8_t sum = 0;
+    const volatile uint8_t* vbuf = buf;
+    for (size_t i = 0; i < kPages; ++i) {
+      sum += vbuf[i * page_size];
+    }
+    (void)sum;
+    buf[0] = 0x5A;
+
+    auto child_entry = FindMemoryMappingExt(buf);
+    ASSERT_TRUE(child_entry.has_value());
+    EXPECT_EQ(child_entry->rss, kPages * page_kb);
+    EXPECT_EQ(child_entry->private_dirty, page_kb);
+    EXPECT_EQ(child_entry->shared_dirty, 3 * page_kb);
+    EXPECT_EQ(child_entry->private_clean, 0u);
+    EXPECT_EQ(child_entry->shared_clean, 0u);
+    EXPECT_EQ(child_entry->pss, page_kb + ((3 * page_kb) / 2));
+    EXPECT_EQ(child_entry->pss_dirty, child_entry->pss);
+    EXPECT_EQ(child_entry->anonymous, kPages * page_kb);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(ProcTestBase, SmapsSharedAnonAndMlockPssAccounting) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  const size_t page_kb = page_size / 1024;
+  constexpr size_t kPages = 4;
+  const size_t map_size = kPages * page_size;
+
+  auto shared = test_helper::ScopedMMap::MMapAnon(map_size, PROT_READ | PROT_WRITE, MAP_SHARED);
+  ASSERT_THAT(shared, SyscallResultIsOk());
+  std::memset(shared->mapping(), 0x33, map_size);
+
+  const uintptr_t addr = shared->address();
+  auto unshared = FindMemoryMappingExt(addr);
+  ASSERT_TRUE(unshared.has_value());
+  EXPECT_EQ(unshared->rss, kPages * page_kb);
+  EXPECT_EQ(unshared->pss, kPages * page_kb);
+  EXPECT_EQ(unshared->pss_dirty, kPages * page_kb);
+  EXPECT_EQ(unshared->private_dirty, kPages * page_kb);
+  EXPECT_EQ(unshared->shared_dirty, 0u);
+  EXPECT_EQ(unshared->anonymous, 0u);
+
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define PROCFS_TEST_MLOCK_STUBBED_BY_SANITIZER 1
+#elifdef __has_feature
+#if __has_feature(address_sanitizer) || __has_feature(hwaddress_sanitizer) || \
+    __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+#define PROCFS_TEST_MLOCK_STUBBED_BY_SANITIZER 1
+#endif
+#endif
+
+#ifdef PROCFS_TEST_MLOCK_STUBBED_BY_SANITIZER
+#undef PROCFS_TEST_MLOCK_STUBBED_BY_SANITIZER
+  // Sanitizer runtimes on host stub out mlock() because page locking is incompatible with their
+  // virtual memory management. Skip only the mlock()/Locked checks here so host sanitizer builds
+  // retain coverage for the rest of procfs_test.
+  GTEST_SKIP() << "Sanitizer runtimes stub out mlock()";
+#else
+  // Lock while still unshared to verify single-process shadow-pin discounting (share_count 2 -> 1).
+  ASSERT_THAT(mlock(shared->mapping(), map_size), SyscallSucceeds());
+  auto locked_unshared = FindMemoryMappingExt(addr);
+  ASSERT_TRUE(locked_unshared.has_value());
+  EXPECT_EQ(locked_unshared->rss, kPages * page_kb);
+  EXPECT_EQ(locked_unshared->pss, kPages * page_kb);
+  EXPECT_EQ(locked_unshared->pss_dirty, kPages * page_kb);
+  EXPECT_EQ(locked_unshared->private_dirty, kPages * page_kb);
+  EXPECT_EQ(locked_unshared->shared_dirty, 0u);
+  EXPECT_EQ(locked_unshared->anonymous, 0u);
+  EXPECT_EQ(locked_unshared->locked, kPages * page_kb);
+
+  auto [signal_ready, wait_ready] = test_helper::MakeRendezvous();
+  auto [release_child, wait_release] = test_helper::MakeRendezvous();
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  helper.RunInForkedProcess(
+      [&, child_ready = std::move(signal_ready), child_hold = std::move(wait_release)] mutable {
+        wait_ready = {};
+        release_child = {};
+        auto* bytes = static_cast<volatile uint8_t*>(shared->mapping());
+        for (size_t i = 0; i < kPages; ++i) {
+          EXPECT_EQ(bytes[i * page_size], 0x33);
+        }
+        child_ready.poke();
+        child_hold.hold();
+      });
+  signal_ready = {};
+  wait_release = {};
+  wait_ready.hold();
+
+  auto two_proc = FindMemoryMappingExt(addr);
+  ASSERT_TRUE(two_proc.has_value());
+  EXPECT_EQ(two_proc->rss, kPages * page_kb);
+  EXPECT_EQ(two_proc->pss, (kPages * page_kb) / 2);
+  EXPECT_EQ(two_proc->pss_dirty, (kPages * page_kb) / 2);
+  EXPECT_EQ(two_proc->shared_dirty, kPages * page_kb);
+  EXPECT_EQ(two_proc->private_dirty, 0u);
+  EXPECT_EQ(two_proc->anonymous, 0u);
+  EXPECT_EQ(two_proc->locked, (kPages * page_kb) / 2);
+
+  release_child.poke();
+  EXPECT_TRUE(helper.WaitForChildren());
+#endif
+}
+
+TEST_F(ProcTestBase, SmapsMemfdAndAshmemAccounting) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  const size_t page_kb = page_size / 1024;
+
+  // Verify MAP_SHARED memfd and ashmem report dirty shmem with Anonymous == 0, while MAP_PRIVATE
+  // ashmem starts zero-filled and reports private anonymous dirty memory.
+  fbl::unique_fd mfd(test_helper::MemFdCreate("smaps_shared_memfd", 0));
+  ASSERT_TRUE(mfd.is_valid()) << strerror(errno);
+  ASSERT_THAT(ftruncate(mfd.get(), static_cast<off_t>(2 * page_size)), SyscallSucceeds());
+  auto mfd_map = test_helper::ScopedMMap::MMap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE,
+                                               MAP_SHARED, mfd.get(), 0);
+  ASSERT_THAT(mfd_map, SyscallResultIsOk());
+  mfd_map->as<uint8_t>()[0] = 0x11;
+  mfd_map->as<uint8_t>()[page_size] = 0x22;
+  auto mfd_entry = FindMemoryMappingExt(mfd_map->address());
+  ASSERT_TRUE(mfd_entry.has_value());
+  EXPECT_EQ(mfd_entry->rss, 2 * page_kb);
+  EXPECT_EQ(mfd_entry->pss, 2 * page_kb);
+  EXPECT_EQ(mfd_entry->pss_dirty, 2 * page_kb);
+  EXPECT_EQ(mfd_entry->private_dirty, 2 * page_kb);
+  EXPECT_EQ(mfd_entry->anonymous, 0u);
+
+  if (test_helper::IsStarnix()) {
+    ASSERT_THAT(access("/dev/ashmem", F_OK), SyscallSucceeds());
+  }
+  if (access("/dev/ashmem", F_OK) == 0) {
+    fbl::unique_fd ashmem(open("/dev/ashmem", O_RDWR));
+    ASSERT_TRUE(ashmem.is_valid()) << strerror(errno);
+    ASSERT_THAT(ioctl(ashmem.get(), ASHMEM_SET_SIZE, 2 * page_size), SyscallSucceeds());
+    auto ash_shared = test_helper::ScopedMMap::MMap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE,
+                                                    MAP_SHARED, ashmem.get(), 0);
+    ASSERT_THAT(ash_shared, SyscallResultIsOk());
+    ash_shared->as<uint8_t>()[0] = 0x31;
+    ash_shared->as<uint8_t>()[page_size] = 0x32;
+
+    auto ash_shared_entry = FindMemoryMappingExt(ash_shared->address());
+    ASSERT_TRUE(ash_shared_entry.has_value());
+    EXPECT_EQ(ash_shared_entry->rss, 2 * page_kb);
+    EXPECT_EQ(ash_shared_entry->pss_dirty, ash_shared_entry->pss);
+    EXPECT_EQ(ash_shared_entry->private_dirty, 2 * page_kb);
+    EXPECT_EQ(ash_shared_entry->anonymous, 0u);
+
+    auto ash_priv = test_helper::ScopedMMap::MMap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE,
+                                                  MAP_PRIVATE, ashmem.get(), 0);
+    ASSERT_THAT(ash_priv, SyscallResultIsOk());
+    auto* ash_priv_bytes = ash_priv->as<volatile uint8_t>();
+    EXPECT_EQ(ash_priv_bytes[0], 0u);
+    EXPECT_EQ(ash_priv_bytes[page_size], 0u);
+    ash_priv_bytes[0] = 0x41;
+    ash_priv_bytes[page_size] = 0x42;
+
+    auto ash_priv_entry = FindMemoryMappingExt(ash_priv->address());
+    ASSERT_TRUE(ash_priv_entry.has_value());
+    EXPECT_EQ(ash_priv_entry->rss, 2 * page_kb);
+    EXPECT_EQ(ash_priv_entry->pss, 2 * page_kb);
+    EXPECT_EQ(ash_priv_entry->pss_dirty, 2 * page_kb);
+    EXPECT_EQ(ash_priv_entry->private_dirty, 2 * page_kb);
+    EXPECT_EQ(ash_priv_entry->anonymous, 2 * page_kb);
+  }
+}
+
+TEST_F(ProcTestBase, SmapsPrivateFileCowAccounting) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  const size_t page_kb = page_size / 1024;
+
+  // Intentionally covers the pager-backed private file CoW path: on Starnix `/proc/self/exe` is
+  // served from a pager-backed package blob (`PAGER_BACKED`), so Zircon reports only CoW-modified
+  // pages in `committed_bytes` before and after fork (including when `mprotect(PROT_READ)` precedes
+  // fork). Non-pager writable private file forks are a known limitation tracked in
+  // https://fxbug.dev/322874967; if this test binary is ever served from a non-pager filesystem on
+  // Starnix, the post-fork assertions below will fail for that reason.
+  fbl::unique_fd exe_fd(open((proc_path() + "/self/exe").c_str(), O_RDONLY));
+  ASSERT_TRUE(exe_fd.is_valid()) << strerror(errno);
+  auto priv_map = test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                                MAP_PRIVATE, exe_fd.get(), 0);
+  ASSERT_THAT(priv_map, SyscallResultIsOk());
+  auto* priv_byte = priv_map->as<volatile uint8_t>();
+  const uint8_t orig = *priv_byte;
+  *priv_byte = static_cast<uint8_t>(orig ^ 0xffu);
+
+  auto pre_fork = FindMemoryMappingExt(priv_map->address());
+  ASSERT_TRUE(pre_fork.has_value());
+  EXPECT_EQ(pre_fork->rss, page_kb);
+  EXPECT_EQ(pre_fork->pss, page_kb);
+  EXPECT_EQ(pre_fork->pss_dirty, pre_fork->pss);
+  EXPECT_EQ(pre_fork->private_dirty, page_kb);
+  EXPECT_EQ(pre_fork->shared_dirty, 0u);
+  EXPECT_EQ(pre_fork->anonymous, page_kb);
+
+  // Fork while writable (CoW clone) and while read-only (shared CoW VMO across address spaces).
+  for (bool make_ro : {false, true}) {
+    if (make_ro) {
+      ASSERT_THAT(mprotect(priv_map->mapping(), page_size, PROT_READ), SyscallSucceeds());
+    }
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      auto child_entry = FindMemoryMappingExt(priv_map->address());
+      ASSERT_TRUE(child_entry.has_value());
+      EXPECT_EQ(child_entry->rss, page_kb);
+      EXPECT_EQ(child_entry->pss, page_kb / 2);
+      EXPECT_EQ(child_entry->pss_dirty, child_entry->pss);
+      EXPECT_EQ(child_entry->shared_dirty, page_kb);
+      EXPECT_EQ(child_entry->private_dirty, 0u);
+      EXPECT_EQ(child_entry->anonymous, page_kb);
+    });
+    EXPECT_TRUE(helper.WaitForChildren());
+  }
+}
+
 TEST_F(ProcTest, DeviceTreeSymlinkMatchesSysfs) {
   if (access("/sys/firmware/devicetree/base", F_OK) == 0) {
     struct stat st{};
