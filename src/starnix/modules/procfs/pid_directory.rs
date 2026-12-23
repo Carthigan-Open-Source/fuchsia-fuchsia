@@ -2802,7 +2802,7 @@ mod tests {
     };
     use assert_matches::assert_matches;
     use fs_args::MountParams;
-    use starnix_core::device::terminal::{TerminalSide, TtyState};
+    use starnix_core::device::terminal::TtyState;
     use starnix_core::mm::memory::MemoryObject;
     use starnix_core::mm::{
         DesiredAddress, DumpPolicy, MappingName, MappingOptions, ProtectionFlags,
@@ -4346,7 +4346,7 @@ mod tests {
             let leader = create_task(current_task.kernel(), "leader");
             leader
                 .thread_group()
-                .set_controlling_terminal(&leader, &terminal, TerminalSide::Replica, false, true)
+                .set_controlling_terminal(&leader, &terminal, false, true)
                 .expect("set_controlling_terminal");
 
             let child = leader.clone_task_for_test(0, Some(SIGCHLD));

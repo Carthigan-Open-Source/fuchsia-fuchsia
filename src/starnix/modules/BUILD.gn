@@ -40,6 +40,7 @@ group("tests") {
     "procfs:tests",
     "remote_block_device:tests",
     "selinuxfs:tests",
+    "serial:tests",
     "signalfd:tests",
     "socket_qipcrtr:tests",
     "socket_syscalls:tests",

@@ -192,45 +192,53 @@ TEST_F(Pty, SIGWINCH) {
   });
 }
 
-ssize_t FullRead(int fd, char* buf, size_t count) {
-  ssize_t result = 0;
-  while (count > 0) {
-    ssize_t read_result = read(fd, buf, count);
-    if (read_result == -1) {
-      if (errno == EAGAIN) {
-        break;
-      }
-      return -1;
-    }
-    buf += read_result;
-    count -= read_result;
-    result += read_result;
+void ReadExact(int fd, char* buf, size_t count) {
+  size_t total = 0;
+  while (total < count) {
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, 5000)), SyscallSucceedsWithValue(1));
+    ssize_t n = HANDLE_EINTR(read(fd, buf + total, count - total));
+    ASSERT_THAT(n, SyscallSucceeds());
+    ASSERT_GT(n, 0);
+    total += static_cast<size_t>(n);
   }
-  return result;
 }
 
 TEST_F(Pty, OpenDevTTY) {
   test_helper::ForkHelper helper;
 
   helper.RunInForkedProcess([&] {
+    test_helper::ScopedSigAction ignore_sighup(SIGHUP, SIG_IGN);
     // Create a new session here, and associate it with the new terminal.
     SAFE_SYSCALL(setsid());
 
-    int main_terminal = OpenMainTerminal(O_NONBLOCK);
-    SAFE_SYSCALL(ioctl(main_terminal, TIOCSCTTY, 0));
+    fbl::unique_fd main_terminal(OpenMainTerminal(O_NONBLOCK));
+    SAFE_SYSCALL(ioctl(main_terminal.get(), TIOCSCTTY, 0));
 
-    SAFE_SYSCALL(open("/dev/tty", O_RDWR));
-    int other_terminal = SAFE_SYSCALL(open("/dev/tty", O_RDWR));
+    fbl::unique_fd first_tty(SAFE_SYSCALL(open("/dev/tty", O_RDWR)));
+    fbl::unique_fd other_terminal(SAFE_SYSCALL(open("/dev/tty", O_RDWR)));
     struct stat stats;
-    SAFE_SYSCALL(fstat(other_terminal, &stats));
+    SAFE_SYSCALL(fstat(other_terminal.get(), &stats));
 
     ASSERT_EQ(major(stats.st_rdev), 5u);
     ASSERT_EQ(minor(stats.st_rdev), 0u);
 
-    ASSERT_EQ(write(other_terminal, "h\n", 2), 2);
-    char buf[20];
-    ASSERT_EQ(FullRead(main_terminal, buf, 20), 3);
+    // TIOCSCTTY on the main side selects the replica side as the controlling
+    // terminal, so /dev/tty is a replica fd (TIOCGPTN fails with ENOTTY).
+    unsigned int ptn = 0;
+    EXPECT_THAT(ioctl(other_terminal.get(), TIOCGPTN, &ptn), SyscallFailsWithErrno(ENOTTY));
+
+    // Writes to /dev/tty (replica) are readable from main_terminal.
+    ASSERT_EQ(write(other_terminal.get(), "h\n", 2), 2);
+    char buf[20] = {};
+    ASSERT_NO_FATAL_FAILURE(ReadExact(main_terminal.get(), buf, 3));
     ASSERT_EQ(strncmp(buf, "h\r\n", 3), 0);
+
+    // Writes to main_terminal are readable from /dev/tty (replica).
+    ASSERT_EQ(write(main_terminal.get(), "in\n", 3), 3);
+    char replica_buf[20] = {};
+    ASSERT_NO_FATAL_FAILURE(ReadExact(other_terminal.get(), replica_buf, 3));
+    ASSERT_EQ(strncmp(replica_buf, "in\n", 3), 0);
   });
 }
 
@@ -238,15 +246,123 @@ TEST_F(Pty, RedundantTIOCSCTTY) {
   test_helper::ForkHelper helper;
 
   helper.RunInForkedProcess([&] {
+    test_helper::ScopedSigAction ignore_sighup(SIGHUP, SIG_IGN);
     // Create a new session here, and associate it with the new terminal.
     SAFE_SYSCALL(setsid());
-    int main_terminal = OpenMainTerminal();
+    fbl::unique_fd main_terminal(OpenMainTerminal());
+    fbl::unique_fd replica_terminal(
+        SAFE_SYSCALL(open(ptsname(main_terminal.get()), O_RDWR | O_NOCTTY)));
 
-    // First call to TIOCSCTTY should succeed.
-    SAFE_SYSCALL(ioctl(main_terminal, TIOCSCTTY, 0));
+    // First call to TIOCSCTTY on main should succeed.
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
 
-    // Second call to TIOCSCTTY on the same terminal should also succeed (noop).
-    SAFE_SYSCALL(ioctl(main_terminal, TIOCSCTTY, 0));
+    // Redundant TIOCSCTTY on main and replica should succeed (no-op).
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+    ASSERT_THAT(ioctl(replica_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+
+    // Detach via replica and verify the reverse order (replica -> main).
+    ASSERT_THAT(ioctl(replica_terminal.get(), TIOCNOTTY, 0), SyscallSucceeds());
+    ASSERT_THAT(ioctl(replica_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+    ASSERT_THAT(ioctl(replica_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+  });
+}
+
+TEST_F(Pty, MainCloseWithDevTtyOpen) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    test_helper::ScopedSigAction ignore_sighup(SIGHUP, SIG_IGN);
+    SAFE_SYSCALL(setsid());
+
+    fbl::unique_fd main_terminal(OpenMainTerminal());
+    std::string replica_path = ptsname(main_terminal.get());
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+
+    fbl::unique_fd tty_fd(SAFE_SYSCALL(open("/dev/tty", O_RDWR)));
+    unsigned int ptn = 0;
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCGPTN, &ptn), SyscallFailsWithErrno(ENOTTY));
+
+    // Closing the main PTY while /dev/tty remains open must release the main
+    // side: /dev/pts/<id> disappears, /dev/tty observes hangup/EIO, and
+    // subsequent opens of /dev/tty fail with ENXIO.
+    main_terminal.reset();
+
+    struct stat st = {};
+    EXPECT_THAT(stat(replica_path.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+    EXPECT_THAT(open(replica_path.c_str(), O_RDWR | O_NOCTTY), SyscallFailsWithErrno(ENOENT));
+
+    struct pollfd pfd = {.fd = tty_fd.get(), .events = POLLIN | POLLOUT};
+    ASSERT_EQ(SAFE_SYSCALL(poll(&pfd, 1, 0)), 1);
+    EXPECT_NE(static_cast<unsigned int>(pfd.revents) & static_cast<unsigned int>(POLLHUP), 0u);
+
+    pid_t pgid = 0;
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCGPGRP, &pgid), SyscallFailsWithErrno(EIO));
+    pid_t sid = 0;
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCGSID, &sid), SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCNOTTY, 0), SyscallFailsWithErrno(EIO));
+    pgid = getpid();
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCSPGRP, &pgid), SyscallFailsWithErrno(ENOTTY));
+    int available = 0;
+    EXPECT_THAT(ioctl(tty_fd.get(), FIONREAD, &available), SyscallFailsWithErrno(EIO));
+    struct termios termios = {};
+    EXPECT_THAT(ioctl(tty_fd.get(), TCGETS, &termios), SyscallFailsWithErrno(EIO));
+    struct winsize ws = {};
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCGWINSZ, &ws), SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(open("/dev/tty", O_RDWR), SyscallFailsWithErrno(ENXIO));
+  });
+}
+
+TEST_F(Pty, TIOCNOTTYRejectsMainFd) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    test_helper::ScopedSigAction ignore_sighup(SIGHUP, SIG_IGN);
+    SAFE_SYSCALL(setsid());
+
+    fbl::unique_fd main_terminal(OpenMainTerminal());
+    fbl::unique_fd replica_terminal(
+        SAFE_SYSCALL(open(ptsname(main_terminal.get()), O_RDWR | O_NOCTTY)));
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+
+    // TIOCNOTTY on the main side fails with ENOTTY even when TIOCSCTTY was
+    // invoked on main_terminal.
+    EXPECT_THAT(ioctl(main_terminal.get(), TIOCNOTTY, 0), SyscallFailsWithErrno(ENOTTY));
+
+    // Controlling terminal remains attached and can be detached via /dev/tty.
+    fbl::unique_fd tty_fd(SAFE_SYSCALL(open("/dev/tty", O_RDWR)));
+    ASSERT_THAT(ioctl(tty_fd.get(), TIOCNOTTY, 0), SyscallSucceeds());
+    EXPECT_THAT(open("/dev/tty", O_RDWR), SyscallFailsWithErrno(ENXIO));
+    tty_fd.reset();
+
+    // Re-attach via replica; TIOCNOTTY still fails on main and succeeds on replica.
+    ASSERT_THAT(ioctl(replica_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+    EXPECT_THAT(ioctl(main_terminal.get(), TIOCNOTTY, 0), SyscallFailsWithErrno(ENOTTY));
+    ASSERT_THAT(ioctl(replica_terminal.get(), TIOCNOTTY, 0), SyscallSucceeds());
+    EXPECT_THAT(open("/dev/tty", O_RDWR), SyscallFailsWithErrno(ENXIO));
+  });
+}
+
+TEST_F(Pty, LockedPtyDevTtyReturnsEIO) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    test_helper::ScopedSigAction ignore_sighup(SIGHUP, SIG_IGN);
+    SAFE_SYSCALL(setsid());
+
+    fbl::unique_fd main_terminal(SAFE_SYSCALL(posix_openpt(O_RDWR | O_NOCTTY)));
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+
+    // Opening /dev/tty on a locked PTY fails with EIO until unlocked.
+    EXPECT_THAT(open("/dev/tty", O_RDWR), SyscallFailsWithErrno(EIO));
+
+    int unlock = 0;
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+    fbl::unique_fd tty_fd(SAFE_SYSCALL(open("/dev/tty", O_RDWR)));
+
+    int lock = 1;
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSPTLCK, &lock), SyscallSucceeds());
+    EXPECT_THAT(open("/dev/tty", O_RDWR), SyscallFailsWithErrno(EIO));
   });
 }
 
@@ -744,16 +860,6 @@ class DevPtsCredsTest : public testing::Test {
 
     *main_fd_out = std::move(main_fd);
     *pty_id_out = pty_id;
-  }
-
-  static void ReadExact(int fd, char* buf, size_t len) {
-    size_t total = 0;
-    while (total < len) {
-      ssize_t n = HANDLE_EINTR(read(fd, buf + total, len - total));
-      ASSERT_THAT(n, SyscallSucceeds());
-      ASSERT_GT(n, 0);
-      total += static_cast<size_t>(n);
-    }
   }
 
   static void OpenMainAndStatReplica(int dir_fd, fbl::unique_fd* main_fd_out,
@@ -1257,14 +1363,12 @@ TEST_F(DevPtsCredsTest, LiveChmodZeroNotBypassedByNonCanonicalAlias) {
   ASSERT_TRUE(helper.WaitForChildren());
 }
 
-// Verifies that after unlocking the PTY, setting the main fd as controlling
-// terminal, and reopening via /dev/tty, closing the original main fd removes
-// the replica entry on Linux (where /dev/tty opens the replica side) and
-// preserves its chmod and chown metadata without resetting to defaults on
-// Starnix (where /dev/tty holds the main side open). Closing /dev/tty removes
-// any remaining entry, and reusing the PTY index starts with fresh default
-// metadata.
-TEST_F(DevPtsCredsTest, ReplicaDoesNotResetMetadataAfterDevTtyMainReopen) {
+// Verifies that after unlocking the PTY, calling TIOCSCTTY on the main fd, and
+// opening /dev/tty (which opens the replica side), modifying replica metadata
+// persists while the main fd is open, closing the main fd removes the replica
+// entry (ENOENT) and hangs up /dev/tty, and reusing the PTY index starts with
+// fresh default metadata.
+TEST_F(DevPtsCredsTest, ReplicaMetadataAndCleanupWithDevTtyOpen) {
   SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_CHOWN}));
   if (!test_helper::IsStarnix() && access("/dev/tty", F_OK) == -1) {
     GTEST_SKIP() << "/dev/tty not available, skipping...";
@@ -1290,28 +1394,33 @@ TEST_F(DevPtsCredsTest, ReplicaDoesNotResetMetadataAfterDevTtyMainReopen) {
     ASSERT_THAT(ioctl(main_fd.get(), TIOCSCTTY, 0), SyscallSucceeds());
     fbl::unique_fd tty_fd(open("/dev/tty", O_RDWR));
     ASSERT_THAT(tty_fd.get(), SyscallSucceeds());
+    unsigned int ptn = 0;
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCGPTN, &ptn), SyscallFailsWithErrno(ENOTTY));
 
     ASSERT_THAT(fchmodat(pts.fd(), replica_name.c_str(), 0640, 0), SyscallSucceeds());
     ASSERT_THAT(fchownat(pts.fd(), replica_name.c_str(), 1000, 2001, 0), SyscallSucceeds());
 
-    // TODO(https://fxbug.dev/600042174): On Linux, TIOCSCTTY on the main fd
-    // makes the replica the controlling tty so /dev/tty opens the replica side
-    // and closing the original main fd removes the entry (ENOENT). Starnix
-    // currently attaches TerminalSide::Main and opens the main side via
-    // /dev/tty, keeping the replica visible with its metadata preserved.
+    struct stat updated_st = {};
+    ASSERT_THAT(fstatat(pts.fd(), replica_name.c_str(), &updated_st, 0), SyscallSucceeds());
+    EXPECT_EQ(updated_st.st_mode & 07777u, 0640u);
+    EXPECT_EQ(updated_st.st_uid, 1000u);
+    EXPECT_EQ(updated_st.st_gid, 2001u);
+
+    // Close the main fd while /dev/tty remains open. Because /dev/tty opens
+    // the replica side, closing the main fd removes the replica entry, hangs up
+    // /dev/tty, and disassociates the controlling terminal.
     main_fd.reset();
     struct stat after_main_close = {};
-    if (test_helper::IsStarnix()) {
-      ASSERT_THAT(fstatat(pts.fd(), replica_name.c_str(), &after_main_close, 0), SyscallSucceeds());
-      EXPECT_EQ(after_main_close.st_mode & 07777u, 0640u);
-      EXPECT_EQ(after_main_close.st_uid, 1000u);
-      EXPECT_EQ(after_main_close.st_gid, 2001u);
-    } else {
-      EXPECT_THAT(fstatat(pts.fd(), replica_name.c_str(), &after_main_close, 0),
-                  SyscallFailsWithErrno(ENOENT));
-    }
+    EXPECT_THAT(fstatat(pts.fd(), replica_name.c_str(), &after_main_close, 0),
+                SyscallFailsWithErrno(ENOENT));
+    struct pollfd pfd = {.fd = tty_fd.get(), .events = POLLIN | POLLOUT};
+    ASSERT_EQ(SAFE_SYSCALL(poll(&pfd, 1, 0)), 1);
+    EXPECT_NE(static_cast<unsigned int>(pfd.revents) & static_cast<unsigned int>(POLLHUP), 0u);
+    pid_t pgid = 0;
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCGPGRP, &pgid), SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(open("/dev/tty", O_RDWR), SyscallFailsWithErrno(ENXIO));
 
-    // Close /dev/tty; any remaining replica entry must disappear.
+    // Close /dev/tty; replica entry remains absent.
     tty_fd.reset();
     struct stat after_tty_close = {};
     EXPECT_THAT(fstatat(pts.fd(), replica_name.c_str(), &after_tty_close, 0),

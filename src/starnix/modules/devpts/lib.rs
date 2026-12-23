@@ -7,7 +7,7 @@
 use starnix_core::device::DeviceMode;
 use starnix_core::device::kobject::DeviceMetadata;
 pub use starnix_core::device::terminal::DEVPTS_COUNT;
-use starnix_core::device::terminal::{Terminal, TerminalSide, TtyState, get_device_type_for_pts};
+use starnix_core::device::terminal::{Terminal, TtyState, get_device_type_for_pts};
 use starnix_core::fs::sysfs::build_device_directory;
 use starnix_core::mm::MemoryAccessorExt;
 use starnix_core::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, Waiter};
@@ -310,21 +310,14 @@ fn open_dev_pts_device(
             };
             Ok(Box::new(DevPtmxFile {
                 terminal,
-                replica: Some(DevPtmxReplica { entry: replica_dir_entry, fs }),
+                replica: DevPtmxReplica { entry: replica_dir_entry, fs },
             }))
         }
         // /dev/tty
         DeviceId::TTY => {
             let controlling_terminal = current_task.thread_group().controlling_terminal();
             if let Some(controlling_terminal) = controlling_terminal {
-                match controlling_terminal.side {
-                    TerminalSide::Main => {
-                        Ok(Box::new(DevPtmxFile::new(controlling_terminal.terminal)?))
-                    }
-                    TerminalSide::Replica => {
-                        Ok(Box::new(TtyFile::new(controlling_terminal.terminal)?))
-                    }
-                }
+                Ok(Box::new(TtyFile::new(controlling_terminal.terminal)?))
             } else {
                 error!(ENXIO)
             }
@@ -344,12 +337,9 @@ fn open_dev_pts_device(
                 return error!(EIO);
             };
             let terminal = replica.terminal.upgrade().ok_or_else(|| errno!(EIO))?;
-            // Reject mismatched device IDs, dead directory entries, or locked terminals before
-            // opening the replica side.
-            if terminal.device() != id
-                || node.entry.is_dead()
-                || terminal.read().line_discipline.locked
-            {
+            // Reject mismatched device IDs or dead directory entries before opening the replica
+            // side (`TtyFile::new` atomically rejects closed or locked terminals).
+            if terminal.device() != id || node.entry.is_dead() {
                 return error!(EIO);
             }
             let file = TtyFile::new(terminal.clone()).map_err(|_| errno!(EIO))?;
@@ -359,7 +349,6 @@ fn open_dev_pts_device(
                 let _ = current_task.thread_group().set_controlling_terminal(
                     current_task,
                     &terminal,
-                    TerminalSide::Replica,
                     false, /* steal */
                     flags.can_read(),
                 );
@@ -381,20 +370,11 @@ struct DevPtmxReplica {
 struct DevPtmxFile {
     terminal: Arc<Terminal>,
 
-    /// Replica entry in the `devpts` instance, used to implement `TIOCGPTPEER` when opened via
-    /// `/dev/ptmx` or `/dev/pts/ptmx`. `None` if opened via `/dev/tty` redirecting to the main
-    /// terminal, where `TIOCGPTPEER` is unsupported.
+    /// Replica entry in the `devpts` instance, used to implement `TIOCGPTPEER`.
     ///
     /// Stored without an `ActiveMount` so that opening a sibling `/dev/ptmx` device node does not
     /// pin the `/dev/pts` mount against unmounting, matching Linux.
-    replica: Option<DevPtmxReplica>,
-}
-
-impl DevPtmxFile {
-    pub fn new(terminal: Arc<Terminal>) -> Result<Self, Errno> {
-        terminal.try_main_open()?;
-        Ok(Self { terminal, replica: None })
-    }
+    replica: DevPtmxReplica,
 }
 
 impl FileOps for DevPtmxFile {
@@ -482,9 +462,7 @@ impl FileOps for DevPtmxFile {
                 Ok(SUCCESS)
             }
             TIOCGPTPEER => {
-                let Some(replica) = &self.replica else {
-                    return error!(ENOTTY);
-                };
+                let replica = &self.replica;
 
                 // Reuse the parent `devpts` mount when the opened node sits directly under a
                 // matching `devpts` root (including after escaping a single-file bind mount);
@@ -600,6 +578,11 @@ impl FileOps for TtyFile {
         request: u32,
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
+        // After the main side closes, the replica is hung up: Linux returns ENOTTY for TIOCSPGRP
+        // and EIO for all other TTY ioctls.
+        if self.terminal.read().is_main_closed() {
+            return if request == TIOCSPGRP { error!(ENOTTY) } else { error!(EIO) };
+        }
         shared_ioctl(&self.terminal, false, file, current_task, request, arg)
     }
 }
@@ -616,30 +599,37 @@ fn shared_ioctl(
     let user_addr = UserAddress::from(arg);
     match request {
         FIONREAD => {
-            // Get the main terminal available bytes for reading.
-            let value = terminal.read().get_available_read_size(is_main) as u32;
+            // Get the available bytes for reading.
+            let value = {
+                let terminal = terminal.read();
+                if !is_main && terminal.is_main_closed() {
+                    return error!(EIO);
+                }
+                terminal.get_available_read_size(is_main) as u32
+            };
             current_task.write_object(UserRef::<u32>::new(user_addr), &value)?;
             Ok(SUCCESS)
         }
         TIOCSCTTY => {
-            // Make the given terminal the controlling terminal of the calling process.
+            // Make the given terminal the controlling terminal of the calling process. Even when
+            // invoked on the main side, the replica side is the controlling terminal (matching
+            // Linux).
             let steal = bool::from(arg);
             current_task.thread_group().set_controlling_terminal(
                 current_task,
                 terminal,
-                TerminalSide::from(is_main),
                 steal,
                 file.can_read(),
             )?;
             Ok(SUCCESS)
         }
         TIOCNOTTY => {
-            // Release the controlling terminal.
-            current_task.thread_group().release_controlling_terminal(
-                current_task,
-                terminal,
-                TerminalSide::from(is_main),
-            )?;
+            // Only the replica/terminal side can be the controlling terminal, so calling
+            // TIOCNOTTY on the main side always fails with ENOTTY.
+            if is_main {
+                return error!(ENOTTY);
+            }
+            current_task.thread_group().release_controlling_terminal(current_task, terminal)?;
             Ok(SUCCESS)
         }
         TIOCGPGRP => {
@@ -850,20 +840,15 @@ fn shared_ioctl(
             error!(ENOSYS)
         }
         TIOCGSID => {
-            if !is_main
-                && !current_task
-                    .thread_group()
-                    .controlling_terminal()
-                    .as_ref()
-                    .is_some_and(|ct| std::ptr::eq(terminal, Arc::as_ptr(&ct.terminal)))
-            {
-                return error!(ENOTTY);
-            }
-            let sid = terminal
-                .read()
-                .controlling_session()
-                .map(|sid| sid.id)
-                .ok_or_else(|| errno!(ENOTTY))?;
+            let sid = if is_main {
+                terminal
+                    .read()
+                    .controlling_session()
+                    .map(|sid| sid.id)
+                    .ok_or_else(|| errno!(ENOTTY))?
+            } else {
+                current_task.thread_group().get_controlling_session_id(terminal)?
+            };
             current_task.write_object(UserRef::<pid_t>::new(user_addr), &sid)?;
             Ok(SUCCESS)
         }
@@ -1186,21 +1171,79 @@ mod tests {
                 set_controlling_terminal(task, &ptmx, false).expect("set_controlling_terminal");
                 let tty =
                     open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).expect("tty");
-                // Check that tty is the main terminal by calling the ioctl TIOCGPTN and checking it is
-                // has the same result as on ptmx.
+                // TIOCSCTTY on ptmx selects the replica side as the controlling terminal, so
+                // /dev/tty opens TtyFile rather than DevPtmxFile (TIOCGPTN returns ENOTTY).
+                assert_eq!(ioctl::<i32>(task, &tty, TIOCGPTN, &0), error!(ENOTTY));
+
+                // Verify bidirectional I/O between ptmx (main) and /dev/tty (replica).
                 assert_eq!(
-                    ioctl::<i32>(task, &tty, TIOCGPTN, &0),
-                    ioctl::<i32>(task, &ptmx, TIOCGPTN, &0)
+                    ptmx.write(task, &mut VecInputBuffer::new(b"hi\n")).expect("write ptmx"),
+                    3
+                );
+                let mut tty_buf = VecOutputBuffer::new(16);
+                assert_eq!(tty.read(task, &mut tty_buf).expect("read tty"), 3);
+                assert_eq!(tty_buf.data(), b"hi\n");
+                // Drain the echoed line from ptmx, then verify replica -> main writes.
+                let mut echo_buf = VecOutputBuffer::new(16);
+                assert_eq!(ptmx.read(task, &mut echo_buf).expect("read echo"), 4);
+                assert_eq!(echo_buf.data(), b"hi\r\n");
+                assert_eq!(
+                    tty.write(task, &mut VecInputBuffer::new(b"ok\n")).expect("write tty"),
+                    3
+                );
+                let mut main_buf = VecOutputBuffer::new(16);
+                assert_eq!(ptmx.read(task, &mut main_buf).expect("read ptmx"), 4);
+                assert_eq!(main_buf.data(), b"ok\r\n");
+
+                // TIOCNOTTY on the main side fails with ENOTTY and leaves the controlling
+                // terminal attached.
+                assert_eq!(ioctl::<i32>(task, &ptmx, TIOCNOTTY, &0), error!(ENOTTY));
+                assert!(task.thread_group().controlling_terminal().is_some());
+
+                // Redundant TIOCSCTTY on the replica after main succeeds.
+                let pts = open_file(task, &fs, "0".into()).expect("open file");
+                set_controlling_terminal(task, &pts, false)
+                    .expect("redundant TIOCSCTTY on replica after main");
+
+                // Detach via /dev/tty.
+                ioctl::<i32>(task, &tty, TIOCNOTTY, &0).expect("detach terminal via /dev/tty");
+                assert!(task.thread_group().controlling_terminal().is_none());
+                assert_eq!(
+                    open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).map(|_| ()),
+                    error!(ENXIO)
                 );
 
-                // Detach the controlling terminal.
-                ioctl::<i32>(task, &ptmx, TIOCNOTTY, &0).expect("detach terminal");
-                let pts = open_file(task, &fs, "0".into()).expect("open file");
+                // Re-attach via replica, confirm redundant TIOCSCTTY on main succeeds, TIOCNOTTY
+                // on main still fails with ENOTTY, and /dev/tty opens the replica.
                 set_controlling_terminal(task, &pts, false).expect("set_controlling_terminal");
+                set_controlling_terminal(task, &ptmx, false)
+                    .expect("redundant TIOCSCTTY on main after replica");
+                assert_eq!(ioctl::<i32>(task, &ptmx, TIOCNOTTY, &0), error!(ENOTTY));
                 let tty =
                     open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).expect("tty");
-                // TIOCGPTN is not implemented on replica terminals
-                assert!(ioctl::<i32>(task, &tty, TIOCGPTN, &0).is_err());
+                assert_eq!(ioctl::<i32>(task, &tty, TIOCGPTN, &0), error!(ENOTTY));
+                ioctl::<i32>(task, &pts, TIOCNOTTY, &0).expect("detach terminal via replica");
+                assert!(task.thread_group().controlling_terminal().is_none());
+
+                // TIOCSCTTY on a locked ptmx succeeds, while opening /dev/tty fails with EIO
+                // until unlocked (and fails with EIO again if re-locked).
+                let locked_ptmx =
+                    open_file_with_flags(task, &fs, "ptmx".into(), OpenFlags::RDWR).expect("ptmx2");
+                set_controlling_terminal(task, &locked_ptmx, false)
+                    .expect("TIOCSCTTY on locked ptmx");
+                assert_eq!(
+                    open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).map(|_| ()),
+                    error!(EIO)
+                );
+                ioctl::<i32>(task, &locked_ptmx, TIOCSPTLCK, &0).expect("unlock ptmx2");
+                let _unlocked_tty =
+                    open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR)
+                        .expect("open /dev/tty after unlock");
+                ioctl::<i32>(task, &locked_ptmx, TIOCSPTLCK, &1).expect("relock ptmx2");
+                assert_eq!(
+                    open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).map(|_| ()),
+                    error!(EIO)
+                );
             },
             KernelFeatures { devtmpfs: true, ..Default::default() },
         )
@@ -1327,51 +1370,45 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_main_close_after_fs_dropped_does_not_panic() {
-        spawn_kernel_with_features_and_run(
-            async |task| {
-                let kernel = task.kernel();
-                tty_device_init(kernel).expect("tty_device_init");
-                let fs = new_pts_fs(task);
-                let weak_fs = Arc::downgrade(&fs);
-                let root_entry = Arc::clone(fs.root());
-                let devfs = DevTmpFs::from_kernel(kernel);
+        spawn_kernel_and_run(async |task| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+            let fs = new_pts_fs(task);
+            let weak_fs = Arc::downgrade(&fs);
+            let root_entry = Arc::clone(fs.root());
 
-                let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
-                set_controlling_terminal(task, &ptmx, false).expect("set_controlling_terminal");
-                let terminal = task
-                    .thread_group()
-                    .controlling_terminal()
-                    .expect("controlling_terminal")
-                    .terminal;
-                let tty =
-                    open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).expect("tty");
+            let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
+            set_controlling_terminal(task, &ptmx, false).expect("set_controlling_terminal");
+            let terminal =
+                task.thread_group().controlling_terminal().expect("controlling_terminal").terminal;
+            // Acquire an extra main reference directly to simulate a main holder that does not
+            // pin `FileSystemHandle` (such as `SerialDevice`).
+            terminal.try_main_open().expect("second main open");
 
-                // Flush `ptmx` first, then look up and retain an anonymous replica handle (which
-                // does not pin `FileSystem`) before dropping `fs` so `"0"` is cached under
-                // `dev_pts_root` when `tty` closes.
-                std::mem::drop(ptmx);
-                task.trigger_delayed_releaser();
-                let replica = lookup_node(task, &fs, "0".into()).expect("lookup replica");
+            // Drop `ptmx` first, then look up and retain an anonymous replica handle (which does
+            // not pin `FileSystem`) before dropping `fs` so `"0"` is cached under `dev_pts_root`
+            // when the final `main_close` runs.
+            std::mem::drop(ptmx);
+            task.trigger_delayed_releaser();
+            let replica = lookup_node(task, &fs, "0".into()).expect("lookup replica");
 
-                std::mem::drop(fs);
-                task.trigger_delayed_releaser();
-                assert!(weak_fs.upgrade().is_none());
-                assert!(root_entry.lookup_cached_child("0".into()).is_some());
-                assert!(!terminal.read().is_main_closed());
+            std::mem::drop(fs);
+            task.trigger_delayed_releaser();
+            assert!(weak_fs.upgrade().is_none());
+            assert!(root_entry.lookup_cached_child("0".into()).is_some());
+            assert!(!terminal.read().is_main_closed());
 
-                // Closing `tty` without a live `FileSystem` must still close the line discipline,
-                // disassociate the controlling session, and skip removal without panicking.
-                std::mem::drop(tty);
-                task.trigger_delayed_releaser();
-                assert!(terminal.read().is_main_closed());
-                assert!(task.thread_group().controlling_terminal().is_none());
+            // Final `main_close` without a live `FileSystem` must still close the line discipline,
+            // disassociate the controlling session, and skip removal without panicking.
+            terminal.main_close();
+            task.trigger_delayed_releaser();
+            assert!(terminal.read().is_main_closed());
+            assert!(task.thread_group().controlling_terminal().is_none());
 
-                std::mem::drop(replica);
-                std::mem::drop(root_entry);
-                task.trigger_delayed_releaser();
-            },
-            KernelFeatures { devtmpfs: true, ..Default::default() },
-        )
+            std::mem::drop(replica);
+            std::mem::drop(root_entry);
+            task.trigger_delayed_releaser();
+        })
         .await;
     }
 
@@ -1482,12 +1519,14 @@ mod tests {
                     .expect("controlling_terminal")
                     .terminal;
 
-                // Closing a non-final `/dev/tty` handle while `ptmx` remains open must leave
-                // replica `0` accessible and keep the controlling session associated.
+                // Opening and closing `/dev/tty` while `ptmx` remains open only opens and closes
+                // the replica side, leaving replica `0` accessible and the controlling session
+                // associated.
                 {
                     let extra_tty =
                         open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR)
                             .expect("extra tty");
+                    assert_eq!(ioctl::<i32>(task, &extra_tty, TIOCGPTN, &0), error!(ENOTTY));
                     std::mem::drop(extra_tty);
                 }
                 task.trigger_delayed_releaser();
@@ -1498,17 +1537,74 @@ mod tests {
                 let tty =
                     open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).expect("tty");
 
-                // Closing `ptmx` while `/dev/tty` still holds a main reference must leave replica
-                // `0` accessible and keep the controlling session associated.
+                // Closing `ptmx` while `/dev/tty` remains open releases the only main reference,
+                // evicting replica `0`, disassociating the controlling session, and hanging up
+                // `/dev/tty`.
                 std::mem::drop(ptmx);
                 task.trigger_delayed_releaser();
+                assert!(terminal.read().is_main_closed());
+                assert_eq!(lookup_node(task, &fs, "0".into()).map(|_| ()), error!(ENOENT));
+                assert!(task.thread_group().controlling_terminal().is_none());
+                assert!(tty.query_events(task).expect("query_events").contains(FdEvents::POLLHUP));
+                assert_eq!(ioctl::<i32>(task, &tty, TIOCGPGRP, &0), error!(EIO));
+                assert_eq!(ioctl::<i32>(task, &tty, TIOCGSID, &0), error!(EIO));
+                assert_eq!(ioctl::<i32>(task, &tty, TIOCNOTTY, &0), error!(EIO));
+                assert_eq!(ioctl::<i32>(task, &tty, TIOCSPGRP, &task.pid.id), error!(ENOTTY));
+                assert_eq!(ioctl::<u32>(task, &tty, FIONREAD, &0), error!(EIO));
+                assert_eq!(
+                    ioctl::<uapi::termios>(task, &tty, TCGETS, &Default::default()).map(|_| ()),
+                    error!(EIO)
+                );
+                assert_eq!(
+                    ioctl::<uapi::winsize>(task, &tty, TIOCGWINSZ, &Default::default()),
+                    error!(EIO)
+                );
+                // Also verify the under-lock `is_main_closed()` checks directly so a concurrent
+                // hangup after `TtyFile::ioctl`'s pre-check still returns `EIO` rather than
+                // `ENOTTY` or `0`.
+                assert_eq!(
+                    shared_ioctl(&terminal, false, &tty, task, FIONREAD, SyscallArg::default()),
+                    error!(EIO)
+                );
+                assert_eq!(
+                    task.thread_group().get_foreground_process_group(&terminal),
+                    error!(EIO)
+                );
+                assert_eq!(task.thread_group().get_controlling_session_id(&terminal), error!(EIO));
+                assert_eq!(
+                    task.thread_group().release_controlling_terminal(task, &terminal),
+                    error!(EIO)
+                );
+                assert_eq!(
+                    open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).map(|_| ()),
+                    error!(ENXIO)
+                );
+
+                std::mem::drop(tty);
+                std::mem::drop(terminal);
+                task.trigger_delayed_releaser();
+
+                // Verify non-final vs final `main_close()` directly with an extra main reference:
+                // dropping `ptmx` while another main reference is held keeps replica `0` and the
+                // controlling session alive until the final `main_close()`.
+                let ptmx2 = open_ptmx_and_unlock(task, &fs).expect("ptmx2");
+                set_controlling_terminal(task, &ptmx2, false).expect("set_controlling_terminal 2");
+                let terminal2 = task
+                    .thread_group()
+                    .controlling_terminal()
+                    .expect("controlling_terminal 2")
+                    .terminal;
+                terminal2.try_main_open().expect("extra main ref");
+
+                std::mem::drop(ptmx2);
+                task.trigger_delayed_releaser();
+                assert!(!terminal2.read().is_main_closed());
                 assert!(lookup_node(task, &fs, "0".into()).is_ok());
                 assert!(task.thread_group().controlling_terminal().is_some());
 
-                // Closing `/dev/tty` drops the final main reference, evicting replica `0` and
-                // disassociating the controlling session.
-                std::mem::drop(tty);
+                terminal2.main_close();
                 task.trigger_delayed_releaser();
+                assert!(terminal2.read().is_main_closed());
                 assert_eq!(lookup_node(task, &fs, "0".into()).map(|_| ()), error!(ENOENT));
                 assert!(task.thread_group().controlling_terminal().is_none());
             },
@@ -1519,109 +1615,98 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_main_close_wakes_waiters_after_disassociation() {
-        spawn_kernel_with_features_and_run(
-            async |task| {
-                let kernel = task.kernel();
-                tty_device_init(kernel).expect("tty_device_init");
-                let fs = new_pts_fs(task);
-                let devfs = DevTmpFs::from_kernel(kernel);
+        spawn_kernel_and_run(async |task| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+            let fs = new_pts_fs(task);
 
-                let session_leader = task.clone_task_for_test(0, Some(SIGCHLD));
-                session_leader.thread_group().setsid().expect("setsid");
+            let session_leader = task.clone_task_for_test(0, Some(SIGCHLD));
+            session_leader.thread_group().setsid().expect("setsid");
 
-                let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
-                set_controlling_terminal(&session_leader, &ptmx, false)
-                    .expect("set_controlling_terminal");
-                let terminal = session_leader
-                    .thread_group()
-                    .controlling_terminal()
-                    .expect("controlling_terminal")
-                    .terminal;
-                let tty =
-                    open_file_with_flags(&session_leader, &devfs, "tty".into(), OpenFlags::RDWR)
-                        .expect("tty");
-                let replica = open_file_with_flags(
+            let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
+            set_controlling_terminal(&session_leader, &ptmx, false)
+                .expect("set_controlling_terminal");
+            let terminal = session_leader
+                .thread_group()
+                .controlling_terminal()
+                .expect("controlling_terminal")
+                .terminal;
+            // Hold a second main reference directly so dropping `ptmx` exercises a non-final
+            // `main_close()` while `terminal.main_close()` below exercises the final close.
+            terminal.try_main_open().expect("second main open");
+            let replica =
+                open_file_with_flags(task, &fs, "0".into(), OpenFlags::RDWR | OpenFlags::NOCTTY)
+                    .expect("replica");
+
+            let waiter = Waiter::new();
+            let _canceler =
+                replica.wait_async(task, &waiter, FdEvents::POLLHUP, EventHandler::None);
+            assert_eq!(waiter.wait_until(task, zx::MonotonicInstant::ZERO), error!(ETIMEDOUT));
+
+            // Closing a non-final main handle must not wake replica waiters.
+            std::mem::drop(ptmx);
+            task.trigger_delayed_releaser();
+            assert!(!terminal.read().is_main_closed());
+            assert!(session_leader.thread_group().controlling_terminal().is_some());
+            assert!(!replica.query_events(task).expect("query_events").contains(FdEvents::POLLHUP));
+            assert_eq!(waiter.wait_until(task, zx::MonotonicInstant::ZERO), error!(ETIMEDOUT));
+
+            // Hold `session_leader`'s thread-group write lock on a helper thread so the final
+            // `main_close()` pauses inside `controlling_session.disassociate()` after closing
+            // the line discipline and evicting `"0"`. Waiters must not be woken until
+            // disassociation finishes.
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let leader_tg = Arc::clone(session_leader.thread_group());
+            let lock_holder = std::thread::spawn(move || {
+                let _tg_guard = leader_tg.write();
+                locked_tx.send(()).expect("signal tg lock acquired");
+                let _ = release_rx.recv();
+            });
+            locked_rx.recv().expect("wait for tg lock");
+
+            let close_terminal = Arc::clone(&terminal);
+            let (close_done, req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |worker_task| {
+                    close_terminal.main_close();
+                    worker_task.trigger_delayed_releaser();
+                })
+                .build_with_sync_result();
+            kernel.kthreads.spawner().spawn_from_request(req);
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !(terminal.read().is_main_closed()
+                && fs.root().lookup_cached_child("0".into()).is_none())
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for final main_close to reach disassociate"
+                );
+                std::thread::yield_now();
+            }
+
+            // `disassociate()` is still blocked on `leader_tg.write()`, so the waiter must not
+            // have been woken yet.
+            assert_eq!(
+                waiter.wait_until(
                     task,
-                    &fs,
-                    "0".into(),
-                    OpenFlags::RDWR | OpenFlags::NOCTTY,
-                )
-                .expect("replica");
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(20))
+                ),
+                error!(ETIMEDOUT)
+            );
 
-                let waiter = Waiter::new();
-                let _canceler =
-                    replica.wait_async(task, &waiter, FdEvents::POLLHUP, EventHandler::None);
-                assert_eq!(waiter.wait_until(task, zx::MonotonicInstant::ZERO), error!(ETIMEDOUT));
+            // Release `leader_tg.write()` so `disassociate()` and `notify_waiters()` finish.
+            release_tx.send(()).expect("release tg lock");
+            lock_holder.join().expect("join lock holder");
+            close_done().expect("final main_close worker completed");
 
-                // Closing a non-final main handle must not wake replica waiters.
-                std::mem::drop(ptmx);
-                task.trigger_delayed_releaser();
-                assert!(!terminal.read().is_main_closed());
-                assert!(session_leader.thread_group().controlling_terminal().is_some());
-                assert!(
-                    !replica.query_events(task).expect("query_events").contains(FdEvents::POLLHUP)
-                );
-                assert_eq!(waiter.wait_until(task, zx::MonotonicInstant::ZERO), error!(ETIMEDOUT));
-
-                // Hold `session_leader`'s thread-group write lock on a helper thread so the final
-                // `main_close()` pauses inside `controlling_session.disassociate()` after closing
-                // the line discipline and evicting `"0"`. Waiters must not be woken until
-                // disassociation finishes.
-                let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-                let (release_tx, release_rx) = std::sync::mpsc::channel();
-                let leader_tg = Arc::clone(session_leader.thread_group());
-                let lock_holder = std::thread::spawn(move || {
-                    let _tg_guard = leader_tg.write();
-                    locked_tx.send(()).expect("signal tg lock acquired");
-                    let _ = release_rx.recv();
-                });
-                locked_rx.recv().expect("wait for tg lock");
-
-                let (close_done, req) = SpawnRequestBuilder::new()
-                    .with_sync_closure(move |worker_task| {
-                        std::mem::drop(tty);
-                        worker_task.trigger_delayed_releaser();
-                    })
-                    .build_with_sync_result();
-                kernel.kthreads.spawner().spawn_from_request(req);
-
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while !(terminal.read().is_main_closed()
-                    && fs.root().lookup_cached_child("0".into()).is_none())
-                {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "timed out waiting for final main_close to reach disassociate"
-                    );
-                    std::thread::yield_now();
-                }
-
-                // `disassociate()` is still blocked on `leader_tg.write()`, so the waiter must not
-                // have been woken yet.
-                assert_eq!(
-                    waiter.wait_until(
-                        task,
-                        zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(20))
-                    ),
-                    error!(ETIMEDOUT)
-                );
-
-                // Release `leader_tg.write()` so `disassociate()` and `notify_waiters()` finish.
-                release_tx.send(()).expect("release tg lock");
-                lock_holder.join().expect("join lock holder");
-                close_done().expect("final main_close worker completed");
-
-                // Final close must wake the replica waiter after disassociation completes.
-                assert_eq!(waiter.wait_until(task, zx::MonotonicInstant::ZERO), Ok(()));
-                assert!(session_leader.thread_group().controlling_terminal().is_none());
-                assert!(terminal.read().controlling_session().is_none());
-                assert!(
-                    replica.query_events(task).expect("query_events").contains(FdEvents::POLLHUP)
-                );
-                std::mem::drop(session_leader);
-            },
-            KernelFeatures { devtmpfs: true, ..Default::default() },
-        )
+            // Final close must wake the replica waiter after disassociation completes.
+            assert_eq!(waiter.wait_until(task, zx::MonotonicInstant::ZERO), Ok(()));
+            assert!(session_leader.thread_group().controlling_terminal().is_none());
+            assert!(terminal.read().controlling_session().is_none());
+            assert!(replica.query_events(task).expect("query_events").contains(FdEvents::POLLHUP));
+            std::mem::drop(session_leader);
+        })
         .await;
     }
 
@@ -1634,39 +1719,43 @@ mod tests {
                 let fs = new_pts_fs(task);
                 let devfs = DevTmpFs::from_kernel(kernel);
 
-                let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
-                set_controlling_terminal(task, &ptmx, false).expect("set_controlling_terminal");
-                let mut controlling_terminal =
-                    task.thread_group().controlling_terminal().expect("controlling_terminal");
-                let terminal = Arc::clone(&controlling_terminal.terminal);
+                // Verify both unlocked and locked terminals: after `main_close()`, `is_main_closed`
+                // must take precedence over `locked` so `try_replica_open` and stale `/dev/tty`
+                // opens return `ENXIO` rather than `EIO`.
+                for unlock in [true, false] {
+                    let ptmx = if unlock {
+                        open_ptmx_and_unlock(task, &fs).expect("ptmx")
+                    } else {
+                        open_file_with_flags(task, &fs, "ptmx".into(), OpenFlags::RDWR)
+                            .expect("locked ptmx")
+                    };
+                    set_controlling_terminal(task, &ptmx, false).expect("set_controlling_terminal");
+                    let controlling_terminal =
+                        task.thread_group().controlling_terminal().expect("controlling_terminal");
+                    let terminal = Arc::clone(&controlling_terminal.terminal);
+                    assert_eq!(terminal.read().line_discipline.locked, !unlock);
 
-                // Close the final main handle, confirm `try_main_open` and `try_replica_open`
-                // return ENXIO, then restore the stale controlling terminal on the thread group
-                // (for both main and replica sides) to exercise opening `/dev/tty` through
-                // `DevTmpFs` end-to-end.
-                std::mem::drop(ptmx);
-                task.trigger_delayed_releaser();
-                assert!(terminal.read().is_main_closed());
-                assert!(terminal.read().controlling_session().is_none());
-                assert_eq!(terminal.try_main_open(), error!(ENXIO));
-                assert_eq!(terminal.try_replica_open(), error!(ENXIO));
+                    // Close the final main handle, confirm `try_main_open` and `try_replica_open`
+                    // return ENXIO, then restore the stale controlling terminal on the thread group
+                    // to exercise opening `/dev/tty` through `DevTmpFs` end-to-end.
+                    std::mem::drop(ptmx);
+                    task.trigger_delayed_releaser();
+                    assert!(terminal.read().is_main_closed());
+                    assert!(terminal.read().controlling_session().is_none());
+                    assert_eq!(terminal.try_main_open(), error!(ENXIO));
+                    assert_eq!(terminal.try_replica_open(), error!(ENXIO));
 
-                task.thread_group().write().controlling_terminal =
-                    Some(controlling_terminal.clone());
-                assert_eq!(
-                    open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).map(|_| ()),
-                    error!(ENXIO)
-                );
-
-                controlling_terminal.side = TerminalSide::Replica;
-                task.thread_group().write().controlling_terminal = Some(controlling_terminal);
-                assert_eq!(
-                    open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).map(|_| ()),
-                    error!(ENXIO)
-                );
-                task.thread_group().write().controlling_terminal = None;
-                assert!(terminal.read().is_main_closed());
-                assert_eq!(lookup_node(task, &fs, "0".into()).map(|_| ()), error!(ENOENT));
+                    task.thread_group().write().controlling_terminal = Some(controlling_terminal);
+                    assert_eq!(
+                        open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR)
+                            .map(|_| ()),
+                        error!(ENXIO)
+                    );
+                    task.thread_group().write().controlling_terminal = None;
+                    assert!(terminal.read().is_main_closed());
+                    assert_eq!(lookup_node(task, &fs, "0".into()).map(|_| ()), error!(ENOENT));
+                    std::mem::drop(terminal);
+                }
             },
             KernelFeatures { devtmpfs: true, ..Default::default() },
         )
@@ -1796,7 +1885,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_replica_metadata_persists_after_dev_tty_main_reopen() {
+    async fn test_replica_metadata_and_cleanup_with_dev_tty_open() {
         spawn_kernel_with_features_and_run(
             async |task| {
                 let kernel = task.kernel();
@@ -1809,21 +1898,13 @@ mod tests {
                 set_controlling_terminal(task, &ptmx, false).expect("set_controlling_terminal");
                 let tty =
                     open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).expect("tty");
-                assert_eq!(ioctl::<i32>(task, &tty, TIOCGPTN, &0), Ok(0));
+                assert_eq!(ioctl::<i32>(task, &tty, TIOCGPTN, &0), error!(ENOTTY));
 
                 {
                     let pts = lookup_node(task, &fs, "0".into()).expect("lookup replica");
                     pts.entry.node.chmod(task, &mount, FileMode::from_bits(0o640)).expect("chmod");
                     pts.entry.node.chown(task, &mount, Some(1000), Some(2001)).expect("chown");
                 }
-                task.trigger_delayed_releaser();
-
-                // TODO(https://fxbug.dev/600042174): On Linux, TIOCSCTTY on the main fd makes the
-                // replica the controlling tty so `/dev/tty` opens the replica side. Starnix
-                // currently attaches `TerminalSide::Main` and opens the main side via `/dev/tty`,
-                // so closing the original `ptmx` handle while `/dev/tty` remains open must leave
-                // the replica entry and its metadata intact.
-                std::mem::drop(ptmx);
                 task.trigger_delayed_releaser();
 
                 {
@@ -1834,12 +1915,23 @@ mod tests {
                     assert_eq!(stats.st_gid, 2001);
                 }
 
-                // Closing the final main handle removes the replica entry.
+                // Closing `ptmx` while `/dev/tty` remains open releases the main side because
+                // `/dev/tty` opens the replica side: replica `0` disappears, `/dev/tty` observes
+                // hangup/EIO, and subsequent `/dev/tty` opens fail with ENXIO.
+                std::mem::drop(ptmx);
+                task.trigger_delayed_releaser();
+                assert_eq!(lookup_node(task, &fs, "0".into()).map(|_| ()), error!(ENOENT));
+                assert!(tty.query_events(task).expect("query_events").contains(FdEvents::POLLHUP));
+                assert_eq!(ioctl::<i32>(task, &tty, TIOCGPGRP, &0), error!(EIO));
+                assert_eq!(
+                    open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).map(|_| ()),
+                    error!(ENXIO)
+                );
+
+                // Closing `/dev/tty` leaves replica `0` absent.
                 std::mem::drop(tty);
                 task.trigger_delayed_releaser();
-                assert!(
-                    matches!(lookup_node(task, &fs, "0".into()), Err(e) if e == errno!(ENOENT))
-                );
+                assert_eq!(lookup_node(task, &fs, "0".into()).map(|_| ()), error!(ENOENT));
 
                 // Reusing the PTY ID starts with fresh default metadata.
                 let _reused_ptmx = open_ptmx_and_unlock(task, &fs).expect("reused ptmx");
@@ -2486,7 +2578,7 @@ mod tests {
             task4.thread_group().kill(ExitStatus::Exit(0), None);
             std::mem::drop(task4);
 
-            terminal.disassociate_controlling_session_if(None, None);
+            terminal.disassociate_controlling_session_if(None);
             assert!(task1.thread_group().controlling_terminal().is_none());
             assert!(!task1.thread_group().has_signal_queued(SIGHUP));
             assert!(!task1.thread_group().has_signal_queued(SIGCONT));
@@ -2590,7 +2682,7 @@ mod tests {
             let disassoc_running = Arc::clone(&running);
             let disassoc_thread = std::thread::spawn(move || {
                 while disassoc_running.load(Ordering::Relaxed) {
-                    disassoc_term2.disassociate_controlling_session_if(None, None);
+                    disassoc_term2.disassociate_controlling_session_if(None);
                 }
             });
 
@@ -2620,7 +2712,7 @@ mod tests {
             }
 
             // Disassociate primary terminal while background threads are still active.
-            terminal.disassociate_controlling_session_if(None, None);
+            terminal.disassociate_controlling_session_if(None);
 
             running.store(false, Ordering::Relaxed);
             signal_thread.join().expect("signal_thread join");
@@ -2710,13 +2802,7 @@ mod tests {
                     let leader = create_task(&kernel, "leader");
                     leader
                         .thread_group()
-                        .set_controlling_terminal(
-                            &leader,
-                            &terminal,
-                            TerminalSide::Replica,
-                            false,
-                            true,
-                        )
+                        .set_controlling_terminal(&leader, &terminal, false, true)
                         .expect("set_controlling_terminal");
                     std::mem::drop(terminal);
                     leader.trigger_delayed_releaser();

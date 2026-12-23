@@ -2,7 +2,19 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -23,4 +35,61 @@ rustc_library(
         "//src/starnix/modules/devpts",
         "//third_party/rust_crates/vendor:anyhow",
     ],
+)
+
+rustc_test(
+    name = "starnix_modules_serial_lib_test",
+    crate = ":serial",
+    edition = "2024",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    deps = [
+        "//src/lib/fuchsia",
+    ],
+)
+
+fx_packaged_binary(
+    name = "serial_test_packaged_bin",
+    testonly = True,
+    binary = ":starnix_modules_serial_lib_test",
+    binary_name = "starnix_modules_serial_lib_test",
+)
+
+fx_component_manifest(
+    name = "starnix-serial-tests-manifest",
+    testonly = True,
+    component_name = "starnix-serial-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/starnix:unit_test.shard.cml",
+    ],
+    manifest = "meta/starnix_serial_tests.cml",
+)
+
+fx_test_component(
+    name = "starnix-serial-tests-component",
+    compiled_manifest = ":starnix-serial-tests-manifest",
+    test_type = "starnix",
+    deps = [
+        ":serial_test_packaged_bin",
+        # In GN, //src/starnix/kernel/vdso is a resource() propagated through
+        # //src/starnix/kernel/core's deps.
+        "//src/starnix/kernel/vdso",
+    ],
+)
+
+fx_package(
+    name = "starnix-serial-tests-package",
+    package_name = "starnix-serial-tests",
+    test_components = [":starnix-serial-tests-component"],
+)
+
+fx_test(
+    name = "starnix-serial-tests",
+    package = ":starnix-serial-tests-package",
 )

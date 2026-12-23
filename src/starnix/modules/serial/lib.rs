@@ -127,6 +127,9 @@ impl SerialDevice {
         let state = Arc::new(TtyState::default());
         let fs = new_pts_fs_with_state(kernel, Default::default(), state.clone())?;
         let terminal = state.get_next_terminal(fs.root().clone(), creds)?;
+        // Serial devices are not locked PTYs and can be opened immediately (including via
+        // `/dev/tty`).
+        terminal.write().line_discipline.locked = false;
 
         let serial_proxy = Arc::new(serial_device.into_sync_proxy());
         let forward_task = ForwardTask::new(terminal.clone(), serial_proxy)?;
@@ -177,4 +180,69 @@ pub fn register_serial_device(
         serial_device,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starnix_core::fs::devtmpfs::DevTmpFs;
+    use starnix_core::task::KernelFeatures;
+    use starnix_core::testing::spawn_kernel_with_features_and_run;
+    use starnix_core::vfs::{FileHandle, FsStr};
+    use starnix_modules_devpts::tty_device_init;
+    use starnix_uapi::{TIOCNOTTY, TIOCSCTTY, error};
+
+    fn open_devtmpfs(
+        current_task: &CurrentTask,
+        name: &FsStr,
+        flags: OpenFlags,
+    ) -> Result<FileHandle, Errno> {
+        let devfs = DevTmpFs::from_kernel(current_task.kernel());
+        let root = NamespaceNode::new_anonymous(devfs.root().clone());
+        let node = root.lookup_child(current_task, &mut Default::default(), name)?;
+        node.open(current_task, flags)
+    }
+
+    #[::fuchsia::test]
+    async fn test_serial_device_open_and_dev_tty() {
+        spawn_kernel_with_features_and_run(
+            async |task| {
+                let kernel = task.kernel();
+                tty_device_init(kernel).expect("tty_device_init");
+
+                let (client_end, server_end) =
+                    fidl::endpoints::create_endpoints::<fserial::DeviceMarker>();
+                // Drop the server end so the background reader/writer kthreads exit once woken.
+                std::mem::drop(server_end);
+
+                let serial_device =
+                    SerialDevice::new(kernel, client_end, FsCred::root()).expect("SerialDevice");
+                register_serial_device(kernel, 0, serial_device).expect("register_serial_device");
+
+                let serial_file =
+                    open_devtmpfs(task, "ttyS0".into(), OpenFlags::RDWR | OpenFlags::NOCTTY)
+                        .expect("open ttyS0");
+                assert!(task.thread_group().controlling_terminal().is_none());
+
+                serial_file
+                    .ioctl(task, TIOCSCTTY, Default::default())
+                    .expect("TIOCSCTTY on serial device");
+                assert!(task.thread_group().controlling_terminal().is_some());
+
+                let tty_file = open_devtmpfs(task, "tty".into(), OpenFlags::RDWR)
+                    .expect("open /dev/tty for serial controlling terminal");
+                // Wake the background writer kthread so it observes PEER_CLOSED and exits cleanly.
+                assert_eq!(tty_file.write(task, &mut VecInputBuffer::new(b"x")), Ok(1));
+
+                tty_file.ioctl(task, TIOCNOTTY, Default::default()).expect("TIOCNOTTY on /dev/tty");
+                assert!(task.thread_group().controlling_terminal().is_none());
+                assert_eq!(
+                    open_devtmpfs(task, "tty".into(), OpenFlags::RDWR).map(|_| ()),
+                    error!(ENXIO)
+                );
+            },
+            KernelFeatures { devtmpfs: true, ..Default::default() },
+        )
+        .await;
+    }
 }
