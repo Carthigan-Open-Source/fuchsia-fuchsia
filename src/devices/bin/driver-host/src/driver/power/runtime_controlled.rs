@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use super::{DriverPowerState, PowerElementHandles, PowerElementState, PowerHookState};
-use crate::driver::{Driver, DriverClient};
+use crate::driver::{Driver, DriverClient, DriverInner};
 use crate::utils::basename;
 use fdf::OnDispatcher;
 use fidl::endpoints::ServerEnd;
@@ -15,6 +15,12 @@ use futures::channel::oneshot;
 use std::sync::Arc;
 
 const MAX_LEASE_NAME_LEN: usize = 64;
+
+struct PendingPowerLease {
+    local_token: zx::EventPair,
+    remote_token: zx::EventPair,
+    dispatcher: fdf::AsyncDispatcher,
+}
 
 struct PowerHookGuard<'a>(&'a Driver);
 
@@ -30,27 +36,25 @@ impl Drop for PowerHookGuard<'_> {
 pub fn prepare_stop(driver: &Arc<Driver>, resume_sender: oneshot::Sender<()>) {
     // Note: We first have to completely resume the driver
     // (if its suspended) before we can stop the driver.
-    let state = {
-        let mut inner = driver.inner.lock();
-        inner.stop_requested = true;
-        inner.power_state
-    };
-    match state {
-        DriverPowerState::Suspended | DriverPowerState::SuspendRequested => {
-            driver.inner.lock().resume_sender = Some(resume_sender);
-            driver.request_power_lease();
-            {
-                let mut inner = driver.inner.lock();
-                inner.stop_lease = inner.active_lease.take();
-            }
-        }
+    let mut inner = driver.inner.lock();
+    inner.stop_requested = true;
+    match inner.power_state {
+        DriverPowerState::Resumed => return,
         DriverPowerState::ResumeRequested => {
-            driver.inner.lock().resume_sender = Some(resume_sender);
+            inner.resume_sender = Some(resume_sender);
+            return;
         }
-        DriverPowerState::Resumed => {
-            // Nothing to do here if the driver is already in a Resumed state.
-        }
+        DriverPowerState::Suspended | DriverPowerState::SuspendRequested => {}
+    }
+
+    let Some(lease) = Driver::take_power_lease_locked(&mut inner) else {
+        return;
     };
+    inner.resume_sender = Some(resume_sender);
+    inner.stop_lease = Some(lease.local_token);
+    drop(inner);
+
+    driver.spawn_power_lease(lease.dispatcher, lease.remote_token);
 }
 
 pub fn start_power_element_runner(
@@ -73,7 +77,7 @@ pub fn start_power_element_runner(
         let weak_self = Arc::downgrade(driver);
         let resume_requester = fdf_env::ResumeRequester::new(move || {
             if let Some(driver) = weak_self.upgrade() {
-                driver.request_resume_power_lease();
+                driver.request_power_lease();
                 Ok(())
             } else {
                 Err(zx::Status::PEER_CLOSED)
@@ -91,6 +95,48 @@ pub fn start_power_element_runner(
 }
 
 impl Driver {
+    /// Creates a power lease token pair and grabs the always-on dispatcher while `inner` is
+    /// already locked, returning `None` if the driver does not use a runtime-controlled power
+    /// element or is already resuming/resumed.
+    fn take_power_lease_locked(inner: &mut DriverInner) -> Option<PendingPowerLease> {
+        let PowerElementState::RuntimeControlled(..) = &inner.power_element else {
+            return None;
+        };
+
+        // The driver runtime calls this for every wake vector that fires while the driver's
+        // dispatchers are suspended, and they stay suspended until the driver's resume hook
+        // has returned. The lease is handed to that hook, so one taken after the hook was
+        // called would never be dropped and would keep the power element on for good.
+        match inner.power_state {
+            DriverPowerState::SuspendRequested | DriverPowerState::Suspended => {}
+            // The driver is already on its way up (or, if this call raced with the end of
+            // the resume, already there) and runs its pending wake vector callbacks as soon
+            // as its dispatchers resume.
+            DriverPowerState::ResumeRequested | DriverPowerState::Resumed => return None,
+        }
+
+        let (local_token, remote_token) = zx::EventPair::create();
+        let dispatcher = inner
+            .always_on_dispatcher
+            .as_ref()
+            .expect("dispatcher should always be valid")
+            .as_async_dispatcher();
+        Some(PendingPowerLease { local_token, remote_token, dispatcher })
+    }
+
+    fn spawn_power_lease(
+        self: &Arc<Self>,
+        dispatcher: fdf::AsyncDispatcher,
+        remote_token: zx::EventPair,
+    ) {
+        let self_clone = self.clone();
+        // This spawns the request to acquire a power lease to run under the driver dispatcher
+        // asynchronously.
+        dispatcher.spawn(async move {
+            self_clone.acquire_power_lease(remote_token).await;
+        });
+    }
+
     /// This function is called when the driver needs to be taken out of the suspended state.
     /// This is only supported when the power element is in `RuntimeControlled` state. This
     /// returns immediately and the work is done asynchronously. Eventually a `SetLevel(1)`
@@ -98,54 +144,21 @@ impl Driver {
     ///
     /// If the power element is not in `RuntimeControlled` state, or the driver is already resuming
     /// or resumed, this function will do nothing.
-    fn request_resume_power_lease(self: &Arc<Self>) {
-        self.request_power_lease_inner(true);
-    }
-
     fn request_power_lease(self: &Arc<Self>) {
-        self.request_power_lease_inner(false);
-    }
-
-    fn request_power_lease_inner(self: &Arc<Self>, skip_if_stopping: bool) {
-        let self_clone = self.clone();
-        let remote_token;
-        let dispatcher;
-        {
+        let Some((remote_token, dispatcher)) = ({
             let mut inner = self.inner.lock();
-            if skip_if_stopping && inner.stop_requested {
+            if inner.stop_requested {
                 return;
             }
-            let PowerElementState::RuntimeControlled(..) = &inner.power_element else {
-                return;
-            };
+            Self::take_power_lease_locked(&mut inner).map(|lease| {
+                inner.active_lease = Some(lease.local_token);
+                (lease.remote_token, lease.dispatcher)
+            })
+        }) else {
+            return;
+        };
 
-            // The driver runtime calls this for every wake vector that fires while the driver's
-            // dispatchers are suspended, and they stay suspended until the driver's resume hook
-            // has returned. The lease is handed to that hook, so one taken after the hook was
-            // called would never be dropped and would keep the power element on for good.
-            match inner.power_state {
-                DriverPowerState::SuspendRequested | DriverPowerState::Suspended => {}
-                // The driver is already on its way up (or, if this call raced with the end of
-                // the resume, already there) and runs its pending wake vector callbacks as soon
-                // as its dispatchers resume.
-                DriverPowerState::ResumeRequested | DriverPowerState::Resumed => return,
-            }
-
-            let (local_token, remote) = zx::EventPair::create();
-            inner.active_lease = Some(local_token);
-            remote_token = remote;
-            dispatcher = inner
-                .always_on_dispatcher
-                .as_ref()
-                .expect("dispatcher should always be valid")
-                .as_async_dispatcher();
-        }
-
-        // This spawns the request to acquire a power lease to run under the driver dispatcher
-        // asynchronously.
-        dispatcher.spawn(async move {
-            self_clone.acquire_power_lease(remote_token).await;
-        });
+        self.spawn_power_lease(dispatcher, remote_token);
     }
 
     async fn acquire_power_lease(&self, remote_token: zx::EventPair) {
@@ -620,7 +633,7 @@ mod tests {
         driver.inner.lock().stop_requested = true;
         for state in [DriverPowerState::SuspendRequested, DriverPowerState::Suspended] {
             driver.inner.lock().power_state = state;
-            driver.request_resume_power_lease();
+            driver.request_power_lease();
             assert!(driver.inner.lock().active_lease.is_none(), "took a lease after stop");
         }
 
@@ -1005,5 +1018,39 @@ mod tests {
         release_tx.send(()).unwrap();
         assert!(set_level_0.await.is_err());
         test.finish(env).await;
+    }
+
+    // `handle_stop_request` must hold `inner` across reading `power_state`, installing
+    // `resume_sender`, and storing `stop_lease`, so taking `stop_lease` cannot clobber an
+    // existing `active_lease`.
+    #[fuchsia::test]
+    async fn handle_stop_request_atomic_with_resume_and_stop_lease() {
+        let env = fdf_env::Environment::start(0).unwrap();
+        let (driver, mut power_broker) = create_test_driver(&env);
+        let (wake_local, wake_peer) = zx::EventPair::create();
+        {
+            let mut inner = driver.inner.lock();
+            inner.power_state = DriverPowerState::Suspended;
+            inner.active_lease = Some(wake_local);
+        }
+
+        let (resume_sender, _resume_receiver) = oneshot::channel();
+        assert!(Driver::handle_stop_request(Arc::downgrade(&driver), resume_sender));
+        power_broker.expect_lease().await;
+
+        {
+            let inner = driver.inner.lock();
+            assert!(inner.resume_sender.is_some());
+            assert!(inner.stop_lease.is_some());
+            assert!(inner.active_lease.is_some());
+        }
+        assert_eq!(
+            wake_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Err(Status::TIMED_OUT)
+        );
+
+        shutdown_test_driver(driver, fuchsia_async::Scope::new()).await;
     }
 }
