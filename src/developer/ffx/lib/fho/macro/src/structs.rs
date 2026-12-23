@@ -20,16 +20,15 @@ use syn::{ExprCall, Ident};
 ///     }
 /// }
 /// ```
-struct StructDecl<'a>(&'a syn::DeriveInput, syn::Type);
+struct StructDecl<'a>(&'a syn::DeriveInput);
 
 impl ToTokens for StructDecl<'_> {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         let ast = self.0;
-        let err_ty = &self.1;
         let struct_name = &ast.ident;
         let (impl_generics, ty_generics, where_clause) = ast.generics.split_for_impl();
         tokens.extend(quote! {
-            impl #impl_generics fho::subtool::FfxTool<#err_ty> for #struct_name #ty_generics #where_clause
+            impl #impl_generics fho::subtool::FfxTool for #struct_name #ty_generics #where_clause
         })
     }
 }
@@ -283,8 +282,10 @@ impl<'a> NamedFieldStruct<'a> {
         let mut fields =
             fields.named.iter().map(NamedFieldTy::parse).collect::<Result<Vec<_>, ParseError>>()?;
         let command_field_decl = CommandFieldTypeDecl(extract_command_field(&mut fields)?);
-        let err_ty = parse_main_error(parent_ast)?;
-        let struct_decl = StructDecl(&parent_ast, err_ty);
+        // `#[main_error(...)]` is parsed for compatibility now that `FfxTool` uses
+        // `<Self as FfxMain>::Error` directly.
+        let _ = parse_main_error(parent_ast)?;
+        let struct_decl = StructDecl(parent_ast);
         let attrs = FromEnvAttributes::from_attrs(&parent_ast.attrs)?;
         let target_need_override = parse_target_need(parent_ast)?;
         let checks = CheckCollection(attrs.checks);

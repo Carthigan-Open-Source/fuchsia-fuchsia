@@ -42,16 +42,13 @@ pub const fn const_str_eq(a: &str, b: &str) -> bool {
 /// The main trait for defining an ffx tool. This is not intended
 /// to be implemented directly by the user, but instead derived via
 /// `#[derive(FfxTool)]`. Tools that have subcommands ("suites") should
-/// instead use `FfxSubtoolSuite`.
+/// instead implement `SubtoolSuite`.
 // An FfxTool must be sized, but we enforce it only in certain methods, not
 // in the trait itself. This is required for FfxTool to be "dyn compatible"
 // (https://doc.rust-lang.org/std/keyword.dyn.html). It means that methods such
 // as from_env() that need to know the size can still work, while allowing the
 // dynamically-sized trait objects to be referred to in a dyn context.
-pub trait FfxTool<E = Error>: FfxMain<Error = E>
-where
-    E: Into<Error> + 'static,
-{
+pub trait FfxTool: FfxMain {
     type Command: FromArgs + SubCommand + ArgsInfo;
 
     fn supports_structured_output(&self) -> bool;
@@ -67,28 +64,30 @@ where
     where
         Self: Sized,
     {
-        async {
-            let mut env_context = None;
-            let result = match ffx_command::init_cmd(ExecutableKind::Subtool) {
-                Ok(c) => {
-                    env_context = Some(c.context.clone());
-                    Box::pin(ffx_command::run::<FhoSuite<Self, E>>(c)).await
-                }
-                Err(e) => Err(e),
-            };
-            let should_format = match FfxCommandLine::from_env() {
-                Ok(cli) => cli.global.should_format(),
-                Err(e) => {
-                    log::warn!("Received error getting command line: {}", e);
-                    match e {
-                        Error::Help { .. } => false,
-                        _ => true,
-                    }
-                }
-            };
-            ffx_command::exit(env_context, result, should_format).await;
-        }
+        execute_tool_suite::<FhoSuite<Self>>()
     }
+}
+
+pub(crate) async fn execute_tool_suite<T: ToolSuite>() {
+    let mut env_context = None;
+    let result = match ffx_command::init_cmd(ExecutableKind::Subtool) {
+        Ok(c) => {
+            env_context = Some(c.context.clone());
+            Box::pin(ffx_command::run::<T>(c)).await
+        }
+        Err(e) => Err(e),
+    };
+    let should_format = match FfxCommandLine::from_env() {
+        Ok(cli) => cli.global.should_format(),
+        Err(e) => {
+            log::warn!("Received error getting command line: {}", e);
+            match e {
+                Error::Help { .. } => false,
+                _ => true,
+            }
+        }
+    };
+    ffx_command::exit(env_context, result, should_format).await;
 }
 
 pub trait FfxMain {
@@ -121,10 +120,7 @@ pub trait FfxMain {
 
 #[derive(FromArgs)]
 #[argh(subcommand)]
-pub(crate) enum FhoHandler<M: FfxTool<E>, E = Error>
-where
-    E: Into<Error> + 'static,
-{
+pub(crate) enum FhoHandler<M: FfxTool> {
     //FhoVersion1(M),
     /// Run the tool as if under ffx
     Standalone(M::Command),
@@ -176,40 +172,33 @@ pub struct StandaloneToolCommand<M: SubCommand> {
 
 #[derive(FromArgs)]
 /// Fuchsia Host Objects Runner
-pub(crate) struct ToolCommand<M: FfxTool<E>, E = Error>
-where
-    E: Into<Error> + 'static,
-{
+pub(crate) struct ToolCommand<M: FfxTool> {
     #[argh(subcommand)]
-    pub subcommand: FhoHandler<M, E>,
+    pub subcommand: FhoHandler<M>,
 }
 
-pub(crate) struct FhoSuite<M, E = Error> {
+pub(crate) struct FhoSuite<M> {
     context: EnvironmentContext,
-    _p: std::marker::PhantomData<fn(M, E) -> ()>,
+    _p: std::marker::PhantomData<fn(M) -> ()>,
 }
 
-impl<M, E> Clone for FhoSuite<M, E> {
+impl<M> Clone for FhoSuite<M> {
     fn clone(&self) -> Self {
         Self { context: self.context.clone(), _p: self._p.clone() }
     }
 }
 
-struct FhoTool<M: FfxTool<E>, E = Error>
-where
-    E: Into<Error> + 'static,
-{
+struct FhoTool<M: FfxTool> {
     env: FhoEnvironment,
     redacted_args: Vec<String>,
     subcommand_chain: Vec<String>,
     enhanced_args: Option<Vec<String>>,
     main: M,
-    _p: std::marker::PhantomData<E>,
 }
 
-struct MetadataRunner {
-    cmd: MetadataCmd,
-    info: &'static CommandInfo,
+pub(crate) struct MetadataRunner {
+    pub(crate) cmd: MetadataCmd,
+    pub(crate) info: &'static CommandInfo,
 }
 
 impl ToolRunner for MetadataRunner {
@@ -225,7 +214,7 @@ impl ToolRunner for MetadataRunner {
     }
 }
 
-impl<T: FfxTool<E>, E: Into<Error> + 'static> ToolRunner for FhoTool<T, E> {
+impl<T: FfxTool> ToolRunner for FhoTool<T> {
     fn run<'a>(self: Box<Self>, metrics: MetricsSession) -> LocalBoxFuture<'a, Result<ExitStatus>>
     where
         Self: 'a,
@@ -273,7 +262,7 @@ impl<T: FfxTool<E>, E: Into<Error> + 'static> ToolRunner for FhoTool<T, E> {
     }
 }
 
-impl<T: FfxTool<E>, E: Into<Error> + 'static> FhoTool<T, E> {
+impl<T: FfxTool> FhoTool<T> {
     async fn build(
         context: &EnvironmentContext,
         ffx: FfxCommandLine,
@@ -291,26 +280,19 @@ impl<T: FfxTool<E>, E: Into<Error> + 'static> FhoTool<T, E> {
         };
         let main = Box::pin(T::from_env(env.clone(), tool)).await?;
 
-        let found = FhoTool {
-            env,
-            redacted_args,
-            subcommand_chain,
-            enhanced_args,
-            main,
-            _p: std::marker::PhantomData,
-        };
+        let found = FhoTool { env, redacted_args, subcommand_chain, enhanced_args, main };
         Ok(Box::new(found))
     }
 }
 
-impl<M: FfxTool<E>, E: Into<Error> + 'static> ToolSuite for FhoSuite<M, E> {
+impl<M: FfxTool> ToolSuite for FhoSuite<M> {
     fn from_env(context: &EnvironmentContext) -> Result<Self> {
         let context = context.clone();
         Ok(Self { context: context, _p: Default::default() })
     }
 
     fn global_command_list() -> &'static [&'static argh::CommandInfo] {
-        FhoHandler::<M, E>::COMMANDS
+        FhoHandler::<M>::COMMANDS
     }
 
     fn subcommand_chain(&self, cmd: &FfxCommandLine) -> Vec<String> {
@@ -326,7 +308,7 @@ impl<M: FfxTool<E>, E: Into<Error> + 'static> ToolSuite for FhoSuite<M, E> {
         ffx: &FfxCommandLine,
     ) -> Result<Option<Box<dyn ToolRunner + '_>>> {
         let args = Vec::from_iter(ffx.global.subcommand.iter().map(String::as_str));
-        let command = ToolCommand::<M, E>::from_args(&Vec::from_iter(ffx.cmd_iter()), &args)
+        let command = ToolCommand::<M>::from_args(&Vec::from_iter(ffx.cmd_iter()), &args)
             .map_err(|err| Error::from_early_exit(&ffx.command, err))?;
 
         let res: Box<dyn ToolRunner> = match command.subcommand {
@@ -334,7 +316,7 @@ impl<M: FfxTool<E>, E: Into<Error> + 'static> ToolSuite for FhoSuite<M, E> {
                 Box::new(MetadataRunner { cmd, info: M::Command::COMMAND })
             }
             FhoHandler::Standalone(tool) => {
-                FhoTool::<M, E>::build(&self.context, ffx.clone(), tool).await?
+                FhoTool::<M>::build(&self.context, ffx.clone(), tool).await?
             }
         };
         Ok(Some(res))
@@ -345,14 +327,14 @@ impl<M: FfxTool<E>, E: Into<Error> + 'static> ToolSuite for FhoSuite<M, E> {
         ffx: &FfxCommandLine,
     ) -> Result<Option<Box<dyn ToolRunner + '_>>> {
         let args = Vec::from_iter(ffx.global.subcommand.iter().map(String::as_str));
-        match ToolCommand::<M, E>::from_args(&Vec::from_iter(ffx.cmd_iter()), &args) {
+        match ToolCommand::<M>::from_args(&Vec::from_iter(ffx.cmd_iter()), &args) {
             Ok(cmd) => {
                 let res: Box<dyn ToolRunner> = match cmd.subcommand {
                     FhoHandler::Metadata(cmd) => {
                         Box::new(MetadataRunner { cmd, info: M::Command::COMMAND })
                     }
                     FhoHandler::Standalone(tool) => {
-                        FhoTool::<M, E>::build(&self.context, ffx.clone(), tool).await?
+                        FhoTool::<M>::build(&self.context, ffx.clone(), tool).await?
                     }
                 };
                 return Ok(Some(res));
