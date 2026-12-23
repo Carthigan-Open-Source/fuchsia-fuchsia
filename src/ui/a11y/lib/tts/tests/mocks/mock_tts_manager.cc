@@ -6,34 +6,28 @@
 
 namespace accessibility_test {
 
-void MockTtsManager::OpenEngine(
-    fidl::InterfaceRequest<fuchsia::accessibility::tts::Engine> engine_request,
-    a11y::TtsManager::OpenEngineCallback callback) {
-  fuchsia::accessibility::tts::TtsManager_OpenEngine_Result result;
+fit::result<fuchsia_accessibility_tts::Error> MockTtsManager::OpenEngine(
+    fidl::ServerEnd<fuchsia_accessibility_tts::Engine> engine_request) {
+  fit::result<fuchsia_accessibility_tts::Error> result = fit::ok();
   if (engine_in_use_) {
-    result.set_err(fuchsia::accessibility::tts::Error::BUSY);
-  } else {
-    result.set_response(fuchsia::accessibility::tts::TtsManager_OpenEngine_Response{});
+    result = fit::error(fuchsia_accessibility_tts::Error::kBusy);
   }
-  callback(std::move(result));
   engine_in_use_ = true;
   CheckAndRunCallback();
+  return result;
 }
 
 void MockTtsManager::SetEngineInUse(bool engine_in_use) { engine_in_use_ = engine_in_use; }
 
-void MockTtsManager::RegisterEngine(
-    fidl::InterfaceHandle<fuchsia::accessibility::tts::Engine> engine,
-    a11y::TtsManager::RegisterEngineCallback callback) {
-  fuchsia::accessibility::tts::EngineRegistry_RegisterEngine_Result result;
-  if (!engine_registered_) {
-    result.set_err(fuchsia::accessibility::tts::Error::BUSY);
-  } else {
-    result.set_response(fuchsia::accessibility::tts::EngineRegistry_RegisterEngine_Response{});
+fit::result<fuchsia_accessibility_tts::Error> MockTtsManager::RegisterEngine(
+    fidl::ClientEnd<fuchsia_accessibility_tts::Engine> engine) {
+  fit::result<fuchsia_accessibility_tts::Error> result = fit::ok();
+  if (engine_registered_) {
+    result = fit::error(fuchsia_accessibility_tts::Error::kBusy);
   }
-  callback(std::move(result));
   engine_registered_ = true;
   CheckAndRunCallback();
+  return result;
 }
 
 void MockTtsManager::SetEngineRegisered(bool engine_registered) {

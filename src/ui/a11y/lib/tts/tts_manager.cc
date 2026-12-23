@@ -4,67 +4,97 @@
 
 #include "src/ui/a11y/lib/tts/tts_manager.h"
 
+#include <lib/async/default.h>
 #include <lib/syslog/cpp/macros.h>
 
 namespace a11y {
+namespace {
 
-TtsManager::TtsManager(sys::ComponentContext* startup_context) : engine_binding_(this) {
+// Forwards the result of an engine call (`Enqueue()` or `Speak()`) to the speaker's async
+// completer. Callers use `ThenExactlyOnce()` capturing only the moved async completer (without
+// `this`) so `on_fidl_error()` resetting `engine_` before a queued error task runs does not abandon
+// live completers. Local unbind or dispatcher shutdown closes `engine_binding_` with
+// `ZX_ERR_CANCELED`, whereas backend framework errors return `Error::kBadState` so
+// `engine_binding_` stays open for a replacement engine.
+template <typename Completer, typename Result>
+void ForwardEngineResult(Completer completer, const Result& result) {
+  if (result.is_ok()) {
+    completer.Reply(fit::ok());
+  } else if (result.error_value().is_domain_error()) {
+    completer.Reply(fit::error(result.error_value().domain_error()));
+  } else if (result.error_value().framework_error().reason() == fidl::Reason::kUnbind ||
+             result.error_value().framework_error().is_dispatcher_shutdown()) {
+    completer.Close(ZX_ERR_CANCELED);
+  } else {
+    completer.Reply(fit::error(fuchsia_accessibility_tts::Error::kBadState));
+  }
+}
+
+}  // namespace
+
+TtsManager::TtsManager(sys::ComponentContext* startup_context)
+    : dispatcher_(async_get_default_dispatcher()) {
   FX_CHECK(startup_context);
+  FX_CHECK(dispatcher_);
 
-  startup_context->outgoing()->AddPublicService(manager_bindings_.GetHandler(this));
-  startup_context->outgoing()->AddPublicService(registry_bindings_.GetHandler(this));
+  startup_context->outgoing()->AddProtocol<fuchsia_accessibility_tts::TtsManager>(
+      manager_bindings_.CreateHandler(this, dispatcher_, fidl::kIgnoreBindingClosure));
+  startup_context->outgoing()->AddProtocol<fuchsia_accessibility_tts::EngineRegistry>(
+      registry_bindings_.CreateHandler(this, dispatcher_, fidl::kIgnoreBindingClosure));
 }
 
 TtsManager::~TtsManager() = default;
 
-void TtsManager::OpenEngine(
-    fidl::InterfaceRequest<fuchsia::accessibility::tts::Engine> engine_request,
-    OpenEngineCallback callback) {
-  fuchsia::accessibility::tts::TtsManager_OpenEngine_Result result;
-  if (engine_binding_.is_bound()) {
+fit::result<fuchsia_accessibility_tts::Error> TtsManager::OpenEngine(
+    fidl::ServerEnd<fuchsia_accessibility_tts::Engine> engine_request) {
+  FX_CHECK(engine_request.is_valid());
+  if (engine_binding_.has_value()) {
     // The engine is in use by another speaker.
-    result.set_err(fuchsia::accessibility::tts::Error::BUSY);
-  } else {
-    engine_binding_.Bind(std::move(engine_request));
-    result.set_response(fuchsia::accessibility::tts::TtsManager_OpenEngine_Response{});
+    return fit::error(fuchsia_accessibility_tts::Error::kBusy);
   }
-  callback(std::move(result));
+  engine_binding_.emplace(dispatcher_, std::move(engine_request), this,
+                          [this](fidl::UnbindInfo) { engine_binding_.reset(); });
   CheckIfTtsEngineIsReadyAndRunCallback();
+  return fit::ok();
 }
 
-void TtsManager::CloseEngine() {
-  if (engine_binding_.is_bound()) {
-    engine_binding_.Unbind();
-  }
+void TtsManager::OpenEngine(OpenEngineRequest& request, OpenEngineCompleter::Sync& completer) {
+  completer.Reply(OpenEngine(std::move(request.engine_request())));
 }
 
-void TtsManager::RegisterEngine(fidl::InterfaceHandle<fuchsia::accessibility::tts::Engine> engine,
-                                RegisterEngineCallback callback) {
-  fuchsia::accessibility::tts::EngineRegistry_RegisterEngine_Result result;
-  if (!engine_) {
-    engine_.Bind(std::move(engine));
-    result.set_response(fuchsia::accessibility::tts::EngineRegistry_RegisterEngine_Response{});
-  } else {
+void TtsManager::CloseEngine() { engine_binding_.reset(); }
+
+fit::result<fuchsia_accessibility_tts::Error> TtsManager::RegisterEngineForTesting(
+    fidl::ClientEnd<fuchsia_accessibility_tts::Engine> engine) {
+  FX_CHECK(engine.is_valid());
+  if (engine_.is_valid()) {
     // There is already an engine registered.
-    result.set_err(fuchsia::accessibility::tts::Error::BUSY);
+    return fit::error(fuchsia_accessibility_tts::Error::kBusy);
   }
-  callback(std::move(result));
+  engine_.Bind(std::move(engine), dispatcher_, this);
   CheckIfTtsEngineIsReadyAndRunCallback();
+  return fit::ok();
 }
 
-void TtsManager::Enqueue(fuchsia::accessibility::tts::Utterance utterance,
-                         EnqueueCallback callback) {
-  fuchsia::accessibility::tts::Engine_Enqueue_Result result;
-  if (!engine_) {
-    result.set_err(fuchsia::accessibility::tts::Error::BAD_STATE);
-    callback(std::move(result));
-  } else {
-    engine_->Enqueue(std::move(utterance), std::move(callback));
+void TtsManager::RegisterEngine(RegisterEngineRequest& request,
+                                RegisterEngineCompleter::Sync& completer) {
+  completer.Reply(RegisterEngineForTesting(std::move(request.engine())));
+}
+
+void TtsManager::Enqueue(EnqueueRequest& request, EnqueueCompleter::Sync& completer) {
+  if (!engine_.is_valid()) {
+    completer.Reply(fit::error(fuchsia_accessibility_tts::Error::kBadState));
+    return;
   }
+  engine_->Enqueue(request).ThenExactlyOnce(
+      [completer = completer.ToAsync()](
+          fidl::Result<fuchsia_accessibility_tts::Engine::Enqueue>& result) mutable {
+        ForwardEngineResult(std::move(completer), result);
+      });
 }
 
 void TtsManager::CheckIfTtsEngineIsReadyAndRunCallback() {
-  if (!engine_binding_.is_bound() || !engine_) {
+  if (!engine_binding_.has_value() || !engine_.is_valid()) {
     return;
   }
 
@@ -75,23 +105,38 @@ void TtsManager::CheckIfTtsEngineIsReadyAndRunCallback() {
   UnregisterTTSEngineReadyCallback();
 }
 
-void TtsManager::Speak(SpeakCallback callback) {
-  fuchsia::accessibility::tts::Engine_Speak_Result result;
-  if (!engine_) {
-    result.set_err(fuchsia::accessibility::tts::Error::BAD_STATE);
-    callback(std::move(result));
-  } else {
-    engine_->Speak(std::move(callback));
+void TtsManager::Speak(SpeakCompleter::Sync& completer) {
+  if (!engine_.is_valid()) {
+    completer.Reply(fit::error(fuchsia_accessibility_tts::Error::kBadState));
+    return;
   }
+  engine_->Speak().ThenExactlyOnce(
+      [completer = completer.ToAsync()](
+          fidl::Result<fuchsia_accessibility_tts::Engine::Speak>& result) mutable {
+        ForwardEngineResult(std::move(completer), result);
+      });
 }
 
-void TtsManager::Cancel(CancelCallback callback) {
-  if (engine_) {
-    engine_->Cancel(std::move(callback));
-  } else {
-    callback();
+void TtsManager::Cancel(CancelCompleter::Sync& completer) {
+  if (!engine_.is_valid()) {
+    completer.Reply();
+    return;
   }
+  // See `ForwardEngineResult()` for why `ThenExactlyOnce()` captures only `completer` and why
+  // framework errors close `engine_binding_` on local unbind/shutdown and reply otherwise.
+  engine_->Cancel().ThenExactlyOnce(
+      [completer = completer.ToAsync()](
+          fidl::Result<fuchsia_accessibility_tts::Engine::Cancel>& result) mutable {
+        if (result.is_error() && (result.error_value().reason() == fidl::Reason::kUnbind ||
+                                  result.error_value().is_dispatcher_shutdown())) {
+          completer.Close(ZX_ERR_CANCELED);
+        } else {
+          completer.Reply();
+        }
+      });
 }
+
+void TtsManager::on_fidl_error(fidl::UnbindInfo error) { engine_ = {}; }
 
 void TtsManager::RegisterTTSEngineReadyCallback(TTSEngineReadyCallback callback) {
   tts_engine_ready_callback_ = std::move(callback);

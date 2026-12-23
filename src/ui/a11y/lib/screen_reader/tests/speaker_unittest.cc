@@ -29,16 +29,15 @@ class SpeakerTest : public gtest::TestLoopFixture {
     fidl::InterfaceHandle<fuchsia::accessibility::tts::Engine> engine_handle =
         mock_tts_engine_.GetHandle();
     tts_manager_.RegisterTTSEngineReadyCallback([]() {});
-    tts_manager_.RegisterEngine(
-        std::move(engine_handle),
-        [](fuchsia::accessibility::tts::EngineRegistry_RegisterEngine_Result result) {
-          EXPECT_TRUE(result.is_response());
-        });
+    EXPECT_TRUE(tts_manager_
+                    .RegisterEngineForTesting(fidl::ClientEnd<fuchsia_accessibility_tts::Engine>(
+                        engine_handle.TakeChannel()))
+                    .is_ok());
     RunLoopUntilIdle();
-    tts_manager_.OpenEngine(tts_engine_ptr_.NewRequest(),
-                            [](fuchsia::accessibility::tts::TtsManager_OpenEngine_Result result) {
-                              EXPECT_TRUE(result.is_response());
-                            });
+    EXPECT_TRUE(tts_manager_
+                    .OpenEngine(fidl::ServerEnd<fuchsia_accessibility_tts::Engine>(
+                        tts_engine_ptr_.NewRequest().TakeChannel()))
+                    .is_ok());
     RunLoopUntilIdle();
 
     auto screen_reader_message_generator = std::make_unique<MockScreenReaderMessageGenerator>();

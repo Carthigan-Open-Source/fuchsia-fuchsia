@@ -119,15 +119,17 @@ class ScreenReaderTest : public gtest::TestLoopFixture {
     // screen reader announces it's on. In order to verify that the screen reader
     // correctly vocalizes, we need to expicitly connect the speaker and engine.
     fuchsia::accessibility::tts::EnginePtr engine_ptr;
-    mock_tts_manager_->OpenEngine(
-        engine_ptr.NewRequest(),
-        [](fuchsia::accessibility::tts::TtsManager_OpenEngine_Result result) {});
+    EXPECT_TRUE(mock_tts_manager_
+                    ->OpenEngine(fidl::ServerEnd<fuchsia_accessibility_tts::Engine>(
+                        engine_ptr.NewRequest().TakeChannel()))
+                    .is_ok());
     RunLoopUntilIdle();
 
     MockTtsEngine mock_tts_engine;
-    mock_tts_manager_->RegisterEngine(
-        mock_tts_engine.GetHandle(),
-        [](fuchsia::accessibility::tts::EngineRegistry_RegisterEngine_Result result) {});
+    EXPECT_TRUE(mock_tts_manager_
+                    ->RegisterEngine(fidl::ClientEnd<fuchsia_accessibility_tts::Engine>(
+                        mock_tts_engine.GetHandle().TakeChannel()))
+                    .is_ok());
     RunLoopUntilIdle();
   }
 
