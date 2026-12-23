@@ -426,11 +426,15 @@ void DefaultFrameScheduler::MaybeRenderFrame(async_dispatcher_t*, async::TaskBas
   TRACE_INSTANT("gfx", "Render start", TRACE_SCOPE_PROCESS, "Expected presentation time",
                 target_presentation_time.get(), "frame_number", frame_number);
 
-  const trace_flow_id_t frame_render_trace_id = TRACE_NONCE();
-  TRACE_FLOW_BEGIN("gfx", "render_to_presented", frame_render_trace_id);
+  const trace_flow_id_t frame_render_trace_id = TRACE_CATEGORY_ENABLED("gfx") ? TRACE_NONCE() : 0;
+  if (frame_render_trace_id) {
+    TRACE_FLOW_BEGIN("gfx", "render_to_presented", frame_render_trace_id);
+  }
   auto on_presented_callback = [=,
                                 weak = weak_factory_.GetWeakPtr()](const Timestamps& timestamps) {
-    TRACE_FLOW_END("gfx", "render_to_presented", frame_render_trace_id);
+    if (frame_render_trace_id) {
+      TRACE_FLOW_END("gfx", "render_to_presented", frame_render_trace_id);
+    }
     if (weak) {
       weak->HandleFramePresented(frame_number, render_start_time, target_presentation_time,
                                  timestamps);
