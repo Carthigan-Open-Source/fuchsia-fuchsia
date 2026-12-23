@@ -493,23 +493,9 @@ group("bootstrap_realm_development_access") {
 
 group("bootstrap_realm_vsock_development_access") {
   deps = [
-    ":bootstrap_realm_vsock_development_access.bootfs_files_package.bazel_input",
     "//bundles/assembly/bazel_inputs/src/developer/remote-control:remote-control-package",
     "//bundles/assembly/bazel_inputs/src/developer/vsock-sshd-host",
   ]
-}
-
-fuchsia_package(
-    "bootstrap_realm_vsock_development_access.bootfs_files_package") {
-  deps = [
-    "//src/developer/remote-control/runner:bootfs",
-    "//src/developer/vsock-sshd-host:bootfs",
-  ]
-}
-
-export_fuchsia_package_to_bazel(
-    "bootstrap_realm_vsock_development_access.bootfs_files_package.bazel_input") {
-  package = ":bootstrap_realm_vsock_development_access.bootfs_files_package"
 }
 
 group("mdns") {

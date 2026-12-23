@@ -2217,6 +2217,20 @@ assembly_input_bundle(
     ],
 )
 
+resource(
+    name = "vsock_sshd_config",
+    src = "//third_party/openssh-portable:sshd_config",
+    dest = "config/sshd_config",
+)
+
+fx_bootfs_files_package(
+    name = "bootstrap_realm_vsock_development_access.bootfs_files_package",
+    resources = [
+        ":vsock_sshd_config",
+        "//src/developer/remote-control/runner:remote_control_runner_packaged",
+    ],
+)
+
 # buildifier: leave-alone
 assembly_input_bundle(
     name = "bootstrap_realm_vsock_development_access",
@@ -2225,7 +2239,7 @@ assembly_input_bundle(
         "embeddable::userdebug",
         "embeddable::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:bootstrap_realm_vsock_development_access.bootfs_files_package",
+    bootfs_files_package = ":bootstrap_realm_vsock_development_access.bootfs_files_package",
     bootfs_packages = [
         # SSH is necessary for remote access for development
         "//bundles/assembly/bazel_inputs/src/developer/vsock-sshd-host",
