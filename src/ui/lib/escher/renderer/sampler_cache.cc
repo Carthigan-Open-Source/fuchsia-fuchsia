@@ -4,6 +4,9 @@
 
 #include "src/ui/lib/escher/renderer/sampler_cache.h"
 
+#include <cstdint>
+#include <utility>
+
 #include "src/ui/lib/escher/impl/vulkan_utils.h"
 #include "src/ui/lib/escher/util/bit_ops.h"
 #include "src/ui/lib/escher/util/image_utils.h"
@@ -15,20 +18,34 @@ SamplerCache::SamplerCache(fxl::WeakPtr<ResourceRecycler> resource_recycler)
     : resource_recycler_(std::move(resource_recycler)) {}
 
 SamplerPtr SamplerCache::ObtainSampler(vk::Filter filter, bool use_unnormalized_coordinates) {
-  Key key{vk::Format::eUndefined, filter, ColorSpace::kSrgb, use_unnormalized_coordinates};
+  Key key{
+      .format = vk::Format::eUndefined,
+      .filter = filter,
+      .color_space = ColorSpace::kSrgb,
+      .use_unnormalized_coordinates = use_unnormalized_coordinates,
+      .ycbcr_components = vk::ComponentMapping{},
+  };
   return ObtainSampler(key);
 }
 
 SamplerPtr SamplerCache::ObtainYuvSampler(vk::Format format, vk::Filter filter,
                                           ColorSpace color_space,
-                                          bool use_unnormalized_coordinates) {
+                                          vk::ComponentMapping ycbcr_components) {
   FX_DCHECK(image_utils::IsYuvFormat(format));
 
   const vk::PhysicalDevice& physical_device = resource_recycler_->vulkan_context().physical_device;
   FX_DCHECK(physical_device);
   FX_DCHECK(impl::IsYuvConversionSupported(physical_device, format));
 
-  Key key{format, filter, color_space, use_unnormalized_coordinates};
+  // Vulkan forbids unnormalized coordinates with YCbCr conversion
+  // (`VUID-VkSamplerCreateInfo-addressModeU-01646`).
+  Key key{
+      .format = format,
+      .filter = filter,
+      .color_space = color_space,
+      .use_unnormalized_coordinates = false,
+      .ycbcr_components = impl::CanonicalizeComponentMapping(ycbcr_components),
+  };
   return ObtainSampler(key);
 }
 
@@ -40,14 +57,16 @@ SamplerPtr SamplerCache::ObtainSampler(const Key& key) {
     return it->second;
   }
   auto sampler = fxl::MakeRefCounted<Sampler>(resource_recycler_.get(), key.format, key.filter,
-                                              key.color_space, key.use_unnormalized_coordinates);
+                                              key.color_space, key.use_unnormalized_coordinates,
+                                              key.ycbcr_components);
   samplers_[key] = sampler;
   return sampler;
 }
 
 bool SamplerCache::Key::operator==(const SamplerCache::Key& other) const {
   return format == other.format && filter == other.filter && color_space == other.color_space &&
-         use_unnormalized_coordinates == other.use_unnormalized_coordinates;
+         use_unnormalized_coordinates == other.use_unnormalized_coordinates &&
+         ycbcr_components == other.ycbcr_components;
 }
 
 size_t SamplerCache::Key::Hash::operator()(const SamplerCache::Key& key) const {
@@ -55,7 +74,13 @@ size_t SamplerCache::Key::Hash::operator()(const SamplerCache::Key& key) const {
   auto h2 = std::hash<vk::Filter>()(key.filter);
   auto h3 = std::hash<ColorSpace>()(key.color_space);
   auto h4 = std::hash<bool>()(key.use_unnormalized_coordinates);
-  return h1 ^ (RotateLeft(h2, 1)) ^ (RotateLeft(h3, 2)) ^ (RotateLeft(h4, 3));
+  const uint32_t swizzle_bits =
+      static_cast<uint32_t>(std::to_underlying(key.ycbcr_components.r)) |
+      (static_cast<uint32_t>(std::to_underlying(key.ycbcr_components.g)) << 8u) |
+      (static_cast<uint32_t>(std::to_underlying(key.ycbcr_components.b)) << 16u) |
+      (static_cast<uint32_t>(std::to_underlying(key.ycbcr_components.a)) << 24u);
+  auto h5 = std::hash<uint32_t>()(swizzle_bits);
+  return h1 ^ RotateLeft(h2, 1) ^ RotateLeft(h3, 2) ^ RotateLeft(h4, 3) ^ RotateLeft(h5, 4);
 }
 
 }  // namespace escher

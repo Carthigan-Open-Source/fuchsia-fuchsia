@@ -845,9 +845,8 @@ VK_TEST_F(DescriptorSetAllocatorTest, YcbcrImmutableSamplerPoolSizing) {
       }
     }
 
-    SamplerPtr sampler =
-        escher->sampler_cache()->ObtainYuvSampler(format, vk::Filter::eNearest, ColorSpace::kRec709,
-                                                  /*use_unnormalized_coordinates=*/false);
+    SamplerPtr sampler = escher->sampler_cache()->ObtainYuvSampler(format, vk::Filter::eNearest,
+                                                                   ColorSpace::kRec709);
     ASSERT_TRUE(sampler);
     EXPECT_EQ(sampler->combined_image_sampler_descriptor_count(), expected_format_count);
 

@@ -4,15 +4,20 @@
 
 #include "src/ui/lib/escher/flatland/rectangle_compositor.h"
 
+#include <array>
+#include <cstring>
 #include <optional>
 
 #include <gtest/gtest.h>
 
 #include "src/ui/lib/escher/defaults/default_shader_program_factory.h"
 #include "src/ui/lib/escher/flatland/flatland_static_config.h"
+#include "src/ui/lib/escher/impl/vulkan_utils.h"
 #include "src/ui/lib/escher/renderer/batch_gpu_uploader.h"
+#include "src/ui/lib/escher/renderer/buffer_cache.h"
 #include "src/ui/lib/escher/renderer/frame.h"
 #include "src/ui/lib/escher/renderer/render_funcs.h"
+#include "src/ui/lib/escher/renderer/sampler_cache.h"
 #include "src/ui/lib/escher/resources/resource.h"
 #include "src/ui/lib/escher/resources/resource_manager.h"
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
@@ -25,6 +30,7 @@
 #include "src/ui/lib/escher/types/color.h"
 #include "src/ui/lib/escher/types/color_histogram.h"
 #include "src/ui/lib/escher/util/image_utils.h"
+#include "src/ui/lib/escher/vk/gpu_allocator.h"
 #include "src/ui/lib/escher/vk/image_factory.h"
 #include "src/ui/lib/escher/vk/image_view.h"
 #include "src/ui/lib/escher/vk/impl/framebuffer.h"
@@ -1130,6 +1136,128 @@ VK_TEST_F(RectangleCompositorTest, PartialRenderAreasZeroExtentAndClippedRects) 
     EXPECT_EQ(histogram[kRed], 0U);
     EXPECT_EQ(histogram[kUntouchedBlack], kFramebufferWidth * kFramebufferHeight);
   }
+}
+
+// Verifies that `SamplerCache::ObtainYuvSampler()` forwards `ycbcr_components` to
+// `VkSamplerYcbcrConversionCreateInfo::components` and swaps R and B chroma during GPU sampling.
+VK_TEST_F(RectangleCompositorTest, YuvSamplerComponentMappingSwapsChroma) {
+  // Call `frame_setup()` before any `GTEST_SKIP()` so `TearDown()` ends a live frame.
+  frame_setup();
+  ASSERT_TRUE(ren_);
+
+  constexpr vk::Format kYuvFormat = vk::Format::eG8B8R83Plane420Unorm;
+  constexpr vk::ImageUsageFlags kYuvUsage =
+      vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
+  const vk::PhysicalDevice physical_device = escher()->vk_physical_device();
+  const vk::FormatProperties format_props = physical_device.getFormatProperties(kYuvFormat);
+  if (!escher()->allow_ycbcr() || !impl::IsYuvConversionSupported(physical_device, kYuvFormat) ||
+      !(format_props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eTransferDst) ||
+      physical_device
+              .getImageFormatProperties(kYuvFormat, vk::ImageType::e2D, vk::ImageTiling::eOptimal,
+                                        kYuvUsage, vk::ImageCreateFlags{})
+              .result != vk::Result::eSuccess) {
+    GTEST_SKIP() << "3-plane 4:2:0 YCbCr sampling with transfer-dst not supported on this device.";
+  }
+
+  constexpr uint32_t kWidth = 64;
+  constexpr uint32_t kHeight = 64;
+  constexpr uint32_t kChromaWidth = kWidth / 2;
+  constexpr uint32_t kChromaHeight = kHeight / 2;
+  constexpr vk::DeviceSize kYBytes = vk::DeviceSize{kWidth} * kHeight;
+  constexpr vk::DeviceSize kChromaBytes = vk::DeviceSize{kChromaWidth} * kChromaHeight;
+
+  ImageInfo yuv_info;
+  yuv_info.format = kYuvFormat;
+  yuv_info.width = kWidth;
+  yuv_info.height = kHeight;
+  yuv_info.sample_count = 1;
+  yuv_info.usage = kYuvUsage;
+  yuv_info.memory_flags = vk::MemoryPropertyFlagBits::eDeviceLocal;
+  yuv_info.color_space = ColorSpace::kRec709;
+  ImagePtr yuv_image =
+      escher()->gpu_allocator()->AllocateImage(escher()->resource_recycler(), yuv_info);
+  ASSERT_TRUE(yuv_image);
+
+  // Fill strictly in-range BT.709 values (Y = 128, plane 1 = 68, plane 2 = 224) whose raw
+  // YCbCr-to-RGB values are positive in both orientations so `flat_main.frag`'s `pow(rgb, 2)`
+  // never squares negative unclamped channels: identity yields R ~= 255 / B ~= 0, while
+  // `{eB, eIdentity, eR, eIdentity}` swaps the chroma planes to yield R ~= 2 / B ~= 255.
+  BufferPtr staging_buffer = escher()->buffer_cache()->NewHostBuffer(kYBytes + (2 * kChromaBytes));
+  ASSERT_TRUE(staging_buffer);
+  ASSERT_NE(staging_buffer->host_ptr(), nullptr);
+  std::memset(staging_buffer->host_ptr(), 128, kYBytes);
+  std::memset(staging_buffer->host_ptr() + kYBytes, 68, kChromaBytes);
+  std::memset(staging_buffer->host_ptr() + kYBytes + kChromaBytes, 224, kChromaBytes);
+
+  CommandBuffer* cmd_buf = frame_data_.frame->cmds();
+  cmd_buf->BufferBarrier(staging_buffer, vk::PipelineStageFlagBits::eHost,
+                         vk::AccessFlagBits::eHostWrite, vk::PipelineStageFlagBits::eTransfer,
+                         vk::AccessFlagBits::eTransferRead);
+  cmd_buf->ImageBarrier(yuv_image, vk::ImageLayout::eUndefined,
+                        vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits::eTopOfPipe,
+                        vk::AccessFlags(), vk::PipelineStageFlagBits::eTransfer,
+                        vk::AccessFlagBits::eTransferWrite);
+
+  const std::array<vk::BufferImageCopy, 3> regions = {
+      vk::BufferImageCopy()
+          .setBufferOffset(0)
+          .setImageSubresource({vk::ImageAspectFlagBits::ePlane0, 0, 0, 1})
+          .setImageExtent({kWidth, kHeight, 1}),
+      vk::BufferImageCopy()
+          .setBufferOffset(kYBytes)
+          .setImageSubresource({vk::ImageAspectFlagBits::ePlane1, 0, 0, 1})
+          .setImageExtent({kChromaWidth, kChromaHeight, 1}),
+      vk::BufferImageCopy()
+          .setBufferOffset(kYBytes + kChromaBytes)
+          .setImageSubresource({vk::ImageAspectFlagBits::ePlane2, 0, 0, 1})
+          .setImageExtent({kChromaWidth, kChromaHeight, 1}),
+  };
+  cmd_buf->vk().copyBufferToImage(staging_buffer->vk(), yuv_image->vk(),
+                                  vk::ImageLayout::eTransferDstOptimal,
+                                  static_cast<uint32_t>(regions.size()), regions.data());
+  cmd_buf->ImageBarrier(
+      yuv_image, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+      vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
+      vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead);
+
+  constexpr vk::ComponentMapping kYv12Swizzle{
+      vk::ComponentSwizzle::eB, vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eR,
+      vk::ComponentSwizzle::eIdentity};
+  SamplerPtr identity_sampler = escher()->sampler_cache()->ObtainYuvSampler(
+      kYuvFormat, vk::Filter::eNearest, ColorSpace::kRec709);
+  SamplerPtr swizzled_sampler = escher()->sampler_cache()->ObtainYuvSampler(
+      kYuvFormat, vk::Filter::eNearest, ColorSpace::kRec709, kYv12Swizzle);
+  auto identity_texture = fxl::MakeRefCounted<Texture>(escher()->resource_recycler(),
+                                                       std::move(identity_sampler), yuv_image);
+  auto swizzled_texture = fxl::MakeRefCounted<Texture>(escher()->resource_recycler(),
+                                                       std::move(swizzled_sampler), yuv_image);
+
+  const Rectangle2D left_rect(vec2(0.f, 0.f), vec2(256.f, 512.f));
+  const Rectangle2D right_rect(vec2(256.f, 0.f), vec2(256.f, 512.f));
+  const RectangleCompositor::ColorData opaque_white(vec4(1.f),
+                                                    RectangleCompositor::Opacity::Opaque);
+
+  auto depth_texture = CreateDepthBuffer(escher().get(), frame_data_.color_attachment);
+  auto framebuffer = CreateFramebuffer(depth_texture);
+  ren_->DrawBatch(cmd_buf, {left_rect, right_rect}, {identity_texture, swizzled_texture},
+                  {opaque_white, opaque_white}, framebuffer);
+
+  const std::vector<uint8_t> bytes = ReadbackFromColorAttachment(
+      frame_data_.frame, frame_data_.color_attachment->swapchain_layout(),
+      vk::ImageLayout::eColorAttachmentOptimal);
+  const ColorBgra identity_pixel = ReadPixel(bytes, 128, 256);
+  const ColorBgra swizzled_pixel = ReadPixel(bytes, 384, 256);
+
+  EXPECT_GT(identity_pixel.r, 200U);
+  EXPECT_LT(identity_pixel.b, 20U);
+  EXPECT_EQ(identity_pixel.a, 255U);
+
+  EXPECT_LT(swizzled_pixel.r, 20U);
+  EXPECT_GT(swizzled_pixel.b, 200U);
+  EXPECT_EQ(swizzled_pixel.a, 255U);
+
+  EXPECT_NEAR(identity_pixel.r, swizzled_pixel.b, 5);
+  EXPECT_NEAR(identity_pixel.b, swizzled_pixel.r, 5);
 }
 
 }  // namespace escher
