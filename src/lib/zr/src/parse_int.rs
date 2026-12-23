@@ -2,14 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+//! Defines [`ParseInt`] and implements it for all primitive integer types.
+
 use core::num::{IntErrorKind, ParseIntError};
 
-/// A hexadecimal number, -2^128, that is below the range of every primitive integer type.
-///
-/// `ParseIntError` cannot be constructed outside of `core`, so the only way to return one of a
-/// given kind is to have `from_str_radix()` fail in that way. Parsing this is how a negative
-/// overflow is reported where there is either no error in hand or one of the wrong kind.
-const NEGATIVE_OVERFLOW: &str = "-100000000000000000000000000000000";
+// `ParseIntError` cannot be constructed directly outside of `core`, so we synthesize the needed
+// error constants once at compile time via `i8::from_str_radix()`.
+const NEG_OVERFLOW: ParseIntError = match i8::from_str_radix("-129", 10) {
+    Err(err) if matches!(*err.kind(), IntErrorKind::NegOverflow) => err,
+    _ => unreachable!(),
+};
+const INVALID_DIGIT: ParseIntError = match i8::from_str_radix("?", 10) {
+    Err(err) if matches!(*err.kind(), IntErrorKind::InvalidDigit) => err,
+    _ => unreachable!(),
+};
 
 /// An integer type that can be parsed from a string in any of the usual radices.
 ///
@@ -27,7 +33,7 @@ pub trait ParseInt: sealed::Sealed + Sized {
 }
 
 mod sealed {
-    /// Seals [`ParseInt`](super::ParseInt).
+    /// Seals [`ParseInt`](super::ParseInt) so that crates outside `zr` cannot implement it.
     pub trait Sealed {}
 }
 
@@ -41,7 +47,7 @@ trait FromDigits: Sized {
 }
 
 /// Splits a string into whether it has a negative sign, its radix, and its digits.
-fn split(src: &str) -> (bool, u32, &str) {
+fn split(src: &str) -> Result<(bool, u32, &str), ParseIntError> {
     let (negative, rest) = match src.as_bytes() {
         [b'-', ..] => (true, &src[1..]),
         [b'+', ..] => (false, &src[1..]),
@@ -53,14 +59,11 @@ fn split(src: &str) -> (bool, u32, &str) {
         [b'0', b'b', ..] => (2, &rest[2..]),
         _ => (10, rest),
     };
-    // The digits are for from_str_radix(), which would admit a further sign before them. A lone
-    // sign is an invalid digit to it, though, so that is what is made of digits that begin with
-    // one.
-    let digits = match digits.as_bytes() {
-        [b'+' | b'-', ..] => &digits[..1],
-        _ => digits,
-    };
-    (negative, radix, digits)
+    // `from_str_radix()` accepts a leading sign, so reject a second sign here.
+    if matches!(digits.as_bytes(), [b'+' | b'-', ..]) {
+        return Err(INVALID_DIGIT);
+    }
+    Ok((negative, radix, digits))
 }
 
 macro_rules! impl_parse_signed {
@@ -69,7 +72,7 @@ macro_rules! impl_parse_signed {
 
         impl ParseInt for $ty {
             fn parse_int(src: &str) -> Result<Self, ParseIntError> {
-                let (negative, radix, digits) = split(src);
+                let (negative, radix, digits) = split(src)?;
                 if !negative {
                     return <$ty>::from_str_radix(digits, radix);
                 }
@@ -78,17 +81,8 @@ macro_rules! impl_parse_signed {
                 // counterpart of the type, which is inferred from checked_sub_unsigned() and
                 // which can represent the magnitude of every negative value.
                 match FromDigits::from_digits(digits, radix) {
-                    Ok(magnitude) => match <$ty>::checked_sub_unsigned(0, magnitude) {
-                        Some(value) => Ok(value),
-                        // The magnitude is in the range of the unsigned counterpart, so there is
-                        // no error in hand: see NEGATIVE_OVERFLOW.
-                        None => <$ty>::from_str_radix(NEGATIVE_OVERFLOW, 16),
-                    },
-                    // The error in hand is of the wrong kind, the value being negative: see
-                    // NEGATIVE_OVERFLOW.
-                    Err(error) if *error.kind() == IntErrorKind::PosOverflow => {
-                        <$ty>::from_str_radix(NEGATIVE_OVERFLOW, 16)
-                    }
+                    Ok(magnitude) => <$ty>::checked_sub_unsigned(0, magnitude).ok_or(NEG_OVERFLOW),
+                    Err(error) if *error.kind() == IntErrorKind::PosOverflow => Err(NEG_OVERFLOW),
                     Err(error) => Err(error),
                 }
             }
@@ -108,15 +102,11 @@ macro_rules! impl_parse_unsigned {
 
         impl ParseInt for $ty {
             fn parse_int(src: &str) -> Result<Self, ParseIntError> {
-                let (negative, radix, digits) = split(src);
+                let (negative, radix, digits) = split(src)?;
                 if negative {
-                    // A `-` is an invalid digit to the from_str_radix() of an unsigned type, and
-                    // parsing one is the only way to return a `ParseIntError` of that kind, which
-                    // cannot be constructed outside of `core`.
-                    <$ty>::from_str_radix("-", radix)
-                } else {
-                    <$ty>::from_str_radix(digits, radix)
+                    return Err(INVALID_DIGIT);
                 }
+                <$ty>::from_str_radix(digits, radix)
             }
         }
     };
