@@ -146,8 +146,16 @@ const COMPACTION_JOURNAL_OVERHEAD: u64 = 65_536;
 //    < 64 bytes = 1/64 of total journal size, i.e., `journal_bytes + CHUNK_SIZE`), plus up to
 //    `BLOCK_SIZE` for other `root_parent_store` items and end padding, rounded up to a block.
 pub const fn reserved_space(reclaim_size: u64) -> u64 {
+    reserved_space_with_extra(reclaim_size, 0)
+}
+
+/// Like [`reserved_space`], including `extra_journal_bytes` of additional per-compaction-window
+/// journal headroom (doubled internally across both active compaction windows alongside
+/// `2 * reclaim_size`, plus its proportional super-block extent growth).
+pub const fn reserved_space_with_extra(reclaim_size: u64, extra_journal_bytes: u64) -> u64 {
     let journal_bytes = reclaim_size
         .saturating_mul(4)
+        .saturating_add(extra_journal_bytes.saturating_mul(2))
         .saturating_add(2 * MAX_IN_FLIGHT_TRANSACTIONS * TRANSACTION_MAX_JOURNAL_USAGE)
         .saturating_add(CHUNK_SIZE)
         .saturating_add(COMPACTION_JOURNAL_OVERHEAD);
@@ -413,6 +421,29 @@ pub enum JournalRecordV56 {
 
 pub(super) fn journal_handle_options() -> HandleOptions {
     HandleOptions { skip_journal_checks: true, ..Default::default() }
+}
+
+/// RAII guard releasing extra journal headroom registered with [`Journal`] on drop.
+/// Returning excess reservation bytes to the allocator is deferred until journal compaction.
+#[must_use]
+pub struct ExtraJournalSpaceGuard {
+    journal: Arc<Journal>,
+    bytes: u64,
+}
+
+impl std::fmt::Debug for ExtraJournalSpaceGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtraJournalSpaceGuard").field("bytes", &self.bytes).finish()
+    }
+}
+
+impl Drop for ExtraJournalSpaceGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let _write_guard = self.journal.writer_mutex.lock();
+            self.journal.objects.release_extra_journal_space(self.bytes);
+        }
+    }
 }
 
 /// The journal records a stream of mutations that are to be applied to other objects.  At mount
@@ -2177,6 +2208,38 @@ impl Journal {
         if zero_offset > 0 {
             inner.zero_offset = Some(zero_offset);
         }
+    }
+
+    /// Returns the remaining journal bytes before `check_journal_space()` blocks new transactions.
+    /// Returns `u64::MAX` in image-builder mode.
+    pub fn available_journal_space(&self) -> u64 {
+        let inner = self.inner.lock();
+        if inner.image_builder_mode.is_some() {
+            return u64::MAX;
+        }
+        self.objects.journal_reclaim_size().saturating_mul(2).saturating_sub(
+            self.objects
+                .last_end_offset()
+                .saturating_sub(inner.super_block_header.journal_checkpoint.file_offset),
+        )
+    }
+
+    /// Reserves `bytes` of per-compaction-window extra journal headroom (doubled internally across
+    /// both active compaction windows) in `ObjectManager` for operations that bypass
+    /// `check_journal_space()`, returning a guard that releases the headroom on drop.
+    ///
+    /// Fails with `FxfsError::NoSpace` if the allocator cannot fund the full headroom delta.
+    pub fn reserve_extra_journal_space(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<ExtraJournalSpaceGuard, Error> {
+        let registered = if bytes > 0 {
+            let _write_guard = self.writer_mutex.lock();
+            self.objects.add_extra_journal_space(bytes)?
+        } else {
+            0
+        };
+        Ok(ExtraJournalSpaceGuard { journal: self.clone(), bytes: registered })
     }
 
     /// Waits for there to be sufficient space in the journal.

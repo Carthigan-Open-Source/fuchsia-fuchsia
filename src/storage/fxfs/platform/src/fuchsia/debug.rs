@@ -1145,7 +1145,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_debug_directory_remote_volume_entries_lazy_and_live() {
-        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let device = DeviceHolder::new(FakeDevice::new(65536, 512));
         let fs = FxFilesystemBuilder::new()
             .driver_pager(Some(TestVmoDriverPager::new()))
             .format(device)

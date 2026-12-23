@@ -235,10 +235,13 @@ skip-list layer after compaction. That is not possible: if `insert_or_replace(A,
 `insert_or_replace(A, v2)`, `v1` no longer exists anywhere in memory, so the second mutation cannot
 be undone.
 
-Because `begin_flush` and `Close` must drain the FIFO while holding the drain lock (and therefore
-cannot wait on `check_journal_space()` without deadlocking compaction), Fxfs reserves extra journal
-metadata headroom for two full FIFO windows when a writable remote volume mounts (released on
-unmount), and bounds normal drain chunks by available journal space.
+Because `begin_flush` holds the compaction lock and cannot wait on `check_journal_space()`, and
+`Close` drains all remaining entries in a single unchunked batch (both committing with
+`skip_journal_checks: true`), writable mounts reserve per-window extra journal headroom for one full
+FIFO window (`capacity_slots * TRANSACTION_MAX_JOURNAL_USAGE`, 24 KiB per slot / 768 KiB per
+32-slot window, doubled inside `journal::reserved_space_with_extra` to cover both compaction
+windows and released on unmount) and bound normal drain chunks by
+`available_journal_space() / TRANSACTION_MAX_JOURNAL_USAGE`.
 
 ### Validation and Untrusted-Peer Containment
 
@@ -522,10 +525,14 @@ deadlock.
 
 Instead, FIFO commits rely on client-side locking and sequential drain execution
 (`skip_lock_checks` with `LockKeys::None`). Normal drains check journal space before taking the
-drain lock and bound chunk sizes by available journal space. Full-FIFO drains during `begin_flush`
-and `Close` (plus `BORROW_METADATA` fallback on full disks) safely bypass journal checks by
-reserving extra journal metadata headroom for two full FIFO windows on mount -- covering both
-compaction windows -- and releasing it on unmount.
+drain lock and bound chunk sizes by `available_journal_space() / TRANSACTION_MAX_JOURNAL_USAGE`
+(24 KiB per slot, 768 KiB per 32-slot window). Full-FIFO drains during `begin_flush` and `Close`
+(plus `BORROW_METADATA` fallback on full disks) safely bypass journal checks by reserving per-window
+`ObjectManager::extra_journal_bytes` for one full FIFO window on mount (doubled inside
+`journal::reserved_space_with_extra` across both compaction windows, failing mount with `NoSpace` if
+unfunded; on unmount the requirement drops immediately while excess reservation bytes are returned
+to the allocator on the next compaction so replayed `M_total` stays valid, and remounts reuse any
+unreclaimed excess).
 
 ### Deferred `read_ptr` commit and bounded strong-CAS retries
 

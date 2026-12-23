@@ -339,6 +339,10 @@ struct Inner {
 
     // See the comment for reclaim_size in JournalOptions.
     journal_reclaim_size: u64,
+
+    // Additional per-compaction-window journal bytes reserved for subsystems that bypass
+    // `check_journal_space()` (doubled internally by `journal::reserved_space_with_extra`).
+    extra_journal_bytes: u64,
 }
 
 impl Inner {
@@ -428,7 +432,10 @@ impl Inner {
             .map(Self::tree_headroom)
             .fold(0, u64::saturating_add);
         self.max_tree_scratch()
-            .saturating_add(journal::reserved_space(self.journal_reclaim_size))
+            .saturating_add(journal::reserved_space_with_extra(
+                self.journal_reclaim_size,
+                self.extra_journal_bytes,
+            ))
             .saturating_add(tree_headroom)
             .saturating_add(reserved_space_from_journal_usage(self.total_journal_usage()))
     }
@@ -611,6 +618,7 @@ impl ObjectManager {
                 replay_metadata_reservation: ReplayMetadataReservation::Reserved(u64::MAX),
                 max_transaction_size: (0, metrics::detail().create_uint("max_transaction_size", 0)),
                 journal_reclaim_size,
+                extra_journal_bytes: 0,
             }),
             metadata_reservation: OnceLock::new(),
             volume_directory: OnceLock::new(),
@@ -1314,6 +1322,57 @@ impl ObjectManager {
         result
     }
 
+    // Callers of `add_extra_journal_space` and `release_extra_journal_space` must hold
+    // `Journal::writer_mutex` so `apply_transaction` assertions and
+    // `reconcile_metadata_reservation` cannot observe mid-update changes. Returns the registered
+    // byte count (`0` when `bytes == 0` or before `metadata_reservation` is initialized).
+    pub(super) fn add_extra_journal_space(&self, bytes: u64) -> Result<u64, Error> {
+        if bytes == 0 {
+            return Ok(0);
+        }
+        let Some(reservation) = self.metadata_reservation.get() else {
+            return Ok(0);
+        };
+        let mut inner = self.inner.write();
+        let old_required = inner.required_reservation();
+        let old_extra = inner.extra_journal_bytes;
+        inner.extra_journal_bytes = old_extra.checked_add(bytes).ok_or(FxfsError::NoSpace)?;
+        let new_required = inner.required_reservation();
+        let delta = new_required.saturating_sub(old_required);
+        // Reuse any unreclaimed excess already held in `metadata_reservation` (e.g. from a prior
+        // unmount before the next compaction) without double-reserving, while still funding
+        // `delta` when borrowed metadata debt already exists.
+        let to_reserve = new_required.saturating_sub(reservation.amount()).min(delta);
+        if to_reserve > 0 {
+            let Some(acquired) = inner
+                .allocator
+                .as_ref()
+                .expect("allocator initialized before metadata_reservation")
+                .clone()
+                .reserve(None, to_reserve)
+            else {
+                inner.extra_journal_bytes = old_extra;
+                bail!(FxfsError::NoSpace);
+            };
+            reservation.add(acquired.forget());
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn release_extra_journal_space(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if self.metadata_reservation.get().is_none() {
+            return;
+        }
+        let mut inner = self.inner.write();
+        inner.extra_journal_bytes =
+            inner.extra_journal_bytes.checked_sub(bytes).expect("extra_journal_bytes underflow");
+        // Defer shrinking `metadata_reservation` to `reconcile_metadata_reservation()` so
+        // persisted/replayed `M_total` never exceeds actual unallocated reservation bytes.
+    }
+
     /// Sets the tree layer size (`layer_size`) for `object_id`.
     pub fn update_layer_size(&self, object_id: u64, layer_size: u64) {
         self.inner.write().layer_sizes.insert(object_id, layer_size);
@@ -1573,6 +1632,7 @@ impl AssociatedObject for ReservationUpdate {
 #[cfg(test)]
 mod tests {
     use super::{ForceMajor, ObjectManager};
+    use crate::errors::FxfsError;
     use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, SyncOptions};
     use crate::fsck::{FsckOptions, fsck_volume_with_options, fsck_with_options};
     use crate::object_handle::{ObjectHandle, WriteObjectHandle};
@@ -2936,6 +2996,308 @@ mod tests {
         assert!(!get_bool(&read_store_inspect(&vol).await, "locked"));
         assert!(tree_borrowed_for(&read_om_inspect(fs.object_manager()).await, &vol_key).is_none());
 
+        fs.close().await.expect("close failed");
+    }
+
+    async fn settle_borrowed_metadata(fs: &FxFilesystem) {
+        fs.journal().force_compact().await.expect("force_compact failed");
+        let borrowed = fs.object_manager().borrowed_metadata_space();
+        if borrowed > 0 {
+            let res = fs.allocator().reserve(None, borrowed).expect("reserve failed");
+            fs.object_manager().metadata_reservation().add(res.forget());
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_extra_journal_space_reserve_and_release() {
+        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        settle_borrowed_metadata(&fs).await;
+        let om = fs.object_manager();
+        let reclaim_size = om.journal_reclaim_size();
+        let base_req = om.required_reservation();
+        let base_res = om.metadata_reservation().amount();
+        assert_eq!(base_res, base_req);
+
+        let extra_bytes = 128 * 1024;
+        let expected_delta =
+            crate::object_store::journal::reserved_space_with_extra(reclaim_size, extra_bytes)
+                - crate::object_store::journal::reserved_space(reclaim_size);
+        let guard = fs.journal().reserve_extra_journal_space(extra_bytes).expect("reserve failed");
+        assert_eq!(om.required_reservation(), base_req + expected_delta);
+        assert_eq!(om.metadata_reservation().amount(), base_req + expected_delta);
+
+        // Dropping the guard lowers `required_reservation()` immediately while deferring
+        // `give_back` until journal compaction (`reconcile_metadata_reservation`).
+        drop(guard);
+        assert_eq!(om.required_reservation(), base_req);
+        assert_eq!(om.metadata_reservation().amount(), base_req + expected_delta);
+
+        // Re-reserving before compaction reuses the unreclaimed excess without double-reserving,
+        // even when 0 free bytes remain in the allocator.
+        let hold = fs.allocator().reserve_with(None, |avail| avail);
+        let guard2 =
+            fs.journal().reserve_extra_journal_space(extra_bytes).expect("reuse reserve failed");
+        assert_eq!(om.required_reservation(), base_req + expected_delta);
+        assert_eq!(om.metadata_reservation().amount(), base_req + expected_delta);
+        drop(guard2);
+        drop(hold);
+
+        // Compaction reconciles `metadata_reservation` back down to `required_reservation()`.
+        fs.journal().force_compact().await.expect("force_compact failed");
+        assert_eq!(om.inner.read().extra_journal_bytes, 0);
+        assert_eq!(om.metadata_reservation().amount(), om.required_reservation());
+        assert!(om.metadata_reservation().amount() < base_res + expected_delta);
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_extra_journal_space_before_init_metadata_reservation() {
+        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+
+        let om = Arc::new(ObjectManager::new(None, 32_768));
+        let journal = Arc::new(crate::object_store::journal::Journal::new(
+            om.clone(),
+            JournalOptions { reclaim_size: 32_768, ..Default::default() },
+            crate::filesystem::Options::default().hooks,
+        ));
+
+        // Reserving before `init_metadata_reservation()` is a no-op and returns a guard storing 0
+        // registered bytes so dropping it after initialization does not underflow.
+        assert_eq!(om.add_extra_journal_space(64 * 1024).expect("add failed"), 0);
+        let guard = journal.reserve_extra_journal_space(64 * 1024).expect("reserve failed");
+        assert_eq!(om.inner.read().extra_journal_bytes, 0);
+
+        om.set_allocator(fs.allocator());
+        om.init_metadata_reservation().expect("init_metadata_reservation failed");
+        drop(guard);
+        assert_eq!(om.inner.read().extra_journal_bytes, 0);
+
+        // Once initialized, reserving registers the requested byte count and dropping clears it.
+        let guard2 = journal.reserve_extra_journal_space(64 * 1024).expect("reserve2 failed");
+        assert_eq!(om.inner.read().extra_journal_bytes, 64 * 1024);
+        drop(guard2);
+        assert_eq!(om.inner.read().extra_journal_bytes, 0);
+
+        drop(journal);
+        drop(om);
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_extra_journal_space_fails_with_no_space_without_leaking() {
+        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        settle_borrowed_metadata(&fs).await;
+        let om = fs.object_manager();
+        let base_req = om.required_reservation();
+        let base_res = om.metadata_reservation().amount();
+
+        let hold = fs.allocator().reserve_with(None, |avail| avail);
+        let err = fs
+            .journal()
+            .reserve_extra_journal_space(128 * 1024)
+            .expect_err("reserve_extra_journal_space should fail with NoSpace");
+        assert!(FxfsError::NoSpace.matches(&err));
+        assert_eq!(om.required_reservation(), base_req);
+        assert_eq!(om.metadata_reservation().amount(), base_res);
+
+        drop(hold);
+        let g1 = fs.journal().reserve_extra_journal_space(64 * 1024).expect("g1 failed");
+        let req_one = om.required_reservation();
+        let g2 = fs.journal().reserve_extra_journal_space(64 * 1024).expect("g2 failed");
+        let req_two = om.required_reservation();
+        assert!(req_two > req_one);
+        assert_eq!(om.metadata_reservation().amount(), req_two);
+        drop(g1);
+        assert_eq!(om.required_reservation(), req_one);
+        assert_eq!(om.metadata_reservation().amount(), req_two);
+        drop(g2);
+        assert_eq!(om.required_reservation(), base_req);
+        assert_eq!(om.metadata_reservation().amount(), req_two);
+        fs.journal().force_compact().await.expect("force_compact failed");
+        assert_eq!(om.inner.read().extra_journal_bytes, 0);
+        assert_eq!(om.metadata_reservation().amount(), om.required_reservation());
+        assert!(om.metadata_reservation().amount() < req_one);
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_extra_journal_space_drop_under_borrowed_metadata_replay() {
+        let initial_reclaim_size = 32_768;
+        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let snapshot = {
+            let fs = FxFilesystemBuilder::new()
+                .journal_options(JournalOptions {
+                    reclaim_size: initial_reclaim_size,
+                    ..Default::default()
+                })
+                .format(device)
+                .await
+                .expect("format failed");
+            let om = fs.object_manager();
+            let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+            let vol = root_vol.new_volume("vol", NewChildStoreOptions::default()).await.unwrap();
+            let dir_id = vol.root_directory_object_id();
+
+            // 1. Exercise `borrowed > released_delta`: dropping a small guard while borrowed debt
+            //    exceeds the released delta lowers `required_reservation()` by `small_delta`,
+            //    leaves `borrowed_metadata_space() == borrowed_before - small_delta > 0`, and
+            //    `reconcile_metadata_reservation()` gives back 0 bytes.
+            settle_borrowed_metadata(&fs).await;
+            fs.journal().pause_compactions().await;
+            let small_extra = 4 * 1024;
+            let small_delta =
+                crate::object_store::journal::reserved_space_with_extra(
+                    initial_reclaim_size,
+                    small_extra,
+                ) - crate::object_store::journal::reserved_space(initial_reclaim_size);
+            let small_guard = fs.journal().reserve_extra_journal_space(small_extra).unwrap();
+            let mut pad_idx = 0u64;
+            while om.borrowed_metadata_space() <= small_delta {
+                let mut txn = vol
+                    .new_transaction(
+                        lock_keys![LockKey::object(vol.store_object_id(), dir_id)],
+                        Options {
+                            skip_journal_checks: true,
+                            reservation: ReservationOptions::Borrowed,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                txn.add(
+                    vol.store_object_id(),
+                    Mutation::replace_or_insert_object(
+                        ObjectKey::extended_attribute(
+                            dir_id,
+                            format!("borrowed_pad_{pad_idx}").into_bytes(),
+                        ),
+                        ObjectValue::inline_extended_attribute(vec![0xaa; 1024]),
+                    ),
+                );
+                txn.commit().await.unwrap();
+                pad_idx += 1;
+            }
+            let req_before_small = om.required_reservation();
+            let res_before_small = om.metadata_reservation().amount();
+            let borrowed_before_small = om.borrowed_metadata_space();
+            assert!(borrowed_before_small > small_delta);
+            drop(small_guard);
+            assert_eq!(om.required_reservation(), req_before_small - small_delta);
+            assert_eq!(om.metadata_reservation().amount(), res_before_small);
+            assert_eq!(om.borrowed_metadata_space(), borrowed_before_small - small_delta);
+            let _ = om.reconcile_metadata_reservation(om.last_end_offset());
+            assert_eq!(om.metadata_reservation().amount(), res_before_small);
+            fs.journal().resume_compactions();
+
+            // 2. Reserve larger extra journal headroom (`large_delta > borrowed`) and persist
+            //    `M_on_disk = R_base + large_delta` via compaction and a `Borrowed` commit.
+            let large_extra = 128 * 1024;
+            let large_delta =
+                crate::object_store::journal::reserved_space_with_extra(
+                    initial_reclaim_size,
+                    large_extra,
+                ) - crate::object_store::journal::reserved_space(initial_reclaim_size);
+            let guard = fs.journal().reserve_extra_journal_space(large_extra).unwrap();
+            settle_borrowed_metadata(&fs).await;
+            let mut txn = vol
+                .new_transaction(
+                    lock_keys![LockKey::object(vol.store_object_id(), dir_id)],
+                    Options { reservation: ReservationOptions::Borrowed, ..Default::default() },
+                )
+                .await
+                .unwrap();
+            txn.add(
+                vol.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extended_attribute(dir_id, b"borrowed_attr".to_vec()),
+                    ObjectValue::inline_extended_attribute(vec![0xab; 128]),
+                ),
+            );
+            txn.commit().await.unwrap();
+
+            let req_before_drop = om.required_reservation();
+            let res_before_drop = om.metadata_reservation().amount();
+            let borrowed_before_drop = om.borrowed_metadata_space();
+            assert!(borrowed_before_drop > 0 && borrowed_before_drop < large_delta);
+            let gen_before_drop = fs.journal().super_block_header().generation;
+            drop(guard);
+            // `metadata_reservation` must NOT shrink before compaction, preserving the replay
+            // invariant that persisted `M_total <= unallocated_disk`, while `required_reservation`
+            // drops below `res_before_drop` (clearing `borrowed_metadata_space()` to 0).
+            assert_eq!(om.required_reservation(), req_before_drop - large_delta);
+            assert_eq!(om.metadata_reservation().amount(), res_before_drop);
+            assert_eq!(om.borrowed_metadata_space(), 0);
+
+            // 3. Allocate all remaining free disk space via funded writes after `drop(guard)`
+            //    without compacting. If `drop(guard)` had returned `delta` to the allocator
+            //    without updating the super-block, these funded writes would consume it and break
+            //    reopening with a larger `reclaim_size` below.
+            let mut create_txn = vol
+                .new_transaction(
+                    lock_keys![LockKey::object(vol.store_object_id(), dir_id)],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            let filler =
+                ObjectStore::create_object(&vol, &mut create_txn, HandleOptions::default(), None)
+                    .await
+                    .unwrap();
+            let root_dir = Directory::open(&vol, dir_id).await.unwrap();
+            root_dir
+                .add_child_file(&mut create_txn, "filler", &filler)
+                .await
+                .expect("add_child_file failed");
+            create_txn.commit().await.unwrap();
+
+            let block_size = fs.block_size().get() as usize;
+            let mut chunk_size = 256 * block_size;
+            loop {
+                let mut buf = filler.allocate_buffer(chunk_size).await;
+                buf.fill(0x55);
+                match filler.write_or_append(None, buf.as_ref()).await {
+                    Ok(_) => {}
+                    Err(e) if FxfsError::NoSpace.matches(&e) => {
+                        if chunk_size > block_size {
+                            chunk_size /= 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(e) => panic!("unexpected write error: {e:?}"),
+                }
+            }
+
+            assert_eq!(
+                fs.journal().super_block_header().generation,
+                gen_before_drop,
+                "expected no compaction between drop(guard) and close"
+            );
+            fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await.unwrap();
+            let snap = fs.device().snapshot().expect("snapshot failed");
+            fs.close().await.expect("close failed");
+            snap
+        };
+
+        // 4. Reopen with an increased `reclaim_size`: `init_metadata_reservation` reserves
+        //    `min(M_replayed, R_new)` and must succeed without `NoSpace`.
+        snapshot.reopen(false);
+        let fs = FxFilesystemBuilder::new()
+            .journal_options(JournalOptions {
+                reclaim_size: initial_reclaim_size + 32_768,
+                ..Default::default()
+            })
+            .open(snapshot)
+            .await
+            .expect("reopen with larger reclaim_size must succeed");
+        fsck_with_options(fs.clone(), &FsckOptions { fail_on_warning: true, ..Default::default() })
+            .await
+            .expect("fsck failed");
         fs.close().await.expect("close failed");
     }
 }

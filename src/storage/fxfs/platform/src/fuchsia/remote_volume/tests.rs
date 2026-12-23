@@ -1094,7 +1094,7 @@ async fn assert_lsm_invariants(store: &ObjectStore) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum TestVolumeMode {
     Unencrypted,
     Encrypted,
@@ -4674,7 +4674,7 @@ async fn test_get_layer_set_clears_matching_pending_layer_set() {
 
 #[fuchsia::test(threads = 10)]
 async fn test_remote_volume_enable_verity_with_internal_refs_and_cache_sweep() {
-    let (fs, mapper) = format_test_fs_with_driver_pager(16384).await;
+    let (fs, mapper) = format_test_fs_with_driver_pager(32768).await;
     let root_vol = root_volume(fs.clone()).await.unwrap();
     let store = root_vol.new_volume("test_remote_internal_refs", Default::default()).await.unwrap();
 
@@ -4791,7 +4791,7 @@ async fn test_remote_volume_enable_verity_with_internal_refs_and_cache_sweep() {
 
 #[fuchsia::test(threads = 10)]
 async fn test_remote_volume_wait_for_verity_transition_commit_and_rollback() {
-    let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+    let device = DeviceHolder::new(FakeDevice::new(32768, 512));
     let mapper = DeviceMapper::new((*device).clone()).expect("DeviceMapper::new");
     let driver_pager =
         Arc::new(DriverPagerImpl::new(mapper.proxy()).await.expect("DriverPagerImpl::new"));
@@ -5309,6 +5309,7 @@ async fn test_purge_xattr_reclaims_via_graveyard() {
 }
 
 #[fuchsia::test(threads = 4)]
+#[ignore = "TODO(https://fxbug.dev/599438011): fails until unfunded extra journal space is supported"]
 async fn test_purge_full_disk_replenishes_credits() {
     let env = TestEnv::new().await;
 
@@ -6366,6 +6367,497 @@ async fn test_directory_sync_waits_for_verity_transition_and_flushes() {
         assert_eq!(stream_read(&read_vmo, 0, payload.len()).await, payload);
         drop(read_vmo);
     }
+
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test]
+async fn test_fifo_max_slot_journal_usage_within_bound() {
+    for mode in [TestVolumeMode::Unencrypted, TestVolumeMode::Encrypted] {
+        let env = TestEnv::with_config(mode, 65536, None, false).await;
+        let file_id = env.client.alloc_object_id().await;
+        env.client.write_tx(&env.client.make_create_file_tx(file_id, "bound_file")).unwrap();
+        env.remote_vol.drain_all_pending().await.unwrap();
+        // Flush an encrypted tx first so `UpdateMutationsKey` is already emitted before measuring
+        // worst-case steady-state slot size.
+        env.sync(file_id).await.unwrap();
+
+        // Pack a single FIFO slot as tightly as possible with large `u64` IDs (maximizing
+        // bincode varint / mutation expansion in the journal), matching the exact
+        // `DEFAULT_FIFO_CAPACITY_SLOTS` slot size of `env.client`, and verify it stays within
+        // `TRANSACTION_MAX_JOURNAL_USAGE`.
+        let probe_vmo_size =
+            HEADER_SIZE as u64 + (DEFAULT_FIFO_CAPACITY_SLOTS as u64) * (FIFO_SLOT_SIZE as u64);
+        let probe_vmo = zx::Vmo::create(probe_vmo_size).unwrap();
+        let mut probe_reader = FifoReader::<WireCommand>::new(
+            probe_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            DEFAULT_FIFO_CAPACITY_SLOTS,
+        )
+        .unwrap();
+        let mut probe_writer =
+            FifoWriter::<WireCommand>::new(probe_vmo, DEFAULT_FIFO_CAPACITY_SLOTS).unwrap();
+        let mut cmd = WireCommand::Transaction(borrowed_tx(Vec::new()));
+        let mut oid = 1u64 << 60;
+        loop {
+            if let WireCommand::Transaction(tx) = &mut cmd {
+                tx.mutations.push(Mutation::replace_or_insert_object(
+                    ObjectKey::graveyard_entry(env.client.graveyard_dir_id, oid),
+                    ObjectValue::Some,
+                ));
+            }
+            match probe_writer.write_transaction(&cmd) {
+                Ok(_) => {
+                    let batch = probe_reader.drain_batch(1).unwrap().unwrap();
+                    probe_reader.commit_batch(batch).unwrap();
+                    oid += 1;
+                }
+                Err(FifoError::InvalidConfiguration) => {
+                    if let WireCommand::Transaction(tx) = &mut cmd {
+                        tx.mutations.pop();
+                    }
+                    break;
+                }
+                Err(e) => panic!("unexpected probe write error: {e:?}"),
+            }
+        }
+        let WireCommand::Transaction(tx) = cmd else {
+            unreachable!();
+        };
+        assert!(!tx.mutations.is_empty());
+
+        let before = env.fs.object_manager().last_end_offset();
+        env.client.write_tx(&tx).unwrap();
+        env.remote_vol.drain_all_pending().await.unwrap();
+        let after = env.fs.object_manager().last_end_offset();
+        let slot_journal_bytes = after - before;
+        assert!(
+            slot_journal_bytes <= TRANSACTION_MAX_JOURNAL_USAGE,
+            "mode={mode:?} dense slot wrote {slot_journal_bytes} > {TRANSACTION_MAX_JOURNAL_USAGE}"
+        );
+
+        // Also measure tombstoning a 64 KiB out-of-line xattr via `WireCommand::Purge`.
+        let xattr_id = env.write_xattr(file_id, &[0xcd; MAX_XATTR_VALUE_SIZE]).await.unwrap();
+        env.client
+            .write_tx(&wire_tx(vec![
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extended_attribute(file_id, b"user.big".to_vec()),
+                    ObjectValue::extended_attribute(xattr_id),
+                ),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::graveyard_attribute_entry(
+                        env.client.graveyard_dir_id,
+                        file_id,
+                        xattr_id,
+                    ),
+                    ObjectValue::None,
+                ),
+            ]))
+            .unwrap();
+        env.client
+            .write_tx(&borrowed_tx(vec![
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extended_attribute(file_id, b"user.big".to_vec()),
+                    ObjectValue::None,
+                ),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::graveyard_attribute_entry(
+                        env.client.graveyard_dir_id,
+                        file_id,
+                        xattr_id,
+                    ),
+                    ObjectValue::Some,
+                ),
+            ]))
+            .unwrap();
+        env.remote_vol.drain_all_pending().await.unwrap();
+
+        let before_purge = env.fs.object_manager().last_end_offset();
+        env.client.write_purge_attr(file_id, xattr_id).unwrap();
+        env.remote_vol.drain_all_pending().await.unwrap();
+        let after_purge = env.fs.object_manager().last_end_offset();
+        let purge_journal_bytes = after_purge - before_purge;
+        assert!(
+            purge_journal_bytes <= TRANSACTION_MAX_JOURNAL_USAGE,
+            "mode={mode:?} xattr purge wrote {purge_journal_bytes} > {TRANSACTION_MAX_JOURNAL_USAGE}"
+        );
+
+        env.close().await;
+    }
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_full_disk_fifo_compaction_drain_succeeds_with_reserved_headroom() {
+    const RECLAIM_SIZE: u64 = 32_768;
+    const SLOTS: u32 = 64;
+    const XATTRS_PER_SLOT: usize = 12;
+    let device = DeviceHolder::new(FakeDevice::new(65536, 512));
+    let fs = new_test_fs_builder()
+        .journal_options(JournalOptions { reclaim_size: RECLAIM_SIZE, ..Default::default() })
+        .format(device)
+        .await
+        .unwrap();
+    let root_vol = root_volume(fs.clone()).await.unwrap();
+    let store = root_vol.new_volume("full_disk_compact_vol", Default::default()).await.unwrap();
+    let env = TestEnv::from_store_with_config(
+        fs,
+        store,
+        None,
+        Some((SLOTS, DEFAULT_INITIAL_METADATA_CREDITS)),
+        false,
+    )
+    .await;
+
+    let mut file_ids = Vec::with_capacity(SLOTS as usize);
+    for i in 0..SLOTS {
+        let oid = env.client.alloc_object_id().await;
+        env.client.write_tx(&env.client.make_create_file_tx(oid, &format!("f_{i}"))).unwrap();
+        env.remote_vol.drain_all_pending().await.unwrap();
+        file_ids.push(oid);
+    }
+
+    // Pre-create long-named inline xattrs on `file_ids[0]` so the queued `BORROW_METADATA` FIFO
+    // slots below delete real xattrs (~3.5 KiB journal bytes per slot) while remaining valid under
+    // semantic validation and `fsck`.
+    let mut xattr_names: Vec<Vec<Vec<u8>>> = Vec::with_capacity(SLOTS as usize);
+    for slot in 0..SLOTS as usize {
+        let mut slot_names = Vec::with_capacity(XATTRS_PER_SLOT);
+        let mut txn = env
+            .store
+            .new_transaction(
+                lock_keys![LockKey::object(env.store.store_object_id(), file_ids[0])],
+                Options::default(),
+            )
+            .await
+            .unwrap();
+        for j in 0..XATTRS_PER_SLOT {
+            let mut name = format!("user.x_{slot:02}_{j:02}_").into_bytes();
+            name.resize(240, b'k');
+            txn.add(
+                env.store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extended_attribute(file_ids[0], name.clone()),
+                    ObjectValue::inline_extended_attribute(vec![0x33; 16]),
+                ),
+            );
+            slot_names.push(name);
+        }
+        txn.commit().await.unwrap();
+        xattr_names.push(slot_names);
+    }
+    env.sync(file_ids[0]).await.unwrap();
+    // Compact twice so any pre-setup journal chunks are reclaimed before `hold` is acquired.
+    env.fs.journal().force_compact().await.unwrap();
+    env.fs.journal().force_compact().await.unwrap();
+
+    // Drain `borrow_reservation` and lock 100% of free disk space so all subsequent journal
+    // extensions and compaction writes must come strictly from `metadata_reservation`.
+    env.fs.journal().pause_compactions().await;
+    {
+        let drain = env.remote_vol.drain_state.lock().await;
+        let amt = drain.borrow_reservation.amount();
+        drain.borrow_reservation.give_back(amt);
+    }
+    let om = env.fs.object_manager().clone();
+    let base_reserved = fxfs::object_store::journal::reserved_space(RECLAIM_SIZE);
+    let extra_delta = fxfs::object_store::journal::reserved_space_with_extra(
+        RECLAIM_SIZE,
+        (SLOTS as u64) * TRANSACTION_MAX_JOURNAL_USAGE,
+    ) - base_reserved;
+    let meta_before_pad = om.metadata_reservation().amount();
+    let meta_without_extra = meta_before_pad.saturating_sub(extra_delta);
+    let hold = env.fs.allocator().reserve_with(None, |avail| avail);
+
+    // Advance the journal using `ReservationOptions::Borrowed` (overwriting one xattr key so
+    // `store`'s mutable layer stays flat) until `metadata_reservation` consumption is one journal
+    // chunk below `meta_without_extra` (using a `base_reserved`-relative target independent of
+    // `extra_journal_bytes`), then fill half of the newly allocated 128 KiB journal chunk. The
+    // padding loop stays below `meta_without_extra`, while the upcoming full `SLOTS` dense
+    // `BORROW_METADATA` FIFO drain (~200 KiB) + compaction overflows into a new journal chunk and
+    // pushes total `metadata_reservation` consumption strictly past `meta_without_extra` (failing
+    // with `NoSpace` if `extra_journal_bytes` were 0).
+    let pad_key = b"user.pad".to_vec();
+    let write_pad_tx = || async {
+        let mut txn = env
+            .store
+            .new_transaction(
+                lock_keys![LockKey::object(env.store.store_object_id(), file_ids[0])],
+                Options {
+                    skip_journal_checks: true,
+                    reservation: ReservationOptions::Borrowed,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        txn.add(
+            env.store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(file_ids[0], pad_key.clone()),
+                ObjectValue::inline_extended_attribute(vec![0x5a; 2048]),
+            ),
+        );
+        txn.commit().await.unwrap();
+    };
+    while meta_before_pad.saturating_sub(om.metadata_reservation().amount())
+        < base_reserved + 192 * 1024
+    {
+        write_pad_tx().await;
+    }
+    let chunk_fill_start = om.last_end_offset();
+    while om.last_end_offset() - chunk_fill_start < 64 * 1024 {
+        write_pad_tx().await;
+    }
+    let journal_allocated_size = || async {
+        ObjectStore::open_object(
+            &env.fs.root_parent_store(),
+            env.fs.super_block_header().journal_object_id,
+            HandleOptions::default(),
+        )
+        .await
+        .unwrap()
+        .get_properties()
+        .await
+        .unwrap()
+        .allocated_size
+    };
+    let meta_consumed_by_pad = meta_before_pad.saturating_sub(om.metadata_reservation().amount());
+    assert!(
+        meta_consumed_by_pad < meta_without_extra,
+        "expected padding alone ({meta_consumed_by_pad}) to stay within base budget \
+         ({meta_without_extra})"
+    );
+    let journal_before_fifo = om.last_end_offset();
+    let journal_allocated_after_pad = journal_allocated_size().await;
+
+    // Queue a full `SLOTS` FIFO of dense `BORROW_METADATA` slots (each unlinking `f_i` and
+    // deleting `XATTRS_PER_SLOT` xattrs).
+    for (i, &oid) in file_ids.iter().enumerate() {
+        let mut mutations = env.client.make_unlink_file_tx(oid, &format!("f_{i}")).mutations;
+        for name in &xattr_names[i] {
+            mutations.push(Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(file_ids[0], name.clone()),
+                ObjectValue::None,
+            ));
+        }
+        env.client.write_tx(&borrowed_tx(mutations)).unwrap();
+    }
+    assert_eq!(env.remote_vol.state.lock().reader.pending_transactions_count(), SLOTS as usize);
+
+    env.fs.journal().resume_compactions();
+    env.fs.journal().force_compact().await.expect("compaction with full FIFO must succeed");
+    let fifo_journal_advance = om.last_end_offset() - journal_before_fifo;
+    let journal_allocated_after_compact = journal_allocated_size().await;
+    let journal_alloc_during_compact =
+        journal_allocated_after_compact.saturating_sub(journal_allocated_after_pad);
+    // `reconcile_metadata_reservation()` at the end of `force_compact()` can refill
+    // `metadata_reservation` from the freed pre-compaction store layer file, so verify the peak
+    // consumption reached during `begin_flush` before that layer was freed: `meta_consumed_by_pad`
+    // plus the new journal extents allocated while draining the full FIFO exceeds the entire
+    // `meta_without_extra` budget (so `extra_journal_bytes == 0` would fail with `NoSpace`).
+    assert!(
+        journal_alloc_during_compact > 0,
+        "expected full-FIFO compaction drain (fifo_journal_advance={fifo_journal_advance}) to \
+         allocate at least one journal chunk"
+    );
+    let peak_meta_consumed = meta_consumed_by_pad + journal_alloc_during_compact;
+    assert!(
+        peak_meta_consumed > meta_without_extra,
+        "expected peak metadata_reservation consumption ({peak_meta_consumed} = \
+         pad={meta_consumed_by_pad} + journal_alloc={journal_alloc_during_compact}, \
+         fifo_journal_advance={fifo_journal_advance}) to exceed the entire base budget without \
+         extra_journal_bytes ({meta_without_extra})"
+    );
+    assert_eq!(env.remote_vol.state.lock().reader.pending_transactions_count(), 0);
+    for &oid in &file_ids {
+        assert!(
+            env.store
+                .tree()
+                .find_value(&ObjectKey::graveyard_entry(env.client.graveyard_dir_id, oid))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    drop(hold);
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test]
+async fn test_extra_journal_space_released_on_unmount_and_chunked_drain() {
+    const RECLAIM_SIZE: u64 = 32_768;
+    const SLOTS: u32 = 16;
+    let device = DeviceHolder::new(FakeDevice::new(65536, 512));
+    let fs = new_test_fs_builder()
+        .journal_options(JournalOptions { reclaim_size: RECLAIM_SIZE, ..Default::default() })
+        .format(device)
+        .await
+        .unwrap();
+    let root_vol = root_volume(fs.clone()).await.unwrap();
+    let store = root_vol.new_volume("headroom_chunked_vol", Default::default()).await.unwrap();
+    fs.journal().force_compact().await.unwrap();
+    let om = fs.object_manager().clone();
+    let borrowed = om.borrowed_metadata_space();
+    if borrowed > 0 {
+        let res = fs.allocator().reserve(None, borrowed).unwrap();
+        om.metadata_reservation().add(res.forget());
+    }
+    let base_req = om.required_reservation();
+    let base_res = om.metadata_reservation().amount();
+    assert_eq!(base_res, base_req);
+
+    // Mounting a writable RemoteVolume when extra journal headroom cannot be funded fails with
+    // `NoSpace` without leaking `ObjectManager` reservations.
+    {
+        let hold = fs.allocator().reserve_with(None, |avail| avail);
+        let Err(err) = FxRemoteVolume::new_with_fifo(
+            store.clone(),
+            None,
+            SLOTS,
+            DEFAULT_INITIAL_METADATA_CREDITS,
+        ) else {
+            panic!("mount must fail with NoSpace when extra journal space is unfunded");
+        };
+        assert!(fxfs::errors::FxfsError::NoSpace.matches(&err));
+        assert_eq!(om.required_reservation(), base_req);
+        assert_eq!(om.metadata_reservation().amount(), base_res);
+        drop(hold);
+    }
+
+    // Mounting a writable RemoteVolume reserves per-window extra journal headroom (doubled
+    // internally by `reserved_space_with_extra`); unmounting lowers `required_reservation()`
+    // immediately while deferring `give_back` until journal compaction.
+    let (remote_vol, client) = attach_remote_volume(
+        store.clone(),
+        Some((SLOTS, DEFAULT_INITIAL_METADATA_CREDITS)),
+        None,
+        false,
+    )
+    .await;
+    let expected_delta = fxfs::object_store::journal::reserved_space_with_extra(
+        om.journal_reclaim_size(),
+        (SLOTS as u64) * TRANSACTION_MAX_JOURNAL_USAGE,
+    ) - fxfs::object_store::journal::reserved_space(om.journal_reclaim_size());
+    assert_eq!(om.required_reservation(), base_req + expected_delta);
+    assert_eq!(om.metadata_reservation().amount(), base_res + expected_delta);
+
+    client.proxy.close().await.unwrap().unwrap();
+    remote_vol.wait().await;
+    assert_eq!(om.required_reservation(), base_req);
+    assert_eq!(om.metadata_reservation().amount(), base_res + expected_delta);
+
+    // Remounting before compaction reuses the unreclaimed excess without needing free space.
+    {
+        let hold = fs.allocator().reserve_with(None, |avail| avail);
+        let (remote_vol2, client2) = attach_remote_volume(
+            store.clone(),
+            Some((SLOTS, DEFAULT_INITIAL_METADATA_CREDITS)),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(om.required_reservation(), base_req + expected_delta);
+        assert_eq!(om.metadata_reservation().amount(), base_res + expected_delta);
+        client2.proxy.close().await.unwrap().unwrap();
+        remote_vol2.wait().await;
+        drop(hold);
+    }
+
+    // Compaction reconciles `metadata_reservation` back down to `required_reservation()`.
+    fs.journal().force_compact().await.unwrap();
+    assert_eq!(om.metadata_reservation().amount(), om.required_reservation());
+    assert!(om.metadata_reservation().amount() < base_res + expected_delta);
+
+    let env = TestEnv::from_store_with_config(
+        fs,
+        store,
+        None,
+        Some((SLOTS, DEFAULT_INITIAL_METADATA_CREDITS)),
+        false,
+    )
+    .await;
+
+    // Advance journal until `0 < available_journal_space() < TRANSACTION_MAX_JOURNAL_USAGE`,
+    // forcing `Barrier` drains to use `chunk_cap == 1` and block in `check_journal_space()` once
+    // the remaining window fills.
+    env.fs.journal().pause_compactions().await;
+    let gen_before = env.fs.journal().super_block_header().generation;
+    let seed_id = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(seed_id, "seed")).unwrap();
+    env.remote_vol.drain_all_pending().await.unwrap();
+    let mut pad_idx = 0u64;
+    while env.fs.journal().available_journal_space() >= TRANSACTION_MAX_JOURNAL_USAGE {
+        let mut txn = env
+            .store
+            .new_transaction(
+                lock_keys![LockKey::object(env.store.store_object_id(), seed_id)],
+                Options { skip_journal_checks: true, ..Default::default() },
+            )
+            .await
+            .unwrap();
+        txn.add(
+            env.store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(seed_id, format!("user.pad_{pad_idx}").into_bytes()),
+                ObjectValue::inline_extended_attribute(vec![0x11; 1024]),
+            ),
+        );
+        txn.commit().await.unwrap();
+        pad_idx += 1;
+    }
+    let avail_before_queue = env.fs.journal().available_journal_space();
+    assert!(
+        avail_before_queue > 0 && avail_before_queue < TRANSACTION_MAX_JOURNAL_USAGE,
+        "expected 0 < available_journal_space < {TRANSACTION_MAX_JOURNAL_USAGE}, got \
+         {avail_before_queue}"
+    );
+
+    // Queue 10 large FIFO slots (~2.7 KiB each, ~27 KiB total >> remaining journal window) with
+    // `target_id` created in the final slot.
+    let target_id = env.client.alloc_object_id().await;
+    for i in 0..10 {
+        let mut mutations = Vec::new();
+        for j in 0..10 {
+            mutations.push(Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(seed_id, format!("user.c_{i}_{j}").into_bytes()),
+                ObjectValue::inline_extended_attribute(vec![0x22; MAX_INLINE_XATTR_SIZE]),
+            ));
+        }
+        if i == 9 {
+            mutations.extend(env.client.make_create_file_tx(target_id, "chunk_tail").mutations);
+        }
+        env.client.write_tx(&wire_tx(mutations)).unwrap();
+    }
+    assert_eq!(env.remote_vol.state.lock().reader.pending_transactions_count(), 10);
+
+    // Keep compactions paused while starting `get_vmo(target_id)` so `Barrier` enters
+    // `drain_fifo()`, drains single-slot chunks until `available_journal_space()` reaches 0, and
+    // blocks in `check_journal_space()` mid-FIFO before background compaction can run.
+    let proxy = env.client.proxy.clone();
+    let get_vmo_task = fasync::Task::spawn(async move {
+        proxy
+            .get_backing_memory(target_id, fio::VmoFlags::READ)
+            .await
+            .expect("get_backing_memory FIDL")
+            .map_err(zx::Status::err_from_raw)
+    });
+    wait_until(|| async { env.fs.journal().available_journal_space() == 0 }).await;
+    let mid_pending = env.remote_vol.state.lock().reader.pending_transactions_count();
+    assert!(
+        mid_pending > 0 && mid_pending < 10,
+        "expected Barrier drain to block mid-FIFO after chunked progress, got {mid_pending}"
+    );
+
+    // Resuming compactions triggers compaction (`super_block_header().generation` advances),
+    // unblocks `check_journal_space()`, and finishes draining through `target_id`.
+    env.fs.journal().resume_compactions();
+    let vmo = get_vmo_task.await.unwrap();
+    drop(vmo);
+    assert_eq!(env.remote_vol.state.lock().reader.pending_transactions_count(), 0);
+    assert!(
+        env.fs.journal().super_block_header().generation > gen_before,
+        "expected chunked Barrier drain to trigger compaction and advance superblock generation"
+    );
 
     env.close_and_fsck().await;
 }

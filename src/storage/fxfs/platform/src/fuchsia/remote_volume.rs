@@ -32,6 +32,7 @@ use fxfs::future_with_guard::FutureWithGuard;
 use fxfs::log::{error, info, warn};
 use fxfs::object_handle::INVALID_OBJECT_ID;
 use fxfs::object_store::allocator::Reservation;
+use fxfs::object_store::journal::ExtraJournalSpaceGuard;
 use fxfs::object_store::object_manager::reserved_space_from_journal_usage;
 use fxfs::object_store::object_record::{
     AttributeId, AttributeKey, ExtendedAttributeValue, ObjectKey, ObjectKeyData, ObjectKind,
@@ -39,7 +40,7 @@ use fxfs::object_store::object_record::{
 };
 use fxfs::object_store::transaction::{
     LockKey, LockKeys, Mutation, ObjectStoreMutation, Operation, Options, ReservationOptions,
-    lock_keys,
+    TRANSACTION_MAX_JOURNAL_USAGE, lock_keys,
 };
 use fxfs::object_store::{
     FSCRYPT_KEY_ID, HandleOptions, HandleOwner, MAX_XATTR_VALUE_SIZE, ObjectStore,
@@ -103,7 +104,6 @@ const DEFAULT_INITIAL_METADATA_CREDITS: u64 =
 /// `AllocatedSize` and `GraveyardTrimEntry` keys from client-owned metadata mutations).
 pub(crate) const REMOTE_VOLUME_SUPPORT_MINIMUM_VERSION: Version = ALLOCATED_SIZE_SPLIT_VERSION;
 const MAX_PINNED_SUPERSEDED_LAYERS: usize = 32;
-const JOURNAL_FRAMING_OVERHEAD_PER_SLOT: usize = 64;
 static_assertions::const_assert!(FIFO_SLOT_SIZE <= fxfs::filesystem::MIN_BLOCK_SIZE.get() as usize);
 
 macro_rules! integrity_err {
@@ -135,8 +135,8 @@ impl DrainReservations {
 enum DrainMode {
     /// Background FIFO consumer loop; stops cleanly once `closing` is set or the FIFO is closed.
     Consumer,
-    /// Synchronous RPC barrier (`drain_all_pending`); drains all currently pending entries in a
-    /// single batch and returns `Err(zx::Status::BAD_STATE)` if the FIFO is closed.
+    /// Synchronous RPC barrier (`drain_all_pending`); drains all currently pending entries and
+    /// returns `Err(zx::Status::BAD_STATE)` if the FIFO is closed.
     Barrier,
     /// Teardown drain (`stop_consumer_and_drain_inner`); drains all currently pending entries in
     /// a single batch and closes the FIFO, failing with `Err(zx::Status::BAD_STATE)` if the peer
@@ -225,6 +225,7 @@ pub struct FxRemoteVolume {
     closing: AtomicBool,
     object_id_leases: Mutex<ObjectIdLeaseState>,
     verity_transition_event: Event,
+    extra_journal_space: Mutex<Option<ExtraJournalSpaceGuard>>,
 }
 
 impl fmt::Debug for FxRemoteVolume {
@@ -291,24 +292,32 @@ impl FxRemoteVolume {
         let vmo = zx::Vmo::create(vmo_size)?;
         let reader = FifoReader::<WireCommand>::new(vmo, capacity_slots)?;
         ensure!(store.store_info().is_some(), FxfsError::Unavailable);
+        let read_only = store.filesystem().options().read_only;
         ensure!(
-            store.filesystem().options().read_only
+            read_only
                 || store.tree().get_earliest_version() >= REMOTE_VOLUME_SUPPORT_MINIMUM_VERSION,
             FxfsError::Unavailable
         );
 
-        let (target_borrow_reservation, target_credits) = if store.filesystem().options().read_only
-        {
-            (0, 0)
+        let (target_borrow_reservation, target_credits, extra_journal_space) = if read_only {
+            (0, 0, None)
         } else {
-            let per_slot_journal_bytes =
-                (FIFO_SLOT_SIZE + JOURNAL_FRAMING_OVERHEAD_PER_SLOT) as u64;
             // Target enough headroom across `C` nominal `BORROW_METADATA` slots plus one
             // `TRANSACTION_METADATA_MAX_AMOUNT` hold (`apply_wire_transaction` falls back to
             // `ReservationOptions::Borrowed` if many small mutations exceed nominal overhead).
             let prior_slots_space = (capacity_slots.saturating_sub(1) as u64)
-                * reserved_space_from_journal_usage(per_slot_journal_bytes);
-            (prior_slots_space + TRANSACTION_METADATA_MAX_AMOUNT, initial_metadata_credits)
+                * reserved_space_from_journal_usage(TRANSACTION_MAX_JOURNAL_USAGE);
+            // TODO(https://fxbug.dev/599438011): Support mounting writable remote volumes when
+            // extra journal space is short (for full-disk recovery).
+            let extra_journal_space =
+                store.filesystem().ensure_local().journal().reserve_extra_journal_space(
+                    (capacity_slots as u64) * TRANSACTION_MAX_JOURNAL_USAGE,
+                )?;
+            (
+                prior_slots_space + TRANSACTION_METADATA_MAX_AMOUNT,
+                initial_metadata_credits,
+                Some(extra_journal_space),
+            )
         };
 
         let allocator = store.filesystem().ensure_local().allocator();
@@ -358,6 +367,7 @@ impl FxRemoteVolume {
             closing: AtomicBool::new(false),
             object_id_leases: Mutex::new(ObjectIdLeaseState::default()),
             verity_transition_event: Event::new(),
+            extra_journal_space: Mutex::new(extra_journal_space),
         });
 
         {
@@ -649,6 +659,8 @@ impl FxRemoteVolume {
             .await;
         drop(_flush_guard);
         self.layer_reap_scope.on_no_tasks().await;
+        let extra_journal_space = self.extra_journal_space.lock().take();
+        drop(extra_journal_space);
         self.store.filesystem().ensure_local().graveyard().flush().await;
         if self.store.crypt().is_some() {
             if let Err(e) = self.store.lock().await {
@@ -983,14 +995,11 @@ impl FxRemoteVolume {
             ReservationOptions::Hold(&drain.credit_reservation)
         };
         // `drain_fifo()` awaits `journal.check_journal_space()` before acquiring
-        // `self.drain_state`, and skipping journal checks while holding `self.drain_state`
-        // prevents compactions from deadlocking behind FIFO draining. Funded commits (and
-        // `BORROW_METADATA` paid from `borrow_reservation`) transfer `4 * journal_usage` into
-        // `ObjectManager::metadata_reservation`, covering journal extent growth.
-        // TODO(https://fxbug.dev/581829884): Pre-reserve the full FIFO journal capacity in
-        // Journal/ObjectManager (and preallocate lookahead in Journal::pre_commit) so
-        // `skip_journal_checks` is also bounded when `BORROW_METADATA` falls back to
-        // `ReservationOptions::Borrowed` on a full disk or during full-FIFO compaction drains.
+        // `self.drain_state`, bounding normal chunk sizes by `journal.available_journal_space()`.
+        // Skipping journal checks while holding `self.drain_state` avoids deadlocking compactions
+        // behind FIFO draining; full-FIFO drains in `begin_flush` and `Close`, as well as
+        // `BORROW_METADATA` fallback to `ReservationOptions::Borrowed` on a full disk, are
+        // covered by `extra_journal_space` across both compaction windows.
         // The client serializes FIFO mutations and holds its own metadata locks, so server-side
         // object locks are skipped via `skip_lock_checks: true`.
         let options = Options {
@@ -1172,92 +1181,125 @@ impl FxRemoteVolume {
         let fs = self.store.filesystem();
         let read_only = fs.options().read_only;
         let journal = fs.ensure_local().journal();
+        let mut remaining_barrier = None;
 
-        let mut drain = loop {
-            if self.is_closed() {
-                return if is_consumer { Ok(()) } else { Err(zx::Status::BAD_STATE) };
-            }
-            if is_consumer && self.closing.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if journal.is_terminated() {
-                self.close_fifo().await;
-                return Err(zx::Status::BAD_STATE);
-            }
-            let checked_journal_space =
-                !read_only && self.state.lock().reader.pending_transactions_count() > 0;
-            if checked_journal_space && let Err(e) = journal.check_journal_space().await {
-                error!(
-                    e:?,
-                    store_id = self.store.store_object_id();
-                    "Journal space check failed while draining remote volume FIFO; closing FIFO"
-                );
-                self.close_fifo().await;
-                return Err(map_to_status(e));
-            }
+        loop {
+            let mut drain = loop {
+                if self.is_closed() {
+                    return if is_consumer { Ok(()) } else { Err(zx::Status::BAD_STATE) };
+                }
+                if is_consumer && self.closing.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if journal.is_terminated() {
+                    self.close_fifo().await;
+                    return Err(zx::Status::BAD_STATE);
+                }
+                let checked_journal_space =
+                    !read_only && self.state.lock().reader.pending_transactions_count() > 0;
+                if checked_journal_space && let Err(e) = journal.check_journal_space().await {
+                    error!(
+                        e:?,
+                        store_id = self.store.store_object_id();
+                        "Journal space check failed while draining remote volume FIFO; closing FIFO"
+                    );
+                    self.close_fifo().await;
+                    return Err(map_to_status(e));
+                }
 
-            let mut drain = self.drain_state.lock().await;
-            if self.is_closed() {
-                return if is_consumer { Ok(()) } else { Err(zx::Status::BAD_STATE) };
-            }
-            if is_consumer && self.closing.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if journal.is_terminated() {
-                self.close_fifo_locked(&mut drain);
-                return Err(zx::Status::BAD_STATE);
-            }
-            if !read_only
-                && !checked_journal_space
-                && self.state.lock().reader.pending_transactions_count() > 0
-            {
-                drop(drain);
-                continue;
-            }
-            break drain;
-        };
+                let mut drain = self.drain_state.lock().await;
+                if self.is_closed() {
+                    return if is_consumer { Ok(()) } else { Err(zx::Status::BAD_STATE) };
+                }
+                if is_consumer && self.closing.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if journal.is_terminated() {
+                    self.close_fifo_locked(&mut drain);
+                    return Err(zx::Status::BAD_STATE);
+                }
+                if !read_only
+                    && !checked_journal_space
+                    && self.state.lock().reader.pending_transactions_count() > 0
+                {
+                    drop(drain);
+                    continue;
+                }
+                break drain;
+            };
 
-        let drain_res: Result<(), Error> = async {
-            let batch = self.state.lock().reader.drain_batch(usize::MAX)?;
-            match batch {
-                Some(batch) => self.apply_batch_and_commit_locked(&mut drain, batch).await,
-                None => {
-                    if mode != DrainMode::Close && drain.needs_replenishment() {
-                        self.replenish_credits_locked(&mut drain)?;
+            let chunk_cap =
+                usize::try_from(journal.available_journal_space() / TRANSACTION_MAX_JOURNAL_USAGE)
+                    .unwrap_or(usize::MAX)
+                    .max(1);
+            let max_items = match mode {
+                DrainMode::Close => usize::MAX,
+                DrainMode::Consumer => chunk_cap,
+                DrainMode::Barrier => {
+                    let rem = *remaining_barrier.get_or_insert_with(|| {
+                        self.state.lock().reader.pending_transactions_count()
+                    });
+                    chunk_cap.min(rem)
+                }
+            };
+
+            let drain_res: Result<usize, Error> = async {
+                let batch = self.state.lock().reader.drain_batch(max_items)?;
+                match batch {
+                    Some(batch) => {
+                        let count = batch.len();
+                        self.apply_batch_and_commit_locked(&mut drain, batch).await?;
+                        Ok(count)
                     }
-                    Ok(())
+                    None => {
+                        if mode != DrainMode::Close && drain.needs_replenishment() {
+                            self.replenish_credits_locked(&mut drain)?;
+                        }
+                        Ok(0)
+                    }
                 }
             }
-        }
-        .await;
-        if let Err(e) = drain_res {
-            error!(
-                e:?,
-                store_id = self.store.store_object_id();
-                "Error draining remote volume FIFO transactions; closing FIFO"
-            );
-            self.close_fifo_locked(&mut drain);
-            return Err(map_to_status(e));
-        }
+            .await;
+            let drained_count = match drain_res {
+                Ok(count) => count,
+                Err(e) => {
+                    error!(
+                        e:?,
+                        store_id = self.store.store_object_id();
+                        "Error draining remote volume FIFO transactions; closing FIFO"
+                    );
+                    self.close_fifo_locked(&mut drain);
+                    return Err(map_to_status(e));
+                }
+            };
 
-        if mode == DrainMode::Close {
-            let pending = self.state.lock().reader.pending_transactions_count();
-            self.close_fifo_locked(&mut drain);
-            if pending > 0 {
-                warn!(
-                    store_id = self.store.store_object_id(),
-                    pending;
-                    "Remote volume FIFO still had pending entries after close drain; closing"
-                );
-                return Err(zx::Status::BAD_STATE);
+            if mode == DrainMode::Close {
+                let pending = self.state.lock().reader.pending_transactions_count();
+                self.close_fifo_locked(&mut drain);
+                if pending > 0 {
+                    warn!(
+                        store_id = self.store.store_object_id(),
+                        pending;
+                        "Remote volume FIFO still had pending entries after close drain; closing"
+                    );
+                    return Err(zx::Status::BAD_STATE);
+                }
+                break;
+            }
+
+            if let Some(rem) = &mut remaining_barrier {
+                *rem = rem.saturating_sub(drained_count);
+                if drained_count == 0 || *rem == 0 {
+                    break;
+                }
+            } else {
+                break;
             }
         }
         Ok(())
     }
 
-    /// Drains all pending FIFO entries currently visible across the volume in a single batch.
-    // TODO(https://fxbug.dev/581829884): Support draining only up to the last queued mutation
-    // affecting a given object so per-object RPCs do not unnecessarily drain unrelated entries.
+    /// Drains all pending FIFO entries currently visible across the volume.
     async fn drain_all_pending(&self) -> Result<(), zx::Status> {
         self.drain_fifo(DrainMode::Barrier).await
     }
