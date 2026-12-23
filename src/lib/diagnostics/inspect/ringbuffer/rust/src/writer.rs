@@ -482,9 +482,9 @@ fn clear_and_zero_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::circular::{CircularSlice, advance_offset};
     use crate::error::ReadError;
     use crate::format::HEADER_MAGIC;
+    use crate::reader::RingBufferReader;
     use fuchsia_inspect::hierarchy::Property;
     use fuchsia_inspect::{Inspector, InspectorConfig, reader};
     use rand::{Rng as _, SeedableRng as _};
@@ -501,29 +501,11 @@ mod tests {
         append_encoded_to_slice(header, buffer, &encoded_length[..varint_length], payload)
     }
 
-    // TODO(https://fxbug.dev/573704688): Replace with `RingBufferReader` once the reader CL lands.
     fn decode_all_records(buffer: &[u8]) -> (RingBufferHeader, Vec<Vec<u8>>) {
-        let (header, payload_bytes, used_bytes) =
-            RingBufferHeader::parse_from_prefix(buffer).expect("valid buffer header");
-        let circular = CircularSlice::new(payload_bytes).expect("non-empty payload");
-        let mut cursor = header.read_head();
-        let mut bytes_read: u32 = 0;
-        let mut records = Vec::new();
-        for _ in 0..header.live_records() {
-            let remaining = used_bytes.checked_sub(bytes_read).unwrap();
-            let (record_length, varint_length) =
-                decode_varint(circular, cursor, remaining).expect("valid varint");
-            let frame_length = varint_length.checked_add(record_length).unwrap();
-            assert!(frame_length <= remaining);
-            let (payload_offset, _) =
-                advance_offset(cursor, varint_length, header.capacity()).unwrap();
-            records.push(circular.read_cow(payload_offset, record_length).unwrap().into_owned());
-            let (next_cursor, _) = advance_offset(cursor, frame_length, header.capacity()).unwrap();
-            cursor = next_cursor;
-            bytes_read = bytes_read.checked_add(frame_length).unwrap();
-        }
-        assert_eq!(bytes_read, used_bytes);
-        (header, records)
+        let reader = RingBufferReader::new(buffer).expect("valid ring buffer");
+        let records =
+            reader.iter().map(|record| record.expect("valid record").into_owned()).collect();
+        (*reader.header(), records)
     }
 
     async fn read_blob_bytes(inspector: &Inspector, name: &str) -> Option<Vec<u8>> {
