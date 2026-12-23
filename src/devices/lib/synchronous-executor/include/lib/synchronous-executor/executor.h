@@ -26,6 +26,11 @@ class synchronous_executor final : public fpromise::executor {
 
   // Destroys the executor along with all of its remaining scheduled tasks
   // that have yet to complete.
+  //
+  // Because |resolver_| is embedded inline rather than reference-counted,
+  // callers must release or resolve all external |fpromise::suspended_task|
+  // handles (and finish any concurrent calls into the executor or resolver)
+  // before destruction.
   ~synchronous_executor() override;
 
   // Schedules a task for eventual execution by the executor.
