@@ -212,14 +212,14 @@ alias(
 )
 
 alias(
-    name = "async-fs-2.2.0",
-    actual = "//third_party/rust_crates/vendor/async-fs-2.2.0:async_fs",
+    name = "async-fs-2.3.0",
+    actual = "//third_party/rust_crates/vendor/async-fs-2.3.0:async_fs",
     tags = ["manual"],
 )
 
 alias(
     name = "async-fs",
-    actual = "//third_party/rust_crates/vendor/async-fs-2.2.0:async_fs",
+    actual = "//third_party/rust_crates/vendor/async-fs-2.3.0:async_fs",
     tags = ["manual"],
 )
 

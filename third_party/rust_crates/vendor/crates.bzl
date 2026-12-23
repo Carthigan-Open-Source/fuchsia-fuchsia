@@ -546,7 +546,7 @@ _NORMAL_DEPENDENCIES = {
         },
         "cfg(not(target_os = \"fuchsia\"))": {
             "askama": Label("//third_party/rust_crates/vendor/askama-0.16.1:askama"),
-            "async-fs": Label("//third_party/rust_crates/vendor/async-fs-2.2.0:async_fs"),
+            "async-fs": Label("//third_party/rust_crates/vendor/async-fs-2.3.0:async_fs"),
             "cargo_metadata": Label("//third_party/rust_crates/vendor/cargo_metadata-0.23.1:cargo_metadata"),
             "crossterm": Label("//third_party/rust_crates/vendor/crossterm-0.29.0:crossterm"),
             "fuse3": Label("//third_party/rust_crates/vendor/fuse3-0.10.0:fuse3"),

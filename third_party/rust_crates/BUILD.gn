@@ -139,13 +139,13 @@ group("async-channel-2.5.0") {
 
 if (!(current_os == "fuchsia")) {
   group("async-fs") {
-    public_deps = [ ":async-fs-v2_2_0" ]
+    public_deps = [ ":async-fs-v2_3_0" ]
   }
 }
 
 if (!(current_os == "fuchsia")) {
-  group("async-fs-2.2.0") {
-    public_deps = [ ":async-fs-v2_2_0" ]
+  group("async-fs-2.3.0") {
+    public_deps = [ ":async-fs-v2_3_0" ]
   }
 }
 
@@ -4013,18 +4013,18 @@ rustc_library("async-channel-v2_5_0") {
   applicable_licenses = [ ":async-channel-v2_5_0.license" ]
 }
 
-license("async-fs-v2_2_0.license") {
+license("async-fs-v2_3_0.license") {
   public_package_name = "async_fs"
   license_files = [
-    "//third_party/rust_crates/vendor/async-fs-2.2.0/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/async-fs-2.2.0/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/async-fs-2.3.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/async-fs-2.3.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("async-fs-v2_2_0") {
+rustc_library("async-fs-v2_3_0") {
   crate_name = "async_fs"
-  source_root = "//third_party/rust_crates/vendor/async-fs-2.2.0/src/lib.rs"
-  output_name = "async_fs-10ebb92aef91a867"
+  source_root = "//third_party/rust_crates/vendor/async-fs-2.3.0/src/lib.rs"
+  output_name = "async_fs-7ba06362a56c8242"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -4039,13 +4039,13 @@ rustc_library("async-fs-v2_2_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=10ebb92aef91a867",
-    "-Cextra-filename=-10ebb92aef91a867",
+    "-Cmetadata=7ba06362a56c8242",
+    "-Cextra-filename=-7ba06362a56c8242",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":async-fs-v2_2_0.license" ]
+  applicable_licenses = [ ":async-fs-v2_3_0.license" ]
 }
 
 license("async-lock-v3_5_0.license") {

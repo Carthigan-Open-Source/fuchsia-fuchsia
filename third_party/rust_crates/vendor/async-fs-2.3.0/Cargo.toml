@@ -11,9 +11,9 @@
 
 [package]
 edition = "2021"
-rust-version = "1.71"
+rust-version = "1.85"
 name = "async-fs"
-version = "2.2.0"
+version = "2.3.0"
 authors = ["Stjepan Glavina <stjepang@gmail.com>"]
 build = false
 exclude = ["/.*"]
@@ -56,5 +56,5 @@ version = "2.0.0"
 version = "0.2.78"
 
 [target."cfg(windows)".dev-dependencies.windows-sys]
-version = "0.61"
+version = "0.101"
 features = ["Win32_Storage_FileSystem"]
