@@ -13,9 +13,10 @@ use pin_init::PinInit;
 /// # Safety
 ///
 /// Implementors must guarantee that:
-/// 1. [`acquire`](Self::acquire) and [`reacquire`](Self::reacquire) establish synchronization
-///    (shared or exclusive mutual exclusion) on `lock` until the matching
-///    [`release`](Self::release) or [`release_raw`](Self::release_raw) call completes.
+/// 1. [`acquire`](Self::acquire), [`acquire_with_order`](Self::acquire_with_order), and
+///    [`reacquire`](Self::reacquire) establish synchronization (shared or exclusive mutual
+///    exclusion) on `lock` until the matching [`release`](Self::release) or
+///    [`release_raw`](Self::release_raw) call completes.
 /// 2. The split sequences ([`pre_validate`](Self::pre_validate) followed by
 ///    [`post_validate_acquire`](Self::post_validate_acquire), and
 ///    [`pre_reacquire`](Self::pre_reacquire) followed by
@@ -36,6 +37,15 @@ use pin_init::PinInit;
 ///    memory safety: the implementation must then neither access `*lock` nor hold a reference
 ///    to it beyond what it documents. An implementation whose `release` forwards to
 ///    `release_raw` must override `release_raw`, as the default forwards the other way.
+/// 5. If [`acquire`](Self::acquire), [`acquire_with_order`](Self::acquire_with_order),
+///    [`reacquire`](Self::reacquire), [`post_validate_acquire`](Self::post_validate_acquire)
+///    (after [`pre_validate`](Self::pre_validate)), or
+///    [`post_validate_reacquire`](Self::post_validate_reacquire) (after
+///    [`pre_reacquire`](Self::pre_reacquire)) unwinds in a build with `panic = "unwind"`, the
+///    implementation must leave `lock` unacquired, restore any thread or CPU state modified by
+///    `pre_validate`/`pre_reacquire`, and leave `state` with no active lock ownership or
+///    registered address, so the caller may drop or reuse `state` without calling
+///    [`release`](Self::release).
 pub unsafe trait LockPolicy<L: RawLock> {
     /// Arguments passed when acquiring the lock under this policy.
     type AcquireArgs: Default + Copy;
@@ -54,8 +64,9 @@ pub unsafe trait LockPolicy<L: RawLock> {
     ///   check this at compile time against [`LockClass::FLAGS`](lockdep::LockClass::FLAGS), and
     ///   `LockdepTracked` additionally has lockdep debug-assert it against the registered class
     ///   at runtime.
-    /// - They cannot be used with `KMutexGuardMultiple`, which sorts its locks by address but
-    ///   currently acquires each with lockdep order 0 (see its documentation).
+    /// - They cannot be used with `KMutexGuardMultiple`, which sorts its locks by address and
+    ///   passes each lock's address as its lockdep order (see
+    ///   [`acquire_with_order`](Self::acquire_with_order)).
     const EXTERNAL_ORDER: bool = false;
 
     /// Performs any pre-validation setup (such as disabling and saving interrupts) before
@@ -64,8 +75,8 @@ pub unsafe trait LockPolicy<L: RawLock> {
     /// # Safety
     ///
     /// Any state changes made by `pre_validate` (such as disabling interrupts) must be paired with
-    /// a subsequent [`post_validate_acquire`](Self::post_validate_acquire) and
-    /// [`release`](Self::release) on the same thread.
+    /// a subsequent [`post_validate_acquire`](Self::post_validate_acquire) and, if that returns
+    /// normally, [`release`](Self::release) on the same thread.
     #[inline(always)]
     unsafe fn pre_validate(_lock: &L, _state: &mut Self::GuardState, _args: Self::AcquireArgs) {}
 
@@ -85,13 +96,50 @@ pub unsafe trait LockPolicy<L: RawLock> {
     /// 1. `state` must reference a valid, exclusive, pinned `GuardState` slot initialized with
     ///    `Self::GuardState::default()` (or left inactive after a prior [`release`](Self::release)
     ///    or [`move_state`](Self::move_state)).
-    /// 2. The caller must ensure that `state` remains pinned in place and is not dropped or
-    ///    bitwise-moved until the matching [`release`](Self::release) (or a subsequent
-    ///    [`move_state`](Self::move_state) to another pinned slot) completes.
+    /// 2. If `acquire` returns normally, the caller must ensure that `state` remains pinned in
+    ///    place and is not dropped or bitwise-moved until the matching [`release`](Self::release)
+    ///    (or a subsequent [`move_state`](Self::move_state) to another pinned slot) completes. (If
+    ///    `acquire` unwinds, implementors guarantee `lock` is left unacquired and `state` holds no
+    ///    registered address and may be dropped without calling `release`.)
     ///
     /// See [`EXTERNAL_ORDER`](Self::EXTERNAL_ORDER) for the (non-safety) lockdep requirements of
     /// externally ordered policies.
     unsafe fn acquire(lock: &L, state: &mut Self::GuardState, args: Self::AcquireArgs);
+
+    /// Acquires the raw synchronization lock as [`acquire`](Self::acquire) does, but records the
+    /// acquisition with lockdep at the explicit order `order` rather than at order `0`.
+    ///
+    /// `KMutexGuardMultiple` passes each lock's address as `order`, so that lockdep validates
+    /// that several instances of one lock class are acquired in ascending address order, matching
+    /// C++ `lockdep::GuardMultiple`. Unlike an externally ordered policy, the lock class need not
+    /// be nestable.
+    ///
+    /// The default implementation ignores `order` and forwards to [`acquire`](Self::acquire).
+    /// Policies that record lockdep state (such as [`LockdepTracked`](crate::LockdepTracked))
+    /// override it. A later [`reacquire`](Self::reacquire) of the same `state` records order `0`.
+    ///
+    /// # Lockdep validity
+    ///
+    /// Ignoring `order` is a lockdep-validity issue, not a soundness one: it degrades lock
+    /// validation but cannot cause memory unsafety.
+    ///
+    /// # Safety
+    ///
+    /// Same safety requirements as [`acquire`](Self::acquire).
+    #[inline(always)]
+    unsafe fn acquire_with_order(
+        lock: &L,
+        state: &mut Self::GuardState,
+        args: Self::AcquireArgs,
+        order: usize,
+    ) {
+        let _ = order;
+        // SAFETY: Caller upholds the `LockPolicy::acquire_with_order` contract, which has the
+        // same preconditions as `LockPolicy::acquire`.
+        unsafe {
+            Self::acquire(lock, state, args);
+        }
+    }
 
     /// Acquires the raw synchronization lock after [`pre_validate`](Self::pre_validate) and
     /// lockdep validation have completed.
@@ -118,12 +166,15 @@ pub unsafe trait LockPolicy<L: RawLock> {
     /// # Safety
     ///
     /// 1. `state` must reference the pinned slot holding the `GuardState` from a prior
-    ///    acquisition (via [`acquire`](Self::acquire), [`TryLockPolicy::try_acquire`], or
+    ///    acquisition (via [`acquire`](Self::acquire),
+    ///    [`acquire_with_order`](Self::acquire_with_order), [`TryLockPolicy::try_acquire`], or
     ///    [`move_state`](Self::move_state)) that was subsequently released by a matching
     ///    [`release`](Self::release) call.
-    /// 2. The caller must ensure that `state` remains pinned in place and is not dropped or
-    ///    bitwise-moved until the matching [`release`](Self::release) (or a subsequent
-    ///    [`move_state`](Self::move_state) to another pinned slot) completes.
+    /// 2. If `reacquire` returns normally, the caller must ensure that `state` remains pinned in
+    ///    place and is not dropped or bitwise-moved until the matching [`release`](Self::release)
+    ///    (or a subsequent [`move_state`](Self::move_state) to another pinned slot) completes. (If
+    ///    `reacquire` unwinds, implementors guarantee `lock` is left unacquired and `state` holds
+    ///    no registered address and may be dropped without calling `release`.)
     unsafe fn reacquire(lock: &L, state: &mut Self::GuardState);
 
     /// Re-acquires the raw synchronization lock after [`pre_reacquire`](Self::pre_reacquire) and
@@ -146,10 +197,11 @@ pub unsafe trait LockPolicy<L: RawLock> {
     /// # Safety
     ///
     /// `state` must reference the pinned slot holding the active `GuardState` (from
-    /// [`acquire`](Self::acquire), [`TryLockPolicy::try_acquire`],
-    /// [`reacquire`](Self::reacquire), or [`move_state`](Self::move_state)) for a lock currently
-    /// held by the calling thread, and must be paired with a matching [`retrack`](Self::retrack)
-    /// call on the same slot before the lock is moved or released.
+    /// [`acquire`](Self::acquire), [`acquire_with_order`](Self::acquire_with_order),
+    /// [`TryLockPolicy::try_acquire`], [`reacquire`](Self::reacquire), or
+    /// [`move_state`](Self::move_state)) for a lock currently held by the calling thread, and must
+    /// be paired with a matching [`retrack`](Self::retrack) call on the same slot before the lock
+    /// is moved or released.
     #[inline]
     unsafe fn untrack(_lock: &L, _state: &mut Self::GuardState) {}
 
@@ -174,9 +226,9 @@ pub unsafe trait LockPolicy<L: RawLock> {
     /// # Safety
     ///
     /// 1. `src` must hold the active, currently tracked `GuardState` initialized by
-    ///    [`acquire`](Self::acquire), [`TryLockPolicy::try_acquire`],
-    ///    [`reacquire`](Self::reacquire), or a prior `move_state` for a lock currently held by the
-    ///    calling thread.
+    ///    [`acquire`](Self::acquire), [`acquire_with_order`](Self::acquire_with_order),
+    ///    [`TryLockPolicy::try_acquire`], [`reacquire`](Self::reacquire), or a prior `move_state`
+    ///    for a lock currently held by the calling thread.
     /// 2. `dst` must reference a valid, exclusive, pinned `GuardState` slot that does not
     ///    currently hold an active lock acquisition and remains pinned in place until the matching
     ///    [`release`](Self::release) (or a subsequent `move_state`) completes.
@@ -191,8 +243,8 @@ pub unsafe trait LockPolicy<L: RawLock> {
     ///
     /// 1. `state` must reference the pinned slot currently holding the active, tracked
     ///    `GuardState` for `lock` (initialized by [`acquire`](Self::acquire),
-    ///    [`TryLockPolicy::try_acquire`], [`reacquire`](Self::reacquire), or
-    ///    [`move_state`](Self::move_state)).
+    ///    [`acquire_with_order`](Self::acquire_with_order), [`TryLockPolicy::try_acquire`],
+    ///    [`reacquire`](Self::reacquire), or [`move_state`](Self::move_state)).
     /// 2. The caller must guarantee that the current thread actually holds `lock` under this
     ///    acquisition.
     unsafe fn release(lock: &L, state: &mut Self::GuardState);
@@ -284,8 +336,9 @@ pub unsafe trait AdoptableLockPolicy<L: RawLock>: ExclusiveLockPolicy<L> {
     ///
     /// 1. `from` and `to` must reference distinct, valid, exclusive, pinned `GuardState` slots
     ///    holding active, currently tracked acquisitions initialized by [`LockPolicy::acquire`],
-    ///    [`TryLockPolicy::try_acquire`], [`LockPolicy::reacquire`], or [`LockPolicy::move_state`]
-    ///    for locks currently held by the calling thread.
+    ///    [`LockPolicy::acquire_with_order`], [`TryLockPolicy::try_acquire`],
+    ///    [`LockPolicy::reacquire`], or [`LockPolicy::move_state`] for locks currently held by the
+    ///    calling thread.
     /// 2. Both slots must remain pinned in place until their matching [`LockPolicy::release`] or
     ///    [`LockPolicy::release_raw`] (or a subsequent [`LockPolicy::move_state`]) completes.
     /// 3. Must be called immediately before releasing `from` while `to` remains held.
@@ -301,7 +354,8 @@ pub unsafe trait AdoptableLockPolicy<L: RawLock>: ExclusiveLockPolicy<L> {
 /// Implementors must guarantee that when [`try_acquire`](Self::try_acquire) returns `true`,
 /// exclusive mutual exclusion on `lock` is established until the matching
 /// [`release`](LockPolicy::release) or [`release_raw`](LockPolicy::release_raw) call completes,
-/// and when it returns `false`, `state` holds no acquired lock or active lockdep registration.
+/// and when it returns `false` or unwinds, `lock` is left unacquired and `state` holds no active
+/// lock ownership or registered address.
 pub unsafe trait TryLockPolicy<L: RawLock>: ExclusiveLockPolicy<L> {
     /// Attempts to acquire the raw synchronization lock without blocking.
     ///
