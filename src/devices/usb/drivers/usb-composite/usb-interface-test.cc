@@ -62,6 +62,9 @@ zx_status_t UsbComposite::ClaimInterface(uint8_t interface_id, UsbInterface* cla
   EXPECT_GE(desc_bytes, config_desc_.data());
   EXPECT_LE(desc_bytes + copy_length, config_desc_.data() + config_desc_.size());
   EXPECT_GT(expect_claim_interface_.size(), 0);
+  if (expect_claim_interface_.empty()) {
+    return ZX_ERR_INTERNAL;
+  }
   EXPECT_EQ(expect_claim_interface_.front(), interface_id);
   expect_claim_interface_.pop();
   zx::result<fbl::Array<uint8_t>> allocated =
@@ -95,15 +98,23 @@ template <auto* descriptors>
 class UsbInterfaceTest : public zxtest::Test {
  public:
   void TearDown() override {
+    fidl_client_ = {};
+    composite_fidl_client_ = {};
+    if (fidl_binding_.has_value() || composite_fidl_binding_.has_value()) {
+      RunOnDispatcher(loop_.dispatcher(), [&] {
+        fidl_binding_.reset();
+        composite_fidl_binding_.reset();
+      });
+    }
+    loop_.Shutdown();
+    // Verify and clear global expectation queues after the FIDL loop is shut down so no
+    // unconsumed expectations can leak across tests on early ASSERT_* exits.
     EXPECT_TRUE(expect_get_additional_descriptor_list_.empty());
     EXPECT_TRUE(expect_claim_interface_.empty());
     EXPECT_TRUE(expect_set_interface_.empty());
-
-    fidl_client_ = {};
-    if (fidl_binding_.has_value()) {
-      RunOnDispatcher(loop_.dispatcher(), [&] { fidl_binding_.reset(); });
-    }
-    loop_.Shutdown();
+    expect_get_additional_descriptor_list_ = {};
+    expect_claim_interface_ = {};
+    expect_set_interface_ = {};
     // The interface holds a pointer to the composite, so it must go first.
     dut_.reset();
     if (parent_fidl_binding_.has_value()) {
@@ -145,6 +156,7 @@ class UsbInterfaceTest : public zxtest::Test {
 
   ddk::UsbProtocolClient usb_client_;
   fidl::SyncClient<fuchsia_hardware_usb::Usb> fidl_client_;
+  fidl::SyncClient<fuchsia_hardware_usb_composite::Composite> composite_fidl_client_;
   // Never started; only used for its descriptors and the stubbed methods above.
   std::unique_ptr<UsbComposite> composite_ = std::make_unique<UsbComposite>();
   ddk::UsbCompositeProtocolClient composite_client_;
@@ -181,11 +193,16 @@ class UsbInterfaceTest : public zxtest::Test {
 
     auto client_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb::Usb>();
     ASSERT_OK(client_endpoints);
+    auto composite_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_composite::Composite>();
+    ASSERT_OK(composite_endpoints);
     RunOnDispatcher(loop_.dispatcher(), [&] {
       fidl_binding_.emplace(loop_.dispatcher(), std::move(client_endpoints->server), dut_.get(),
                             fidl::kIgnoreBindingClosure);
+      composite_fidl_binding_.emplace(loop_.dispatcher(), std::move(composite_endpoints->server),
+                                      dut_.get(), fidl::kIgnoreBindingClosure);
     });
     fidl_client_.Bind(std::move(client_endpoints->client));
+    composite_fidl_client_.Bind(std::move(composite_endpoints->client));
 
     // Fetch the Banjo protocols the same way a child driver would, through the compat callbacks.
     compat::DeviceServer::GenericProtocol generic_usb = dut_->usb_banjo_server_.callback()();
@@ -208,6 +225,8 @@ class UsbInterfaceTest : public zxtest::Test {
   async::Loop parent_loop_{&kAsyncLoopConfigNeverAttachToThread};
   async::Loop loop_{&kAsyncLoopConfigNeverAttachToThread};
   std::optional<fidl::ServerBinding<fuchsia_hardware_usb::Usb>> fidl_binding_;
+  std::optional<fidl::ServerBinding<fuchsia_hardware_usb_composite::Composite>>
+      composite_fidl_binding_;
   std::optional<fidl::ServerBinding<fuchsia_hardware_usb::Usb>> parent_fidl_binding_;
 };
 
@@ -1378,6 +1397,106 @@ TEST_F(NoAssociationInterfaceTest, GetAdditionalDescriptorsLengthTest) {
 
   EXPECT_EQ(composite_client_.GetAdditionalDescriptorLength(),
             sizeof(usb_interface_info_descriptor_t));
+}
+
+TEST_F(NoAssociationInterfaceTest, FidlClaimInterfaceTest) {
+  InitTest();
+
+  // Claiming fails closed if the composite has no configuration descriptor loaded.
+  {
+    auto res = composite_fidl_client_->ClaimInterface({1});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INTERNAL);
+  }
+
+  struct __PACKED claim_config_t {
+    usb_configuration_descriptor_t config;
+    decltype(kTestInterface) intf0;
+    usb_interface_descriptor_t intf1;
+    usb_endpoint_descriptor_t intf1_ep;
+    usb_interface_descriptor_t intf2;
+  };
+  claim_config_t config_storage = {
+      .config = {
+          .b_length = sizeof(usb_configuration_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+          .w_total_length = sizeof(claim_config_t),
+          .b_num_interfaces = 3,
+          .b_configuration_value = 0,
+          .i_configuration = 0,
+          .bm_attributes = 2,
+          .b_max_power = 4,
+      },
+      .intf0 = kTestInterface,
+      .intf1 = {
+          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 1,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 1,
+          .b_interface_class = 1,
+          .b_interface_sub_class = 2,
+          .b_interface_protocol = 3,
+          .i_interface = 4,
+      },
+      .intf1_ep = {
+          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0x84,
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = 512,
+      },
+      .intf2 = {
+          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 2,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 0,
+      },
+  };
+  SetConfigDesc(config_storage);
+
+  // Claiming an already-owned interface fails with ZX_ERR_ALREADY_BOUND.
+  {
+    auto res = composite_fidl_client_->ClaimInterface({0});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_ALREADY_BOUND);
+  }
+
+  // Claiming an absent interface fails with ZX_ERR_INVALID_ARGS.
+  {
+    auto res = composite_fidl_client_->ClaimInterface({9});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // Legitimate FIDL claim appends authoritative descriptors, updates last_interface_id, and grants
+  // access to the claimed interface's endpoints.
+  constexpr size_t kIntf1Len = offsetof(claim_config_t, intf2) - offsetof(claim_config_t, intf1);
+  ExpectClaimInterface(1);
+  EXPECT_TRUE(composite_fidl_client_->ClaimInterface({1}).is_ok());
+  EXPECT_EQ(last_interface_id(), 1);
+  EXPECT_TRUE(dut_->ContainsInterface(1));
+  EXPECT_TRUE(dut_->ContainsEndpoint(0x84));
+
+  auto fidl_desc = fidl_client_->GetDescriptors();
+  ASSERT_TRUE(fidl_desc.is_ok());
+  ASSERT_EQ(fidl_desc->descriptors().size(), sizeof(kTestInterface) + kIntf1Len);
+  EXPECT_BYTES_EQ(fidl_desc->descriptors().data(), &kTestInterface, sizeof(kTestInterface));
+  EXPECT_BYTES_EQ(fidl_desc->descriptors().data() + sizeof(kTestInterface), &config_storage.intf1,
+                  kIntf1Len);
+
+  // Once marked for removal, ClaimInterface fails immediately with ZX_ERR_IO_NOT_PRESENT.
+  dut_->AsyncRemove();
+  {
+    auto res = composite_fidl_client_->ClaimInterface({2});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+  }
 }
 
 TEST_F(NoAssociationInterfaceTest, ContainsInterfaceTest) {

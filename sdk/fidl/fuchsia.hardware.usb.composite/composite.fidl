@@ -1,0 +1,57 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+/// Claiming sibling USB composite child interfaces.
+// TODO(https://fxbug.dev/599885333): Revisit this transitional protocol during
+// USB protocol modernization after Banjo removal (split IAD handling from
+// non-IAD multi-interface fallback and avoid overloading "composite").
+@available(added=HEAD)
+library fuchsia.hardware.usb.composite;
+
+using zx;
+
+/// Allows a USB composite class driver to claim sibling interfaces in the
+/// active configuration that belong to the same logical function (for example,
+/// CDC data or audio streaming interfaces not grouped under an Interface
+/// Association Descriptor).
+@discoverable
+open protocol Composite {
+    /// Claims ownership of the interface identified by `interface_number` from
+    /// the composite device's active configuration.
+    ///
+    /// Callers can inspect their currently owned descriptors via
+    /// [`fuchsia.hardware.usb/Usb.GetDescriptors`] and the full active
+    /// configuration descriptor via
+    /// [`fuchsia.hardware.usb/Usb.GetConfiguration`] and
+    /// [`fuchsia.hardware.usb/Usb.GetConfigurationDescriptor`].
+    ///
+    /// On success, any sibling child node previously published for
+    /// `interface_number` is asynchronously removed, the authoritative
+    /// descriptors for `interface_number` (including its alternate settings and
+    /// endpoints) are appended to this child's descriptor list returned by
+    /// [`fuchsia.hardware.usb/Usb.GetDescriptors`], and this child gains access
+    /// to the claimed interface and its endpoints.
+    ///
+    /// ## Error
+    ///
+    /// * `ZX_ERR_IO_NOT_PRESENT` if this interface node has been marked for
+    ///   removal.
+    /// * `ZX_ERR_ALREADY_BOUND` if `interface_number` is already owned by this
+    ///   interface, already claimed by another interface, grouped under an
+    ///   Interface Association Descriptor, or belongs to a sibling that has
+    ///   already claimed another interface.
+    /// * `ZX_ERR_INVALID_ARGS` if `interface_number` does not exist in the
+    ///   active configuration or has no active interface to claim.
+    /// * `ZX_ERR_NO_MEMORY` if allocating the expanded descriptor buffer fails.
+    /// * `ZX_ERR_INTERNAL` if the stored configuration descriptor is missing or
+    ///   malformed.
+    flexible ClaimInterface(struct {
+        /// USB `bInterfaceNumber` of the sibling interface to claim.
+        interface_number uint8;
+    }) -> () error zx.Status;
+};
+
+/// Composite interface management capability for a child interface node.
+service Service {
+    device client_end:Composite;
+};

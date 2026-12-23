@@ -152,6 +152,10 @@ zx_status_t UsbComposite::AddInterface(const usb_interface_descriptor_t* interfa
 
   std::vector<fuchsia_driver_framework::NodeProperty2> props = {
       fdf::MakeProperty2(bind_fuchsia::PROTOCOL, bind_fuchsia_usb::BIND_PROTOCOL_INTERFACE),
+      // Set fuchsia.Service explicitly so driver_manager does not synthesize conflicting
+      // fuchsia.Service properties from both fuchsia.hardware.usb.UsbService and
+      // fuchsia.hardware.usb.composite.Service offers.
+      fdf::MakeProperty2(bind_fuchsia::SERVICE, fuchsia_hardware_usb::UsbService::Name),
       fdf::MakeProperty2(bind_fuchsia_usb::VID, static_cast<uint32_t>(device_desc_.id_vendor)),
       fdf::MakeProperty2(bind_fuchsia_usb::PID, static_cast<uint32_t>(device_desc_.id_product)),
       fdf::MakeProperty2(bind_fuchsia_usb::CLASS, static_cast<uint32_t>((*interface)->usb_class())),
@@ -225,6 +229,10 @@ zx_status_t UsbComposite::AddInterfaceAssoc(const usb_interface_assoc_descriptor
   std::vector<fuchsia_driver_framework::NodeProperty2> props = {
       fdf::MakeProperty2(bind_fuchsia::PROTOCOL,
                          bind_fuchsia_usb::BIND_PROTOCOL_INTERFACE_ASSOCIATION),
+      // Set fuchsia.Service explicitly so driver_manager does not synthesize conflicting
+      // fuchsia.Service properties from both fuchsia.hardware.usb.UsbService and
+      // fuchsia.hardware.usb.composite.Service offers.
+      fdf::MakeProperty2(bind_fuchsia::SERVICE, fuchsia_hardware_usb::UsbService::Name),
       fdf::MakeProperty2(bind_fuchsia_usb::VID, static_cast<uint32_t>(device_desc_.id_vendor)),
       fdf::MakeProperty2(bind_fuchsia_usb::PID, static_cast<uint32_t>(device_desc_.id_product)),
       fdf::MakeProperty2(bind_fuchsia_usb::CLASS, static_cast<uint32_t>((*interface)->usb_class())),

@@ -103,6 +103,26 @@ fx_cc_test_binary(
 )
 
 fx_cc_test_binary(
+    name = "usb-composite-helper-test-bin",
+    srcs = ["composite-test.cc"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//src/devices/usb/lib/usb:composite",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/sync",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
     name = "usb-desc-lib-test-bin",
     srcs = ["usb-desc-lib-test.cc"],
     tags = ["manual"],
@@ -141,6 +161,12 @@ fx_unittest_component(
 )
 
 fx_unittest_component(
+    name = "usb-composite-helper-test",
+    binary = ":usb-composite-helper-test-bin",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
     name = "usb-desc-lib-test",
     binary = ":usb-desc-lib-test-bin",
     tags = ["manual"],
@@ -152,6 +178,7 @@ fx_package(
     tags = ["manual"],
     test_components = [
         ":interface-list-test",
+        ":usb-composite-helper-test",
         ":usb-desc-lib-test",
         ":usb-wrapper-test",
     ] + select({

@@ -216,6 +216,27 @@ if (is_fuchsia) {
   }
 }
 if (is_fuchsia) {
+  source_set("composite") {
+    sources = [ "composite.cc" ]
+    public = [ "include/usb/composite.h" ]
+    deps = [ ":interface-list" ]
+    public_configs = [ ":includes" ]
+    visibility = [
+      ":*",
+      "//src/connectivity/ethernet/drivers/usb-cdc-ecm/*",
+      "//src/devices/usb/*",
+      "//src/media/audio/drivers/usb-audio/*",
+    ]
+    public_deps = [
+      ":descriptors",
+      "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+      "//sdk/fidl/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_cpp",
+      "//sdk/lib/fit",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
   source_set("peripheral") {
     public = [ "include/usb/peripheral.h" ]
     public_configs = [ ":includes" ]
