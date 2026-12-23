@@ -58,3 +58,39 @@ fx_unittest_package(
     name = "inspect-ringbuffer-tests",
     unit_tests = [":inspect_ringbuffer_test"],
 )
+
+rustc_test(
+    name = "inspect_ringbuffer_integration_test",
+    srcs = [
+        "tests/helpers.rs",
+        "tests/integration.rs",
+        "tests/lib.rs",
+        "tests/stress.rs",
+    ],
+    crate_root = "tests/lib.rs",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    deps = [
+        ":inspect-ringbuffer",
+        "//src/lib/diagnostics/inspect/ringbuffer/reader/rust",
+        "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:rand",
+        "//third_party/rust_crates/vendor:rand_xorshift",
+    ] + select({
+        "@platforms//os:fuchsia": ["//sdk/rust/zx"],
+        "//conditions:default": [],
+    }),
+)
+
+wrap_host_rust_test(
+    name = "inspect_ringbuffer_integration_host_test",
+    binary_name = "inspect_ringbuffer_integration_test",
+)
+
+fx_unittest_package(
+    name = "inspect-ringbuffer-integration-tests",
+    unit_tests = [":inspect_ringbuffer_integration_test"],
+)
