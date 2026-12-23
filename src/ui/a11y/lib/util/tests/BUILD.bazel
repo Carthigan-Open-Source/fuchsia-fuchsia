@@ -10,8 +10,9 @@ fx_cc_test_binary(
     name = "a11y_util_tests",
     srcs = ["boot_info_manager_test.cc"],
     deps = [
-        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
         "//sdk/lib/sys/cpp/testing:cpp",
+        "//sdk/lib/vfs/cpp",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
         "//src/ui/a11y/lib/util",

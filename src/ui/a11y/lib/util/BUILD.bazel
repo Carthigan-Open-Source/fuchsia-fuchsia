@@ -23,7 +23,7 @@ fx_cc_library(
     ],
     visibility = ["//src/ui/a11y:__subpackages__"],
     deps = [
-        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
         "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_hlcpp",
         "//sdk/lib/sys/cpp",
         "//src/lib/fsl",

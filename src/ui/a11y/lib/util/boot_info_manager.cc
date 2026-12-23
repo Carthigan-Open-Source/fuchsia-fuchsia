@@ -10,14 +10,23 @@ namespace a11y {
 
 BootInfoManager::BootInfoManager(sys::ComponentContext* context) {
   FX_CHECK(context);
-  FX_CHECK(context->svc()->Connect(last_reboot_info_provider_.NewRequest()) == ZX_OK);
+  auto [client_end, server_end] =
+      fidl::Endpoints<fuchsia_feedback::LastRebootInfoProvider>::Create();
+  FX_CHECK(context->svc()->Connect(
+               fidl::DiscoverableProtocolName<fuchsia_feedback::LastRebootInfoProvider>,
+               server_end.TakeChannel()) == ZX_OK);
+  last_reboot_info_provider_.Bind(std::move(client_end));
 }
 
 bool BootInfoManager::LastRebootWasUserInitiated() {
-  fuchsia::feedback::LastReboot last_reboot;
-  last_reboot_info_provider_->Get(&last_reboot);
-  return last_reboot.has_reason() &&
-         last_reboot.reason() == fuchsia::feedback::RebootReason::USER_REQUEST;
+  auto result = last_reboot_info_provider_->Get();
+  if (result.is_error()) {
+    FX_LOGS(ERROR) << "Failed to get last reboot info: " << result.error_value();
+    return false;
+  }
+  const auto& last_reboot = result->last_reboot();
+  return last_reboot.reason().has_value() &&
+         *last_reboot.reason() == fuchsia_feedback::RebootReason::kUserRequest;
 }
 
 }  // namespace a11y
