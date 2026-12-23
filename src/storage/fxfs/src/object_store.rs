@@ -332,6 +332,20 @@ pub struct NewChildStoreOptions {
 
     /// If set, use this GUID for the new store.
     pub guid: Option<[u8; 16]>,
+
+    /// Specifies the object ID to use for the store's root directory. If `None` (the default), a
+    /// suitable ID will be allocated automatically.
+    ///
+    /// Requires `low_32_bit_object_ids` to be true and the ID to fit in 32 bits. Must not equal
+    /// `graveyard_directory_object_id`.
+    pub root_directory_object_id: Option<NonZero<u64>>,
+
+    /// Specifies the object ID to use for the store's graveyard directory. If `None` (the
+    /// default), a suitable ID will be allocated automatically.
+    ///
+    /// Requires `low_32_bit_object_ids` to be true and the ID to fit in 32 bits. Must not equal
+    /// `root_directory_object_id`.
+    pub graveyard_directory_object_id: Option<NonZero<u64>>,
 }
 
 pub type EncryptedMutations = EncryptedMutationsV49;
@@ -1108,6 +1122,22 @@ impl ObjectStore {
             !options.reserve_32bit_object_ids || !options.low_32_bit_object_ids,
             FxfsError::InvalidArgs
         );
+        if options.root_directory_object_id.is_some()
+            || options.graveyard_directory_object_id.is_some()
+        {
+            ensure!(options.low_32_bit_object_ids, FxfsError::InvalidArgs);
+        }
+        if let Some(root_id) = options.root_directory_object_id {
+            ensure!(u32::try_from(root_id.get()).is_ok(), FxfsError::InvalidArgs);
+        }
+        if let Some(graveyard_id) = options.graveyard_directory_object_id {
+            ensure!(u32::try_from(graveyard_id.get()).is_ok(), FxfsError::InvalidArgs);
+        }
+        if let (Some(root_id), Some(graveyard_id)) =
+            (options.root_directory_object_id, options.graveyard_directory_object_id)
+        {
+            ensure!(root_id != graveyard_id, FxfsError::InvalidArgs);
+        }
         let handle = if let Some(object_id) = NonZero::new(options.object_id) {
             self.update_last_object_id(object_id.get());
             let handle = ObjectStore::create_object_with_id(
@@ -1178,16 +1208,42 @@ impl ObjectStore {
         Ok(store)
     }
 
+    /// Reserves an explicit 32-bit object ID on a newly created `Low32Bit` store before inserting
+    /// it.
+    fn reserve_explicit_object_id(&self, object_id: NonZero<u64>) -> ReservedId<'_> {
+        let mut last_object_id = self.last_object_id.lock();
+        assert!(last_object_id.uses_reserved_ids());
+        last_object_id.reserve(object_id.get());
+        ReservedId::new(self, object_id)
+    }
+
     /// Actually creates the store in a transaction.  This will also create a root directory and
-    /// graveyard directory for the store.  See `new_child_store` above.
+    /// graveyard directory for the store, using `root_directory_object_id` and
+    /// `graveyard_directory_object_id` when provided.  See `new_child_store` above.
     async fn create<'a>(
         self: &'a Arc<Self>,
         transaction: &mut Transaction<'a>,
+        root_directory_object_id: Option<NonZero<u64>>,
+        graveyard_directory_object_id: Option<NonZero<u64>>,
     ) -> Result<(), Error> {
         let buf = {
-            // Create a root directory and graveyard directory.
-            let graveyard_directory_object_id = Graveyard::create(transaction, &self).await?;
-            let root_directory = Directory::create(transaction, &self, None).await?;
+            // Reserve any explicit IDs up front so automatic allocation skips them, while
+            // preserving the default creation order (graveyard first, then root directory).
+            let reserved_graveyard_id =
+                graveyard_directory_object_id.map(|id| self.reserve_explicit_object_id(id));
+            let reserved_root_id =
+                root_directory_object_id.map(|id| self.reserve_explicit_object_id(id));
+            let graveyard_directory_object_id = match reserved_graveyard_id {
+                Some(reserved_id) => Graveyard::create_with_id(transaction, self, reserved_id),
+                None => Graveyard::create(transaction, self).await?,
+            };
+            let root_directory = match reserved_root_id {
+                Some(reserved_id) => {
+                    Directory::create_with_id(transaction, self, reserved_id, DirType::Normal)
+                        .await?
+                }
+                None => Directory::create(transaction, self, None).await?,
+            };
 
             let serialized_info = {
                 let mut store_info = self.store_info.lock();
@@ -4738,7 +4794,7 @@ mod tests {
         FlushReason, ForceMajor, FxFilesystem, FxFilesystemBuilder, MAX_IN_FLIGHT_TRANSACTIONS,
         OpenFxFilesystem, SyncOptions,
     };
-    use crate::fsck::{fsck, fsck_volume};
+    use crate::fsck::{FsckOptions, fsck, fsck_volume, fsck_volume_with_options};
     use crate::hooks::{Hooks, HooksHandle};
     use crate::lsm_tree::types::{
         BoxedLayerIterator, Existence, ItemRef, Layer, LayerIterator, MaybeContainsKey,
@@ -4748,6 +4804,7 @@ mod tests {
         INVALID_OBJECT_ID, LayerObject, ObjectHandle, WriteBytes, WriteObjectHandle,
     };
     use crate::object_store::directory::{Directory, replace_child};
+    use crate::object_store::journal::super_block::SuperBlockInstance;
     use crate::object_store::journal::{JournalCheckpoint, JournalOptions};
     use crate::object_store::object_record::{
         AttributeKey, BytesAndNodes, DirTypeV54, EncryptionKeyV56, EncryptionKeysV56,
@@ -4780,6 +4837,7 @@ mod tests {
         WrappedKeyBytes, WrappingKeyId,
     };
     use fxfs_insecure_crypto::new_insecure_crypt;
+    use std::num::NonZero;
     use std::ops::Bound;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
@@ -9986,5 +10044,351 @@ mod tests {
         drop(replayed_store);
         drop(replayed_vol);
         replayed.close().await.unwrap();
+    }
+
+    async fn insert_raw_files(
+        root_dir: &Directory<ObjectStore>,
+        crypt: &dyn Crypt,
+        raw_ids: &[u64],
+    ) {
+        let store = root_dir.store();
+        let store_id = store.store_object_id();
+        let root_id = root_dir.object_id();
+        let now = Timestamp::now();
+        for (idx, &raw_id) in raw_ids.iter().enumerate() {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![
+                        LockKey::object(store_id, root_id),
+                        LockKey::object(store_id, raw_id),
+                    ],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let (key, _) = crypt.create_key(raw_id, KeyPurpose::Data).await.unwrap();
+            transaction.add(
+                store_id,
+                Mutation::replace_or_insert_object(
+                    ObjectKey::keys(raw_id),
+                    ObjectValue::keys(vec![(VOLUME_DATA_KEY_ID, EncryptionKey::Fxfs(key))].into()),
+                ),
+            );
+            transaction.add(
+                store_id,
+                Mutation::insert_object(
+                    ObjectKey::object(raw_id),
+                    ObjectValue::file(1, now, now, now, now, None, None),
+                ),
+            );
+            transaction.add(
+                store_id,
+                Mutation::insert_object(
+                    ObjectKey::attribute(raw_id, AttributeId::DATA, AttributeKey::Attribute),
+                    ObjectValue::attribute(0, false),
+                ),
+            );
+            transaction.add(
+                store_id,
+                Mutation::replace_or_insert_object(
+                    ObjectKey::child(root_id, &format!("raw_{idx}"), root_dir.dir_type()),
+                    ObjectValue::child(raw_id, ObjectDescriptor::File),
+                ),
+            );
+            transaction.commit().await.expect("commit raw object failed");
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_new_volume_explicit_root_and_graveyard_low_32_bit() {
+        let fs = test_filesystem().await;
+        let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        const EXPLICIT_ROOT_ID: u64 = 3;
+        const EXPLICIT_GRAVEYARD_ID: u64 = 5000;
+        let store = root_vol
+            .new_volume(
+                "vol",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                    low_32_bit_object_ids: true,
+                    root_directory_object_id: NonZero::new(EXPLICIT_ROOT_ID),
+                    graveyard_directory_object_id: NonZero::new(EXPLICIT_GRAVEYARD_ID),
+                    ..NewChildStoreOptions::default()
+                },
+            )
+            .await
+            .expect("new_volume failed");
+        let store_id = store.store_object_id();
+        assert_eq!(store.root_directory_object_id(), EXPLICIT_ROOT_ID);
+        assert_eq!(store.graveyard_directory_object_id(), EXPLICIT_GRAVEYARD_ID);
+
+        // Also verify specifying only one explicit ID leaves the other auto-allocated cleanly.
+        let root_only = root_vol
+            .new_volume(
+                "root_only",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                    low_32_bit_object_ids: true,
+                    root_directory_object_id: NonZero::new(EXPLICIT_ROOT_ID),
+                    ..NewChildStoreOptions::default()
+                },
+            )
+            .await
+            .expect("new_volume root_only failed");
+        assert_eq!(root_only.root_directory_object_id(), EXPLICIT_ROOT_ID);
+        assert_ne!(root_only.graveyard_directory_object_id(), INVALID_OBJECT_ID);
+        assert_ne!(root_only.graveyard_directory_object_id(), EXPLICIT_ROOT_ID);
+        assert!(u32::try_from(root_only.graveyard_directory_object_id()).is_ok());
+
+        let graveyard_only = root_vol
+            .new_volume(
+                "graveyard_only",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                    low_32_bit_object_ids: true,
+                    graveyard_directory_object_id: NonZero::new(EXPLICIT_GRAVEYARD_ID),
+                    ..NewChildStoreOptions::default()
+                },
+            )
+            .await
+            .expect("new_volume graveyard_only failed");
+        assert_eq!(graveyard_only.graveyard_directory_object_id(), EXPLICIT_GRAVEYARD_ID);
+        assert_ne!(graveyard_only.root_directory_object_id(), INVALID_OBJECT_ID);
+        assert_ne!(graveyard_only.root_directory_object_id(), EXPLICIT_GRAVEYARD_ID);
+        assert!(u32::try_from(graveyard_only.root_directory_object_id()).is_ok());
+        drop(root_only);
+        drop(graveyard_only);
+
+        // Simulate migration inserting raw 32-bit object IDs directly into the store without
+        // reserving them through `LastObjectId::Low32Bit`.
+        let root_dir = Directory::open(&store, EXPLICIT_ROOT_ID).await.expect("open root");
+        let raw_ids = [1u64, 2, 4, 5, 100, u32::MAX as u64];
+        insert_raw_files(&root_dir, crypt.as_ref(), &raw_ids).await;
+
+        // Creating a new child file after migration must allocate a free low-32-bit ID.
+        let new_file_id = {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, EXPLICIT_ROOT_ID)],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let handle =
+                root_dir.create_child_file(&mut transaction, "post_migration").await.unwrap();
+            transaction.commit().await.expect("commit failed");
+            handle.object_id()
+        };
+        assert!(u32::try_from(new_file_id).is_ok());
+        assert_ne!(new_file_id, EXPLICIT_ROOT_ID);
+        assert_ne!(new_file_id, EXPLICIT_GRAVEYARD_ID);
+        assert!(!raw_ids.contains(&new_file_id));
+
+        // Verify journal replay (without flushing the volume first) preserves root & graveyard.
+        drop(root_dir);
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await.unwrap();
+        let snapshot = fs.device().snapshot().unwrap();
+        drop(store);
+        drop(root_vol);
+        fs.close().await.unwrap();
+
+        let replayed = FxFilesystem::open(snapshot).await.expect("replay open failed");
+        let replayed_vol = root_volume(replayed.clone()).await.unwrap();
+        let replayed_store = replayed_vol
+            .volume("vol", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
+            .await
+            .expect("open volume after replay failed");
+        assert_eq!(replayed_store.root_directory_object_id(), EXPLICIT_ROOT_ID);
+        assert_eq!(replayed_store.graveyard_directory_object_id(), EXPLICIT_GRAVEYARD_ID);
+        fsck_volume_with_options(
+            &replayed,
+            &FsckOptions { fail_on_warning: true, ..Default::default() },
+            store_id,
+            Some(crypt.clone()),
+        )
+        .await
+        .expect("fsck after replay failed");
+
+        // Flush, remount, and re-verify fsck after compaction.
+        replayed_store.flush().await.expect("flush failed");
+        drop(replayed_store);
+        drop(replayed_vol);
+        replayed.close().await.unwrap();
+        let device = replayed.take_device().await;
+        device.reopen(false);
+        let reopened = FxFilesystem::open(device).await.expect("reopen failed");
+        let reopened_vol = root_volume(reopened.clone()).await.unwrap();
+        let reopened_store = reopened_vol
+            .volume("vol", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
+            .await
+            .expect("open volume after flush failed");
+        assert_eq!(reopened_store.root_directory_object_id(), EXPLICIT_ROOT_ID);
+        assert_eq!(reopened_store.graveyard_directory_object_id(), EXPLICIT_GRAVEYARD_ID);
+        fsck_volume_with_options(
+            &reopened,
+            &FsckOptions { fail_on_warning: true, ..Default::default() },
+            store_id,
+            Some(crypt),
+        )
+        .await
+        .expect("fsck after flush failed");
+        drop(reopened_store);
+        drop(reopened_vol);
+        reopened.close().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_new_volume_explicit_directory_id_validation() {
+        let fs = test_filesystem().await;
+        let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+
+        let invalid_cases = [
+            // Low32Bit rejects 64-bit explicit root directory ID.
+            NewChildStoreOptions {
+                options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                low_32_bit_object_ids: true,
+                root_directory_object_id: NonZero::new(0x1_0000_0000),
+                ..NewChildStoreOptions::default()
+            },
+            // Low32Bit rejects 64-bit explicit graveyard directory ID.
+            NewChildStoreOptions {
+                options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                low_32_bit_object_ids: true,
+                graveyard_directory_object_id: NonZero::new(0x1_0000_0000),
+                ..NewChildStoreOptions::default()
+            },
+            // Equal explicit root and graveyard IDs are rejected.
+            NewChildStoreOptions {
+                options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                low_32_bit_object_ids: true,
+                root_directory_object_id: NonZero::new(42),
+                graveyard_directory_object_id: NonZero::new(42),
+                ..NewChildStoreOptions::default()
+            },
+            // Unencrypted store without low_32_bit_object_ids rejects explicit root ID.
+            NewChildStoreOptions {
+                root_directory_object_id: NonZero::new(3),
+                ..NewChildStoreOptions::default()
+            },
+            // Unencrypted store without low_32_bit_object_ids rejects explicit graveyard ID.
+            NewChildStoreOptions {
+                graveyard_directory_object_id: NonZero::new(4),
+                ..NewChildStoreOptions::default()
+            },
+            // Encrypted 64-bit store without low_32_bit_object_ids rejects explicit root ID.
+            NewChildStoreOptions {
+                options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                root_directory_object_id: NonZero::new(3),
+                ..NewChildStoreOptions::default()
+            },
+            // reserve_32bit_object_ids rejects explicit directory IDs.
+            NewChildStoreOptions {
+                options: StoreOptions { crypt: Some(crypt), ..StoreOptions::default() },
+                reserve_32bit_object_ids: true,
+                root_directory_object_id: NonZero::new(3),
+                graveyard_directory_object_id: NonZero::new(4),
+                ..NewChildStoreOptions::default()
+            },
+        ];
+
+        for (idx, options) in invalid_cases.into_iter().enumerate() {
+            let err = root_vol
+                .new_volume(&format!("bad_{idx}"), options)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("case {idx}: expected InvalidArgs"));
+            assert!(FxfsError::InvalidArgs.matches(&err), "case {idx}: unexpected error: {err:?}");
+        }
+
+        drop(root_vol);
+        fs.close().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_new_volume_explicit_root_and_graveyard_image_builder_mode() {
+        const EXPLICIT_ROOT_ID: u64 = 3;
+        const EXPLICIT_GRAVEYARD_ID: u64 = 5000;
+        let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+        let device = DeviceHolder::new(FakeDevice::new(4096, 4096));
+
+        let (device, store_id) = {
+            let fs = FxFilesystemBuilder::new()
+                .trim_config(None)
+                .image_builder_mode(Some(SuperBlockInstance::A))
+                .format(device)
+                .await
+                .expect("format failed");
+            let root_vol = root_volume(fs.clone()).await.unwrap();
+            let store = root_vol
+                .new_volume(
+                    "vol",
+                    NewChildStoreOptions {
+                        options: StoreOptions {
+                            crypt: Some(crypt.clone()),
+                            ..StoreOptions::default()
+                        },
+                        low_32_bit_object_ids: true,
+                        root_directory_object_id: NonZero::new(EXPLICIT_ROOT_ID),
+                        graveyard_directory_object_id: NonZero::new(EXPLICIT_GRAVEYARD_ID),
+                        ..NewChildStoreOptions::default()
+                    },
+                )
+                .await
+                .expect("new_volume failed");
+            let store_id = store.store_object_id();
+            assert_eq!(store.root_directory_object_id(), EXPLICIT_ROOT_ID);
+            assert_eq!(store.graveyard_directory_object_id(), EXPLICIT_GRAVEYARD_ID);
+
+            let root_dir = Directory::open(&store, EXPLICIT_ROOT_ID).await.expect("open root");
+            insert_raw_files(&root_dir, crypt.as_ref(), &[4, 4999]).await;
+
+            fs.enable_allocations();
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, EXPLICIT_ROOT_ID)],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let handle = root_dir.create_child_file(&mut transaction, "post_alloc").await.unwrap();
+            transaction.commit().await.expect("commit failed");
+            let oid = handle.object_id();
+            assert!(u32::try_from(oid).is_ok());
+            assert_ne!(oid, EXPLICIT_ROOT_ID);
+            assert_ne!(oid, EXPLICIT_GRAVEYARD_ID);
+            assert_ne!(oid, 4);
+            assert_ne!(oid, 4999);
+
+            drop(handle);
+            drop(root_dir);
+            drop(store);
+            drop(root_vol);
+            fs.close().await.expect("close failed");
+            (fs.take_device().await, store_id)
+        };
+
+        device.reopen(false);
+        let reopened = FxFilesystem::open(device).await.expect("open failed");
+        let reopened_vol = root_volume(reopened.clone()).await.unwrap();
+        let reopened_store = reopened_vol
+            .volume("vol", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
+            .await
+            .expect("open volume failed");
+        assert_eq!(reopened_store.root_directory_object_id(), EXPLICIT_ROOT_ID);
+        assert_eq!(reopened_store.graveyard_directory_object_id(), EXPLICIT_GRAVEYARD_ID);
+        fsck_volume_with_options(
+            &reopened,
+            &FsckOptions { fail_on_warning: true, ..Default::default() },
+            store_id,
+            Some(crypt),
+        )
+        .await
+        .expect("fsck volume failed");
+        fsck(reopened.clone()).await.expect("fsck failed");
+        drop(reopened_store);
+        drop(reopened_vol);
+        reopened.close().await.unwrap();
     }
 }

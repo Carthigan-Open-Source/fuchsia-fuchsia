@@ -1743,7 +1743,7 @@ impl Journal {
         }
 
         // Write the root store object info.
-        root_store.create(&mut transaction).await?;
+        root_store.create(&mut transaction, None, None).await?;
 
         // The root parent graveyard.
         root_parent.set_graveyard_directory_object_id(
