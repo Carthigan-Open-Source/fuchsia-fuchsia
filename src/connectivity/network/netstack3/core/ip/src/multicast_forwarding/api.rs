@@ -346,7 +346,7 @@ fn handle_pending_packets<I: IpLayerIpExt, CC, BC>(
     let dst_ip: SpecifiedAddr<I::Addr> = dst_addr.into();
     let src_ip: I::RecvSrcAddr = src_addr.into();
 
-    for QueuedPacket { device, packet, frame_dst, max_fragment_len, marks } in
+    for QueuedPacket { device, packet, frame_dst, max_fragment_len, marks, gso_info } in
         packet_queue.into_iter()
     {
         let device = match device.upgrade() {
@@ -391,7 +391,7 @@ fn handle_pending_packets<I: IpLayerIpExt, CC, BC>(
                         crate::internal::base::IpLayerPacketMetadata::new_local_tx(
                             Default::default(),
                             marks,
-                            None,
+                            gso_info,
                         );
                     crate::internal::base::determine_ip_packet_forwarding_action::<I, _, _>(
                         core_ctx,
@@ -430,7 +430,7 @@ mod tests {
     use ip_test_macro::ip_test;
     use net_types::MulticastAddr;
     use netstack3_base::testutil::MultipleDevicesId;
-    use netstack3_base::{LocalFrameDestination, StrongDeviceIdentifier};
+    use netstack3_base::{GsoInfo, LocalFrameDestination, StrongDeviceIdentifier};
     use packet::ParseBuffer;
     use test_case::test_case;
 
@@ -525,6 +525,7 @@ mod tests {
     ) {
         const FRAME_DST: Option<LocalFrameDestination> = None;
         const MAX_FRAGMENT_LEN: Option<usize> = None;
+        const GSO_INFO: Option<GsoInfo> = None;
         const OUTPUT_DEV: MultipleDevicesId = MultipleDevicesId::C;
         let right_key = MulticastRouteKey::new(I::SRC1, I::DST1).unwrap();
         let wrong_key = MulticastRouteKey::new(I::SRC2, I::DST2).unwrap();
@@ -558,6 +559,7 @@ mod tests {
                     FRAME_DST,
                     MAX_FRAGMENT_LEN,
                     Default::default(),
+                    GSO_INFO,
                 ),
                 QueuePacketOutcome::QueuedInNewQueue,
             );
