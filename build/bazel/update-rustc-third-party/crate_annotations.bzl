@@ -24,7 +24,7 @@ load("@rules_rust//crate_universe:defs.bzl", "crate")
 CRATE_ANNOTATIONS = {
     "ahash": [
         crate.annotation(
-            version = "0.8.15",
+            version = "0.8.16",
             gen_build_script = False,
             rustc_flags = [
                 "--cfg=build_hasher_hash_one",

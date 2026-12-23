@@ -3166,18 +3166,18 @@ rustc_library("aes-gcm-siv-v0_12_1") {
   applicable_licenses = [ ":aes-gcm-siv-v0_12_1.license" ]
 }
 
-license("ahash-v0_8_15.license") {
+license("ahash-v0_8_16.license") {
   public_package_name = "ahash"
   license_files = [
-    "//third_party/rust_crates/vendor/ahash-0.8.15/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/ahash-0.8.15/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/ahash-0.8.16/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/ahash-0.8.16/LICENSE-MIT",
   ]
 }
 
-rustc_library("ahash-v0_8_15") {
+rustc_library("ahash-v0_8_16") {
   crate_name = "ahash"
-  source_root = "//third_party/rust_crates/vendor/ahash-0.8.15/src/lib.rs"
-  output_name = "ahash-5479fcca8a1318d8"
+  source_root = "//third_party/rust_crates/vendor/ahash-0.8.16/src/lib.rs"
+  output_name = "ahash-432f8d9ca086e3f7"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -3199,8 +3199,8 @@ rustc_library("ahash-v0_8_15") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=5479fcca8a1318d8",
-    "-Cextra-filename=-5479fcca8a1318d8",
+    "-Cmetadata=432f8d9ca086e3f7",
+    "-Cextra-filename=-432f8d9ca086e3f7",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"getrandom\"",
     "--cfg=feature=\"runtime-rng\"",
@@ -3214,7 +3214,7 @@ rustc_library("ahash-v0_8_15") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":ahash-v0_8_15.license" ]
+  applicable_licenses = [ ":ahash-v0_8_16.license" ]
 }
 
 license("aho-corasick-v1_1_5.license") {
@@ -9387,7 +9387,7 @@ rustc_library("flyweights-v0_1_5") {
 
   deps = []
   deps += [ ":byteorder-v1_5_1" ]
-  deps += [ ":ahash-v0_8_15" ]
+  deps += [ ":ahash-v0_8_16" ]
   deps += [ ":bstr-v1_14_0" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":static_assertions-v1_1_0" ]
