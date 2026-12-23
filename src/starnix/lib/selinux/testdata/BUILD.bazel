@@ -111,6 +111,12 @@ sepolicy_binary(
 )
 
 sepolicy_binary(
+    name = "devpts_bad_ptmx_policy",
+    srcs = ["policies/devpts_bad_ptmx_policy.conf"],
+    deps = [":base_policy"],
+)
+
+sepolicy_binary(
     name = "genfscon_policy",
     srcs = ["policies/genfscon_policy.conf"],
     deps = [":base_policy"],
@@ -341,6 +347,7 @@ rustc_embed_files(
         ":bounded_transition_policy": "BOUNDED_TRANSITION_POLICY",
         ":class_defaults_policy": "CLASS_DEFAULTS_POLICY",
         ":conditional_policy": "CONDITIONAL_POLICY",
+        ":devpts_bad_ptmx_policy": "DEVPTS_BAD_PTMX_POLICY",
         ":genfscon_policy": "GENFSCON_POLICY",
         ":genfscon_wildcard_policy": "GENFSCON_WILDCARD_POLICY",
         ":handle_unknown_policy-allow": "HANDLE_UNKNOWN_POLICY_ALLOW",
@@ -389,6 +396,7 @@ rustc_embed_files(
         "//src/starnix/kernel/dma_heap:__pkg__",
         "//src/starnix/lib/selinux:__pkg__",
         "//src/starnix/modules/binderfs:__pkg__",
+        "//src/starnix/modules/devpts:__pkg__",
     ],
 )
 # LINT.ThenChange(BUILD.gn)

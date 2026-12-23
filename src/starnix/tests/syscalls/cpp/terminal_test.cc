@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -21,7 +22,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -893,6 +896,59 @@ TEST_F(DevPtsCredsTest, ReplicaOwnerUsesSetfsuidWhenRoot) {
   ASSERT_TRUE(helper.WaitForChildren());
 }
 
+// Verifies that chmod and chown on a devpts replica persist across repeated
+// lookups while the main file descriptor stays open.
+TEST_F(DevPtsCredsTest, ReplicaChmodAndChownPersistAcrossLookups) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_CHOWN}));
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  fbl::unique_fd main_fd;
+  std::string replica_name;
+  struct stat st = {};
+  ASSERT_NO_FATAL_FAILURE(OpenMainAndStatReplica(pts.fd(), &main_fd, &replica_name, &st));
+
+  ASSERT_THAT(fchmodat(pts.fd(), replica_name.c_str(), 0620, 0), SyscallSucceeds());
+  ASSERT_THAT(fchownat(pts.fd(), replica_name.c_str(), 1000, 2001, 0), SyscallSucceeds());
+
+  struct stat updated = {};
+  ASSERT_THAT(fstatat(pts.fd(), replica_name.c_str(), &updated, 0), SyscallSucceeds());
+  EXPECT_EQ(updated.st_uid, 1000u);
+  EXPECT_EQ(updated.st_gid, 2001u);
+  EXPECT_EQ(updated.st_mode & 07777u, 0620u);
+
+  const std::string replica_path = pts.path() + "/" + replica_name;
+  struct stat updated_by_path = {};
+  ASSERT_THAT(stat(replica_path.c_str(), &updated_by_path), SyscallSucceeds());
+  EXPECT_EQ(updated_by_path.st_uid, 1000u);
+  EXPECT_EQ(updated_by_path.st_gid, 2001u);
+  EXPECT_EQ(updated_by_path.st_mode & 07777u, 0620u);
+}
+
+// Verifies that chmod and chown on devpts's ptmx node persist across repeated
+// lookups without keeping an open file descriptor to ptmx.
+TEST_F(DevPtsCredsTest, PtmxChmodAndChownPersistAcrossLookups) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_CHOWN}));
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  ASSERT_THAT(fchmodat(pts.fd(), "ptmx", 0620, 0), SyscallSucceeds());
+  ASSERT_THAT(fchownat(pts.fd(), "ptmx", 1000, 2001, 0), SyscallSucceeds());
+
+  struct stat st = {};
+  ASSERT_THAT(fstatat(pts.fd(), "ptmx", &st, 0), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 07777u, 0620u);
+  EXPECT_EQ(st.st_uid, 1000u);
+  EXPECT_EQ(st.st_gid, 2001u);
+
+  const std::string ptmx_path = pts.path() + "/ptmx";
+  struct stat st_reopened = {};
+  ASSERT_THAT(stat(ptmx_path.c_str(), &st_reopened), SyscallSucceeds());
+  EXPECT_EQ(st_reopened.st_mode & 07777u, 0620u);
+  EXPECT_EQ(st_reopened.st_uid, 1000u);
+  EXPECT_EQ(st_reopened.st_gid, 2001u);
+}
+
 // Verifies that mounting a second devpts instance without `newinstance` stays
 // isolated: it allocates PTY index 0 independently with default metadata, does
 // not expose an existing replica with reset metadata, and closing its PTY
@@ -1199,6 +1255,116 @@ TEST_F(DevPtsCredsTest, LiveChmodZeroNotBypassedByNonCanonicalAlias) {
     EXPECT_THAT(restored_replica.get(), SyscallSucceeds());
   });
   ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that after unlocking the PTY, setting the main fd as controlling
+// terminal, and reopening via /dev/tty, closing the original main fd removes
+// the replica entry on Linux (where /dev/tty opens the replica side) and
+// preserves its chmod and chown metadata without resetting to defaults on
+// Starnix (where /dev/tty holds the main side open). Closing /dev/tty removes
+// any remaining entry, and reusing the PTY index starts with fresh default
+// metadata.
+TEST_F(DevPtsCredsTest, ReplicaDoesNotResetMetadataAfterDevTtyMainReopen) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_CHOWN}));
+  if (!test_helper::IsStarnix() && access("/dev/tty", F_OK) == -1) {
+    GTEST_SKIP() << "/dev/tty not available, skipping...";
+  }
+
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresgid(0, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(0, 0, 0), SyscallSucceeds());
+    test_helper::ScopedSigAction ignore_sighup(SIGHUP, SIG_IGN);
+    ASSERT_THAT(setsid(), SyscallSucceeds());
+
+    fbl::unique_fd main_fd;
+    std::string replica_name;
+    struct stat initial_st = {};
+    ASSERT_NO_FATAL_FAILURE(OpenMainAndStatReplica(pts.fd(), &main_fd, &replica_name, &initial_st));
+
+    int unlock = 0;
+    ASSERT_THAT(ioctl(main_fd.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+    ASSERT_THAT(ioctl(main_fd.get(), TIOCSCTTY, 0), SyscallSucceeds());
+    fbl::unique_fd tty_fd(open("/dev/tty", O_RDWR));
+    ASSERT_THAT(tty_fd.get(), SyscallSucceeds());
+
+    ASSERT_THAT(fchmodat(pts.fd(), replica_name.c_str(), 0640, 0), SyscallSucceeds());
+    ASSERT_THAT(fchownat(pts.fd(), replica_name.c_str(), 1000, 2001, 0), SyscallSucceeds());
+
+    // TODO(https://fxbug.dev/600042174): On Linux, TIOCSCTTY on the main fd
+    // makes the replica the controlling tty so /dev/tty opens the replica side
+    // and closing the original main fd removes the entry (ENOENT). Starnix
+    // currently attaches TerminalSide::Main and opens the main side via
+    // /dev/tty, keeping the replica visible with its metadata preserved.
+    main_fd.reset();
+    struct stat after_main_close = {};
+    if (test_helper::IsStarnix()) {
+      ASSERT_THAT(fstatat(pts.fd(), replica_name.c_str(), &after_main_close, 0), SyscallSucceeds());
+      EXPECT_EQ(after_main_close.st_mode & 07777u, 0640u);
+      EXPECT_EQ(after_main_close.st_uid, 1000u);
+      EXPECT_EQ(after_main_close.st_gid, 2001u);
+    } else {
+      EXPECT_THAT(fstatat(pts.fd(), replica_name.c_str(), &after_main_close, 0),
+                  SyscallFailsWithErrno(ENOENT));
+    }
+
+    // Close /dev/tty; any remaining replica entry must disappear.
+    tty_fd.reset();
+    struct stat after_tty_close = {};
+    EXPECT_THAT(fstatat(pts.fd(), replica_name.c_str(), &after_tty_close, 0),
+                SyscallFailsWithErrno(ENOENT));
+
+    // Reallocate on the same mount and confirm reused index gets fresh metadata.
+    struct stat reused_st = {};
+    std::string reused_name;
+    fbl::unique_fd reused_main_fd;
+    ASSERT_NO_FATAL_FAILURE(
+        OpenMainAndStatReplica(pts.fd(), &reused_main_fd, &reused_name, &reused_st));
+    EXPECT_EQ(reused_name, replica_name);
+    EXPECT_EQ(reused_st.st_mode & 07777u, 0600u);
+    EXPECT_EQ(reused_st.st_uid, 0u);
+    EXPECT_EQ(reused_st.st_gid, 0u);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that directory enumeration on a devpts mount lists ptmx immediately
+// after mount, includes new replicas while their main fd is open, and drops
+// closed replicas once the main fd closes.
+TEST_F(DevPtsCredsTest, ReaddirListsPtmxAndLiveReplicas) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  auto list_entries = [&] {
+    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(pts.path().c_str()), &closedir);
+    EXPECT_NE(dir, nullptr);
+    std::set<std::string> entries;
+    if (!dir) {
+      return entries;
+    }
+    errno = 0;
+    while (struct dirent* entry = readdir(dir.get())) {
+      entries.emplace(entry->d_name);
+    }
+    EXPECT_EQ(errno, 0);
+    return entries;
+  };
+
+  EXPECT_EQ(list_entries(), (std::set<std::string>{".", "..", "ptmx"}));
+
+  {
+    fbl::unique_fd main_fd;
+    std::string replica_name;
+    struct stat st = {};
+    ASSERT_NO_FATAL_FAILURE(OpenMainAndStatReplica(pts.fd(), &main_fd, &replica_name, &st));
+    ASSERT_EQ(replica_name, "0");
+    EXPECT_EQ(list_entries(), (std::set<std::string>{".", "..", "ptmx", "0"}));
+  }
+
+  EXPECT_EQ(list_entries(), (std::set<std::string>{".", "..", "ptmx"}));
 }
 
 TEST_F(Pty, SessionLeaderExitSendsSighup) {

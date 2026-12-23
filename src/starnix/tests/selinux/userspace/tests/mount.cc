@@ -7,6 +7,7 @@
 #include <lib/stdcompat/string_view.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -537,6 +538,80 @@ TEST(MountTest, RemotefsRootContextOnReadOnlyMount) {
   ASSERT_THAT(mounted, SyscallResultIsOk());
 
   EXPECT_THAT(GetLabel(mount_dir.path()), SyscallResultIsOk("system_u:object_r:unconfined_t:s0"));
+}
+
+// Verifies that devpts instantiates and labels the root and ptmx at mount time
+// while ignoring caller fscreate during both mount and subsequent lookup.
+TEST(MountTest, DevPtsPtmxLabeledAtMountTimeIgnoresCallerFscreate) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping suite.";
+  }
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  constexpr char kFscreateLabel[] = "test_u:object_r:test_mount_rootcontext_t:s0";
+  test_helper::ScopedTempDir baseline_dir;
+  auto baseline_mount = test_helper::ScopedMount::Mount("devpts", baseline_dir.path(), "devpts", 0,
+                                                        "newinstance,ptmxmode=0666");
+  ASSERT_THAT(baseline_mount, SyscallResultIsOk());
+  auto baseline_root_label = GetLabel(baseline_dir.path());
+  ASSERT_THAT(baseline_root_label, SyscallResultIsOk());
+  ASSERT_NE(baseline_root_label.value(), kFscreateLabel);
+  auto baseline_label = GetLabel(baseline_dir.path() + "/ptmx");
+  ASSERT_THAT(baseline_label, SyscallResultIsOk());
+  ASSERT_NE(baseline_label.value(), kFscreateLabel);
+
+  test_helper::ScopedTempDir test_dir;
+  test_helper::ScopedMount test_mount;
+  {
+    auto reset_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kFscreateLabel);
+    auto mount_result = test_helper::ScopedMount::Mount("devpts", test_dir.path(), "devpts", 0,
+                                                        "newinstance,ptmxmode=0666");
+    ASSERT_THAT(mount_result, SyscallResultIsOk());
+    test_mount = std::move(mount_result).value();
+    struct stat st = {};
+    ASSERT_THAT(stat((test_dir.path() + "/ptmx").c_str(), &st), SyscallSucceeds());
+  }
+
+  EXPECT_THAT(GetLabel(test_dir.path()), SyscallResultIsOk(baseline_root_label.value()));
+  EXPECT_THAT(GetLabel(test_dir.path() + "/ptmx"), SyscallResultIsOk(baseline_label.value()));
+}
+
+// Verifies that devpts instantiates and labels a PTY replica when ptmx is
+// opened while ignoring caller fscreate during both open and subsequent lookup.
+TEST(MountTest, DevPtsReplicaLabeledAtOpenIgnoresCallerFscreate) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping suite.";
+  }
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  constexpr char kFscreateLabel[] = "test_u:object_r:test_mount_rootcontext_t:s0";
+  test_helper::ScopedTempDir pts_dir;
+  auto pts_mount = test_helper::ScopedMount::Mount("devpts", pts_dir.path(), "devpts", 0,
+                                                   "newinstance,ptmxmode=0666");
+  ASSERT_THAT(pts_mount, SyscallResultIsOk());
+
+  fbl::unique_fd baseline_main(open((pts_dir.path() + "/ptmx").c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(baseline_main.get(), SyscallSucceeds());
+  int baseline_id = -1;
+  ASSERT_THAT(ioctl(baseline_main.get(), TIOCGPTN, &baseline_id), SyscallSucceeds());
+  auto baseline_label = GetLabel(pts_dir.path() + "/" + std::to_string(baseline_id));
+  ASSERT_THAT(baseline_label, SyscallResultIsOk());
+  ASSERT_NE(baseline_label.value(), kFscreateLabel);
+
+  fbl::unique_fd test_main;
+  std::string replica_path;
+  {
+    auto reset_fscreate = ScopedTaskAttrResetter::SetTaskAttr("fscreate", kFscreateLabel);
+    test_main.reset(open((pts_dir.path() + "/ptmx").c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(test_main.get(), SyscallSucceeds());
+    int test_id = -1;
+    ASSERT_THAT(ioctl(test_main.get(), TIOCGPTN, &test_id), SyscallSucceeds());
+    replica_path = pts_dir.path() + "/" + std::to_string(test_id);
+    struct stat st = {};
+    ASSERT_THAT(stat(replica_path.c_str(), &st), SyscallSucceeds());
+  }
+
+  EXPECT_THAT(GetLabel(replica_path), SyscallResultIsOk(baseline_label.value()));
 }
 
 // Verifies that `rootcontext=` on a writable Fxfs `remotefs` mount overrides the in-memory root

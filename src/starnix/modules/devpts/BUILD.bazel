@@ -50,6 +50,7 @@ rustc_test(
         "//sdk/rust/zx",
         "//src/lib/fuchsia",
         "//src/starnix/lib/fs_args",
+        "//src/starnix/lib/selinux/testdata:selinux_test_policies",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
 )

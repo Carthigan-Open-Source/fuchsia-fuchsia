@@ -714,6 +714,30 @@ pub fn dentry_create_files_as(
     })
 }
 
+/// Runs `f` with `fscreate_sid` cleared while preserving all other credentials and security
+/// attributes (including `current_sid`).
+///
+/// Synthetic filesystems that insert kernel-created nodes on behalf of a caller (such as `devpts`
+/// creating `root`, `ptmx`, and PTY replicas) must not let a caller's `fscreate` context override
+/// policy-computed labels for those nodes.
+pub fn run_without_fscreate<R>(current_task: &CurrentTask, f: impl FnOnce() -> R) -> R {
+    track_hook_duration!("security.hooks.run_without_fscreate");
+    let override_creds = {
+        let current_creds = current_task.current_creds();
+        if current_creds.security_state.fscreate_sid.is_none() {
+            None
+        } else {
+            let mut creds = Credentials::clone(&current_creds);
+            creds.security_state.fscreate_sid = None;
+            Some(Arc::new(creds))
+        }
+    };
+    match override_creds {
+        Some(creds) => current_task.override_creds(creds, f),
+        None => f(),
+    }
+}
+
 /// Called on creation of anonymous [`crate::vfs::FsNode`]s. APIs that create file-descriptors that
 /// are not linked into any filesystem directory structure create anonymous nodes, labeled by this
 /// hook rather than `fs_node_init_on_create()` above.
@@ -3877,6 +3901,52 @@ mod tests {
                 .entry;
 
             assert_eq!(get_cached_sid(&dir_entry.node), Some(sid));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_run_without_fscreate_clears_and_restores_fscreate_sid() {
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            let initial_sid = current_task.current_creds().security_state.current_sid;
+            assert_eq!(current_task.current_creds().security_state.fscreate_sid, None);
+
+            // Fast-path when `fscreate_sid` is already `None` keeps credentials unchanged.
+            let initial_creds_ptr = Arc::as_ptr(&*current_task.current_creds());
+            let observed = run_without_fscreate(current_task, || {
+                let creds = current_task.current_creds();
+                assert_eq!(Arc::as_ptr(&*creds), initial_creds_ptr);
+                assert_eq!(creds.security_state.fscreate_sid, None);
+                assert_eq!(creds.security_state.current_sid, initial_sid);
+                42
+            });
+            assert_eq!(observed, 42);
+            assert_eq!(current_task.current_creds().security_state.fscreate_sid, None);
+
+            // When `fscreate_sid` is set, `run_without_fscreate` clears it inside the closure
+            // while preserving `current_sid`, and restores the original `fscreate_sid` afterward.
+            let fscreate_sid =
+                security_server.security_context_to_sid(VALID_SECURITY_CONTEXT.into()).unwrap();
+            let mut creds = Credentials::clone(&current_task.current_creds());
+            creds.security_state.fscreate_sid = Some(fscreate_sid);
+            current_task.override_creds(Arc::new(creds), || {
+                assert_eq!(
+                    current_task.current_creds().security_state.fscreate_sid,
+                    Some(fscreate_sid)
+                );
+                let result = run_without_fscreate(current_task, || {
+                    let inner = current_task.current_creds();
+                    assert_eq!(inner.security_state.fscreate_sid, None);
+                    assert_eq!(inner.security_state.current_sid, initial_sid);
+                    "cleared"
+                });
+                assert_eq!(result, "cleared");
+                assert_eq!(
+                    current_task.current_creds().security_state.fscreate_sid,
+                    Some(fscreate_sid)
+                );
+                assert_eq!(current_task.current_creds().security_state.current_sid, initial_sid);
+            });
         })
         .await;
     }

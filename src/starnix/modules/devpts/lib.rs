@@ -12,16 +12,14 @@ use starnix_core::fs::sysfs::build_device_directory;
 use starnix_core::mm::MemoryAccessorExt;
 use starnix_core::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, Waiter};
 use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
-use starnix_core::vfs::pseudo::vec_directory::{VecDirectory, VecDirectoryEntry};
 use starnix_core::vfs::{
-    CacheMode, DirEntry, DirEntryHandle, DirectoryEntryType, FdFlags, FileHandle, FileObject,
-    FileObjectState, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions,
-    FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, MountInfo, NamespaceNode,
-    SpecialNode,
+    CacheMode, DirEntryHandle, FdFlags, FileHandle, FileObject, FileObjectState, FileOps,
+    FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode, FsNodeHandle,
+    FsNodeInfo, FsNodeOps, FsStr, FsString, MemoryDirectoryFile, NamespaceNode, SpecialNode,
 };
 use starnix_core::{
     fileops_impl_nonseekable, fileops_impl_noop_sync, fs_node_impl_dir_readonly,
-    fs_node_impl_not_dir,
+    fs_node_impl_not_dir, security,
 };
 use starnix_logging::track_stub;
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
@@ -29,7 +27,7 @@ use starnix_types::vfs::default_statfs;
 use starnix_uapi::auth::FsCred;
 use starnix_uapi::device_id::{DeviceId, TTY_ALT_MAJOR};
 use starnix_uapi::errors::Errno;
-use starnix_uapi::file_mode::mode;
+use starnix_uapi::file_mode::{FileMode, mode};
 use starnix_uapi::mount_flags::MountFlags;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::signals::SIGWINCH;
@@ -68,31 +66,71 @@ pub fn dev_pts_fs(
     current_task: &CurrentTask,
     options: FileSystemOptions,
 ) -> Result<FileSystemHandle, Errno> {
-    new_pts_fs(&current_task.kernel(), options)
-}
-
-pub fn new_pts_fs(kernel: &Kernel, options: FileSystemOptions) -> Result<FileSystemHandle, Errno> {
     // Since Linux 4.7, every devpts mount creates an isolated instance; the `newinstance` mount
     // option is accepted for compatibility and has no effect.
-    new_pts_fs_with_state(kernel, options, Arc::new(TtyState::default()))
+    let (fs, ptmxmode) = new_pts_fs_with_state_inner(
+        &current_task.kernel(),
+        options,
+        Arc::new(TtyState::default()),
+    )?;
+    // Resolve the filesystem's security label before creating and inserting `ptmx` (matching
+    // `devtmpfs`) so post-policy labeling errors fail `mount` with `EPERM` instead of panicking on
+    // `pending_entries`, while pre-policy mounts still queue `ptmx` until a policy is loaded.
+    security::run_without_fscreate(current_task, || {
+        security::file_system_resolve_security(current_task, &fs)?;
+        let ptmx_node = create_ptmx_node(&fs, ptmxmode);
+        fs.root().insert_child(current_task, "ptmx".into(), ptmx_node)?;
+        Ok(())
+    })?;
+    Ok(fs)
 }
 
+fn create_ptmx_node(fs: &FileSystemHandle, ptmxmode: u32) -> FsNodeHandle {
+    let mut info =
+        FsNodeInfo::new(mode!(IFCHR, ptmxmode & FileMode::PERMISSIONS.bits()), FsCred::root());
+    info.rdev = DeviceId::PTMX;
+    info.blksize = BLOCK_SIZE;
+    fs.create_node(PTMX_NODE_ID, SpecialNode, info)
+}
+
+fn create_replica_node(fs: &FileSystemHandle, terminal: &Arc<Terminal>, mode: u32) -> FsNodeHandle {
+    let ino = (terminal.id as ino_t) + FIRST_PTS_NODE_ID;
+    let mut info =
+        FsNodeInfo::new(mode!(IFCHR, mode & FileMode::PERMISSIONS.bits()), terminal.fscred.clone());
+    info.rdev = get_device_type_for_pts(terminal.id);
+    info.blksize = BLOCK_SIZE;
+    fs.create_node(ino, DevPtsReplicaNode { terminal: Arc::downgrade(terminal) }, info)
+}
+
+/// Creates a `devpts` filesystem backed by `state` without instantiating `ptmx` or resolving
+/// filesystem security labels.
+///
+/// Intended only for internal kernel callers that lack a [`CurrentTask`] handle (such as `serial`
+/// device initialization). Task-facing mounts must use [`dev_pts_fs`].
 pub fn new_pts_fs_with_state(
     kernel: &Kernel,
     options: FileSystemOptions,
     state: Arc<TtyState>,
 ) -> Result<FileSystemHandle, Errno> {
+    Ok(new_pts_fs_with_state_inner(kernel, options, state)?.0)
+}
+
+fn new_pts_fs_with_state_inner(
+    kernel: &Kernel,
+    options: FileSystemOptions,
+    state: Arc<TtyState>,
+) -> Result<(FileSystemHandle, u32), Errno> {
     let parse_octal = |m: &str| u32::from_str_radix(m, 8);
     let uid = options.params.get_as::<uid_t>(b"uid")?;
     let gid = options.params.get_as::<gid_t>(b"gid")?;
     let mode = options.params.get_with(b"mode", parse_octal)?.unwrap_or(0o600);
     let ptmxmode = options.params.get_with(b"ptmxmode", parse_octal)?.unwrap_or(0);
 
-    let dev_pts_fs = DevPtsFs { state: state.clone(), uid, gid, mode, ptmxmode };
+    let dev_pts_fs = DevPtsFs { state, uid, gid, mode };
 
-    let fs = FileSystem::new(kernel, CacheMode::Uncached, dev_pts_fs, options)?;
-    fs.create_root(ROOT_NODE_ID, DevPtsRootDir { state });
-    Ok(fs)
+    let fs = FileSystem::new(kernel, CacheMode::Permanent, dev_pts_fs, options)?;
+    fs.create_root(ROOT_NODE_ID, DevPtsRootDir);
+    Ok((fs, ptmxmode))
 }
 
 /// Creates a terminal and returns the main pty and an associated replica pts.
@@ -162,7 +200,6 @@ struct DevPtsFs {
     uid: Option<uid_t>,
     gid: Option<gid_t>,
     mode: u32,
-    ptmxmode: u32,
 }
 
 impl FileSystemOps for DevPtsFs {
@@ -205,9 +242,7 @@ impl FsNodeOps for DevPtsReplicaNode {
     }
 }
 
-struct DevPtsRootDir {
-    state: Arc<TtyState>,
-}
+struct DevPtsRootDir;
 
 impl FsNodeOps for DevPtsRootDir {
     fs_node_impl_dir_readonly!();
@@ -218,72 +253,7 @@ impl FsNodeOps for DevPtsRootDir {
         _current_task: &CurrentTask,
         _flags: OpenFlags,
     ) -> Result<Box<dyn FileOps>, Errno> {
-        let mut result = vec![];
-        result.push(VecDirectoryEntry {
-            entry_type: DirectoryEntryType::CHR,
-            name: "ptmx".into(),
-            inode: Some(PTMX_NODE_ID),
-        });
-        // Collect upgraded terminal references in a scoped statement so the `terminals` read lock
-        // is dropped before reading terminal state or dropping any `Arc<Terminal>` (dropping the
-        // last reference acquires `terminals` for writing in `Terminal::drop`).
-        let terminals: Vec<(u32, Arc<Terminal>)> = self
-            .state
-            .terminals
-            .read()
-            .iter()
-            .filter_map(|(&id, terminal)| terminal.upgrade().map(|terminal| (id, terminal)))
-            .collect();
-        for (id, terminal) in terminals {
-            if !terminal.read().is_main_closed() {
-                result.push(VecDirectoryEntry {
-                    entry_type: DirectoryEntryType::CHR,
-                    name: format!("{id}").into(),
-                    inode: Some((id as ino_t) + FIRST_PTS_NODE_ID),
-                });
-            }
-        }
-        Ok(VecDirectory::new_file(result))
-    }
-
-    fn lookup(
-        &self,
-        entry: &DirEntry,
-        _current_task: &CurrentTask,
-        name: &FsStr,
-    ) -> Result<FsNodeHandle, Errno> {
-        let fs = entry.node.fs();
-        let devptsfs =
-            fs.downcast_ops::<DevPtsFs>().expect("DevPts should only handle `DevPtsFs`s");
-        let name = std::str::from_utf8(name).map_err(|_| errno!(ENOENT))?;
-        if name == "ptmx" {
-            let mut info = FsNodeInfo::new(mode!(IFCHR, devptsfs.ptmxmode), FsCred::root());
-            info.rdev = DeviceId::PTMX;
-            info.blksize = BLOCK_SIZE;
-            let node = fs.create_node(PTMX_NODE_ID, SpecialNode, info);
-            return Ok(node);
-        }
-        if matches!(name.as_bytes(), [b'0'] | [b'1'..=b'9', ..])
-            && let Ok(id) = name.parse::<u32>()
-        {
-            let terminal = self.state.terminals.read().get(&id).and_then(Weak::upgrade);
-            if let Some(terminal) = terminal {
-                if !terminal.read().is_main_closed() {
-                    let ino = (id as ino_t) + FIRST_PTS_NODE_ID;
-                    let mut info =
-                        FsNodeInfo::new(mode!(IFCHR, devptsfs.mode), terminal.fscred.clone());
-                    info.rdev = get_device_type_for_pts(id);
-                    info.blksize = BLOCK_SIZE;
-                    let node = fs.create_node(
-                        ino,
-                        DevPtsReplicaNode { terminal: Arc::downgrade(&terminal) },
-                        info,
-                    );
-                    return Ok(node);
-                }
-            }
-        }
-        error!(ENOENT)
+        Ok(Box::new(MemoryDirectoryFile::new()))
     }
 }
 
@@ -324,13 +294,24 @@ fn open_dev_pts_device(
 
             let creds = devpts_fs.pty_creds_for(current_task);
             let terminal = devpts_fs.state.get_next_terminal(fs.root().clone(), creds)?;
+            // Acquire the main terminal reference before inserting the replica entry so creating
+            // `DevPtmxFile` afterward is infallible and cannot leak a permanent entry.
+            terminal.try_main_open()?;
             let name = FsString::from(terminal.id.to_string());
-            let replica_dir_entry =
-                fs.root().component_lookup(current_task, &MountInfo::detached(), name.as_ref())?;
-            Ok(Box::new(DevPtmxFile::new(
+            let replica_node = create_replica_node(&fs, &terminal, devpts_fs.mode);
+            let replica_dir_entry = match security::run_without_fscreate(current_task, || {
+                fs.root().insert_child(current_task, name.as_ref(), replica_node)
+            }) {
+                Ok(entry) => entry,
+                Err(err) => {
+                    terminal.main_close();
+                    return Err(err);
+                }
+            };
+            Ok(Box::new(DevPtmxFile {
                 terminal,
-                Some(DevPtmxReplica { entry: replica_dir_entry, fs }),
-            )?))
+                replica: Some(DevPtmxReplica { entry: replica_dir_entry, fs }),
+            }))
         }
         // /dev/tty
         DeviceId::TTY => {
@@ -338,7 +319,7 @@ fn open_dev_pts_device(
             if let Some(controlling_terminal) = controlling_terminal {
                 match controlling_terminal.side {
                     TerminalSide::Main => {
-                        Ok(Box::new(DevPtmxFile::new(controlling_terminal.terminal, None)?))
+                        Ok(Box::new(DevPtmxFile::new(controlling_terminal.terminal)?))
                     }
                     TerminalSide::Replica => {
                         Ok(Box::new(TtyFile::new(controlling_terminal.terminal)?))
@@ -410,9 +391,9 @@ struct DevPtmxFile {
 }
 
 impl DevPtmxFile {
-    pub fn new(terminal: Arc<Terminal>, replica: Option<DevPtmxReplica>) -> Result<Self, Errno> {
+    pub fn new(terminal: Arc<Terminal>) -> Result<Self, Errno> {
         terminal.try_main_open()?;
-        Ok(Self { terminal, replica })
+        Ok(Self { terminal, replica: None })
     }
 }
 
@@ -1004,22 +985,48 @@ mod tests {
     use starnix_core::task::{DelayedReleaser, ExitStatus, KernelFeatures};
     use starnix_core::testing::*;
     use starnix_core::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
-    use starnix_core::vfs::{MountInfo, Namespace, NamespaceNode, OpenAccessCheck, WhatToMount};
+    use starnix_core::vfs::{
+        DirEntry, DirectoryEntryType, DirentSink, MountInfo, Namespace, NamespaceNode,
+        OpenAccessCheck, ValueOrSize, WhatToMount,
+    };
     use starnix_types::ownership::Releasable;
     use starnix_uapi::auth::Credentials;
-    use starnix_uapi::file_mode::FileMode;
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::signals::{
         SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTOU, SigSet,
     };
     use starnix_uapi::unmount_flags::UnmountFlags;
+    use starnix_uapi::{XATTR_NAME_SELINUX, off_t};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
 
-    fn new_pts_fs(kernel: &Kernel) -> FileSystemHandle {
+    #[derive(Default)]
+    struct CollectingDirentSink {
+        offset: off_t,
+        names: Vec<FsString>,
+    }
+
+    impl DirentSink for CollectingDirentSink {
+        fn add(
+            &mut self,
+            _inode_num: ino_t,
+            offset: off_t,
+            _entry_type: DirectoryEntryType,
+            name: &FsStr,
+        ) -> Result<(), Errno> {
+            self.offset = offset;
+            self.names.push(name.to_owned());
+            Ok(())
+        }
+
+        fn offset(&self) -> off_t {
+            self.offset
+        }
+    }
+
+    fn new_pts_fs(task: &CurrentTask) -> FileSystemHandle {
         let mut options = FileSystemOptions::default();
         options.params = MountParams::parse("ptmxmode=666".into()).expect("parse option");
-        super::new_pts_fs(&kernel, options).expect("create new_pts_fs")
+        dev_pts_fs(task, options).expect("create dev_pts_fs")
     }
 
     fn ioctl<T: zerocopy::IntoBytes + zerocopy::FromBytes + zerocopy::Immutable + Copy>(
@@ -1089,7 +1096,7 @@ mod tests {
         spawn_kernel_and_run(async |task| {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task);
             lookup_node(task, &fs, "0".into()).unwrap_err();
             let _ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
             lookup_node(task, &fs, "0".into()).expect("pty");
@@ -1102,7 +1109,7 @@ mod tests {
         spawn_kernel_and_run(async |task| {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task);
             lookup_node(task, &fs, "0".into()).unwrap_err();
             let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
             let _pts = open_file(task, &fs, "0".into()).expect("open file");
@@ -1118,7 +1125,7 @@ mod tests {
         spawn_kernel_and_run(async |task| {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task);
 
             let _ptmx0 = open_ptmx_and_unlock(task, &fs).expect("ptmx");
             let mut _ptmx1 = open_ptmx_and_unlock(task, &fs).expect("ptmx");
@@ -1145,7 +1152,7 @@ mod tests {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
             // Initialize pts devices
-            new_pts_fs(kernel);
+            new_pts_fs(task);
             let fs = TmpFs::new_fs(kernel);
             let mount = MountInfo::detached();
             let pts = fs
@@ -1172,7 +1179,7 @@ mod tests {
             async |task| {
                 let kernel = task.kernel();
                 tty_device_init(kernel).expect("tty_device_init");
-                let fs = new_pts_fs(kernel);
+                let fs = new_pts_fs(task);
                 let devfs = starnix_core::fs::devtmpfs::DevTmpFs::from_kernel(kernel);
 
                 let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
@@ -1205,7 +1212,7 @@ mod tests {
         spawn_kernel_and_run(async |task| {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task);
 
             let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
             assert_eq!(ptmx.ioctl(task, 42, Default::default()), error!(ENOTTY));
@@ -1221,7 +1228,7 @@ mod tests {
         spawn_kernel_and_run(async |task| {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task);
             let ptmx0 = open_ptmx_and_unlock(task, &fs).expect("ptmx");
             let ptmx1 = open_ptmx_and_unlock(task, &fs).expect("ptmx");
 
@@ -1239,7 +1246,7 @@ mod tests {
         spawn_kernel_and_run(async |task| {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task);
             let _ptmx_file = open_file(task, &fs, "ptmx".into()).expect("open file");
 
             let pts = lookup_node(task, &fs, "0".into()).expect("component_lookup");
@@ -1253,7 +1260,7 @@ mod tests {
         spawn_kernel_and_run(async |task| {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task);
             let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
             let pts = lookup_node(task, &fs, "0".into()).expect("component_lookup");
 
@@ -1278,7 +1285,7 @@ mod tests {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
             task.set_creds(Credentials::with_ids(22, 22));
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task);
             let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
             let ptmx_stat = ptmx.node().stat(task).expect("stat");
             assert_eq!(ptmx_stat.st_blksize as usize, BLOCK_SIZE);
@@ -1296,8 +1303,8 @@ mod tests {
         spawn_kernel_and_run(async |task| {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
-            let fs1 = new_pts_fs(kernel);
-            let fs2 = new_pts_fs(kernel);
+            let fs1 = new_pts_fs(task);
+            let fs2 = new_pts_fs(task);
             let mount = MountInfo::detached();
 
             let _ptmx = open_ptmx_and_unlock(task, &fs1).expect("ptmx");
@@ -1324,7 +1331,7 @@ mod tests {
             async |task| {
                 let kernel = task.kernel();
                 tty_device_init(kernel).expect("tty_device_init");
-                let fs = new_pts_fs(kernel);
+                let fs = new_pts_fs(task);
                 let weak_fs = Arc::downgrade(&fs);
                 let root_entry = Arc::clone(fs.root());
                 let devfs = DevTmpFs::from_kernel(kernel);
@@ -1383,7 +1390,7 @@ mod tests {
                 .expect("create backing file");
             root_fs.root().create_dir_for_testing(task, "pts".into()).expect("mkdir pts");
 
-            let pts_fs = new_pts_fs(kernel);
+            let pts_fs = new_pts_fs(task);
             let ns = Namespace::new(root_fs);
             let backing_node = ns
                 .root()
@@ -1464,7 +1471,7 @@ mod tests {
             async |task| {
                 let kernel = task.kernel();
                 tty_device_init(kernel).expect("tty_device_init");
-                let fs = new_pts_fs(kernel);
+                let fs = new_pts_fs(task);
                 let devfs = DevTmpFs::from_kernel(kernel);
 
                 let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
@@ -1516,7 +1523,7 @@ mod tests {
             async |task| {
                 let kernel = task.kernel();
                 tty_device_init(kernel).expect("tty_device_init");
-                let fs = new_pts_fs(kernel);
+                let fs = new_pts_fs(task);
                 let devfs = DevTmpFs::from_kernel(kernel);
 
                 let session_leader = task.clone_task_for_test(0, Some(SIGCHLD));
@@ -1624,7 +1631,7 @@ mod tests {
             async |task| {
                 let kernel = task.kernel();
                 tty_device_init(kernel).expect("tty_device_init");
-                let fs = new_pts_fs(kernel);
+                let fs = new_pts_fs(task);
                 let devfs = DevTmpFs::from_kernel(kernel);
 
                 let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
@@ -1671,7 +1678,7 @@ mod tests {
         spawn_kernel_and_run(async |task| {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task);
 
             let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
             let replica_node = lookup_node(task, &fs, "0".into()).expect("lookup replica");
@@ -1721,11 +1728,354 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn test_ptmx_metadata_persists_across_lookups() {
+        spawn_kernel_and_run(async |task| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+            let fs = new_pts_fs(task);
+            let mount = MountInfo::detached();
+
+            {
+                let ptmx = lookup_node(task, &fs, "ptmx".into()).expect("lookup ptmx");
+                ptmx.entry.node.chmod(task, &mount, FileMode::from_bits(0o620)).expect("chmod");
+                ptmx.entry.node.chown(task, &mount, Some(1000), Some(2001)).expect("chown");
+            }
+            task.trigger_delayed_releaser();
+
+            let ptmx = lookup_node(task, &fs, "ptmx".into()).expect("re-lookup ptmx");
+            let stats = ptmx.entry.node.stat(task).expect("stat");
+            assert_eq!(stats.st_mode & FileMode::PERMISSIONS.bits(), 0o620);
+            assert_eq!(stats.st_uid, 1000);
+            assert_eq!(stats.st_gid, 2001);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_ptmx_cached_at_mount_time() {
+        spawn_kernel_and_run(async |task| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+            let mut options = FileSystemOptions::default();
+            options.params = MountParams::parse("ptmxmode=666".into()).expect("parse option");
+            let fs = dev_pts_fs(task, options).expect("dev_pts_fs");
+            let ptmx = fs
+                .root()
+                .lookup_cached_child("ptmx".into())
+                .expect("ptmx should be instantiated and cached at mount time");
+            let stats = ptmx.node.stat(task).expect("stat");
+            assert_eq!(stats.st_mode & FileMode::PERMISSIONS.bits(), 0o666);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_mount_mode_options_mask_file_type_bits() {
+        spawn_kernel_and_run(async |task| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+            let mut options = FileSystemOptions::default();
+            options.params =
+                MountParams::parse("ptmxmode=100777,mode=100660".into()).expect("parse options");
+            let fs = dev_pts_fs(task, options).expect("dev_pts_fs");
+
+            let ptmx = fs
+                .root()
+                .lookup_cached_child("ptmx".into())
+                .expect("ptmx should be cached at mount time");
+            let ptmx_stats = ptmx.node.stat(task).expect("stat ptmx");
+            assert_eq!(FileMode::from_bits(ptmx_stats.st_mode), mode!(IFCHR, 0o777));
+
+            let _ptmx_file = open_ptmx_and_unlock(task, &fs).expect("open ptmx");
+            let replica =
+                fs.root().lookup_cached_child("0".into()).expect("replica 0 should be cached");
+            let replica_stats = replica.node.stat(task).expect("stat replica");
+            assert_eq!(FileMode::from_bits(replica_stats.st_mode), mode!(IFCHR, 0o660));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_replica_metadata_persists_after_dev_tty_main_reopen() {
+        spawn_kernel_with_features_and_run(
+            async |task| {
+                let kernel = task.kernel();
+                tty_device_init(kernel).expect("tty_device_init");
+                let fs = new_pts_fs(task);
+                let devfs = DevTmpFs::from_kernel(kernel);
+                let mount = MountInfo::detached();
+
+                let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
+                set_controlling_terminal(task, &ptmx, false).expect("set_controlling_terminal");
+                let tty =
+                    open_file_with_flags(task, &devfs, "tty".into(), OpenFlags::RDWR).expect("tty");
+                assert_eq!(ioctl::<i32>(task, &tty, TIOCGPTN, &0), Ok(0));
+
+                {
+                    let pts = lookup_node(task, &fs, "0".into()).expect("lookup replica");
+                    pts.entry.node.chmod(task, &mount, FileMode::from_bits(0o640)).expect("chmod");
+                    pts.entry.node.chown(task, &mount, Some(1000), Some(2001)).expect("chown");
+                }
+                task.trigger_delayed_releaser();
+
+                // TODO(https://fxbug.dev/600042174): On Linux, TIOCSCTTY on the main fd makes the
+                // replica the controlling tty so `/dev/tty` opens the replica side. Starnix
+                // currently attaches `TerminalSide::Main` and opens the main side via `/dev/tty`,
+                // so closing the original `ptmx` handle while `/dev/tty` remains open must leave
+                // the replica entry and its metadata intact.
+                std::mem::drop(ptmx);
+                task.trigger_delayed_releaser();
+
+                {
+                    let pts = lookup_node(task, &fs, "0".into()).expect("re-lookup replica");
+                    let stats = pts.entry.node.stat(task).expect("stat");
+                    assert_eq!(stats.st_mode & FileMode::PERMISSIONS.bits(), 0o640);
+                    assert_eq!(stats.st_uid, 1000);
+                    assert_eq!(stats.st_gid, 2001);
+                }
+
+                // Closing the final main handle removes the replica entry.
+                std::mem::drop(tty);
+                task.trigger_delayed_releaser();
+                assert!(
+                    matches!(lookup_node(task, &fs, "0".into()), Err(e) if e == errno!(ENOENT))
+                );
+
+                // Reusing the PTY ID starts with fresh default metadata.
+                let _reused_ptmx = open_ptmx_and_unlock(task, &fs).expect("reused ptmx");
+                let reused_pts = lookup_node(task, &fs, "0".into()).expect("lookup reused replica");
+                let reused_stats = reused_pts.entry.node.stat(task).expect("stat reused");
+                assert_eq!(reused_stats.st_mode & FileMode::PERMISSIONS.bits(), 0o600);
+                assert_eq!(reused_stats.st_uid, 0);
+                assert_eq!(reused_stats.st_gid, 0);
+            },
+            KernelFeatures { devtmpfs: true, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_non_canonical_pts_names_rejected() {
+        spawn_kernel_and_run(async |task| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+            let fs = new_pts_fs(task);
+            let mount = MountInfo::detached();
+
+            let ptmx0 = open_ptmx_and_unlock(task, &fs).expect("ptmx 0");
+            let _ptmx1 = open_ptmx_and_unlock(task, &fs).expect("ptmx 1");
+            {
+                let pts0 = lookup_node(task, &fs, "0".into()).expect("lookup 0");
+                pts0.entry.node.chmod(task, &mount, FileMode::from_bits(0o640)).expect("chmod");
+                pts0.entry.node.chown(task, &mount, Some(1000), Some(1000)).expect("chown");
+            }
+
+            for alias in ["00", "+0", "000", "-0", "01", "+1", " 0"] {
+                assert!(
+                    matches!(lookup_node(task, &fs, alias.into()), Err(e) if e == errno!(ENOENT)),
+                    "expected ENOENT for non-canonical alias {alias:?}"
+                );
+            }
+
+            // Close and reallocate PTY 0; non-canonical aliases must still return ENOENT and
+            // canonical PTY 0 must have fresh default metadata.
+            std::mem::drop(ptmx0);
+            task.trigger_delayed_releaser();
+            assert!(matches!(lookup_node(task, &fs, "0".into()), Err(e) if e == errno!(ENOENT)));
+            assert!(matches!(lookup_node(task, &fs, "00".into()), Err(e) if e == errno!(ENOENT)));
+
+            let _reused = open_ptmx_and_unlock(task, &fs).expect("reused ptmx 0");
+            assert!(matches!(lookup_node(task, &fs, "00".into()), Err(e) if e == errno!(ENOENT)));
+            let stats = lookup_node(task, &fs, "0".into())
+                .expect("lookup reused 0")
+                .entry
+                .node
+                .stat(task)
+                .expect("stat");
+            assert_eq!(stats.st_mode & FileMode::PERMISSIONS.bits(), 0o600);
+            assert_eq!(stats.st_uid, 0);
+            assert_eq!(stats.st_gid, 0);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_open_ptmx_inserts_replica_without_root_search_permission() {
+        spawn_kernel_and_run(async |task| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+            let fs = new_pts_fs(task);
+            let mount = MountInfo::detached();
+
+            // Hold a pre-resolved ptmx entry, then restrict directory search on the devpts root.
+            // Opening ptmx must still succeed and insert replica `0` without EXEC permission.
+            let ptmx_node = lookup_node(task, &fs, "ptmx".into()).expect("lookup ptmx");
+            fs.root().node.chmod(task, &mount, FileMode::from_bits(0o700)).expect("chmod root");
+
+            let unpriv = task.clone_task_for_test(0, Some(SIGCHLD));
+            unpriv.set_creds(Credentials::with_ids(1000, 1001));
+            let _ptmx = ptmx_node
+                .open(&unpriv, OpenFlags::RDWR)
+                .expect("ptmx open should not require search perm on devpts root");
+            let replica = fs.root().lookup_cached_child("0".into()).expect("replica 0 cached");
+            let stats = replica.node.stat(task).expect("stat");
+            assert_eq!(stats.st_uid, 1000);
+            assert_eq!(stats.st_gid, 1001);
+
+            // An allocated terminal whose entry has not been inserted via `insert_child` must not
+            // be synthesized on lookup (closing the lookup-before-insert labeling race).
+            let devpts_fs = fs.downcast_ops::<DevPtsFs>().expect("DevPtsFs");
+            let uninserted = devpts_fs
+                .state
+                .get_next_terminal(fs.root().clone(), FsCred::root())
+                .expect("allocate terminal 1");
+            assert_eq!(uninserted.id, 1);
+            assert!(matches!(lookup_node(task, &fs, "1".into()), Err(e) if e == errno!(ENOENT)));
+            std::mem::drop(uninserted);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_pre_policy_devpts_mount_and_replica_labeled_on_policy_load() {
+        spawn_kernel_with_selinux_and_run(async |task, security_server| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+
+            // Mount devpts, open/unlock ptmx, and open a replica before any SELinux policy is
+            // loaded so root, ptmx, and replica `0` are queued in `pending_entries`.
+            let fs = new_pts_fs(task);
+            let ptmx_entry =
+                fs.root().lookup_cached_child("ptmx".into()).expect("ptmx cached pre-policy");
+            let ptmx = open_ptmx_and_unlock(task, &fs).expect("open pre-policy ptmx");
+            let replica_entry =
+                fs.root().lookup_cached_child("0".into()).expect("replica 0 cached pre-policy");
+            let replica =
+                open_file_with_flags(task, &fs, "0".into(), OpenFlags::RDWR | OpenFlags::NOCTTY)
+                    .expect("open pre-policy replica");
+
+            // Before a policy is loaded, none of the synthetic entries have a resolved SELinux
+            // xattr yet.
+            for (name, node) in
+                [("root", &fs.root().node), ("ptmx", &ptmx_entry.node), ("0", &replica_entry.node)]
+            {
+                assert_eq!(
+                    security::fs_node_getsecurity(
+                        task,
+                        node,
+                        XATTR_NAME_SELINUX.to_bytes().into(),
+                        4096,
+                    ),
+                    error!(ENOTSUP),
+                    "expected no SELinux label before policy load for {name}"
+                );
+            }
+
+            // Load policy in enforcing mode and verify queued entries receive their `devpts_t`
+            // labels from `fs_use_trans devpts system_u:object_r:devpts_t:s0;`.
+            security_server.set_enforcing(true);
+            security::selinuxfs_load_policy(task, selinux_test_policies::MINIMAL_POLICY.to_vec())
+                .expect("load minimal policy");
+
+            let expected = ValueOrSize::Value(b"system_u:object_r:devpts_t:s0\0".as_slice().into());
+            for (name, node) in
+                [("root", &fs.root().node), ("ptmx", &ptmx_entry.node), ("0", &replica_entry.node)]
+            {
+                assert_eq!(
+                    security::fs_node_getsecurity(
+                        task,
+                        node,
+                        XATTR_NAME_SELINUX.to_bytes().into(),
+                        4096,
+                    ),
+                    Ok(expected.clone()),
+                    "unexpected SELinux label for pre-policy devpts entry {name}"
+                );
+            }
+            std::mem::drop(replica);
+            std::mem::drop(ptmx);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_post_policy_devpts_mount_fails_with_eperm_when_ptmx_labeling_invalid() {
+        spawn_kernel_with_selinux_and_run(async |task, security_server| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+
+            security_server.set_enforcing(true);
+            security::selinuxfs_load_policy(
+                task,
+                selinux_test_policies::DEVPTS_BAD_PTMX_POLICY.to_vec(),
+            )
+            .expect("load devpts bad ptmx policy");
+
+            let mut options = FileSystemOptions::default();
+            options.params = MountParams::parse("ptmxmode=666".into()).expect("parse option");
+            assert_eq!(dev_pts_fs(task, options).map(|_| ()), error!(EPERM));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_post_policy_devpts_mount_fails_with_einval_on_invalid_context() {
+        spawn_kernel_with_selinux_and_run(async |task, security_server| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+
+            security_server.set_enforcing(true);
+            security::selinuxfs_load_policy(task, selinux_test_policies::MINIMAL_POLICY.to_vec())
+                .expect("load minimal policy");
+
+            // A mount rejected during filesystem security resolution (e.g., invalid SELinux
+            // `context=` mount option) fails with `EINVAL` before creating `ptmx`.
+            let mut bad_context_options = FileSystemOptions::default();
+            bad_context_options.params =
+                MountParams::parse("context=invalid_u:invalid_r:invalid_t:s0".into())
+                    .expect("parse invalid context option");
+            assert_eq!(dev_pts_fs(task, bad_context_options).map(|_| ()), error!(EINVAL));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_ptmx_open_rolls_back_on_replica_insert_failure() {
+        spawn_kernel_with_selinux_and_run(async |task, security_server| {
+            let kernel = task.kernel();
+            tty_device_init(kernel).expect("tty_device_init");
+
+            security_server.set_enforcing(true);
+            security::selinuxfs_load_policy(
+                task,
+                selinux_test_policies::DEVPTS_BAD_PTMX_POLICY.to_vec(),
+            )
+            .expect("load devpts bad ptmx policy");
+
+            // If replica insertion fails during a `ptmx` open, the acquired main reference is
+            // closed and neither a cached replica entry nor a terminal ID is leaked.
+            let state = Arc::new(TtyState::default());
+            let fs =
+                new_pts_fs_with_state(kernel, FileSystemOptions::default(), Arc::clone(&state))
+                    .expect("new_pts_fs_with_state");
+            security::file_system_resolve_security(task, &fs).expect("resolve root security");
+            let root_node = NamespaceNode::new_anonymous(fs.root().clone());
+            assert_eq!(
+                open_dev_pts_device(task, DeviceId::PTMX, &root_node, OpenFlags::RDWR).map(|_| ()),
+                error!(EPERM)
+            );
+            assert!(fs.root().lookup_cached_child("0".into()).is_none());
+            assert!(state.terminals.read().is_empty());
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
     async fn test_attach_terminal_when_open() {
         spawn_kernel_and_run(async |task| {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task);
             let _opened_main = open_ptmx_and_unlock(task, &fs).expect("ptmx");
             // Opening the main terminal should not set the terminal of the session.
             assert!(task.thread_group().controlling_terminal().is_none());
@@ -1751,7 +2101,7 @@ mod tests {
             let task2 = task1.clone_task_for_test(0, Some(SIGCHLD));
             task2.thread_group().setsid().expect("setsid");
 
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task1);
             let opened_main = open_ptmx_and_unlock(task1, &fs).expect("ptmx");
             let opened_replica = open_file(&task2, &fs, "0".into()).expect("open file");
 
@@ -1781,7 +2131,7 @@ mod tests {
 
             let task2 = task1.clone_task_for_test(0, Some(SIGCHLD));
 
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task1);
             let _opened_main = open_ptmx_and_unlock(task1, &fs).expect("ptmx");
             let wo_opened_replica =
                 open_file_with_flags(task1, &fs, "0".into(), OpenFlags::WRONLY | OpenFlags::NOCTTY)
@@ -1842,7 +2192,7 @@ mod tests {
             task2.set_mm_for_test(task1.mm().unwrap().clone());
             task2.thread_group().setsid().expect("setsid");
 
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task1);
             let opened_main = open_ptmx_and_unlock(task1, &fs).expect("ptmx");
             let opened_replica = open_file(&task2, &fs, "0".into()).expect("open file");
 
@@ -1884,7 +2234,7 @@ mod tests {
             task1.thread_group().setsid().expect("setsid");
             let pre_existing_task = task1.clone_task_for_test(0, Some(SIGCHLD));
 
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(init);
             let _opened_main = open_ptmx_and_unlock(init, &fs).expect("ptmx");
             let opened_replica = open_file(&pre_existing_task, &fs, "0".into()).expect("open file");
 
@@ -1954,7 +2304,7 @@ mod tests {
             let mut task2 = task1.clone_task_for_test(0, Some(SIGCHLD));
             task2.thread_group().setsid().expect("setsid");
 
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task1);
             let _opened_main = open_ptmx_and_unlock(task1, &fs).expect("ptmx");
             let opened_replica = open_file(task1, &fs, "0".into()).expect("open file");
 
@@ -1998,7 +2348,7 @@ mod tests {
         spawn_kernel_and_run(async |task| {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task);
             let ptmx = open_ptmx_and_unlock(task, &fs).expect("ptmx");
             let pts = open_file(task, &fs, "0".into()).expect("open file");
 
@@ -2051,7 +2401,7 @@ mod tests {
             task1.thread_group().setsid().expect("setsid");
             let task1_pgid = task1.thread_group().pgid();
 
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(init);
             let _opened_main = open_ptmx_and_unlock(init, &fs).expect("ptmx");
             let opened_replica = open_file(&task1, &fs, "0".into()).expect("open replica");
             set_controlling_terminal(&task1, &opened_replica, false)
@@ -2175,7 +2525,7 @@ mod tests {
             let mut child_m = task1.clone_task_for_test(0, Some(SIGCHLD));
             child_m.set_mm_for_test(init.mm().unwrap().clone());
 
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(init);
             let _opened_main = open_ptmx_and_unlock(init, &fs).expect("ptmx 0");
             let opened_replica = open_file(&task1, &fs, "0".into()).expect("open replica 0");
             set_controlling_terminal(&task1, &opened_replica, false)
@@ -2294,7 +2644,7 @@ mod tests {
             leader.set_mm_for_test(init.mm().unwrap().clone());
             leader.thread_group().setsid().expect("setsid");
 
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(init);
             let _opened_main = open_ptmx_and_unlock(init, &fs).expect("ptmx");
             let opened_replica = open_file(&leader, &fs, "0".into()).expect("open replica");
             set_controlling_terminal(&leader, &opened_replica, false)
@@ -2339,7 +2689,7 @@ mod tests {
             tty_device_init(kernel).expect("tty_device_init");
 
             for exit_as_leader in [true, false] {
-                let fs = new_pts_fs(kernel);
+                let fs = new_pts_fs(init);
                 let weak_fs = Arc::downgrade(&fs);
                 // Allocate a terminal without opening the main side so it can be attached as a
                 // controlling terminal (not yet closed) while `controlling_terminal` holds the
@@ -2399,121 +2749,6 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_devpts_root_open_releases_terminals_lock_before_terminal_drop() {
-        const DETERMINISTIC_ITERATIONS: usize = 4;
-        const EXTRA_TERMINAL_COUNT: usize = 8;
-        const LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
-
-        spawn_kernel_and_run(async |init| {
-            let kernel = init.kernel();
-            tty_device_init(kernel).expect("tty_device_init");
-
-            let state = Arc::new(TtyState::default());
-            let mut options = FileSystemOptions::default();
-            options.params = MountParams::parse("ptmxmode=666".into()).expect("parse option");
-            let fs = new_pts_fs_with_state(kernel, options, Arc::clone(&state))
-                .expect("create new_pts_fs_with_state");
-
-            for _ in 0..DETERMINISTIC_ITERATIONS {
-                let mut terminals = Vec::with_capacity(EXTRA_TERMINAL_COUNT + 1);
-                for expected_id in 0..=(EXTRA_TERMINAL_COUNT as u32) {
-                    let ptmx = open_file_with_flags(init, &fs, "ptmx".into(), OpenFlags::RDWR)
-                        .expect("open ptmx");
-                    let terminal = state
-                        .terminals
-                        .read()
-                        .get(&expected_id)
-                        .and_then(Weak::upgrade)
-                        .expect("terminal registered in TtyState");
-                    std::mem::drop(ptmx);
-                    init.trigger_delayed_releaser();
-                    assert_eq!(Arc::strong_count(&terminal), 1);
-                    terminals.push(terminal);
-                }
-
-                let blocked_terminal = terminals.remove(0);
-                let mut extra_terminals = terminals;
-
-                let blocker_locked = Arc::new(AtomicBool::new(false));
-                let release_blocker = Arc::new(AtomicBool::new(false));
-                let blocker_terminal = Arc::clone(&blocked_terminal);
-                let blocker_locked_clone = Arc::clone(&blocker_locked);
-                let release_blocker_clone = Arc::clone(&release_blocker);
-                let blocker_thread = std::thread::spawn(move || {
-                    let guard = blocker_terminal.write();
-                    blocker_locked_clone.store(true, Ordering::Release);
-                    while !release_blocker_clone.load(Ordering::Acquire) {
-                        std::thread::yield_now();
-                    }
-                    std::mem::drop(guard);
-                });
-
-                while !blocker_locked.load(Ordering::Acquire) {
-                    std::thread::yield_now();
-                }
-
-                let reader_kernel = Arc::clone(kernel);
-                let reader_fs = Arc::clone(&fs);
-                let reader_thread = std::thread::spawn(move || {
-                    let reader_task = create_task(&reader_kernel, "devpts-root-reader");
-                    let root = NamespaceNode::new_anonymous(reader_fs.root().clone());
-                    let dir = root
-                        .open(&reader_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
-                        .expect("open devpts root");
-                    std::mem::drop(dir);
-                    reader_task.trigger_delayed_releaser();
-                    std::mem::drop(reader_task);
-                    DelayedReleaser::finalize();
-                });
-
-                // Wait until `create_file_ops` has upgraded `blocked_terminal` (strong count:
-                // main + blocker + reader) and blocked on `blocked_terminal.read()`.
-                let upgrade_deadline = Instant::now() + LOCK_RELEASE_TIMEOUT;
-                while Arc::strong_count(&blocked_terminal) < 3
-                    && !reader_thread.is_finished()
-                    && Instant::now() < upgrade_deadline
-                {
-                    std::thread::yield_now();
-                }
-                let reader_upgraded_terminal = Arc::strong_count(&blocked_terminal) >= 3;
-
-                let mut released_terminals_lock = false;
-                if reader_upgraded_terminal {
-                    let deadline = Instant::now() + LOCK_RELEASE_TIMEOUT;
-                    while Instant::now() < deadline {
-                        if state.terminals.try_write().is_some() {
-                            released_terminals_lock = true;
-                            break;
-                        }
-                        std::thread::yield_now();
-                    }
-                }
-
-                // Drop any extra terminals currently held by `create_file_ops` so the reader
-                // thread drops their last `Arc<Terminal>` after unblocking.
-                extra_terminals.retain(|terminal| Arc::strong_count(terminal) < 2);
-
-                release_blocker.store(true, Ordering::Release);
-                blocker_thread.join().expect("blocker_thread join");
-                std::mem::drop(blocked_terminal);
-                std::mem::drop(extra_terminals);
-                reader_thread.join().expect("reader_thread join");
-
-                assert!(
-                    reader_upgraded_terminal,
-                    "reader_thread did not upgrade blocked_terminal before timeout"
-                );
-                assert!(
-                    released_terminals_lock,
-                    "DevPtsRootDir::create_file_ops held TtyState::terminals read lock across Terminal::read"
-                );
-                assert!(state.terminals.read().is_empty());
-            }
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     async fn test_concurrent_devpts_root_open_and_ptmx_close() {
         const PTMX_THREADS: usize = 2;
         const READER_THREADS: usize = 2;
@@ -2524,11 +2759,8 @@ mod tests {
             let kernel = init.kernel();
             tty_device_init(kernel).expect("tty_device_init");
 
-            let state = Arc::new(TtyState::default());
-            let mut options = FileSystemOptions::default();
-            options.params = MountParams::parse("ptmxmode=666".into()).expect("parse option");
-            let fs = new_pts_fs_with_state(kernel, options, Arc::clone(&state))
-                .expect("create new_pts_fs_with_state");
+            let fs = new_pts_fs(init);
+            let state = Arc::clone(&fs.downcast_ops::<DevPtsFs>().expect("DevPtsFs").state);
 
             let running = Arc::new(AtomicBool::new(true));
             let root_opens = Arc::new(AtomicUsize::new(0));
@@ -2546,6 +2778,8 @@ mod tests {
                         let dir = root
                             .open(&task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
                             .expect("open devpts root");
+                        let mut sink = CollectingDirentSink::default();
+                        dir.readdir(&task, &mut sink).expect("readdir devpts root");
                         std::mem::drop(dir);
                         task.trigger_delayed_releaser();
                         reader_opens.fetch_add(1, Ordering::Release);
@@ -2602,6 +2836,10 @@ mod tests {
             let dir = root
                 .open(init, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
                 .expect("post-race open devpts root");
+            let mut sink = CollectingDirentSink::default();
+            dir.readdir(init, &mut sink).expect("post-race readdir devpts root");
+            assert!(sink.names.iter().any(|n| n == "ptmx"), "names={:?}", sink.names);
+            assert!(sink.names.iter().any(|n| n == "0"), "names={:?}", sink.names);
             std::mem::drop(dir);
             std::mem::drop(ptmx);
             init.trigger_delayed_releaser();
@@ -2617,7 +2855,7 @@ mod tests {
         spawn_kernel_and_run(async |task| {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task);
 
             let ptmx0 = open_ptmx_and_unlock(task, &fs).expect("open ptmx 0");
             let _ptmx1 = open_ptmx_and_unlock(task, &fs).expect("open ptmx 1");
@@ -2666,7 +2904,7 @@ mod tests {
         spawn_kernel_and_run(async |task| {
             let kernel = task.kernel();
             tty_device_init(kernel).expect("tty_device_init");
-            let fs = new_pts_fs(kernel);
+            let fs = new_pts_fs(task);
             let devpts_fs = fs.downcast_ops::<DevPtsFs>().expect("DevPtsFs");
 
             // Open and unlock terminal A (pts_id = 0), then bind an unrooted (non-dead) DirEntry
