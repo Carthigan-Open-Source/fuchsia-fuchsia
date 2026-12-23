@@ -87,6 +87,11 @@ closed protocol AbsoluteVolumeHandler {
 /// with a device. Connections are internally managed and may be shared by
 /// multiple clients. The actual connection may be opened on-demand after any
 /// command here is called.
+///
+/// Commands are bounded by a server-side response timeout and return
+/// `BrowseControllerError.TIMED_OUT` if the remote target does not respond
+/// in time. Clients should rely on server-side timeouts rather than layering
+/// shorter client-side timeouts.
 closed protocol BrowseController {
     /// Used for GetFolderItems(MediaPlayerList).
     /// Gets the list of media players. End index is inclusive.
@@ -153,6 +158,13 @@ closed protocol BrowseController {
 ///
 /// See `BrowseController` protocol note for more detailed explanation on
 /// the purpose of this protocol.
+///
+/// Two-way commands are bounded by a server-side response timeout and return
+/// `ControllerError.TIMED_OUT` if the remote target does not respond in time.
+/// Multi-fragment responses (such as `GetMediaAttributes`) and multi-step
+/// commands (such as `SendCommand`, which sends key press and release) reset
+/// the deadline for each exchange with the remote target. Clients should rely
+/// on server-side timeouts rather than layering shorter client-side timeouts.
 closed protocol Controller {
     /// Returns currently set player application setting values for the `attribute_ids`.
     /// If no `attribute_ids` are provided, this method will query the TG for all valid
