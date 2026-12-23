@@ -22,9 +22,11 @@ group("tests") {
   testonly = true
 
   deps = [
-    "crash_reports/tests",
     "exceptions/tests",
     "feedback:tests",
+
+    # To run the Crashpad tests.
+    "//third_party/crashpad/src:tests",
   ]
 }
 

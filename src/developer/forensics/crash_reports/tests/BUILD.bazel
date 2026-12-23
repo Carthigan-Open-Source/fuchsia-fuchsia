@@ -1,0 +1,558 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# EXECUTABLES
+###############################################################################
+fx_cc_test_binary(
+    name = "annotation_map_unittest_exe",
+    srcs = ["annotation_map_unittest.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//src/developer/forensics/crash_reports:annotation_map",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "crash_register_unittest_exe",
+    srcs = ["crash_register_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit-promise",
+        "//src/developer/forensics/crash_reports:crash_register",
+        "//src/developer/forensics/crash_reports/info",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/stubs:cobalt",
+        "//src/lib/files",
+        "//src/lib/timekeeper:testing",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "crash_reporter_unittest_exe",
+    srcs = [
+        "crash_reporter_unittest.cc",
+        "stub_crash_server.cc",
+        "stub_crash_server.h",
+    ],
+    deps = [
+        ":scoped_test_report_store",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//sdk/fidl/fuchsia.time:fuchsia.time_cpp",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/crash_reports:constants",
+        "//src/developer/forensics/crash_reports:crash_reporter",
+        "//src/developer/forensics/crash_reports/info",
+        "//src/developer/forensics/feedback/annotations",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/fakes:privacy_settings",
+        "//src/developer/forensics/testing/stubs:cobalt",
+        "//src/developer/forensics/testing/stubs:data_provider",
+        "//src/developer/forensics/testing/stubs:device_id_provider",
+        "//src/developer/forensics/utils:vmo",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/lib/timekeeper:testing",
+        "//third_party/crashpad:util",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "crash_server_unittest_exe",
+    srcs = ["crash_server_unittest.cc"],
+    deps = [
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//src/developer/forensics/crash_reports:constants",
+        "//src/developer/forensics/crash_reports:crash_server",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/stubs:data_provider",
+        "//src/developer/forensics/testing/stubs:loader",
+        "//src/lib/timekeeper:testing",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "dart_module_parser_unittest_exe",
+    srcs = ["dart_module_parser_unittest.cc"],
+    deps = [
+        "//src/developer/forensics/crash_reports:report_util",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/lib/fxl",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "filing_result_unittest_exe",
+    srcs = ["filing_result_unittest.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//src/developer/forensics/crash_reports:filing_result",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "inspect_manager_unittest_exe",
+    srcs = ["inspect_manager_unittest.cc"],
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/crash_reports:constants",
+        "//src/developer/forensics/crash_reports:errors",
+        "//src/developer/forensics/crash_reports/info:inspect_manager",
+        "//src/developer/forensics/feedback:config",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/lib/fxl",
+        "//src/lib/timekeeper:testing",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "product_quotas_unittest_exe",
+    srcs = ["product_quotas_unittest.cc"],
+    aspect_hints = [
+        "//src/sys/test_runners:tmp_storage",
+        "//src/sys/test_runners/gtest:death_test",
+    ],
+    deps = [
+        "//src/developer/forensics/crash_reports:crash_reporter",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/stubs:utc_clock_ready_watcher",
+        "//src/lib/files",
+        "//src/lib/timekeeper:testing",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "program_shortname_unittest_exe",
+    srcs = ["program_shortname_unittest.cc"],
+    deps = [
+        "//src/developer/forensics/crash_reports:program_shortname",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "queue_unittest_exe",
+    srcs = [
+        "queue_unittest.cc",
+        "stub_crash_server.cc",
+        "stub_crash_server.h",
+    ],
+    deps = [
+        ":scoped_test_report_store",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//src/developer/forensics/crash_reports:constants",
+        "//src/developer/forensics/crash_reports:queue",
+        "//src/developer/forensics/crash_reports/info",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/stubs:cobalt",
+        "//src/developer/forensics/testing/stubs:data_provider",
+        "//src/developer/forensics/utils:vmo",
+        "//src/lib/timekeeper:testing",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "reporting_policy_watcher_unittest_exe",
+    srcs = ["reporting_policy_watcher_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
+    deps = [
+        "//src/developer/forensics/crash_reports:reporting_policy_watcher",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/fakes:privacy_settings",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "report_util_unittest_exe",
+    srcs = ["report_util_unittest.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//src/developer/forensics/crash_reports:report_util",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "sized_data_reader_unittest_exe",
+    srcs = ["sized_data_reader_unittest.cc"],
+    deps = [
+        "//src/developer/forensics/crash_reports:sized_data_reader",
+        "//src/lib/files",
+        "//src/lib/fxl/test:gtest_main",
+        "//third_party/crashpad:util",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "snapshot_collector_unittest_exe",
+    srcs = [
+        "snapshot_collector_unittest.cc",
+        "stub_crash_server.cc",
+        "stub_crash_server.h",
+    ],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        ":scoped_test_report_store",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//src/developer/forensics/crash_reports:errors",
+        "//src/developer/forensics/crash_reports:snapshot_collector",
+        "//src/developer/forensics/testing:gmatchers",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/stubs:data_provider",
+        "//src/lib/timekeeper:testing",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "snapshot_persistence_metadata_unittest_exe",
+    srcs = ["snapshot_persistence_metadata_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//src/developer/forensics/crash_reports:store",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:scoped_memfs_manager",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/lib/files",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "snapshot_persistence_unittest_exe",
+    srcs = ["snapshot_persistence_unittest.cc"],
+    aspect_hints = [
+        "//src/sys/test_runners:tmp_storage",
+        "//src/sys/test_runners/gtest:death_test",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//src/developer/forensics/crash_reports:constants",
+        "//src/developer/forensics/crash_reports:store",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/testing:gmatchers",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:scoped_memfs_manager",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/utils:vmo",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "snapshot_store_unittest_exe",
+    srcs = ["snapshot_store_unittest.cc"],
+    aspect_hints = [
+        "//src/sys/test_runners:tmp_storage",
+        "//src/sys/test_runners/gtest:death_test",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//src/developer/forensics/crash_reports:constants",
+        "//src/developer/forensics/crash_reports:store",
+        "//src/developer/forensics/testing:gmatchers",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/utils:vmo",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "report_store_unittest_exe",
+    srcs = ["report_store_unittest.cc"],
+    aspect_hints = [
+        "//src/sys/test_runners:tmp_storage",
+        "//src/sys/test_runners/gtest:death_test",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/crash_reports:store",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:scoped_memfs_manager",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/utils:sized_data",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/developer/forensics/utils:vmo",
+        "//src/lib/files",
+        "//src/lib/timekeeper:testing",
+        "@com_google_googletest//:gtest",
+        "@rapidjson",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "report_store_metadata_unittest_exe",
+    srcs = ["report_store_metadata_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/crash_reports:store",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:scoped_memfs_manager",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/lib/files",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_library(
+    name = "scoped_test_report_store",
+    srcs = ["scoped_test_report_store.cc"],
+    hdrs = ["scoped_test_report_store.h"],
+    implementation_deps = ["//src/developer/forensics/crash_reports:constants"],
+    deps = [
+        "//src/developer/forensics/crash_reports:store",
+        "//src/developer/forensics/feedback/annotations",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/lib/files",
+    ],
+)
+
+###############################################################################
+# RESOURCES
+###############################################################################
+resource(
+    name = "test_data",
+    src = "resources/test_data.zip",
+    dest = "data/test_data.zip",
+)
+
+###############################################################################
+# COMPONENTS
+###############################################################################
+fx_unittest_component(
+    name = "annotation_map_unittest",
+    binary = ":annotation_map_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "crash_register_unittest",
+    binary = ":crash_register_unittest_exe",
+)
+
+fx_packaged_binary(
+    name = "crash_reporter_unittest_exe_packaged_bin",
+    testonly = True,
+    binary = ":crash_reporter_unittest_exe",
+    binary_name = "crash_reporter_unittest_exe",
+)
+
+fx_component_manifest(
+    name = "crash_reporter_unittest_manifest",
+    testonly = True,
+    component_name = "crash_reporter_unittest",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/gtest:death_test.shard.cml",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/crash_reporter_unittest.cml",
+)
+
+fx_test_component(
+    name = "crash_reporter_unittest",
+    compiled_manifest = ":crash_reporter_unittest_manifest",
+    deps = [":crash_reporter_unittest_exe_packaged_bin"],
+)
+
+fx_unittest_component(
+    name = "crash_server_unittest",
+    binary = ":crash_server_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "dart_module_parser_unittest",
+    binary = ":dart_module_parser_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "filing_result_unittest",
+    binary = ":filing_result_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "inspect_manager_unittest",
+    binary = ":inspect_manager_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "product_quotas_unittest",
+    binary = ":product_quotas_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "program_shortname_unittest",
+    binary = ":program_shortname_unittest_exe",
+)
+
+fx_packaged_binary(
+    name = "queue_unittest_exe_packaged_bin",
+    testonly = True,
+    binary = ":queue_unittest_exe",
+    binary_name = "queue_unittest_exe",
+)
+
+fx_component_manifest(
+    name = "queue_unittest_manifest",
+    testonly = True,
+    component_name = "queue_unittest",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/queue_unittest.cml",
+)
+
+fx_test_component(
+    name = "queue_unittest",
+    compiled_manifest = ":queue_unittest_manifest",
+    deps = [":queue_unittest_exe_packaged_bin"],
+)
+
+fx_unittest_component(
+    name = "report_util_unittest",
+    binary = ":report_util_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "reporting_policy_watcher_unittest",
+    binary = ":reporting_policy_watcher_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "sized_data_reader_unittest",
+    binary = ":sized_data_reader_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "snapshot_collector_unittest",
+    binary = ":snapshot_collector_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "snapshot_persistence_metadata_unittest",
+    binary = ":snapshot_persistence_metadata_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "snapshot_persistence_unittest",
+    binary = ":snapshot_persistence_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "snapshot_store_unittest",
+    binary = ":snapshot_store_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "report_store_metadata_unittest",
+    binary = ":report_store_metadata_unittest_exe",
+)
+
+fx_unittest_component(
+    name = "report_store_unittest",
+    binary = ":report_store_unittest_exe",
+)
+
+###############################################################################
+# PACKAGES
+###############################################################################
+fx_package(
+    name = "crash-reports-tests.package",
+    package_name = "crash-reports-tests",
+    testonly = True,
+    resources = [":test_data"],
+    test_components = [
+        ":annotation_map_unittest",
+        ":crash_register_unittest",
+        ":crash_reporter_unittest",
+        ":crash_server_unittest",
+        ":dart_module_parser_unittest",
+        ":filing_result_unittest",
+        ":reporting_policy_watcher_unittest",
+        ":inspect_manager_unittest",
+        ":product_quotas_unittest",
+        ":program_shortname_unittest",
+        ":queue_unittest",
+        ":report_util_unittest",
+        ":sized_data_reader_unittest",
+        ":snapshot_collector_unittest",
+        ":snapshot_persistence_metadata_unittest",
+        ":snapshot_persistence_unittest",
+        ":snapshot_store_unittest",
+        ":report_store_unittest",
+        ":report_store_metadata_unittest",
+    ],
+)
+
+fx_test(
+    name = "crash-reports-tests",
+    max_log_severity = "FATAL",
+    package = ":crash-reports-tests.package",
+)
