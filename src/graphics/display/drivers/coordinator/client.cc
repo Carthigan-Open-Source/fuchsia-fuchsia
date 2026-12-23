@@ -1183,7 +1183,10 @@ void Client::SetVsyncEnabled(SetVsyncEnabledRequestView request,
     return;
   }
 
-  display_configs_it->vsync_enabled_ = request->enabled;
+  if (display_configs_it->vsync_enabled_ != request->enabled) {
+    display_configs_it->vsync_enabled_ = request->enabled;
+    controller_.OnClientVsyncPreferencesChanged(*this);
+  }
 }
 
 bool Client::IsVsync2Enabled(display::DisplayId display_id) const {

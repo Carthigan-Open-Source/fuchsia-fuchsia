@@ -857,6 +857,103 @@ TEST_F(EngineDriverClientFidlTest, NotifyExpectedPresent) {
   completion.Wait();
 }
 
+TEST_F(EngineDriverClientFidlTest, SetVsyncEnabled) {
+  static constexpr display::DisplayId kDisplayId(1);
+
+  libsync::Completion enable_completion;
+  mock_.ExpectSetVsyncEnabled(
+      [&](fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request,
+          fdf::Arena& arena) {
+        EXPECT_EQ(display::DisplayId(request->display_id), kDisplayId);
+        EXPECT_TRUE(request->enabled);
+        enable_completion.Signal();
+      });
+
+  fidl_client_.SetVsyncEnabled(kDisplayId, /*enabled=*/true);
+  enable_completion.Wait();
+
+  libsync::Completion disable_completion;
+  mock_.ExpectSetVsyncEnabled(
+      [&](fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request,
+          fdf::Arena& arena) {
+        EXPECT_EQ(display::DisplayId(request->display_id), kDisplayId);
+        EXPECT_FALSE(request->enabled);
+        disable_completion.Signal();
+      });
+
+  fidl_client_.SetVsyncEnabled(kDisplayId, /*enabled=*/false);
+  disable_completion.Wait();
+}
+
+TEST_F(EngineDriverClientFidlTest, SetVsyncEnabledPeerClosed) {
+  static constexpr display::DisplayId kDisplayId(1);
+
+  auto [client_end, server_end] = fdf::Endpoints<fuchsia_hardware_display_engine::Engine>::Create();
+  server_end.reset();
+
+  // On Driver-transport one-way calls, ZX_ERR_PEER_CLOSED maps to ZX_OK, so
+  // peer-closed one-way delivery succeeds without tripping ZX_ASSERT or crashing.
+  EngineDriverClientFidl closed_client(std::move(client_end),
+                                       driver_runtime_.GetForegroundDispatcher()->borrow());
+  closed_client.SetVsyncEnabled(kDisplayId, /*enabled=*/true);
+  closed_client.SetVsyncEnabled(kDisplayId, /*enabled=*/false);
+}
+
+TEST_F(EngineDriverClientFidlTest, SetVsyncEnabledUnknownMethodIgnored) {
+  static constexpr display::DisplayId kDisplayId(1);
+
+  // Bind an open Driver-transport protocol server that does not recognize
+  // Engine.SetVsyncEnabled, causing the FIDL runtime to invoke
+  // `handle_unknown_method` for the flexible one-way call.
+  class UnknownMethodServer final
+      : public fdf::WireServer<fuchsia_hardware_display_engine::EngineListener> {
+   public:
+    void OnDisplayAdded(fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayAddedRequest*,
+                        fdf::Arena&, OnDisplayAddedCompleter::Sync&) override {}
+    void OnDisplayRemoved(
+        fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayRemovedRequest*, fdf::Arena&,
+        OnDisplayRemovedCompleter::Sync&) override {}
+    void OnDisplayVsync(fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayVsyncRequest*,
+                        fdf::Arena&, OnDisplayVsyncCompleter::Sync&) override {}
+    void OnDisplayVsync2(
+        fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayVsync2Request*, fdf::Arena&,
+        OnDisplayVsync2Completer::Sync&) override {}
+    void OnDisplayConfigLatched(
+        fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayConfigLatchedRequest*,
+        fdf::Arena&, OnDisplayConfigLatchedCompleter::Sync&) override {}
+    void OnCaptureComplete(fdf::Arena&, OnCaptureCompleteCompleter::Sync&) override {}
+    void handle_unknown_method(
+        fidl::UnknownMethodMetadata<fuchsia_hardware_display_engine::EngineListener> metadata,
+        fidl::UnknownMethodCompleter::Sync& completer) override {
+      unknown_method_called_.Signal();
+    }
+
+    void WaitForUnknownMethod() { unknown_method_called_.Wait(); }
+
+   private:
+    libsync::Completion unknown_method_called_;
+  };
+
+  libsync::Completion server_unbound;
+  UnknownMethodServer unknown_server;
+  auto [client_end, server_end] = fdf::Endpoints<fuchsia_hardware_display_engine::Engine>::Create();
+  fdf::ServerBindingRef binding = fdf::BindServer(
+      engine_dispatcher_->get(),
+      fdf::ServerEnd<fuchsia_hardware_display_engine::EngineListener>(server_end.TakeChannel()),
+      &unknown_server,
+      [&server_unbound](UnknownMethodServer*, fidl::UnbindInfo,
+                        fdf::ServerEnd<fuchsia_hardware_display_engine::EngineListener>) {
+        server_unbound.Signal();
+      });
+
+  EngineDriverClientFidl client(std::move(client_end),
+                                driver_runtime_.GetForegroundDispatcher()->borrow());
+  client.SetVsyncEnabled(kDisplayId, /*enabled=*/true);
+  unknown_server.WaitForUnknownMethod();
+  binding.Unbind();
+  server_unbound.Wait();
+}
+
 }  // namespace
 
 }  // namespace display_coordinator

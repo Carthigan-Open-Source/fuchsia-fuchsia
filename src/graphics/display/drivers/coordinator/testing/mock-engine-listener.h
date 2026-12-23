@@ -25,6 +25,9 @@ class MockEngineListener : public EngineListener {
   using OnDisplayRemovedChecker = fit::function<void(display::DisplayId)>;
   using OnDisplayVsyncChecker =
       fit::function<void(display::DisplayId, zx::time_monotonic, display::DriverConfigStamp)>;
+  using OnDisplayVsync2Checker = fit::function<void(display::DisplayId, zx::time_monotonic)>;
+  using OnDisplayConfigLatchedChecker =
+      fit::function<void(display::DisplayId, zx::time_monotonic, display::DriverConfigStamp)>;
   using OnCaptureCompleteChecker = fit::function<void()>;
 
   MockEngineListener();
@@ -36,6 +39,8 @@ class MockEngineListener : public EngineListener {
   void ExpectOnDisplayAdded(OnDisplayAddedChecker checker);
   void ExpectOnDisplayRemoved(OnDisplayRemovedChecker checker);
   void ExpectOnDisplayVsync(OnDisplayVsyncChecker checker);
+  void ExpectOnDisplayVsync2(OnDisplayVsync2Checker checker);
+  void ExpectOnDisplayConfigLatched(OnDisplayConfigLatchedChecker checker);
   void ExpectOnCaptureComplete(OnCaptureCompleteChecker checker);
 
   void CheckAllCallsReplayed();
@@ -45,6 +50,9 @@ class MockEngineListener : public EngineListener {
   void OnDisplayRemoved(display::DisplayId display_id) override;
   void OnDisplayVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
                       display::DriverConfigStamp driver_config_stamp) override;
+  void OnDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp) override;
+  void OnDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
+                              display::DriverConfigStamp driver_config_stamp) override;
   void OnCaptureComplete() override;
 
  private:

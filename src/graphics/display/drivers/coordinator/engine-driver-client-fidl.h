@@ -89,6 +89,7 @@ class EngineDriverClientFidl : public EngineDriverClient {
   void NotifyExpectedPresent(display::DisplayId display_id,
                              zx::time_monotonic expected_present_time,
                              zx::duration frame_interval) override;
+  void SetVsyncEnabled(display::DisplayId display_id, bool enabled) override;
 
  private:
   // Bound to a dispatcher so that asynchronous engine calls and blocking calls

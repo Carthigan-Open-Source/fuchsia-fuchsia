@@ -10,6 +10,7 @@
 #include <lib/zx/clock.h>
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
+#include <zircon/assert.h>
 
 #include <algorithm>
 #include <atomic>
@@ -79,6 +80,7 @@ VsyncMonitor::VsyncMonitor(inspect::Node inspect_root, async_dispatcher_t* dispa
       time_since_last_vsync_sampled_ns_property_(
           inspect_root_.CreateUint("time_since_last_vsync_sampled_ns", 0)),
       vsync_stalls_detected_(inspect_root_.CreateUint("vsync_stalls", 0)),
+      vsync_expected_property_(inspect_root_.CreateBool("vsync_expected", vsync_expected_)),
       dispatcher_(*dispatcher) {
   ZX_DEBUG_ASSERT(dispatcher != nullptr);
 
@@ -97,16 +99,55 @@ VsyncMonitor::VsyncMonitor(inspect::Node inspect_root, async_dispatcher_t* dispa
 VsyncMonitor::~VsyncMonitor() { Deinitialize(); }
 
 zx::result<> VsyncMonitor::Initialize() {
-  zx_status_t post_status = updater_.PostDelayed(&dispatcher_, kVsyncMonitorInterval);
-  if (post_status != ZX_OK) {
-    fdf::error("Failed to schedule vsync monitor: {}", zx::make_result(post_status));
-    return zx::error(post_status);
+  if (vsync_expected_) {
+    zx_status_t post_status = updater_.PostDelayed(&dispatcher_, kVsyncMonitorInterval);
+    if (post_status != ZX_OK) {
+      fdf::error("Failed to schedule vsync monitor: {}", zx::make_result(post_status));
+      return zx::error(post_status);
+    }
   }
-
+  initialized_ = true;
   return zx::ok();
 }
 
-void VsyncMonitor::Deinitialize() { updater_.Cancel(); }
+void VsyncMonitor::Deinitialize() {
+  initialized_ = false;
+  updater_.Cancel();
+}
+
+void VsyncMonitor::SetMonotonicClockForTesting(
+    fit::function<zx::time_monotonic()> monotonic_clock) {
+  ZX_DEBUG_ASSERT(!initialized_);
+  monotonic_clock_ = std::move(monotonic_clock);
+}
+
+zx::time_monotonic VsyncMonitor::NowMonotonic() const {
+  return monotonic_clock_ ? monotonic_clock_() : zx::clock::get_monotonic();
+}
+
+void VsyncMonitor::SetVsyncExpected(bool expected) {
+  if (expected == vsync_expected_) {
+    return;
+  }
+  vsync_expected_ = expected;
+  vsync_expected_property_.Set(expected);
+  if (!expected) {
+    vsync_stalled_ = false;
+    updater_.Cancel();
+    return;
+  }
+
+  stall_baseline_mono_ = NowMonotonic();
+  // Clear `last_vsync_display_id_` so the first VSync after resuming does not
+  // record the pause-spanning interval in the frequency/jitter histograms.
+  last_vsync_display_id_ = display::kInvalidDisplayId;
+  if (initialized_ && !updater_.is_pending()) {
+    zx_status_t status = updater_.PostDelayed(&dispatcher_, kVsyncMonitorInterval);
+    if (status != ZX_OK) {
+      fdf::error("Failed to schedule vsync monitor: {}", zx::make_result(status));
+    }
+  }
+}
 
 zx::duration VsyncMonitor::TimeSinceLastVsync() const {
   const zx::time_monotonic last_vsync_timestamp_mono =
@@ -115,17 +156,22 @@ zx::duration VsyncMonitor::TimeSinceLastVsync() const {
     // No Vsync event was observed yet.
     return zx::duration(0);
   }
-  const zx::duration time_since_last_vsync = zx::clock::get_monotonic() - last_vsync_timestamp_mono;
+  const zx::duration time_since_last_vsync = NowMonotonic() - last_vsync_timestamp_mono;
   return std::max(time_since_last_vsync, zx::duration(0));
 }
 
 void VsyncMonitor::UpdateStatistics() {
+  if (!vsync_expected_) {
+    return;
+  }
+
   time_since_last_vsync_sampled_ns_property_.Set(TimeSinceLastVsync().to_nsecs());
 
   if (!vsync_stalled_) {
-    zx::time_monotonic now = zx::clock::get_monotonic();
-    zx::duration since_last_vsync =
-        now - last_vsync_timestamp_mono_.load(std::memory_order_relaxed);
+    zx::time_monotonic now = NowMonotonic();
+    zx::time_monotonic baseline =
+        std::max(last_vsync_timestamp_mono_.load(std::memory_order_relaxed), stall_baseline_mono_);
+    zx::duration since_last_vsync = now - baseline;
 
     if (since_last_vsync > kVsyncStallThreshold) {
       vsync_stalled_ = true;

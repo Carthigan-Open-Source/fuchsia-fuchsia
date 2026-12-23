@@ -178,14 +178,13 @@ zx::result<> FakeDisplay::CompositeLayersToCaptureTargetLocked(
     if (driver_image_id == display::kInvalidDriverImageId) {
       composite_layers.push_back({
           .image = software_compositor::InputImage::kNoInputImage,
-          .properties =
-              {
-                  .image_source = layer.image_source(),
-                  .canvas_destination = layer.display_destination(),
-                  .transform = layer.image_source_transformation(),
-                  .alpha_mode = layer.alpha_mode(),
-                  .fallback_color = layer.fallback_color(),
-              },
+          .properties = {
+              .image_source = layer.image_source(),
+              .canvas_destination = layer.display_destination(),
+              .transform = layer.image_source_transformation(),
+              .alpha_mode = layer.alpha_mode(),
+              .fallback_color = layer.fallback_color(),
+          },
       });
       continue;
     }
@@ -236,14 +235,13 @@ zx::result<> FakeDisplay::CompositeLayersToCaptureTargetLocked(
     layer_vmo_mappers.push_back(std::move(layer_image_mapper));
     composite_layers.push_back({
         .image = layer_image_to_composite,
-        .properties =
-            {
-                .image_source = layer.image_source(),
-                .canvas_destination = layer.display_destination(),
-                .transform = layer.image_source_transformation(),
-                .alpha_mode = layer.alpha_mode(),
-                .fallback_color = layer.fallback_color(),
-            },
+        .properties = {
+            .image_source = layer.image_source(),
+            .canvas_destination = layer.display_destination(),
+            .transform = layer.image_source_transformation(),
+            .alpha_mode = layer.alpha_mode(),
+            .fallback_color = layer.fallback_color(),
+        },
     });
   }
   software_compositor.CompositeLayers(composite_layers);
@@ -638,6 +636,20 @@ zx::result<> FakeDisplay::SetDisplayPowerMode(display::DisplayId display_id,
   return zx::error(ZX_ERR_NOT_SUPPORTED);
 }
 
+void FakeDisplay::SetVsyncEnabled(display::DisplayId display_id, bool enabled) {
+  std::lock_guard lock(mutex_);
+  ++set_vsync_enabled_call_count_;
+  if (!device_config_.engine_info.is_split_vsync_supported()) {
+    fdf::warn("SetVsyncEnabled() called when is_split_vsync_supported is false");
+    return;
+  }
+  if (display_id != device_config_.display_id) {
+    fdf::warn("SetVsyncEnabled() called for unknown display ID: {}", display_id.value());
+    return;
+  }
+  vsync_enabled_ = enabled;
+}
+
 zx::result<display::DriverCaptureImageId> FakeDisplay::ImportImageForCapture(
     display::DriverBufferCollectionId buffer_collection_id, uint32_t buffer_index) {
   if (!IsCaptureSupported()) {
@@ -916,7 +928,7 @@ void FakeDisplay::TriggerVsync() {
   ZX_ASSERT_MSG(!device_config_.periodic_vsync,
                 "TriggerVsync() called on a device with periodic VSync enabled");
 
-  {
+  if (!IsSplitVsyncSupported()) {
     std::lock_guard lock(mutex_);
     ZX_ASSERT_MSG(displayed_config_stamp_ != display::kInvalidDriverConfigStamp,
                   "TriggerVsync() called before the driver received a display configuration");
@@ -925,6 +937,29 @@ void FakeDisplay::TriggerVsync() {
   // becomes true, it will never be false again.
 
   SendVsync();
+}
+
+void FakeDisplay::TriggerConfigLatched(display::DriverConfigStamp config_stamp) {
+  ZX_ASSERT_MSG(!device_config_.periodic_vsync,
+                "TriggerConfigLatched() called on a device with periodic VSync enabled");
+  ZX_ASSERT_MSG(IsSplitVsyncSupported(),
+                "TriggerConfigLatched() called without is_split_vsync_supported enabled");
+  zx::time_monotonic timestamp = zx::clock::get_monotonic();
+  engine_events_.OnDisplayConfigLatched(device_config_.display_id, timestamp, config_stamp);
+}
+
+void FakeDisplay::TriggerVsync2() {
+  ZX_ASSERT_MSG(!device_config_.periodic_vsync,
+                "TriggerVsync2() called on a device with periodic VSync enabled");
+  ZX_ASSERT_MSG(IsSplitVsyncSupported(),
+                "TriggerVsync2() called without is_split_vsync_supported enabled");
+  zx::time_monotonic timestamp = zx::clock::get_monotonic();
+  engine_events_.OnDisplayVsync2(device_config_.display_id, timestamp);
+}
+
+void FakeDisplay::TriggerDisplayRemoved() {
+  ZX_ASSERT(!device_config_.periodic_vsync);
+  engine_events_.OnDisplayRemoved(device_config_.display_id);
 }
 
 void FakeDisplay::VSyncThread() {
@@ -937,6 +972,27 @@ void FakeDisplay::VSyncThread() {
 
 void FakeDisplay::SendVsync() {
   zx::time_monotonic vsync_timestamp = zx::clock::get_monotonic();
+
+  if (IsSplitVsyncSupported()) {
+    display::DriverConfigStamp newly_latched_stamp = display::kInvalidDriverConfigStamp;
+    bool emit_vsync2 = false;
+    {
+      std::lock_guard lock(mutex_);
+      if (displayed_config_stamp_ > last_reported_latched_config_stamp_) {
+        newly_latched_stamp = displayed_config_stamp_;
+        last_reported_latched_config_stamp_ = displayed_config_stamp_;
+      }
+      emit_vsync2 = vsync_enabled_;
+    }
+    if (newly_latched_stamp != display::kInvalidDriverConfigStamp) {
+      engine_events_.OnDisplayConfigLatched(device_config_.display_id, vsync_timestamp,
+                                            newly_latched_stamp);
+    }
+    if (emit_vsync2) {
+      engine_events_.OnDisplayVsync2(device_config_.display_id, vsync_timestamp);
+    }
+    return;
+  }
 
   display::DriverConfigStamp vsync_config_stamp;
   {
@@ -962,6 +1018,8 @@ void FakeDisplay::RecordDisplayConfigToInspectRootNode() {
     config_node.RecordBool("periodic_vsync", device_config_.periodic_vsync);
     config_node.RecordBool("is_capture_supported",
                            device_config_.engine_info.is_capture_supported());
+    config_node.RecordBool("is_split_vsync_supported",
+                           device_config_.engine_info.is_split_vsync_supported());
   });
 }
 

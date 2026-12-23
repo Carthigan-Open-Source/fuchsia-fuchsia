@@ -290,6 +290,163 @@ TEST_F(VsyncMonitorTest, PeriodicUpdaterContinuesAfterStallAndDetectsSubsequentS
   EXPECT_GT(vsync_monitor_->current_stall_start_boot(), first_stall_boot);
 }
 
+TEST_F(VsyncMonitorTest, StallNotDetectedWhileVsyncNotExpected) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+  EXPECT_TRUE(vsync_monitor_->is_vsync_expected());
+  EXPECT_TRUE(ReadProperty<inspect::BoolPropertyValue>("vsync_expected").value());
+
+  vsync_monitor_->SetVsyncExpected(false);
+  EXPECT_FALSE(vsync_monitor_->is_vsync_expected());
+  EXPECT_FALSE(ReadProperty<inspect::BoolPropertyValue>("vsync_expected").value());
+
+  // Advancing 30s should not fire any periodic updater task or report a stall.
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(30)));
+  EXPECT_FALSE(vsync_monitor_->is_vsync_stalled());
+  EXPECT_EQ(0u, vsync_monitor_->vsync_stalls_count());
+  EXPECT_EQ(0u, ReadUintProperty("vsync_stalls"));
+}
+
+TEST_F(VsyncMonitorTest, StallBaselineResetsWhenVsyncExpectedAgain) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+
+  // Advance past virtual time 0 so ReportVsync() records a non-zero timestamp.
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(1)));
+  ReportVsync(test_loop_.Now());
+  vsync_monitor_->SetVsyncExpected(false);
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(30)));
+  EXPECT_EQ(0u, vsync_monitor_->vsync_stalls_count());
+
+  // Resume: stall baseline resets to now. After 9s (under the 10s threshold),
+  // no stall should be detected even though the last VSync was 39s ago.
+  vsync_monitor_->SetVsyncExpected(true);
+  EXPECT_TRUE(vsync_monitor_->is_vsync_expected());
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(9)));
+  EXPECT_FALSE(vsync_monitor_->is_vsync_stalled());
+  EXPECT_EQ(0u, vsync_monitor_->vsync_stalls_count());
+
+  // Polls run every 5s (at t+5s, t+10s, t+15s); advance 6s more (total 15s
+  // since resume) so a poll fires strictly past the 10s stall threshold.
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(6)));
+  EXPECT_TRUE(vsync_monitor_->is_vsync_stalled());
+  EXPECT_EQ(1u, vsync_monitor_->vsync_stalls_count());
+  EXPECT_EQ(1u, ReadUintProperty("vsync_stalls"));
+}
+
+TEST_F(VsyncMonitorTest, StallBaselineUsesVsyncAfterResume) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+
+  vsync_monitor_->SetVsyncExpected(false);
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(30)));
+
+  // Resume at t=30s; periodic polls run at t=35s, 40s, 45s, 50s.
+  vsync_monitor_->SetVsyncExpected(true);
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(6)));
+  // Report a VSync at t=36s.
+  ReportVsync(test_loop_.Now());
+
+  // At t=45s (15s after resume, but only 9s after the t=36s VSync), the poll
+  // must use the t=36s VSync as the baseline and not report a stall.
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(9)));
+  EXPECT_FALSE(vsync_monitor_->is_vsync_stalled());
+  EXPECT_EQ(0u, vsync_monitor_->vsync_stalls_count());
+
+  // On the poll after t=46s (at t=50s, 14s after the t=36s VSync), the stall
+  // must be detected.
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(5)));
+  EXPECT_TRUE(vsync_monitor_->is_vsync_stalled());
+  EXPECT_EQ(1u, vsync_monitor_->vsync_stalls_count());
+  EXPECT_EQ(1u, ReadUintProperty("vsync_stalls"));
+}
+
+TEST_F(VsyncMonitorTest, IntervalAcrossPauseNotRecorded) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+
+  zx::time_monotonic t = zx::time_monotonic(zx::sec(1).get());
+  ReportVsync(t);
+  vsync_monitor_->SetVsyncExpected(false);
+  vsync_monitor_->SetVsyncExpected(true);
+
+  // First VSync after resume spans a 30s pause; it must not pollute histograms.
+  t += zx::sec(30);
+  ReportVsync(t);
+  EXPECT_EQ(0u, TotalCount(ReadVsyncFrequencyHistogram()));
+  EXPECT_EQ(0, TotalCount(ReadVsyncJitterHistogram()));
+
+  // Subsequent VSync at 60 Hz is recorded normally.
+  t += kVsyncInterval60Hz;
+  ReportVsync(t);
+  EXPECT_EQ(1u, TotalCount(ReadVsyncFrequencyHistogram()));
+  EXPECT_EQ(1u, BucketCount(ReadVsyncFrequencyHistogram(), 60));
+}
+
+TEST_F(VsyncMonitorTest, PauseClearsActiveStallAndResumingCountsSubsequentStall) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+
+  // Enter stall (> 10s without VSync; polls at 5s, 10s, 15s).
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(15)));
+  EXPECT_TRUE(vsync_monitor_->is_vsync_stalled());
+  EXPECT_EQ(1u, vsync_monitor_->vsync_stalls_count());
+
+  // Pausing clears the active stalled state.
+  vsync_monitor_->SetVsyncExpected(false);
+  EXPECT_FALSE(vsync_monitor_->is_vsync_stalled());
+  EXPECT_EQ(1u, vsync_monitor_->vsync_stalls_count());
+
+  // Resuming and exceeding the stall threshold again counts a second stall.
+  vsync_monitor_->SetVsyncExpected(true);
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(15)));
+  EXPECT_TRUE(vsync_monitor_->is_vsync_stalled());
+  EXPECT_EQ(2u, vsync_monitor_->vsync_stalls_count());
+  EXPECT_EQ(2u, ReadUintProperty("vsync_stalls"));
+}
+
+TEST_F(VsyncMonitorTest, RedundantSetVsyncExpectedTrueDoesNotResetStallOrHistogramBaseline) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+
+  zx::time_monotonic t = test_loop_.Now() + zx::sec(1);
+  ReportVsync(t);
+
+  // Redundant SetVsyncExpected(true) must not drop the histogram predecessor.
+  vsync_monitor_->SetVsyncExpected(true);
+  t += kVsyncInterval60Hz;
+  ReportVsync(t);
+  EXPECT_EQ(1u, TotalCount(ReadVsyncFrequencyHistogram()));
+
+  // Advance 8s, call SetVsyncExpected(true) redundantly, then advance 7s more
+  // (total 15s since the last VSync at ~t0+1s). Because the baseline was not
+  // reset, the 15s poll must detect a stall.
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(8)));
+  vsync_monitor_->SetVsyncExpected(true);
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(7)));
+  EXPECT_TRUE(vsync_monitor_->is_vsync_stalled());
+  EXPECT_EQ(1u, vsync_monitor_->vsync_stalls_count());
+}
+
+TEST_F(VsyncMonitorTest, SetVsyncExpectedFalseBeforeInitializeDoesNotScheduleUpdater) {
+  vsync_monitor_->SetMonotonicClockForTesting([this] { return test_loop_.Now(); });
+  vsync_monitor_->SetVsyncExpected(false);
+  ASSERT_EQ(ZX_OK, vsync_monitor_->Initialize().status_value());
+  EXPECT_FALSE(vsync_monitor_->is_vsync_expected());
+  EXPECT_FALSE(ReadProperty<inspect::BoolPropertyValue>("vsync_expected").value());
+
+  // Advancing past kVsyncStallThreshold must not fire any updater or stall.
+  EXPECT_FALSE(test_loop_.RunFor(zx::sec(30)));
+  EXPECT_FALSE(vsync_monitor_->is_vsync_stalled());
+  EXPECT_EQ(0u, vsync_monitor_->vsync_stalls_count());
+
+  // Enabling expectation after Initialize() starts stall detection.
+  vsync_monitor_->SetVsyncExpected(true);
+  EXPECT_TRUE(test_loop_.RunFor(zx::sec(15)));
+  EXPECT_TRUE(vsync_monitor_->is_vsync_stalled());
+  EXPECT_EQ(1u, vsync_monitor_->vsync_stalls_count());
+}
+
 }  // namespace
 
 }  // namespace display_coordinator

@@ -16,6 +16,8 @@
 #include <lib/fdf/dispatcher.h>
 #include <lib/fidl/cpp/wire/client_base.h>
 #include <lib/fidl/cpp/wire/wire_messaging.h>
+#include <lib/inspect/cpp/hierarchy.h>
+#include <lib/inspect/cpp/reader.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/result.h>
 #include <zircon/assert.h>
@@ -79,12 +81,14 @@ class MockCoordinatorListener
   }
 
   void OnVsync2(OnVsync2RequestView request, OnVsync2Completer::Sync& completer) override {
+    ++vsync2_count_;
     latest_vsync_display_id_ = display::DisplayId(request->display_id);
     latest_vsync_timestamp_ = zx::time_monotonic(request->timestamp);
     latest_vsync_cookie_ = display::VsyncAckCookie(request->cookie);
   }
   void OnConfigLatched(OnConfigLatchedRequestView request,
                        OnConfigLatchedCompleter::Sync& completer) override {
+    ++config_latched_count_;
     latest_latched_display_id_ = display::DisplayId(request->display_id);
     latest_latched_timestamp_ = zx::time_monotonic(request->timestamp);
     latest_latched_config_stamp_ = display::ConfigStamp(request->latched_config_stamp);
@@ -109,6 +113,8 @@ class MockCoordinatorListener
     return latest_removed_display_ids_;
   }
   bool client_has_ownership() const { return client_has_ownership_; }
+  uint64_t vsync2_count() const { return vsync2_count_; }
+  uint64_t config_latched_count() const { return config_latched_count_; }
   display::DisplayId latest_vsync_display_id() const { return latest_vsync_display_id_; }
   zx::time_monotonic latest_vsync_timestamp() const { return latest_vsync_timestamp_; }
   display::VsyncAckCookie latest_vsync_cookie() const { return latest_vsync_cookie_; }
@@ -123,6 +129,8 @@ class MockCoordinatorListener
   std::vector<fuchsia_hardware_display::wire::Info> latest_added_display_infos_;
   std::vector<display::DisplayId> latest_removed_display_ids_;
   bool client_has_ownership_ = false;
+  uint64_t vsync2_count_ = 0;
+  uint64_t config_latched_count_ = 0;
   display::DisplayId latest_vsync_display_id_ = display::kInvalidDisplayId;
   zx::time_monotonic latest_vsync_timestamp_ = zx::time_monotonic::infinite_past();
   display::VsyncAckCookie latest_vsync_cookie_ = display::kInvalidVsyncAckCookie;
@@ -192,6 +200,20 @@ class ClientTest : public ::testing::Test {
  public:
   static constexpr display::DisplayId kDisplayId{1};
 
+  virtual bool IsSplitVsyncSupported() const { return false; }
+
+  uint64_t ReadVsyncMonitorCount() {
+    auto hierarchy_result = inspect::ReadFromVmo(inspector_.DuplicateVmo());
+    ZX_ASSERT(hierarchy_result.is_ok());
+    const inspect::Hierarchy* vsync_monitor =
+        hierarchy_result.value().GetByPath({"display", "vsync_monitor"});
+    ZX_ASSERT(vsync_monitor != nullptr);
+    const inspect::UintPropertyValue* count =
+        vsync_monitor->node().get_property<inspect::UintPropertyValue>("vsync_count");
+    ZX_ASSERT(count != nullptr);
+    return count->value();
+  }
+
   void SetUp() override {
     auto [engine_client_end, engine_server_end] =
         fdf::Endpoints<fuchsia_hardware_display_engine::Engine>::Create();
@@ -210,20 +232,23 @@ class ClientTest : public ::testing::Test {
         fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
     coordinator_client_end_ = std::move(coordinator_client_end);
 
+    const bool is_split_vsync_supported = IsSplitVsyncSupported();
     mock_engine_.ExpectCompleteCoordinatorConnection(
-        [](fuchsia_hardware_display_engine::wire::EngineCompleteCoordinatorConnectionRequest*
-               request,
-           fdf::Arena& arena,
-           testing::MockEngineFidl::CompleteCoordinatorConnectionCompleter::Sync& completer) {
-          constexpr display::EngineInfo kEngineInfo({
+        [is_split_vsync_supported](
+            fuchsia_hardware_display_engine::wire::EngineCompleteCoordinatorConnectionRequest*
+                request,
+            fdf::Arena& arena,
+            testing::MockEngineFidl::CompleteCoordinatorConnectionCompleter::Sync& completer) {
+          const display::EngineInfo engine_info({
               .max_layer_count = 3,
               .max_connected_display_count = 2,
               .is_capture_supported = true,
+              .is_split_vsync_supported = is_split_vsync_supported,
           });
-          completer.buffer(arena).Reply(kEngineInfo.ToFidl());
+          completer.buffer(arena).Reply(engine_info.ToFidl());
         });
     zx::result<std::unique_ptr<Controller>> create_controller_result = Controller::Create(
-        std::move(engine_driver_client), driver_dispatcher_->borrow(), inspect::Inspector{},
+        std::move(engine_driver_client), driver_dispatcher_->borrow(), inspector_,
         /*fallback_horizontal_size_mm=*/0, /*fallback_vertical_size_mm=*/0);
     ASSERT_OK(create_controller_result);
     controller_ = std::move(create_controller_result).value();
@@ -854,6 +879,20 @@ class MultiDisplayClientTest : public ::testing::Test {
       .tiling_type = display::ImageTilingType::kLinear,
   }};
 
+  virtual bool IsSplitVsyncSupported() const { return false; }
+
+  bool ReadVsyncMonitorExpected() {
+    auto hierarchy_result = inspect::ReadFromVmo(inspector_.DuplicateVmo());
+    ZX_ASSERT(hierarchy_result.is_ok());
+    const inspect::Hierarchy* vsync_monitor =
+        hierarchy_result.value().GetByPath({"display", "vsync_monitor"});
+    ZX_ASSERT(vsync_monitor != nullptr);
+    const inspect::BoolPropertyValue* expected =
+        vsync_monitor->node().get_property<inspect::BoolPropertyValue>("vsync_expected");
+    ZX_ASSERT(expected != nullptr);
+    return expected->value();
+  }
+
   void SetUp() override {
     engine_dispatcher_ = driver_runtime_.StartBackgroundDispatcher();
     auto [engine_client_end, engine_server_end] =
@@ -863,21 +902,24 @@ class MultiDisplayClientTest : public ::testing::Test {
         std::make_unique<EngineDriverClientFidl>(std::move(engine_client_end),
                                                  driver_dispatcher_->borrow());
 
-    static constexpr display::EngineInfo kEngineInfo({
-        .max_layer_count = 4,
-        .max_connected_display_count = 2,
-        .is_capture_supported = false,
-    });
+    const bool is_split_vsync_supported = IsSplitVsyncSupported();
     mock_engine_.ExpectCompleteCoordinatorConnection(
-        [](fuchsia_hardware_display_engine::wire::EngineCompleteCoordinatorConnectionRequest*
-               request,
-           fdf::Arena& arena,
-           testing::MockEngineFidl::CompleteCoordinatorConnectionCompleter::Sync& completer) {
-          completer.buffer(arena).Reply(kEngineInfo.ToFidl());
+        [is_split_vsync_supported](
+            fuchsia_hardware_display_engine::wire::EngineCompleteCoordinatorConnectionRequest*
+                request,
+            fdf::Arena& arena,
+            testing::MockEngineFidl::CompleteCoordinatorConnectionCompleter::Sync& completer) {
+          const display::EngineInfo engine_info({
+              .max_layer_count = 4,
+              .max_connected_display_count = 2,
+              .is_capture_supported = false,
+              .is_split_vsync_supported = is_split_vsync_supported,
+          });
+          completer.buffer(arena).Reply(engine_info.ToFidl());
         });
 
     zx::result<std::unique_ptr<Controller>> controller_result = Controller::Create(
-        std::move(engine_driver_client), driver_dispatcher_->borrow(), inspect::Inspector{},
+        std::move(engine_driver_client), driver_dispatcher_->borrow(), inspector_,
         /*fallback_horizontal_size_mm=*/0, /*fallback_vertical_size_mm=*/0);
     ASSERT_OK(controller_result);
     controller_ = std::move(controller_result).value();
@@ -1086,6 +1128,7 @@ class MultiDisplayClientTest : public ::testing::Test {
 
   testing::MockEngineFidl mock_engine_;
   MockCoordinatorListener mock_listener_;
+  inspect::Inspector inspector_;
   std::optional<fidl::ServerBindingRef<fuchsia_hardware_display::CoordinatorListener>>
       listener_binding_;
   fidl::WireSyncClient<fuchsia_hardware_display::Coordinator> coordinator_client_;
@@ -1716,6 +1759,131 @@ TEST_F(MultiDisplayClientTest, PrepareStopSuppressesReleaseImageOnBothDisplays) 
         completer.buffer(arena).ReplySuccess();
       });
   TeardownController(/*expect_unset_listener=*/true);
+}
+
+class MultiDisplaySplitVsyncClientTest : public MultiDisplayClientTest {
+ public:
+  bool IsSplitVsyncSupported() const override { return true; }
+};
+
+TEST_F(MultiDisplaySplitVsyncClientTest, PerDisplaySetVsyncEnabledAndMonitorExpectation) {
+  EXPECT_FALSE(ReadVsyncMonitorExpected());
+
+  // Enabling kDisplay1 sends SetVsyncEnabled(kDisplay1, true) only and sets
+  // vsync_expected to true.
+  libsync::Completion d1_enabled;
+  mock_engine_.ExpectSetVsyncEnabled(
+      [&](fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request,
+          fdf::Arena&) {
+        EXPECT_EQ(display::DisplayId(request->display_id), kDisplay1);
+        EXPECT_TRUE(request->enabled);
+        d1_enabled.Signal();
+      });
+  driver_runtime_.PerformBlockingWork([&]() {
+    ASSERT_TRUE(coordinator_client_->SetVsyncEnabled(kDisplay1.ToFidl(), /*enabled=*/true).ok());
+    ASSERT_TRUE(coordinator_client_->GetLatestCommittedConfigStamp().ok());
+  });
+  d1_enabled.Wait();
+  driver_runtime_.RunUntilIdle();
+  EXPECT_TRUE(ReadVsyncMonitorExpected());
+
+  // Enabling kDisplay2 sends SetVsyncEnabled(kDisplay2, true) only without
+  // re-sending for kDisplay1.
+  libsync::Completion d2_enabled;
+  mock_engine_.ExpectSetVsyncEnabled(
+      [&](fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request,
+          fdf::Arena&) {
+        EXPECT_EQ(display::DisplayId(request->display_id), kDisplay2);
+        EXPECT_TRUE(request->enabled);
+        d2_enabled.Signal();
+      });
+  driver_runtime_.PerformBlockingWork([&]() {
+    ASSERT_TRUE(coordinator_client_->SetVsyncEnabled(kDisplay2.ToFidl(), /*enabled=*/true).ok());
+    ASSERT_TRUE(coordinator_client_->GetLatestCommittedConfigStamp().ok());
+  });
+  d2_enabled.Wait();
+  driver_runtime_.RunUntilIdle();
+  EXPECT_TRUE(ReadVsyncMonitorExpected());
+
+  // Disabling kDisplay1 keeps vsync_expected true while kDisplay2 stays enabled.
+  libsync::Completion d1_disabled;
+  mock_engine_.ExpectSetVsyncEnabled(
+      [&](fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request,
+          fdf::Arena&) {
+        EXPECT_EQ(display::DisplayId(request->display_id), kDisplay1);
+        EXPECT_FALSE(request->enabled);
+        d1_disabled.Signal();
+      });
+  driver_runtime_.PerformBlockingWork([&]() {
+    ASSERT_TRUE(coordinator_client_->SetVsyncEnabled(kDisplay1.ToFidl(), /*enabled=*/false).ok());
+    ASSERT_TRUE(coordinator_client_->GetLatestCommittedConfigStamp().ok());
+  });
+  d1_disabled.Wait();
+  driver_runtime_.RunUntilIdle();
+  EXPECT_TRUE(ReadVsyncMonitorExpected());
+
+  // Disabling kDisplay2 sets vsync_expected to false while kDisplay1 remains
+  // attached and disabled.
+  libsync::Completion d2_disabled;
+  mock_engine_.ExpectSetVsyncEnabled(
+      [&](fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request,
+          fdf::Arena&) {
+        EXPECT_EQ(display::DisplayId(request->display_id), kDisplay2);
+        EXPECT_FALSE(request->enabled);
+        d2_disabled.Signal();
+      });
+  driver_runtime_.PerformBlockingWork([&]() {
+    ASSERT_TRUE(coordinator_client_->SetVsyncEnabled(kDisplay2.ToFidl(), /*enabled=*/false).ok());
+    ASSERT_TRUE(coordinator_client_->GetLatestCommittedConfigStamp().ok());
+  });
+  d2_disabled.Wait();
+  driver_runtime_.RunUntilIdle();
+  EXPECT_FALSE(ReadVsyncMonitorExpected());
+}
+
+TEST_F(MultiDisplaySplitVsyncClientTest, RemovingEnabledDisplayUpdatesVsyncMonitorExpectation) {
+  EXPECT_FALSE(ReadVsyncMonitorExpected());
+
+  libsync::Completion d1_enabled;
+  mock_engine_.ExpectSetVsyncEnabled(
+      [&](fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request,
+          fdf::Arena&) {
+        EXPECT_EQ(display::DisplayId(request->display_id), kDisplay1);
+        EXPECT_TRUE(request->enabled);
+        d1_enabled.Signal();
+      });
+  libsync::Completion d2_enabled;
+  mock_engine_.ExpectSetVsyncEnabled(
+      [&](fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request,
+          fdf::Arena&) {
+        EXPECT_EQ(display::DisplayId(request->display_id), kDisplay2);
+        EXPECT_TRUE(request->enabled);
+        d2_enabled.Signal();
+      });
+  driver_runtime_.PerformBlockingWork([&]() {
+    ASSERT_TRUE(coordinator_client_->SetVsyncEnabled(kDisplay1.ToFidl(), /*enabled=*/true).ok());
+    ASSERT_TRUE(coordinator_client_->SetVsyncEnabled(kDisplay2.ToFidl(), /*enabled=*/true).ok());
+    ASSERT_TRUE(coordinator_client_->GetLatestCommittedConfigStamp().ok());
+  });
+  d1_enabled.Wait();
+  d2_enabled.Wait();
+  driver_runtime_.RunUntilIdle();
+  EXPECT_TRUE(ReadVsyncMonitorExpected());
+
+  // Removing kDisplay1 keeps vsync_expected true while kDisplay2 stays enabled.
+  controller_->OnDisplayRemoved(kDisplay1);
+  driver_runtime_.RunUntilIdle();
+  EXPECT_TRUE(ReadVsyncMonitorExpected());
+
+  // Re-add kDisplay1 (starts attached with VSync disabled), then remove
+  // kDisplay2: vsync_expected becomes false while kDisplay1 remains attached
+  // and disabled.
+  AddDisplay(kDisplay1, kDisplay1Mode);
+  EXPECT_TRUE(ReadVsyncMonitorExpected());
+
+  controller_->OnDisplayRemoved(kDisplay2);
+  driver_runtime_.RunUntilIdle();
+  EXPECT_FALSE(ReadVsyncMonitorExpected());
 }
 
 TEST_F(ClientTest, OtherRequestsProcessedWhileImportImageOutstanding) {
@@ -2456,41 +2624,127 @@ TEST_F(ClientTest, ImportImageWithCaptureTilingReportsEngineCanceledAsInternal) 
   ExpectEngineReleaseBufferCollection();
 }
 
-TEST(ControllerCreateTest, RejectsSplitVsyncEngine) {
-  fdf_testing::ScopedGlobalLogger logger;
-  fdf_testing::DriverRuntime driver_runtime;
-  fdf::UnownedSynchronizedDispatcher driver_dispatcher = driver_runtime.GetForegroundDispatcher();
-  fdf::UnownedSynchronizedDispatcher engine_dispatcher = driver_runtime.StartBackgroundDispatcher();
-  testing::MockEngineFidl mock_engine;
+TEST_F(ClientTest, LegacyEngineIgnoresSplitEvents) {
+  constexpr display::DriverConfigStamp kDriverStamp1(1);
+  constexpr display::DriverConfigStamp kDriverStamp2(2);
+  constexpr display::ConfigStamp kClientStamp1(10);
+  constexpr display::ConfigStamp kClientStamp2(20);
+  constexpr zx::time_monotonic kIgnoredLatchTime(100);
+  constexpr zx::time_monotonic kIgnoredVsync2Time(200);
+  constexpr zx::time_monotonic kValidVsyncTime(300);
 
-  auto [engine_client_end, engine_server_end] =
-      fdf::Endpoints<fuchsia_hardware_display_engine::Engine>::Create();
-  fdf::BindServer(engine_dispatcher->get(), std::move(engine_server_end), &mock_engine);
-  mock_engine.ExpectCompleteCoordinatorConnection(
-      [](fuchsia_hardware_display_engine::wire::EngineCompleteCoordinatorConnectionRequest* request,
-         fdf::Arena& arena,
-         testing::MockEngineFidl::CompleteCoordinatorConnectionCompleter::Sync& completer) {
-        static constexpr display::EngineInfo kEngineInfo({
-            .max_layer_count = 1,
-            .max_connected_display_count = 2,
-            .is_capture_supported = false,
-            .is_split_vsync_supported = true,
-        });
-        completer.buffer(arena).Reply(kEngineInfo.ToFidl());
+  client_->UpdateConfigStampMapping(
+      {.display_id = kDisplayId, .driver_stamp = kDriverStamp1, .client_stamp = kClientStamp1});
+  client_->UpdateConfigStampMapping(
+      {.display_id = kDisplayId, .driver_stamp = kDriverStamp2, .client_stamp = kClientStamp2});
+
+  fidl::WireSyncClient<fuchsia_hardware_display::Coordinator> coordinator_client(
+      std::move(coordinator_client_end_));
+  driver_runtime_.PerformBlockingWork([&]() {
+    ASSERT_TRUE(coordinator_client->SetVsyncEnabled(kDisplayId.ToFidl(), /*enabled=*/true).ok());
+    ASSERT_TRUE(coordinator_client->GetLatestCommittedConfigStamp().ok());
+  });
+  driver_runtime_.RunUntilIdle();
+
+  // Inject mismatched split events on a legacy engine (twice each to also cover
+  // one-shot warning guards); none should deliver client events, retire stamps,
+  // or advance VsyncMonitor's vsync_count.
+  controller_->OnDisplayConfigLatched(kDisplayId, kIgnoredLatchTime, kDriverStamp1);
+  controller_->OnDisplayConfigLatched(kDisplayId, kIgnoredLatchTime, kDriverStamp1);
+  controller_->OnDisplayVsync2(kDisplayId, kIgnoredVsync2Time);
+  controller_->OnDisplayVsync2(kDisplayId, kIgnoredVsync2Time);
+  driver_runtime_.RunUntilIdle();
+
+  EXPECT_EQ(mock_coordinator_listener.config_latched_count(), 0u);
+  EXPECT_EQ(mock_coordinator_listener.vsync2_count(), 0u);
+  EXPECT_EQ(client_->pending_displayed_config_stamps().size(), 2u);
+  EXPECT_EQ(ReadVsyncMonitorCount(), 0u);
+
+  // Fence with a valid legacy OnDisplayVsync event.
+  controller_->OnDisplayVsync(kDisplayId, kValidVsyncTime, kDriverStamp2);
+  driver_runtime_.RunUntilIdle();
+
+  EXPECT_EQ(mock_coordinator_listener.config_latched_count(), 1u);
+  EXPECT_EQ(mock_coordinator_listener.latest_latched_timestamp(), kValidVsyncTime);
+  EXPECT_EQ(mock_coordinator_listener.latest_latched_config_stamp(), kClientStamp2);
+  EXPECT_EQ(mock_coordinator_listener.vsync2_count(), 1u);
+  EXPECT_EQ(mock_coordinator_listener.latest_vsync_timestamp(), kValidVsyncTime);
+  EXPECT_EQ(ReadVsyncMonitorCount(), 1u);
+}
+
+class SplitVsyncClientTest : public ClientTest {
+ public:
+  bool IsSplitVsyncSupported() const override { return true; }
+};
+
+TEST_F(SplitVsyncClientTest, MigratedEngineIgnoresLegacyVsync) {
+  constexpr display::DriverConfigStamp kDriverStamp1(1);
+  constexpr display::DriverConfigStamp kDriverStamp2(2);
+  constexpr display::ConfigStamp kClientStamp1(10);
+  constexpr display::ConfigStamp kClientStamp2(20);
+  constexpr zx::time_monotonic kIgnoredLegacyTime(100);
+  constexpr zx::time_monotonic kValidLatchTime(200);
+  constexpr zx::time_monotonic kValidVsync2Time(300);
+
+  client_->UpdateConfigStampMapping(
+      {.display_id = kDisplayId, .driver_stamp = kDriverStamp1, .client_stamp = kClientStamp1});
+  client_->UpdateConfigStampMapping(
+      {.display_id = kDisplayId, .driver_stamp = kDriverStamp2, .client_stamp = kClientStamp2});
+
+  libsync::Completion engine_vsync_enabled;
+  mock_engine_.ExpectSetVsyncEnabled(
+      [&](fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request,
+          fdf::Arena&) {
+        EXPECT_EQ(display::DisplayId(request->display_id), kDisplayId);
+        EXPECT_TRUE(request->enabled);
+        engine_vsync_enabled.Signal();
       });
 
-  std::unique_ptr<EngineDriverClient> engine_driver_client =
-      std::make_unique<EngineDriverClientFidl>(std::move(engine_client_end),
-                                               driver_dispatcher->borrow());
+  fidl::WireSyncClient<fuchsia_hardware_display::Coordinator> coordinator_client(
+      std::move(coordinator_client_end_));
+  driver_runtime_.PerformBlockingWork([&]() {
+    ASSERT_TRUE(coordinator_client->SetVsyncEnabled(kDisplayId.ToFidl(), /*enabled=*/true).ok());
+    ASSERT_TRUE(coordinator_client->GetLatestCommittedConfigStamp().ok());
+  });
+  engine_vsync_enabled.Wait();
+  driver_runtime_.RunUntilIdle();
 
-  zx::result<std::unique_ptr<Controller>> controller_result = Controller::Create(
-      std::move(engine_driver_client), driver_dispatcher->borrow(), inspect::Inspector{},
-      /*fallback_horizontal_size_mm=*/0, /*fallback_vertical_size_mm=*/0);
-  EXPECT_STATUS(controller_result.status_value(), ZX_ERR_NOT_SUPPORTED);
+  // Inject mismatched legacy OnDisplayVsync on a migrated engine (twice to cover
+  // the one-shot warning guard); none should deliver events, retire stamps, or
+  // advance VsyncMonitor's vsync_count.
+  controller_->OnDisplayVsync(kDisplayId, kIgnoredLegacyTime, kDriverStamp1);
+  controller_->OnDisplayVsync(kDisplayId, kIgnoredLegacyTime, kDriverStamp1);
+  driver_runtime_.RunUntilIdle();
 
-  driver_runtime.RunUntilIdle();
-  driver_runtime.ShutdownAllDispatchers(/*dut_initial_dispatcher=*/nullptr);
-  mock_engine.CheckAllCallsReplayed();
+  EXPECT_EQ(mock_coordinator_listener.config_latched_count(), 0u);
+  EXPECT_EQ(mock_coordinator_listener.vsync2_count(), 0u);
+  EXPECT_EQ(client_->pending_displayed_config_stamps().size(), 2u);
+  EXPECT_EQ(ReadVsyncMonitorCount(), 0u);
+
+  // Fence with valid split events.
+  controller_->OnDisplayConfigLatched(kDisplayId, kValidLatchTime, kDriverStamp2);
+  controller_->OnDisplayVsync2(kDisplayId, kValidVsync2Time);
+  driver_runtime_.RunUntilIdle();
+
+  EXPECT_EQ(mock_coordinator_listener.config_latched_count(), 1u);
+  EXPECT_EQ(mock_coordinator_listener.latest_latched_timestamp(), kValidLatchTime);
+  EXPECT_EQ(mock_coordinator_listener.latest_latched_config_stamp(), kClientStamp2);
+  EXPECT_EQ(mock_coordinator_listener.vsync2_count(), 1u);
+  EXPECT_EQ(mock_coordinator_listener.latest_vsync_timestamp(), kValidVsync2Time);
+  EXPECT_EQ(ReadVsyncMonitorCount(), 1u);
+
+  // Disconnecting the client disables engine VSync before TearDown().
+  libsync::Completion engine_vsync_disabled;
+  mock_engine_.ExpectSetVsyncEnabled(
+      [&](fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request,
+          fdf::Arena&) {
+        EXPECT_EQ(display::DisplayId(request->display_id), kDisplayId);
+        EXPECT_FALSE(request->enabled);
+        engine_vsync_disabled.Signal();
+      });
+  coordinator_client = {};
+  driver_runtime_.RunUntilIdle();
+  engine_vsync_disabled.Wait();
 }
 
 }  // namespace

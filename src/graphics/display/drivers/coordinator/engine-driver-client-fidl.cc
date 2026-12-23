@@ -290,4 +290,13 @@ void EngineDriverClientFidl::NotifyExpectedPresent(display::DisplayId display_id
                 fidl_transport_status.FormatDescription().c_str());
 }
 
+void EngineDriverClientFidl::SetVsyncEnabled(display::DisplayId display_id, bool enabled) {
+  ZX_DEBUG_ASSERT_MSG(!in_import_image_callback_, "Engine call from an ImportImage() callback");
+  fdf::Arena arena(kArenaTag);
+  fidl::OneWayStatus fidl_transport_status =
+      fidl_engine_.buffer(arena)->SetVsyncEnabled(display_id.ToFidl(), enabled);
+  ZX_ASSERT_MSG(fidl_transport_status.ok(), "FIDL error calling SetVsyncEnabled: %s",
+                fidl_transport_status.FormatDescription().c_str());
+}
+
 }  // namespace display_coordinator

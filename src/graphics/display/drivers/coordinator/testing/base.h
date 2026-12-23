@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include "src/graphics/display/lib/fake-display-stack/fake-display-device-config.h"
 #include "src/graphics/display/lib/fake-display-stack/fake-display-stack.h"
 #include "src/graphics/display/lib/fake-display-stack/fake-display.h"
 
@@ -29,6 +30,8 @@ class TestBase : public testing::Test {
 
   void SetUp() override;
   void TearDown() override;
+
+  virtual fake_display::FakeDisplayDeviceConfig GetFakeDisplayDeviceConfig() const;
 
   fake_display::FakeDisplay& FakeDisplayEngine();
   zx::vmo DuplicateCoordinatorInspectorVmoForTesting();

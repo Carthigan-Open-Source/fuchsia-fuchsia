@@ -6,6 +6,7 @@
 #define SRC_GRAPHICS_DISPLAY_DRIVERS_COORDINATOR_VSYNC_MONITOR_H_
 
 #include <lib/async/cpp/task.h>
+#include <lib/fit/function.h>
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
@@ -52,12 +53,39 @@ class VsyncMonitor {
                display::DriverConfigStamp vsync_config_stamp,
                std::optional<zx::duration> expected_vsync_interval);
 
+  // Pauses stall detection while no display is expected to produce VSync events
+  // (for example, when zero displays are attached, or when all attached
+  // displays on migrated engines have Engine.SetVsyncEnabled(false)).
+  //
+  // `is_vsync_expected()` defaults to `true`. `SetVsyncExpected()` may be
+  // called before `Initialize()` (for example, `SetVsyncExpected(false)` when
+  // no displays are attached yet so `Initialize()` starts paused).
+  //
+  // On true -> false: any active stall is cleared and the periodic stall
+  // updater is cancelled.
+  //
+  // On false -> true: the stall baseline is reset to now, the periodic updater
+  // is started (if initialized), and the first VSync interval after resuming is
+  // not recorded in the histograms.
+  //
+  // Idempotent. Must be called on `dispatcher_`.
+  void SetVsyncExpected(bool expected);
+  bool is_vsync_expected() const { return vsync_expected_; }
+
+  // Overrides the monotonic clock source used in unit tests.
+  //
+  // `monotonic_clock_` is read both on `dispatcher_` (for stall detection) and
+  // cross-thread by `TimeSinceLastVsync()` from the `live` Inspect lazy node.
+  // Must only be called before `Initialize()` and before any Inspect reads.
+  void SetMonotonicClockForTesting(fit::function<zx::time_monotonic()> monotonic_clock);
+
   bool is_vsync_stalled() const { return vsync_stalled_; }
   uint64_t vsync_stalls_count() const { return vsync_stalls_count_; }
   uint64_t vsync_count() const { return vsync_count_; }
   zx::time_boot current_stall_start_boot() const { return current_stall_start_boot_; }
 
  private:
+  zx::time_monotonic NowMonotonic() const;
   // The time elapsed since the last observed Vsync event.
   //
   // Returns a zero duration if no Vsync event was observed yet.
@@ -73,10 +101,16 @@ class VsyncMonitor {
   std::atomic<zx::time_monotonic> last_vsync_timestamp_mono_;
   std::atomic<zx::time_boot> last_vsync_timestamp_boot_;
 
+  // Declared before `live_values_` so `~VsyncMonitor()` cancels and synchronizes
+  // the Inspect lazy node before destroying `monotonic_clock_`.
+  fit::function<zx::time_monotonic()> monotonic_clock_;
+
   // The display that generated the most recent Vsync event.
   //
   // Used to avoid measuring an interval between Vsync events that come from
-  // two different displays.
+  // two different displays. Also reset to `kInvalidDisplayId` when resuming
+  // after a pause in `SetVsyncExpected(true)` so the pause-spanning interval
+  // is not recorded in histograms.
   display::DisplayId last_vsync_display_id_ = display::kInvalidDisplayId;
 
   inspect::Node inspect_root_;
@@ -121,13 +155,18 @@ class VsyncMonitor {
   inspect::LazyNode live_values_;
 
   // Fields that track VSync count and stall episodes. Accessed exclusively on
-  // `dispatcher_` (only `last_vsync_timestamp_mono_` is read cross-thread by
-  // the `live` Inspect lazy node).
+  // `dispatcher_` (only `last_vsync_timestamp_mono_` and `monotonic_clock_`
+  // are read cross-thread by `TimeSinceLastVsync()` from the `live` Inspect
+  // lazy node; see `SetMonotonicClockForTesting()`).
+  bool vsync_expected_ = true;
+  bool initialized_ = false;
+  zx::time_monotonic stall_baseline_mono_{};
   bool vsync_stalled_ = false;
   uint64_t vsync_stalls_count_ = 0;
   zx::time_boot current_stall_start_boot_{zx::time_boot::infinite_past()};
   uint64_t vsync_count_ = 0;
   inspect::UintProperty vsync_stalls_detected_;
+  inspect::BoolProperty vsync_expected_property_;
 
   async_dispatcher_t& dispatcher_;
   async::TaskClosureMethod<VsyncMonitor, &VsyncMonitor::UpdateStatistics> updater_{this};
