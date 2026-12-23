@@ -85,21 +85,19 @@ fx_cc_library(
     srcs = ["test_view.cc"],
     hdrs = ["test_view.h"],
     implementation_deps = [
-        "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
-        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fsl",
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/ui:__subpackages__"],
     deps = [
+        "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/fidl/cpp",
         "//sdk/lib/sys/component/cpp/testing:cpp",
         "//sdk/lib/syslog/cpp",
-        "//sdk/lib/ui/scenic/cpp",
-        "//src/lib/fsl",
-
-        # TODO(https://fxbug.dev/355738783): remove after all test changed to new c++ bindings
-        "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_hlcpp",
-        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_hlcpp",
-        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_hlcpp",
+        "//src/lib/fxl",
     ],
     alwayslink = True,
 )

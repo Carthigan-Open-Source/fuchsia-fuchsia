@@ -120,21 +120,21 @@ if (is_fuchsia) {
     sources = [ "test_view.cc" ]
     public = [ "test_view.h" ]
     deps = [
-      "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
-      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+      "//sdk/lib/ui/scenic/cpp",
+      "//src/lib/fsl",
     ]
     visibility = [
       ":*",
       "//src/ui/*",
     ]
     public_deps = [
-      "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_hlcpp",
-      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_hlcpp",
-      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_hlcpp",
+      "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+      "//sdk/lib/fidl/cpp",
       "//sdk/lib/sys/component/cpp/testing:cpp",
       "//sdk/lib/syslog/cpp",
-      "//sdk/lib/ui/scenic/cpp",
-      "//src/lib/fsl",
+      "//src/lib/fxl",
     ]
   }
 }
