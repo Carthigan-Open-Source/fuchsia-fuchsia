@@ -3688,6 +3688,12 @@ def _gn_host_test_e2e_blocker_reason(
             f"//{pkg_dir}:{tname} (host/E2E {ttmpl} with package_deps "
             "unsupported by Bazel host_*_test/bazel_test_suite)"
         )
+    # Device `environments` are supported for `go_test` (`host_go_test` /
+    # `emulator_go_test`), `python_host_test` (`python_mobly_test` / `host_test`),
+    # and `host_test` (with `E2E_TAG` and `test_kinds = ["e2e"]`), whereas
+    # `host_rustc_test()` does not expose an `environments` parameter yet.
+    if ttmpl != "rustc_test":
+        return None
     env_m = re.search(r"\benvironments\s*\+?=\s*(\[|[A-Za-z_]\w*)", clean_b)
     if not env_m:
         return None
@@ -6657,11 +6663,23 @@ for pkg_dir in sorted(candidate_dirs):
                     n in bazel_names or n in rust_unit_test_names
                     for n in candidate_names
                 )
+                # `noGNEquivalent` host test rules (e.g. `emulator_go_test`,
+                # `python_mobly_test`, `driver_bind_bytecode_test`) are ignored
+                # by `bazel2gn` and forbid `# @bazel2gn:skip`, so keeping a GN
+                # copy above the sentinel does not duplicate a generated target.
+                no_gn_equiv_host_test_rules = NO_GN_EQUIV_BAZEL_RULES & (
+                    UNSUPPORTED_TEST_BINARY_RULES
+                    | {"emulator_go_test", "ffx_e2e_test", "python_mobly_test"}
+                )
                 bazel_dups = sorted(
                     n
                     for n in candidate_names
                     if (n in bazel_names or n in rust_unit_test_names)
                     and not is_untranslatable_skipped_bazel_test(n)
+                    and not (
+                        n in targets_by_name
+                        and targets_by_name[n]["rule"] in no_gn_equiv_host_test_rules
+                    )
                 )
                 # Check if this GN test is consumed by a GN test package/component kept above
                 # the sentinel while the Bazel test carries `# @bazel2gn:skip` (e.g. `rustc_test`

@@ -1151,13 +1151,25 @@ def _is_ancestor_test_wiring_dir(rel_dir, paths_set):
             if any(
                 tok in s
                 for tok in (
+                    'import("//build/bazel/bazel_test_suite.gni")',
                     "test_suite(",
                     "bazel_test_suite(",
                     'group("tests")',
+                    'group("e2e_tests")',
+                    'group("host_tests")',
+                    'group("bootfs_tests")',
+                    'group("bootfs-tests")',
+                    "testonly = true",
                     "deps =",
                     "deps +=",
                     "tests =",
                     "tests +=",
+                    "exclude_tests =",
+                    "exclude_tests +=",
+                    "exclude_tests -=",
+                    "test_kinds =",
+                    "test_kinds +=",
+                    "test_kinds -=",
                     "targets =",
                     "targets +=",
                     "visibility =",
@@ -1165,15 +1177,28 @@ def _is_ancestor_test_wiring_dir(rel_dir, paths_set):
                 )
             ):
                 continue
-            if s.startswith('"//') and (
-                any(
+            if re.fullmatch(r'"(?:bootfs|device|host|e2e)"[,]?', s):
+                continue
+            if (
+                s.startswith('"//')
+                and any(
                     s.startswith(f'"//{td}:') or s.startswith(f'"//{td}"')
                     for td in descendant_dirs
                 )
-                or ":tests" in s
-                or ":host_tests" in s
-                or ":target_tests" in s
-            ):
+            ) or (
+                s.startswith('"//')
+                and any(
+                    tok in s
+                    for tok in (
+                        ":tests",
+                        ":host_tests",
+                        ":target_tests",
+                        ":e2e_tests",
+                        ":bootfs_tests",
+                        ":bootfs-tests",
+                    )
+                )
+            ) or re.fullmatch(r'":[^"]*(?:tests|test)"[,]?', s):
                 continue
             return False
     return True

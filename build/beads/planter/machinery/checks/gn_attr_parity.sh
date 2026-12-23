@@ -487,7 +487,7 @@ def is_bazel_test_suite_inner_guard(pkg, new_info, cond, cond_line, above_after)
         body = re.sub(r'"(?:\\.|[^"\\])*"', '""', ibody)
         return bool(
             re.fullmatch(
-                r'\s*(?:(?:exclude_tests|tests)\s*[+-]?=\s*\[(?:\s|,|"")*\]\s*)+',
+                r'\s*(?:(?:exclude_tests|test_kinds|tests)\s*[+-]?=\s*\[(?:\s|,|"")*\]\s*)+',
                 body,
             )
         )
@@ -3536,24 +3536,31 @@ def ast_str_list(node):
 
 
 BAZEL_TEST_RULES = (
-    "rustc_test",
-    "rust_test",
-    "host_rustc_test",
-    "wrap_host_rust_test",
-    "fx_bootfs_test",
-    "fx_test",
-    "fx_unittest_package",
-    "fx_unittest_component",
-    "fx_test_component",
-    "cc_test",
-    "fx_cc_test_binary",
-    "host_cc_test",
-    "host_py_test",
-    "host_go_test",
-    "host_test",
-    "driver_bind_bytecode_test",
-    "go_test",
-    "golden_test",
+    tuple(sorted(pcl.BAZEL_TEST_RULES - {"host_test_data_files"}))
+    if pcl is not None
+    else (
+        "rustc_test",
+        "rust_test",
+        "host_rustc_test",
+        "wrap_host_rust_test",
+        "fx_bootfs_test",
+        "fx_test",
+        "fx_unittest_package",
+        "fx_unittest_component",
+        "fx_test_component",
+        "cc_test",
+        "fx_cc_test_binary",
+        "host_cc_test",
+        "host_py_test",
+        "host_go_test",
+        "host_test",
+        "driver_bind_bytecode_test",
+        "emulator_go_test",
+        "ffx_e2e_test",
+        "go_test",
+        "golden_test",
+        "python_mobly_test",
+    )
 )
 
 

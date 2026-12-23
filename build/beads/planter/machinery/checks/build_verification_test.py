@@ -1733,6 +1733,253 @@ class BuildVerificationTest(unittest.TestCase):
         self.assertIn("build_failure_shac_check", cats, out)
         self.assertNotIn("rbe_auth_error", cats, out)
 
+    def test_e2e_and_test_kinds_host_filtering_and_fx_test_footer(self) -> None:
+        script = _CHECKS_DIR / "build_verification.sh"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.com"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=repo,
+                check=True,
+            )
+            log_file = repo / "bazel_test_targets.log"
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "fx").write_text(
+                "#!/bin/bash\n"
+                'if [[ "$1" == bazel && "$2" == test ]]; then\n'
+                '  for arg in "$@"; do\n'
+                '    case "$arg" in\n'
+                '      //*) printf "%s\\n" "$arg" >> "'
+                + str(log_file)
+                + '" ;;\n'
+                "    esac\n"
+                "  done\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(repo / "scripts" / "fx", 0o755)
+            (repo / "out" / "default" / "host_x64").mkdir(parents=True)
+            (repo / ".fx-build-dir").write_text(
+                "out/default\n", encoding="utf-8"
+            )
+            (repo / "out" / "default" / "host_x64" / "fxtest").write_text(
+                "#!/bin/bash\n", encoding="utf-8"
+            )
+            (repo / "out" / "default" / "tests.json").write_text(
+                "[]\n", encoding="utf-8"
+            )
+            (repo / "src" / "foo").mkdir(parents=True)
+            (repo / "src" / "BUILD.gn").write_text(
+                'bazel_test_suite("bazel_tests") {\n'
+                '  tests = [ "//src/..." ]\n'
+                '  test_kinds = [ "device", "host" ]\n'
+                "}\n"
+                'bazel_test_suite("e2e_tests") {\n'
+                '  tests = [ "//src/foo:mobly_e2e_test" ]\n'
+                '  test_kinds = [ "e2e" ]\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=repo, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+            (repo / "src" / "foo" / "BUILD.bazel").write_text(
+                'host_test(name = "plain_host_test")\n'
+                'python_mobly_test(name = "mobly_e2e_test", main = "t.py")\n'
+                'emulator_go_test(name = "emu_e2e_test", product_bundle = ":pb")\n'
+                'ffx_e2e_test(name = "ffx_emu_test")\n'
+                "host_test(\n"
+                '    name = "device_env_host_test",\n'
+                '    environments = ["//build/testing/environments:aemu_env"],\n'
+                "    tags = [E2E_TAG],\n"
+                ")\n"
+                "host_test(\n"
+                '    name = "tagged_e2e_host_test",\n'
+                '    tags = ["fuchsia:e2e"],\n'
+                ")\n"
+                'fx_bootfs_test(name = "manual_bootfs_test", tags = ["manual"])\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "[bazel_migration] //src/foo\n\n"
+                    "Test: fx test //src/foo:device_env_host_test\n"
+                    "Test: fx test //src/foo:emu_e2e_test\n",
+                ],
+                cwd=repo,
+                check=True,
+            )
+            run_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            } | {
+                "PLANTER_WORKDIR": str(repo),
+                "PLANTER_TARGET_DIR": "src/foo",
+                "PLANTER_CHANGE_BASE": base_sha,
+                "PLANTER_BUILD_NO_REUSE": "1",
+            }
+            out = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            logged = log_file.read_text(encoding="utf-8").splitlines()
+            # Only the plain host test should execute under `bazel test --config=host`.
+            self.assertEqual(logged, ["//src/foo:plain_host_test"])
+            # Device-env host_test in `Test: fx test` is flagged as unsupported;
+            # self-booting emulator_go_test (expects_ssh=false) is not falsely flagged.
+            e2e_footer_msgs = [
+                f["message"]
+                for f in out
+                if f["category"] == "e2e_fx_test_footer_unsupported"
+            ]
+            self.assertEqual(len(e2e_footer_msgs), 1, out)
+            self.assertIn("device_env_host_test", e2e_footer_msgs[0])
+            self.assertNotIn("emu_e2e_test", e2e_footer_msgs[0])
+
+    def test_bazel_tests_export_notes_advises_build_only_for_e2e_host_tests(
+        self,
+    ) -> None:
+        script = _CHECKS_DIR / "build_verification.sh"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.com"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=repo,
+                check=True,
+            )
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "fx").write_text(
+                "#!/bin/bash\nexit 0\n", encoding="utf-8"
+            )
+            os.chmod(repo / "scripts" / "fx", 0o755)
+            (repo / "out" / "default").mkdir(parents=True)
+            (repo / ".fx-build-dir").write_text(
+                "out/default\n", encoding="utf-8"
+            )
+            (repo / "out" / "default" / "tests.json").write_text(
+                json.dumps([{"test": {"label": "//src/other:t"}}]) + "\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "e2e_only").mkdir(parents=True)
+            (repo / "src" / "BUILD.gn").write_text(
+                'bazel_test_suite("e2e_tests") {\n'
+                '  tests = [ "//src/e2e_only/..." ]\n'
+                '  test_kinds = [ "e2e" ]\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=repo, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+            ).strip()
+            (repo / "src" / "e2e_only" / "BUILD.bazel").write_text(
+                'python_mobly_test(name = "mobly_e2e_test", main = "t.py")\n'
+                'emulator_go_test(name = "emu_e2e_test", product_bundle = ":pb")\n'
+                "host_test(\n"
+                '    name = "assembly_host_test",\n'
+                "    tags = [NEEDS_ASSEMBLY_TAG],\n"
+                ")\n"
+                "host_test(\n"
+                '    name = "custom_env_host_test",\n'
+                '    environments = [":custom_env"],\n'
+                ")\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "[bazel_migration] //src/e2e_only\n\n"
+                    "Test: fx test //src/e2e_only:emu_e2e_test\n",
+                ],
+                cwd=repo,
+                check=True,
+            )
+            run_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            } | {
+                "PLANTER_WORKDIR": str(repo),
+                "PLANTER_TARGET_DIR": "src/e2e_only",
+                "PLANTER_CHANGE_BASE": base_sha,
+                "PLANTER_BUILD_DRY_RUN": "1",
+                "PLANTER_BUILD_NO_REUSE": "1",
+            }
+            out = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            dry_msgs = [
+                f["message"] for f in out if f["category"] == "build_dry_run"
+            ]
+            self.assertTrue(
+                any("bazel_build_host" in m for m in dry_msgs), dry_msgs
+            )
+            unconf = [
+                f["remediation"]
+                for f in out
+                if f["category"] == "unconfigured_fx_test_footer_label"
+            ]
+            self.assertEqual(len(unconf), 1, out)
+            self.assertIn("fx bazel build --config=host", unconf[0])
+            self.assertNotIn("fx bazel test --config=host", unconf[0])
+
+            run_env.pop("PLANTER_BUILD_DRY_RUN")
+            run_env["PLANTER_SKIP_BUILD"] = "1"
+            out = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            export_notes = [
+                f["message"]
+                for f in out
+                if f["category"] == "bazel_tests_exported"
+            ]
+            self.assertEqual(len(export_notes), 1, out)
+            self.assertIn("fx bazel build --config=host", export_notes[0])
+            self.assertNotIn("fx bazel test --config=host", export_notes[0])
+            self.assertIn("//src/e2e_only:mobly_e2e_test", export_notes[0])
+            self.assertIn("//src/e2e_only:emu_e2e_test", export_notes[0])
+            self.assertIn("//src/e2e_only:assembly_host_test", export_notes[0])
+            self.assertIn(
+                "//src/e2e_only:custom_env_host_test", export_notes[0]
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
