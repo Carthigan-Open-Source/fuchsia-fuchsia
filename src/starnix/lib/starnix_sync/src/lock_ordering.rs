@@ -411,6 +411,7 @@ lock_ordering! {
     Terminal(CustomNetlinkListenersLock),
     Terminal(DeviceRegistryStateLevel),
     Terminal(DmDeviceStateLock),
+    Terminal(DmaBufNameLock),
     Terminal(DynamicThreadSpawnerLock),
     Terminal(EventFdInnerLock),
     Terminal(EventHandlerReadyQueueLock),

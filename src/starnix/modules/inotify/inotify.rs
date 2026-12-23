@@ -282,16 +282,17 @@ impl FileOps for InotifyFileObject {
         }
     }
 
-    fn extra_fdinfo(&self, file: &FileHandle, _current_task: &CurrentTask) -> Option<FsString> {
+    fn extra_fdinfo(&self, file: &FileObject, _current_task: &CurrentTask) -> Option<FsString> {
         let watches = {
             let state = self.state.lock();
             state.watches.values().cloned().collect::<Vec<_>>()
         };
+        let key = WeakKey::from_weak(file.weak_handle());
         let mut info = String::new();
         for dir_entry in watches {
             let ino = dir_entry.node.ino;
             let sdev = dir_entry.node.fs().dev_id;
-            if let Some(watcher) = dir_entry.node.ensure_watchers().get(&WeakKey::from(file)) {
+            if let Some(watcher) = dir_entry.node.ensure_watchers().get(&key) {
                 let wd = watcher.watch_id;
                 let mask = watcher.mask;
                 info.push_str(&format!(
@@ -909,6 +910,19 @@ mod tests {
                 .expect("add_watch");
             assert!(fs.has_inotify_watches());
             assert!(subdir.entry.node.has_inotify_watchers());
+            assert_eq!(
+                file.extra_fdinfo(&current_task),
+                Some(
+                    format!(
+                        "inotify wd:{} ino:{:x} sdev:{:x} mask:{:x}\n",
+                        wd.raw(),
+                        subdir.entry.node.ino,
+                        fs.dev_id.bits(),
+                        InotifyMask::MODIFY.bits(),
+                    )
+                    .into()
+                ),
+            );
             child_file.write(&current_task, &mut VecInputBuffer::new(b"hello")).expect("write");
             assert!(inotify.available() > 0);
             {

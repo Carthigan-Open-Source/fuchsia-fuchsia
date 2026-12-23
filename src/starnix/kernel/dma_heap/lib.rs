@@ -26,6 +26,7 @@ use starnix_core::vfs::{
 use starnix_core::{
     fileops_impl_dataless, fileops_impl_noop_sync, fileops_impl_seekless, security,
 };
+use starnix_sync::{DmaBufNameLock, LockDepMutex};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::math::round_up_to_system_page_size;
 use starnix_types::vfs::default_statfs;
@@ -99,6 +100,10 @@ pub struct DmaBufFile {
     pub memory: Arc<MemoryObject>,
     size: off_t,
     cpu_coherent: bool,
+    /// Name of the heap that allocated the buffer, reported as `exp_name` in fdinfo.
+    exp_name: Arc<str>,
+    /// Name set by `DMA_BUF_SET_NAME`, reported as `name` in fdinfo.
+    name: LockDepMutex<Option<FsString>, DmaBufNameLock>,
 }
 
 impl DmaBufFile {
@@ -110,6 +115,7 @@ impl DmaBufFile {
         min_len: u64,
         open_flags: OpenFlags,
         cpu_coherent: bool,
+        exp_name: Arc<str>,
     ) -> Result<FileHandle, Errno> {
         let actual_size = memory.get_size();
         if actual_size < min_len {
@@ -132,7 +138,13 @@ impl DmaBufFile {
 
         // `open_flags` enforces CPU access on `mmap`/`get_memory`; the memory keeps its full
         // rights so in-kernel importers retain access.
-        let ops = Box::new(Self { memory: Arc::new(memory), size, cpu_coherent });
+        let ops = Box::new(Self {
+            memory: Arc::new(memory),
+            size,
+            cpu_coherent,
+            exp_name,
+            name: LockDepMutex::new(None),
+        });
         FileObject::new(current_task, ops, name, open_flags)
     }
 }
@@ -238,11 +250,16 @@ impl FileOps for DmaBufFile {
                     )
                     .map_err(|e| if e == errno!(ENAMETOOLONG) { errno!(EINVAL) } else { e })?;
 
+                // Rename under the lock so concurrent renames leave the memory and fdinfo names
+                // in agreement.
+                let mut stored_name = self.name.lock();
+
                 // VMO naming is best-effort diagnostics; skip it when `SET_PROPERTY` is absent
                 // rather than failing the ioctl or panicking in `set_zx_name` on `ACCESS_DENIED`.
                 if self.memory.get_rights().contains(zx::Rights::SET_PROPERTY) {
                     self.memory.set_zx_name(&name);
                 }
+                *stored_name = Some(name);
                 Ok(SUCCESS)
             }
             linux_uapi::DMA_BUF_IOCTL_SYNC if self.cpu_coherent => {
@@ -258,10 +275,25 @@ impl FileOps for DmaBufFile {
             _ => error!(ENOTTY),
         }
     }
+
+    fn extra_fdinfo(&self, file: &FileObject, _current_task: &CurrentTask) -> Option<FsString> {
+        // Leave out the reader's own reference.
+        let count = file.weak_handle().strong_count().saturating_sub(1);
+        let mut info =
+            format!("size:\t{}\ncount:\t{count}\nexp_name:\t{}\n", self.size, self.exp_name)
+                .into_bytes();
+        if let Some(name) = self.name.lock().as_ref() {
+            info.extend_from_slice(b"name:\t");
+            info.extend_from_slice(name.as_slice());
+            info.push(b'\n');
+        }
+        Some(info.into())
+    }
 }
 
 #[derive(Clone)]
 struct DmaHeapFile {
+    name: Arc<str>,
     allocator: Arc<dyn Alloc>,
 }
 
@@ -313,6 +345,7 @@ impl FileOps for DmaHeapFile {
                     aligned_len,
                     open_flags,
                     self.allocator.is_cpu_coherent(),
+                    self.name.clone(),
                 )?;
                 let fd = current_task.add_file(file, fd_flags)?;
                 let to_user = dma_heap_allocation_data { fd: fd.raw() as u32, ..info };
@@ -363,7 +396,7 @@ pub fn dma_heap_device_register<A: Alloc>(
     name: &str,
     allocator: A,
 ) -> Result<(), Errno> {
-    let heap = DmaHeapFile { allocator: Arc::new(allocator) };
+    let heap = DmaHeapFile { name: Arc::from(name), allocator: Arc::new(allocator) };
     let registry = &kernel.device_registry;
     registry.add_dyn_device_with_devname(
         kernel,
@@ -439,7 +472,7 @@ mod tests {
     }
 
     fn make_heap(task: &CurrentTask, allocator: impl Alloc) -> FileHandle {
-        let heap = DmaHeapFile { allocator: Arc::new(allocator) };
+        let heap = DmaHeapFile { name: "test".into(), allocator: Arc::new(allocator) };
         anon_test_file(task, Box::new(heap), OpenFlags::RDONLY)
     }
 
@@ -465,6 +498,13 @@ mod tests {
     fn vmo_name(file: &FileHandle) -> zx::Name {
         let dmabuf = file.downcast_file::<DmaBufFile>().expect("downcast");
         dmabuf.memory.as_vmo().expect("vmo").get_name().expect("get_name")
+    }
+
+    /// Returns the `name:` line of the buffer's fdinfo, if any.
+    fn fdinfo_name(task: &CurrentTask, file: &FileHandle) -> Option<String> {
+        let info = file.extra_fdinfo(task).expect("fdinfo");
+        let info = String::from_utf8(info.into()).expect("utf8");
+        info.lines().find_map(|line| line.strip_prefix("name:\t")).map(str::to_owned)
     }
 
     #[::fuchsia::test]
@@ -495,6 +535,10 @@ mod tests {
             assert_eq!(file.seek(current_task, SeekTarget::End(0)), Ok(two_pages as off_t));
             let dmabuf = file.downcast_file::<DmaBufFile>().expect("downcast");
             assert_eq!(dmabuf.memory.get_size(), two_pages);
+            assert_eq!(
+                file.extra_fdinfo(current_task),
+                Some(format!("size:\t{two_pages}\ncount:\t1\nexp_name:\ttest\n").into()),
+            );
         })
         .await;
     }
@@ -529,8 +573,10 @@ mod tests {
         spawn_kernel_and_run(async move |current_task| {
             let heap = make_heap(current_task, SystemVmoHeap);
             let file = try_alloc(current_task, &heap, *PAGE_SIZE, RW_CLOEXEC).expect("alloc");
+            assert_eq!(fdinfo_name(current_task, &file), None);
             assert_eq!(set_name(current_task, &file, b"cam_buf\0"), Ok(()));
             assert_eq!(vmo_name(&file), zx::Name::new_lossy("cam_buf"));
+            assert_eq!(fdinfo_name(current_task, &file).as_deref(), Some("cam_buf"));
 
             // An overlong name fails and keeps the previous name.
             assert_eq!(
@@ -538,6 +584,7 @@ mod tests {
                 error!(EINVAL)
             );
             assert_eq!(vmo_name(&file), zx::Name::new_lossy("cam_buf"));
+            assert_eq!(fdinfo_name(current_task, &file).as_deref(), Some("cam_buf"));
         })
         .await;
     }
@@ -569,6 +616,7 @@ mod tests {
             );
             let file = try_alloc(current_task, &heap, *PAGE_SIZE, RW_CLOEXEC).expect("alloc");
             assert_eq!(set_name(current_task, &file, b"no_prop\0"), Ok(()));
+            assert_eq!(fdinfo_name(current_task, &file).as_deref(), Some("no_prop"));
         })
         .await;
     }

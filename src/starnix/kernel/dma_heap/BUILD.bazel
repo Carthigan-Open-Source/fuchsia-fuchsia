@@ -33,6 +33,7 @@ rustc_library(
         "//sdk/rust/zx",
         "//src/starnix/kernel/core",
         "//src/starnix/lib/linux_uapi",
+        "//src/starnix/lib/starnix_sync",
         "//src/starnix/lib/starnix_syscalls",
         "//src/starnix/lib/starnix_types",
         "//src/starnix/lib/starnix_uapi",

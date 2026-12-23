@@ -60,6 +60,10 @@ impl<T> WeakKey<T> {
     pub fn from(arc: &Arc<T>) -> Self {
         Self(Arc::downgrade(arc), Arc::as_ptr(arc).into())
     }
+
+    pub fn from_weak(weak: &Weak<T>) -> Self {
+        Self(weak.clone(), Weak::as_ptr(weak).into())
+    }
 }
 impl<T> Clone for WeakKey<T> {
     fn clone(&self) -> Self {
