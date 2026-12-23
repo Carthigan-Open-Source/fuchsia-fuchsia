@@ -198,10 +198,14 @@ class _FakeClock:
 
     def __init__(self) -> None:
         self.now_value = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        self._start = self.now_value
 
     def now(self, tz: timezone | None = None) -> datetime:
         del tz
         return self.now_value
+
+    def monotonic(self) -> float:
+        return (self.now_value - self._start).total_seconds()
 
     async def sleep(self, duration: timedelta) -> None:
         self.now_value += duration
@@ -986,6 +990,7 @@ class UsbHostModeTestUnitTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(
                 deadline_mod, "datetime", wraps=datetime
             ) as mock_dt,
+            mock.patch.object(deadline_mod, "time") as mock_time,
             mock.patch.object(
                 control_flows,
                 "sleep_for_duration",
@@ -994,6 +999,7 @@ class UsbHostModeTestUnitTests(unittest.IsolatedAsyncioTestCase):
             ) as mock_sleep_for_duration,
         ):
             mock_dt.now.side_effect = clock.now
+            mock_time.monotonic.side_effect = clock.monotonic
             await test_obj.test_host_mode_role_switch()
 
         self.assertEqual(mock_dut.get_inspect_data.call_count, 4)
@@ -1073,6 +1079,7 @@ class UsbHostModeTestUnitTests(unittest.IsolatedAsyncioTestCase):
                     mock.patch.object(
                         deadline_mod, "datetime", wraps=datetime
                     ) as mock_dt,
+                    mock.patch.object(deadline_mod, "time") as mock_time,
                     mock.patch.object(
                         control_flows,
                         "sleep_for_duration",
@@ -1081,6 +1088,7 @@ class UsbHostModeTestUnitTests(unittest.IsolatedAsyncioTestCase):
                     ) as mock_sleep_for_duration,
                 ):
                     mock_dt.now.side_effect = clock.now
+                    mock_time.monotonic.side_effect = clock.monotonic
                     with self.assertRaisesRegex(
                         signals.TestFailure, expected_regex
                     ):

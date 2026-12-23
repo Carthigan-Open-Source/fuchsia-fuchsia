@@ -4,7 +4,7 @@
 """Tests for control_flows.py"""
 
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from unittest import mock
 
 from honeydew import errors
@@ -96,16 +96,14 @@ class RetryTest(unittest.TestCase):
         self.assertEqual(mock_sleep_for_duration.call_count, 2)
 
     @mock.patch("honeydew.utils.control_flows.sleep_for_duration")
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     async def test_retry_never_succeeds(
-        self, mock_datetime: mock.Mock, mock_sleep: mock.Mock
+        self, mock_time: mock.Mock, mock_sleep: mock.Mock
     ) -> None:
-        mock_datetime.now.return_value = datetime(
-            2024, 7, 10, tzinfo=timezone.utc
-        )
+        mock_time.monotonic.return_value = 0.0
 
         def advance_now(delta: timedelta) -> None:
-            mock_datetime.now.return_value += delta
+            mock_time.monotonic.return_value += delta.total_seconds()
 
         mock_sleep.side_effect = advance_now
         mock_task = mock.AsyncMock(side_effect=RuntimeError("Triggers a retry"))
@@ -126,16 +124,14 @@ class RetryTest(unittest.TestCase):
         )
 
     @mock.patch("honeydew.utils.control_flows.sleep_for_duration")
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     async def test_retry_never_succeeds_with_backoff(
-        self, mock_datetime: mock.Mock, mock_sleep: mock.Mock
+        self, mock_time: mock.Mock, mock_sleep: mock.Mock
     ) -> None:
-        mock_datetime.now.return_value = datetime(
-            2024, 7, 10, tzinfo=timezone.utc
-        )
+        mock_time.monotonic.return_value = 0.0
 
         def advance_now(delta: timedelta) -> None:
-            mock_datetime.now.return_value += delta
+            mock_time.monotonic.return_value += delta.total_seconds()
 
         mock_sleep.side_effect = advance_now
         mock_task = mock.AsyncMock(side_effect=RuntimeError("Triggers a retry"))
@@ -160,16 +156,14 @@ class RetryTest(unittest.TestCase):
         )
 
     @mock.patch("honeydew.utils.control_flows.sleep_for_duration")
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     async def test_retry_with_deadline_hits_backoff_cap(
-        self, mock_datetime: mock.Mock, mock_sleep: mock.Mock
+        self, mock_time: mock.Mock, mock_sleep: mock.Mock
     ) -> None:
-        mock_datetime.now.return_value = datetime(
-            2024, 7, 10, tzinfo=timezone.utc
-        )
+        mock_time.monotonic.return_value = 0.0
 
         def advance_now(delta: timedelta) -> None:
-            mock_datetime.now.return_value += delta
+            mock_time.monotonic.return_value += delta.total_seconds()
 
         mock_sleep.side_effect = advance_now
         mock_task = mock.AsyncMock(side_effect=RuntimeError("Triggers a retry"))
@@ -255,16 +249,14 @@ class RetryTest(unittest.TestCase):
         self.assertEqual(mock_sleep.call_count, 2)
 
     @mock.patch("honeydew.utils.control_flows.sleep_for_duration")
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     async def test_retry_with_sleep(
-        self, mock_datetime: mock.Mock, mock_sleep: mock.Mock
+        self, mock_time: mock.Mock, mock_sleep: mock.Mock
     ) -> None:
-        mock_datetime.now.return_value = datetime(
-            2024, 7, 10, tzinfo=timezone.utc
-        )
+        mock_time.monotonic.return_value = 0.0
 
         def advance_now(delta: timedelta) -> None:
-            mock_datetime.now.return_value += delta
+            mock_time.monotonic.return_value += delta.total_seconds()
 
         mock_sleep.side_effect = advance_now
 
@@ -287,16 +279,14 @@ class RetryTest(unittest.TestCase):
         )
 
     @mock.patch("honeydew.utils.control_flows.sleep_for_duration")
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     async def test_retry_with_backoff(
-        self, mock_datetime: mock.Mock, mock_sleep: mock.Mock
+        self, mock_time: mock.Mock, mock_sleep: mock.Mock
     ) -> None:
-        mock_datetime.now.return_value = datetime(
-            2024, 7, 10, tzinfo=timezone.utc
-        )
+        mock_time.monotonic.return_value = 0.0
 
         def advance_now(delta: timedelta) -> None:
-            mock_datetime.now.return_value += delta
+            mock_time.monotonic.return_value += delta.total_seconds()
 
         mock_sleep.side_effect = advance_now
 
@@ -322,16 +312,14 @@ class RetryTest(unittest.TestCase):
         mock_sleep.assert_has_calls(expected_sleep_calls)
 
     @mock.patch("honeydew.utils.control_flows.sleep_for_duration")
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     async def test_retry_hits_backoff_cap(
-        self, mock_datetime: mock.Mock, mock_sleep: mock.Mock
+        self, mock_time: mock.Mock, mock_sleep: mock.Mock
     ) -> None:
-        mock_datetime.now.return_value = datetime(
-            2024, 7, 10, tzinfo=timezone.utc
-        )
+        mock_time.monotonic.return_value = 0.0
 
         def advance_now(delta: timedelta) -> None:
-            mock_datetime.now.return_value += delta
+            mock_time.monotonic.return_value += delta.total_seconds()
 
         mock_sleep.side_effect = advance_now
 
@@ -363,20 +351,18 @@ class RetryTest(unittest.TestCase):
         mock_sleep.assert_has_calls(expected_sleep_calls)
 
     @mock.patch("honeydew.utils.control_flows.sleep_for_duration")
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     async def test_retry_until_deadline_never_succeeds(
-        self, mock_datetime: mock.Mock, mock_sleep: mock.Mock
+        self, mock_time: mock.Mock, mock_sleep: mock.Mock
     ) -> None:
         mock_task = mock.AsyncMock(side_effect=RuntimeError("Triggers a retry"))
-        mock_datetime.now.return_value = datetime(
-            2024, 7, 10, tzinfo=timezone.utc
-        )
+        mock_time.monotonic.return_value = 0.0
         deadline = Deadline.from_timeout(timedelta(seconds=10))
 
-        # Script datetime.now() to jump past the deadline after the task triggers twice
+        # Script time.monotonic() to jump past the deadline after the task triggers twice
         def sleep_func(unused_duration: timedelta) -> None:
             if mock_task.call_count == 2:
-                mock_datetime.now.return_value += timedelta(seconds=20)
+                mock_time.monotonic.return_value += 20
 
         mock_sleep.side_effect = sleep_func
 
@@ -396,18 +382,16 @@ class RetryTest(unittest.TestCase):
 
 class RepeatTest(unittest.TestCase):
     @mock.patch("honeydew.utils.control_flows.sleep_for_duration")
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     async def test_repeat_until_deadline(
-        self, mock_datetime: mock.Mock, mock_sleep: mock.Mock
+        self, mock_time: mock.Mock, mock_sleep: mock.Mock
     ) -> None:
         mock_task = mock.AsyncMock()
-        mock_datetime.now.return_value = datetime(
-            2024, 7, 10, tzinfo=timezone.utc
-        )
+        mock_time.monotonic.return_value = 0.0
         deadline = Deadline.from_timeout(timedelta(seconds=10))
 
         def advance_now(delta: timedelta) -> None:
-            mock_datetime.now.return_value += delta
+            mock_time.monotonic.return_value += delta.total_seconds()
 
         mock_sleep.side_effect = advance_now
 
@@ -437,20 +421,18 @@ class RepeatTest(unittest.TestCase):
         mock_sleep.assert_not_called()
 
     @mock.patch("honeydew.utils.control_flows.sleep_for_duration")
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     async def test_repeat_until_deadline_raises_exception(
-        self, mock_datetime: mock.Mock, mock_sleep: mock.Mock
+        self, mock_time: mock.Mock, mock_sleep: mock.Mock
     ) -> None:
         mock_task = mock.AsyncMock(
             side_effect=4 * [None] + [RuntimeError("Expected")]
         )
-        mock_datetime.now.return_value = datetime(
-            2024, 7, 10, tzinfo=timezone.utc
-        )
+        mock_time.monotonic.return_value = 0.0
         deadline = Deadline.from_timeout(timedelta(seconds=10))
 
         def advance_now(delta: timedelta) -> None:
-            mock_datetime.now.return_value += delta
+            mock_time.monotonic.return_value += delta.total_seconds()
 
         mock_sleep.side_effect = advance_now
 

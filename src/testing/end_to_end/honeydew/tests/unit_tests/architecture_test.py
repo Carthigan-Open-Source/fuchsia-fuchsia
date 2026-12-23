@@ -11,6 +11,7 @@ import inspect
 import pathlib
 import pkgutil
 import textwrap
+import types
 import unittest
 import zipfile
 import zipimport
@@ -27,6 +28,8 @@ from honeydew import (
     transports,
 )
 from honeydew.affordances import affordance as affordance_module
+from honeydew.auxiliary_devices.power_switch import power_switch
+from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports import transport as transport_module
 from honeydew.utils import control_flows, properties
@@ -48,6 +51,67 @@ from honeydew.utils import control_flows, properties
 #      as concrete `class <Name>` and remove `<name>.<Name>` from
 #      `_CROSS_REPO_ABCS` below.
 _CROSS_REPO_ABCS: set[type[abc.ABC]] = set()
+
+# Public transport and auxiliary device methods must take a `timeout` argument
+# (b/597669269), except these host-only methods that never wait on a device.
+_NO_TIMEOUT_METHODS = frozenset(
+    {
+        "channel_create",
+        "close",
+        "create_context",
+        "generate_ffx_cmd",
+        "popen",
+        "set_available",
+        "socket_create",
+    }
+)
+
+# Transport and auxiliary device methods that should take `timeout` but don't
+# yet (b/597669269). Remove an entry when its method gets `timeout`; don't add
+# new entries.
+_MISSING_TIMEOUT_ALLOWLIST = frozenset(
+    {
+        "Adb.verify_supported",
+        "Fastboot.boot_to_fuchsia_mode",
+        "Fastboot.verify_supported",
+        "FfxImpl.verify_supported",
+        "FuchsiaController.connect_device_proxy",
+        "FuchsiaController.verify_supported",
+        "PowerSwitch.power_off",
+        "PowerSwitch.power_on",
+        "PowerSwitchUsingDmc.power_off",
+        "PowerSwitchUsingDmc.power_on",
+        "PowerSwitchUsingPdu.power_off",
+        "PowerSwitchUsingPdu.power_on",
+        "PowerSwitchUsingSynaccess.power_off",
+        "PowerSwitchUsingSynaccess.power_on",
+        "Serial.send_and_recv",
+        "Serial.verify_supported",
+        "Transport.verify_supported",
+        "UsbPowerHub.power_off",
+        "UsbPowerHub.power_off_for",
+        "UsbPowerHub.power_off_on",
+        "UsbPowerHub.power_on",
+        "UsbPowerHub.set_usb_role",
+        "UsbPowerHubUsingCableBreaker.power_off",
+        "UsbPowerHubUsingCableBreaker.power_off_for",
+        "UsbPowerHubUsingCableBreaker.power_on",
+        "UsbPowerHubUsingDmc.power_off",
+        "UsbPowerHubUsingDmc.power_on",
+        "UsbPowerHubUsingDmc.set_usb_role",
+    }
+)
+
+# Number of bare `raise HoneydewTimeoutError(...)` statements left per module
+# (b/597669269). Transports, affordances and auxiliary devices raise their own
+# `<Name>TimeoutError` instead. Lower a count when you migrate a raise site;
+# don't add new entries.
+_BARE_TIMEOUT_RAISE_ALLOWLIST = types.MappingProxyType(
+    {
+        "honeydew.transports.fastboot.fastboot": 5,
+        "honeydew.transports.serial.serial": 4,
+    }
+)
 
 
 def _module_name_for_parts(rel_parts: Sequence[str]) -> str | None:
@@ -90,6 +154,55 @@ def _load_honeydew_module_sources() -> Mapping[str, str]:
         )
         is not None
     }
+
+
+def _count_bare_timeout_raises(source: str) -> int:
+    count = 0
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Raise) or node.exc is None:
+            continue
+        exc = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+        if (
+            isinstance(exc, ast.Attribute)
+            and exc.attr == "HoneydewTimeoutError"
+        ) or (isinstance(exc, ast.Name) and exc.id == "HoneydewTimeoutError"):
+            count += 1
+    return count
+
+
+def _find_step_timeouts_without_domain_error(source: str) -> Sequence[int]:
+    """Returns lines of `step_timeout()` calls that may raise a bare timeout.
+
+    That is, calls without an `exception_type` keyword, or with
+    `exception_type=HoneydewTimeoutError`.
+    """
+    lines = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else None
+        if isinstance(func, ast.Name):
+            name = func.id
+        if name != "step_timeout":
+            continue
+        exception_type = next(
+            (kw.value for kw in node.keywords if kw.arg == "exception_type"),
+            None,
+        )
+        if (
+            exception_type is None
+            or (
+                isinstance(exception_type, ast.Attribute)
+                and exception_type.attr == "HoneydewTimeoutError"
+            )
+            or (
+                isinstance(exception_type, ast.Name)
+                and exception_type.id == "HoneydewTimeoutError"
+            )
+        ):
+            lines.append(node.lineno)
+    return sorted(lines)
 
 
 class ArchitectureTests(unittest.TestCase):
@@ -800,6 +913,145 @@ class ArchitectureTests(unittest.TestCase):
                                 "check_connection() and must not define unused "
                                 f"connection error(s): {[c.__name__ for c in conn_errors]}.",
                             )
+
+    def test_host_target_methods_take_timeout(self) -> None:
+        """Verifies public transport and auxiliary device methods take a `timeout` argument."""
+        scoped_bases = (
+            transport_module.Transport,
+            power_switch.PowerSwitch,
+            usb_power_hub.UsbPowerHub,
+        )
+        methods: set[str] = set()
+        missing: set[str] = set()
+        for pkg, prefix in (
+            (auxiliary_devices, "honeydew.auxiliary_devices."),
+            (transports, "honeydew.transports."),
+        ):
+            for _, module_name, _ in pkgutil.walk_packages(
+                pkg.__path__, prefix
+            ):
+                parts = module_name.split(".")
+                if "tests" in parts or "fidl_servers" in parts:
+                    continue
+                module = importlib.import_module(module_name)
+                for _, cls in inspect.getmembers(module, inspect.isclass):
+                    if cls.__module__ != module_name or not issubclass(
+                        cls, scoped_bases
+                    ):
+                        continue
+                    for name, attr in vars(cls).items():
+                        # Properties and static/class methods aren't plain
+                        # functions in the class dict, so they're skipped.
+                        if (
+                            name.startswith("_")
+                            or name in _NO_TIMEOUT_METHODS
+                            or not inspect.isfunction(attr)
+                        ):
+                            continue
+                        qualname = f"{cls.__qualname__}.{name}"
+                        methods.add(qualname)
+                        if "timeout" not in inspect.signature(attr).parameters:
+                            missing.add(qualname)
+        self.assertIn("Adb.run", methods)
+
+        violations = sorted(missing - _MISSING_TIMEOUT_ALLOWLIST)
+        self.assertSequenceEqual(
+            violations,
+            [],
+            "Public transport and auxiliary device methods must take a "
+            f"`timeout` argument (b/597669269): {violations}. Host-only "
+            "methods that never wait on a device go in _NO_TIMEOUT_METHODS.",
+        )
+        stale_allowlist = sorted(_MISSING_TIMEOUT_ALLOWLIST - missing)
+        self.assertSequenceEqual(
+            stale_allowlist,
+            [],
+            f"These methods take `timeout` now (or were removed): "
+            f"{stale_allowlist}. Remove them from _MISSING_TIMEOUT_ALLOWLIST.",
+        )
+
+    def test_no_bare_honeydew_timeout_error(self) -> None:
+        """Verifies transports, affordances and auxiliary devices raise their own timeout errors."""
+        module_sources = _load_honeydew_module_sources()
+        counts = {
+            module_name: count
+            for module_name, source in module_sources.items()
+            if module_name.startswith(
+                (
+                    "honeydew.affordances.",
+                    "honeydew.auxiliary_devices.",
+                    "honeydew.transports.",
+                )
+            )
+            and (count := _count_bare_timeout_raises(source))
+        }
+        self.assertDictEqual(
+            counts,
+            dict(_BARE_TIMEOUT_RAISE_ALLOWLIST),
+            "Transports, affordances and auxiliary devices must raise their "
+            "own `<Name>TimeoutError` (a HoneydewTimeoutError subclass), not "
+            "a bare HoneydewTimeoutError (b/597669269). If you removed raise "
+            "sites, lower the count in _BARE_TIMEOUT_RAISE_ALLOWLIST.",
+        )
+
+    def test_step_timeout_passes_domain_error(self) -> None:
+        """Verifies transports, affordances and auxiliary devices pass their own timeout error to step_timeout()."""
+        module_sources = _load_honeydew_module_sources()
+        violations = {
+            module_name: lines
+            for module_name, source in sorted(module_sources.items())
+            if module_name.startswith(
+                (
+                    "honeydew.affordances.",
+                    "honeydew.auxiliary_devices.",
+                    "honeydew.transports.",
+                )
+            )
+            and (lines := _find_step_timeouts_without_domain_error(source))
+        }
+        self.assertDictEqual(
+            violations,
+            {},
+            "Transports, affordances and auxiliary devices must pass their "
+            "own `<Name>TimeoutError` (or `<Transport>ConnectionError` inside "
+            "`check_connection()`) as `step_timeout(..., exception_type=...)` "
+            "so a bare HoneydewTimeoutError never escapes them "
+            f"(b/597669269). Calls by module and line: {violations}.",
+        )
+
+    def test_find_step_timeouts_without_domain_error(self) -> None:
+        """Verifies _find_step_timeouts_without_domain_error flags only bare step_timeout() calls."""
+        sample = textwrap.dedent(
+            """\
+            step_timeout(deadline)
+            deadline_lib.step_timeout(deadline, 5)
+            step_timeout(deadline, exception_type=errors.HoneydewTimeoutError)
+            step_timeout(deadline, exception_type=HoneydewTimeoutError)
+            step_timeout(deadline, exception_type=adb_errors.AdbTimeoutError)
+            step_timeout(deadline, 5, exception_type=FfxTimeoutError)
+            other_timeout(deadline)
+            """
+        )
+        self.assertSequenceEqual(
+            _find_step_timeouts_without_domain_error(sample), [1, 2, 3, 4]
+        )
+
+    def test_count_bare_timeout_raises(self) -> None:
+        """Verifies _count_bare_timeout_raises finds bare raises only."""
+        sample = textwrap.dedent(
+            """\
+            try:
+                pass
+            except errors.HoneydewTimeoutError:
+                raise
+            raise errors.HoneydewTimeoutError("a")
+            raise HoneydewTimeoutError("b") from err
+            raise errors.HoneydewTimeoutError
+            raise fastboot_errors.FastbootTimeoutError("c")
+            error_type = errors.HoneydewTimeoutError
+            """
+        )
+        self.assertEqual(_count_bare_timeout_raises(sample), 3)
 
 
 if __name__ == "__main__":
