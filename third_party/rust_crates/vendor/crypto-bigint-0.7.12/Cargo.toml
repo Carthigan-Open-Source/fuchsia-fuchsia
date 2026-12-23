@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.87"
 name = "crypto-bigint"
-version = "0.7.11"
+version = "0.7.12"
 authors = ["RustCrypto Developers"]
 build = false
 exclude = [
