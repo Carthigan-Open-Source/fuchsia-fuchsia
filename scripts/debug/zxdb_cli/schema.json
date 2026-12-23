@@ -2,11 +2,11 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "zxdb-cli Protocol Schema",
     "description": "JSON schema for requests and responses in the zxdb-cli UDS protocol",
-    "version": 24,
+    "version": 25,
     "requests": {
         "$defs": {
             "AspaceRequest": {
-                "description": "Request the virtual address space map for a target process.",
+                "description": "Request address space regions for a process.",
                 "properties": {
                     "command": {
                         "const": "aspace",
@@ -2007,93 +2007,64 @@
                 "additionalProperties": false,
                 "description": "Information about a mapped VMAR or VMO region in the target process.",
                 "properties": {
-                    "start": {
-                        "title": "Start",
-                        "type": "string"
-                    },
-                    "end": {
-                        "title": "End",
-                        "type": "string"
-                    },
-                    "prot": {
-                        "title": "Prot",
-                        "type": "string"
-                    },
-                    "size": {
-                        "title": "Size",
-                        "type": "string"
-                    },
-                    "vmo_koid": {
-                        "anyOf": [
-                            {
-                                "type": "integer"
-                            },
-                            {
-                                "type": "null"
-                            }
-                        ],
-                        "default": null,
-                        "title": "Vmo Koid"
-                    },
-                    "vmo_offset": {
-                        "anyOf": [
-                            {
-                                "type": "string"
-                            },
-                            {
-                                "type": "null"
-                            }
-                        ],
-                        "default": null,
-                        "title": "Vmo Offset"
-                    },
-                    "committed_pages": {
-                        "anyOf": [
-                            {
-                                "type": "integer"
-                            },
-                            {
-                                "type": "null"
-                            }
-                        ],
-                        "default": null,
-                        "title": "Committed Pages"
-                    },
                     "name": {
                         "title": "Name",
                         "type": "string"
                     },
+                    "base": {
+                        "title": "Base",
+                        "type": "string"
+                    },
+                    "size": {
+                        "title": "Size",
+                        "type": "integer"
+                    },
                     "depth": {
-                        "default": 0,
                         "title": "Depth",
+                        "type": "integer"
+                    },
+                    "mmu_flags": {
+                        "title": "Mmu Flags",
+                        "type": "string"
+                    },
+                    "vmo_koid": {
+                        "default": 0,
+                        "title": "Vmo Koid",
+                        "type": "integer"
+                    },
+                    "vmo_offset": {
+                        "default": 0,
+                        "title": "Vmo Offset",
+                        "type": "integer"
+                    },
+                    "committed_pages": {
+                        "default": 0,
+                        "title": "Committed Pages",
+                        "type": "integer"
+                    },
+                    "committed_bytes": {
+                        "default": 0,
+                        "title": "Committed Bytes",
                         "type": "integer"
                     }
                 },
                 "required": [
-                    "start",
-                    "end",
-                    "prot",
+                    "name",
+                    "base",
                     "size",
-                    "name"
+                    "depth",
+                    "mmu_flags"
                 ],
                 "title": "AddressRegionEntry",
                 "type": "object"
             },
             "AspaceResponse": {
                 "additionalProperties": false,
-                "description": "Structured response for the aspace command.",
+                "description": "Response containing address space regions for a process.",
                 "properties": {
-                    "pid": {
-                        "anyOf": [
-                            {
-                                "type": "integer"
-                            },
-                            {
-                                "type": "null"
-                            }
-                        ],
-                        "default": null,
-                        "title": "Pid"
+                    "process_id": {
+                        "title": "Process Id",
+                        "type": "integer"
                     },
                     "regions": {
                         "items": {
@@ -2101,56 +2072,11 @@
                         },
                         "title": "Regions",
                         "type": "array"
-                    },
-                    "page_size": {
-                        "anyOf": [
-                            {
-                                "type": "integer"
-                            },
-                            {
-                                "type": "null"
-                            }
-                        ],
-                        "default": null,
-                        "title": "Page Size"
-                    },
-                    "total_mapped_bytes": {
-                        "anyOf": [
-                            {
-                                "type": "integer"
-                            },
-                            {
-                                "type": "null"
-                            }
-                        ],
-                        "default": null,
-                        "title": "Total Mapped Bytes"
-                    },
-                    "total_committed_pages": {
-                        "anyOf": [
-                            {
-                                "type": "integer"
-                            },
-                            {
-                                "type": "null"
-                            }
-                        ],
-                        "default": null,
-                        "title": "Total Committed Pages"
-                    },
-                    "total_committed_bytes": {
-                        "anyOf": [
-                            {
-                                "type": "integer"
-                            },
-                            {
-                                "type": "null"
-                            }
-                        ],
-                        "default": null,
-                        "title": "Total Committed Bytes"
                     }
                 },
+                "required": [
+                    "process_id"
+                ],
                 "title": "AspaceResponse",
                 "type": "object"
             },

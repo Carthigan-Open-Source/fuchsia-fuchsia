@@ -8,10 +8,17 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from daemon.daemon import Daemon
 from daemon.tests.helpers import DaemonTestCase
+from pydap.client import DapError
 from shared.protocol.aspace import AspaceRequest, AspaceResponse
 from shared.protocol.handles import HandlesRequest, HandlesResponse
 from shared.protocol.mem_read import MemReadRequest, MemReadResponse
 from shared.protocol.modules import ModulesRequest, ModulesResponse
+from zxdb_dap import (
+    ZxdbAddressRegion,
+    ZxdbAspaceArguments,
+    ZxdbAspaceResponse,
+    ZxdbAspaceResponseBody,
+)
 
 
 class TestProcessInspectionHandlers(DaemonTestCase):
@@ -75,33 +82,6 @@ class TestProcessInspectionHandlers(DaemonTestCase):
                         "    Symbols loaded: Yes\n"
                     )
                 )
-            elif cmd in (
-                "process 1 aspace",
-                "process 1 aspace -- 0x954e4000",
-            ):
-                resp.body = Mock(
-                    output=(
-                        "          Start              End  Prot   Size    "
-                        " Koid  Offset  Cmt.Pgs  Name\n"
-                        "      0x200000    0x80000000000  ---   128T      "
-                        "                       proc-vmar\n"
-                        "    0x954e4000       0x954e8000  rw-    16K    "
-                        " 4242     0x0        4      mmio-xhci\n"
-                        "\n"
-                        "              Page size: 4096\n"
-                        "     Total mapped bytes: 16384\n"
-                        "  Total committed pages: 4 = 16384 bytes\n"
-                    )
-                )
-            elif cmd == "process 2 aspace -- 0x50010000000 - 0x1000":
-                resp.body = Mock(
-                    output=(
-                        "          Start              End  Prot   Size    "
-                        " Koid  Offset  Cmt.Pgs  Name\n"
-                        " 0x5000ffff000    0x50010000000  r--     4K    "
-                        " 7777     0x0        1      other-vmo\n"
-                    )
-                )
             elif cmd == "process 1 handle -x":
                 resp.body = Mock(
                     output=(
@@ -163,6 +143,58 @@ class TestProcessInspectionHandlers(DaemonTestCase):
             side_effect=console_side_effect
         )
 
+        async def aspace_side_effect(
+            args: ZxdbAspaceArguments,
+        ) -> ZxdbAspaceResponse:
+            regions: list[ZxdbAddressRegion]
+            if args.process_id == 48291:
+                regions = [
+                    ZxdbAddressRegion(
+                        name="proc-vmar",
+                        base=0x200000,
+                        size=0x7FFFFFFFFFE00000,
+                        depth=0,
+                        mmu_flags="---",
+                    ),
+                    ZxdbAddressRegion(
+                        name="mmio-xhci",
+                        base=0x954E4000,
+                        size=16384,
+                        depth=1,
+                        mmu_flags="rw-",
+                        vmo_koid=4242,
+                        vmo_offset=0,
+                        committed_pages=4,
+                        committed_bytes=16384,
+                    ),
+                ]
+            elif args.process_id == 99999:
+                regions = [
+                    ZxdbAddressRegion(
+                        name="other-vmo",
+                        base=0x5000FFFF000,
+                        size=4096,
+                        depth=1,
+                        mmu_flags="r--",
+                        vmo_koid=7777,
+                        vmo_offset=0,
+                        committed_pages=1,
+                        committed_bytes=4096,
+                    ),
+                ]
+            else:
+                regions = []
+            return ZxdbAspaceResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.Aspace",
+                body=ZxdbAspaceResponseBody(regions=regions),
+            )
+
+        mock_dap_client.zxdb_aspace = AsyncMock(side_effect=aspace_side_effect)
+
         # 1. modules
         mod_resp = await daemon.registry.handle(
             "modules", ModulesRequest(filter="xhci")
@@ -185,12 +217,13 @@ class TestProcessInspectionHandlers(DaemonTestCase):
         )
         self.assertTrue(as_resp.success)
         assert isinstance(as_resp.body, AspaceResponse)
-        self.assertEqual(as_resp.body.page_size, 4096)
+        self.assertEqual(as_resp.body.process_id, 48291)
         self.assertEqual(len(as_resp.body.regions), 1)
         r0 = as_resp.body.regions[0]
         self.assertEqual(r0.name, "mmio-xhci")
         self.assertEqual(r0.vmo_koid, 4242)
         self.assertEqual(r0.committed_pages, 4)
+        self.assertEqual(r0.committed_bytes, 16384)
 
         # 3. handles with type filter and detail=True
         h_resp = await daemon.registry.handle(
@@ -262,11 +295,11 @@ class TestProcessInspectionHandlers(DaemonTestCase):
 
         as2_resp = await daemon.registry.handle(
             "aspace",
-            AspaceRequest(pid=99999, address="0x50010000000 - 0x1000"),
+            AspaceRequest(pid=99999, address="0x5000ffff000"),
         )
         self.assertTrue(as2_resp.success)
         assert isinstance(as2_resp.body, AspaceResponse)
-        self.assertEqual(as2_resp.body.pid, 99999)
+        self.assertEqual(as2_resp.body.process_id, 99999)
         self.assertEqual(len(as2_resp.body.regions), 1)
         self.assertEqual(as2_resp.body.regions[0].name, "other-vmo")
 
@@ -291,7 +324,6 @@ class TestProcessInspectionHandlers(DaemonTestCase):
             [
                 "process 2 libs",
                 "process 2 sym-stat",
-                "process 2 aspace -- 0x50010000000 - 0x1000",
                 "process 2 handle -x",
                 "process 2 mem-read --size=8 -- $rsp - 8",
             ],
@@ -318,6 +350,267 @@ class TestProcessInspectionHandlers(DaemonTestCase):
             bad_frame_resp.message,
             "thread_id is required when specifying a non-zero frame_index",
         )
+
+
+class TestAspaceHandler(DaemonTestCase):
+    def _create_daemon(
+        self, connected: bool = True, with_process: bool = True
+    ) -> Daemon:
+        daemon = Daemon(port=15678)
+        daemon.zxdb_writer = Mock() if connected else None
+        if with_process:
+            daemon.get_or_create_process(1001, name="proc1")
+        return daemon
+
+    def test_aspace_registration(self) -> None:
+        daemon = Daemon(port=15678)
+        self.assertIn("aspace", daemon.registry.handlers)
+
+    async def test_handle_aspace_not_connected(self) -> None:
+        daemon = self._create_daemon(connected=False, with_process=False)
+        resp = await daemon.registry.handle("aspace", AspaceRequest())
+        self.assertFalse(resp.success)
+        self.assertIn("Not connected to zxdb DAP server", resp.message or "")
+
+    async def test_handle_aspace_no_processes(self) -> None:
+        daemon = self._create_daemon(with_process=False)
+        resp = await daemon.registry.handle("aspace", AspaceRequest())
+        self.assertFalse(resp.success)
+        self.assertIn("No active processes found", resp.message or "")
+
+    async def test_handle_aspace_ambiguous_processes(self) -> None:
+        daemon = self._create_daemon()
+        daemon.get_or_create_process(1002, name="proc2")
+        resp = await daemon.registry.handle("aspace", AspaceRequest())
+        self.assertFalse(resp.success)
+        self.assertIn(
+            "Multiple processes active; please specify a PID with --pid / -p",
+            resp.message or "",
+        )
+
+    async def test_handle_aspace_pid_not_found(self) -> None:
+        daemon = self._create_daemon()
+        resp = await daemon.registry.handle("aspace", AspaceRequest(pid=9999))
+        self.assertFalse(resp.success)
+        self.assertIn("Process 9999 not found", resp.message or "")
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_aspace_success_explicit_pid_and_address(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._create_daemon()
+
+        mock_dap_client.zxdb_aspace = AsyncMock(
+            return_value=ZxdbAspaceResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.Aspace",
+                body=ZxdbAspaceResponseBody(
+                    regions=[
+                        ZxdbAddressRegion(
+                            name="zero-region",
+                            base=0,
+                            size=0x1000,
+                            depth=1,
+                            mmu_flags="r--",
+                        ),
+                        ZxdbAddressRegion(
+                            name="blob-123",
+                            base=0x10002000,
+                            size=0x4000,
+                            depth=2,
+                            mmu_flags="r-x",
+                            vmo_koid=5555,
+                            vmo_offset=0x1000,
+                            committed_pages=4,
+                            committed_bytes=16384,
+                        ),
+                        ZxdbAddressRegion(
+                            name="high-kernel",
+                            base=-(1 << 63) + 0x2000,
+                            size=0x1000,
+                            depth=2,
+                            mmu_flags="r--",
+                        ),
+                    ]
+                ),
+            )
+        )
+
+        resp = await daemon.registry.handle(
+            "aspace", AspaceRequest(pid=1001, address="0x10003000")
+        )
+        self.assertTrue(resp.success)
+        mock_dap_client.zxdb_aspace.assert_called_once_with(
+            ZxdbAspaceArguments(process_id=1001, address=0x10003000)
+        )
+        self.assertIsNotNone(resp.body)
+        assert isinstance(resp.body, AspaceResponse)
+        self.assertEqual(resp.body.process_id, 1001)
+        self.assertEqual(len(resp.body.regions), 3)
+        self.assertEqual(resp.body.regions[0].base, "0x0")
+        self.assertEqual(resp.body.regions[1].name, "blob-123")
+        self.assertEqual(resp.body.regions[1].base, "0x10002000")
+        self.assertEqual(resp.body.regions[1].committed_bytes, 16384)
+        self.assertEqual(resp.body.regions[2].base, "0x8000000000002000")
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_aspace_address_parsing_and_bounds(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._create_daemon()
+
+        mock_dap_client.zxdb_aspace = AsyncMock(
+            return_value=ZxdbAspaceResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.Aspace",
+                body=ZxdbAspaceResponseBody(regions=[]),
+            )
+        )
+
+        max_int64 = (1 << 63) - 1
+        for raw_addr, expected_int in (
+            ("0", 0),
+            ("0x0", 0),
+            ("0X0", 0),
+            ("4096", 4096),
+            ("0x1000", 0x1000),
+            ("0X1000", 0x1000),
+            (str(max_int64), max_int64),
+            ("0x7fffffffffffffff", max_int64),
+        ):
+            mock_dap_client.zxdb_aspace.reset_mock()
+            resp = await daemon.registry.handle(
+                "aspace", AspaceRequest(pid=1001, address=raw_addr)
+            )
+            self.assertTrue(resp.success, raw_addr)
+            mock_dap_client.zxdb_aspace.assert_called_once_with(
+                ZxdbAspaceArguments(process_id=1001, address=expected_int)
+            )
+
+        # Unsigned 64-bit values >= 2^63 exceed signed 64-bit DAP bounds.
+        for oob_addr in ("0x8000000000000000", str(1 << 63)):
+            mock_dap_client.zxdb_aspace.reset_mock()
+            resp = await daemon.registry.handle(
+                "aspace", AspaceRequest(pid=1001, address=oob_addr)
+            )
+            self.assertFalse(resp.success, oob_addr)
+            self.assertIn("signed 64-bit", resp.message or "", oob_addr)
+            mock_dap_client.zxdb_aspace.assert_not_called()
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_aspace_success_default_single_process(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._create_daemon()
+
+        mock_dap_client.zxdb_aspace = AsyncMock(
+            return_value=ZxdbAspaceResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.Aspace",
+                body=ZxdbAspaceResponseBody(regions=[]),
+            )
+        )
+
+        resp = await daemon.registry.handle("aspace", AspaceRequest())
+        self.assertTrue(resp.success)
+        mock_dap_client.zxdb_aspace.assert_called_once_with(
+            ZxdbAspaceArguments(process_id=1001, address=None)
+        )
+        assert isinstance(resp.body, AspaceResponse)
+        self.assertEqual(resp.body.process_id, 1001)
+        self.assertEqual(resp.body.regions, [])
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_aspace_filter_excludes_zero_vmo_koid(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._create_daemon()
+
+        mock_dap_client.zxdb_aspace = AsyncMock(
+            return_value=ZxdbAspaceResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.Aspace",
+                body=ZxdbAspaceResponseBody(
+                    regions=[
+                        ZxdbAddressRegion(
+                            name="root-vmar",
+                            base=0x1000,
+                            size=0x10000,
+                            depth=0,
+                            mmu_flags="---",
+                            vmo_koid=0,
+                        ),
+                        ZxdbAddressRegion(
+                            name="mapped-vmo",
+                            base=0x2000,
+                            size=0x1000,
+                            depth=1,
+                            mmu_flags="r--",
+                            vmo_koid=1050,
+                        ),
+                    ]
+                ),
+            )
+        )
+
+        resp = await daemon.registry.handle(
+            "aspace", AspaceRequest(pid=1001, filter="0")
+        )
+        self.assertTrue(resp.success)
+        assert isinstance(resp.body, AspaceResponse)
+        self.assertEqual(len(resp.body.regions), 1)
+        self.assertEqual(resp.body.regions[0].name, "mapped-vmo")
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_aspace_unsuccessful_response(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._create_daemon()
+        mock_dap_client.zxdb_aspace = AsyncMock(
+            return_value=ZxdbAspaceResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=False,
+                command="zxdb.Aspace",
+                message="Process not found",
+            )
+        )
+
+        resp = await daemon.registry.handle("aspace", AspaceRequest(pid=1001))
+        self.assertFalse(resp.success)
+        self.assertEqual(resp.message, "Process not found")
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_aspace_dap_error(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._create_daemon()
+        mock_dap_client.zxdb_aspace = AsyncMock(
+            side_effect=DapError("DAP request zxdb.Aspace failed")
+        )
+
+        resp = await daemon.registry.handle("aspace", AspaceRequest(pid=1001))
+        self.assertFalse(resp.success)
+        self.assertIn("Failed to get address space", resp.message or "")
 
 
 if __name__ == "__main__":

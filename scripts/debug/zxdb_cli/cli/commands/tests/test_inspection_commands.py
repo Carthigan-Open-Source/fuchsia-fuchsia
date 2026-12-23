@@ -433,13 +433,120 @@ class TestInspectionCommands(CLITestCase):
     async def test_json_option_async_backtrace(self, mock_send: Mock) -> None:
         mock_send.return_value = 0
         exit_code = await main(
-            [
-                "--json",
-                '{"command": "async-backtrace", "pid": 1234}',
-            ]
+            ["--json", '{"command": "async-backtrace", "pid": 1234}']
         )
         self.assertEqual(exit_code, 0)
         mock_send.assert_called_once_with(AsyncBacktraceRequest(pid=1234))
+
+    @patch("cli.cli.send_command")
+    async def test_aspace_command_default(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(["aspace"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(AspaceRequest(pid=None, address=None))
+
+    @patch("cli.cli.send_command")
+    async def test_aspace_command_with_pid_and_address(
+        self, mock_send: Mock
+    ) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(["aspace", "0x1000", "-p", "1234"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            AspaceRequest(pid=1234, address="0x1000")
+        )
+
+        mock_send.reset_mock()
+        exit_code = await main(["aspace", "4096", "--pid", "5678"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            AspaceRequest(pid=5678, address="4096")
+        )
+
+        mock_send.reset_mock()
+        exit_code = await main(["aspace", "0", "-p", "1234"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(AspaceRequest(pid=1234, address="0"))
+
+        mock_send.reset_mock()
+        exit_code = await main(["aspace", "0xffffffff80000000", "-p", "1234"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            AspaceRequest(pid=1234, address="0xffffffff80000000")
+        )
+
+        # -a / --address is not accepted; only positional address is supported.
+        mock_send.reset_mock()
+        with contextlib.redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                await main(["aspace", "--address", "0x1000"])
+        mock_send.assert_not_called()
+
+        for bad_args in (
+            ["aspace", "0x10000000000000000"],
+            ["aspace", "not_an_addr"],
+        ):
+            mock_send.reset_mock()
+            stderr = StringIO()
+            with contextlib.redirect_stderr(stderr):
+                exit_code = await main(bad_args)
+            self.assertEqual(exit_code, 1)
+            mock_send.assert_not_called()
+
+    @patch("cli.cli.send_command")
+    async def test_aspace_command_alias(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(["as", "-p", "1234"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(AspaceRequest(pid=1234, address=None))
+
+    @patch("cli.cli.send_command")
+    async def test_json_option_aspace(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(
+            [
+                "--json",
+                '{"command": "aspace", "pid": 1234, "address": "0x1000"}',
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            AspaceRequest(pid=1234, address="0x1000")
+        )
+
+        mock_send.reset_mock()
+        exit_code = await main(
+            [
+                "--json",
+                '{"command": "aspace", "pid": 1234, "address": "0x0"}',
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            AspaceRequest(pid=1234, address="0x0")
+        )
+
+        mock_send.reset_mock()
+        exit_code = await main(
+            [
+                "--json",
+                '{"command": "as", "pid": 1234}',
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(AspaceRequest(pid=1234))
+
+        # Integer address in JSON is rejected.
+        mock_send.reset_mock()
+        with contextlib.redirect_stderr(StringIO()):
+            exit_code = await main(
+                [
+                    "--json",
+                    '{"command": "aspace", "pid": 1234, "address": 4096}',
+                ]
+            )
+        self.assertEqual(exit_code, 1)
+        mock_send.assert_not_called()
 
     @patch("cli.cli.send_command")
     async def test_process_inspection_commands(self, mock_send: Mock) -> None:
