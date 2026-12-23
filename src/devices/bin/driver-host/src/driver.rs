@@ -86,6 +86,10 @@ struct DriverInner {
     // (e.g. if a power transition fails).
     internal_stop_tx: Option<oneshot::Sender<()>>,
 
+    // Set once `signal_shutdown_fallbacks` fires after a power transition or lease failure so a
+    // concurrent `Stop` winning selection over `internal_stop_rx` does not wait on a dead runner.
+    internal_stop_signaled: bool,
+
     // Whether a `Driver.Suspend` or `Driver.Resume` call is in flight or draining for stop.
     power_hook_state: PowerHookState,
 
@@ -123,6 +127,7 @@ impl DriverInner {
             stop_requested: false,
             resume_sender: None,
             internal_stop_tx: None,
+            internal_stop_signaled: false,
             power_hook_state: PowerHookState::Idle,
             power_element_runner_task: None,
             resume_requester: None,
@@ -773,6 +778,7 @@ mod tests {
                 stop_requested: false,
                 resume_sender: None,
                 internal_stop_tx: None,
+                internal_stop_signaled: false,
                 power_hook_state: PowerHookState::Idle,
                 power_element_runner_task: None,
                 resume_requester: None,

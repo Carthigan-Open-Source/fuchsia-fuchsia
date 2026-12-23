@@ -38,6 +38,13 @@ pub fn prepare_stop(driver: &Arc<Driver>, resume_sender: oneshot::Sender<()>) {
     // (if its suspended) before we can stop the driver.
     let mut inner = driver.inner.lock();
     inner.stop_requested = true;
+    if inner.internal_stop_signaled {
+        // A power transition or lease request already failed and signaled an internal
+        // stop; drop `resume_sender` so the termination watcher proceeds directly to
+        // resuming dispatchers and stopping the driver instead of waiting on an exited
+        // runner.
+        return;
+    }
     match inner.power_state {
         DriverPowerState::Resumed => return,
         DriverPowerState::ResumeRequested => {
@@ -220,6 +227,12 @@ impl Driver {
     // with the power broker to unblock driver shutdown.
     fn signal_shutdown_fallbacks(&self) {
         let mut inner = self.inner.lock();
+        Self::signal_shutdown_fallbacks_locked(&mut inner);
+    }
+
+    fn signal_shutdown_fallbacks_locked(inner: &mut DriverInner) {
+        inner.stop_requested = true;
+        inner.internal_stop_signaled = true;
         if let Some(sender) = inner.resume_sender.take() {
             sender.send(()).ok();
         }
@@ -243,14 +256,8 @@ impl Driver {
 
             inner.power_state = DriverPowerState::SuspendRequested;
         }
-        if self.suspend_driver(client).await.is_err() {
-            self.signal_shutdown_fallbacks();
-            return Err(());
-        }
-        {
-            let mut inner = self.inner.lock();
-            inner.power_state = DriverPowerState::Suspended;
-        }
+        self.suspend_driver(client).await?;
+        self.inner.lock().power_state = DriverPowerState::Suspended;
         Ok(())
     }
 
@@ -274,21 +281,16 @@ impl Driver {
         };
 
         let _hook_guard = PowerHookGuard(self);
-        if self.resume_driver(client, lease).await.is_err() {
-            self.signal_shutdown_fallbacks();
+        self.resume_driver(client, lease).await?;
+
+        let mut inner = self.inner.lock();
+        if inner.power_hook_state == PowerHookState::Draining {
             return Err(());
         }
-
-        {
-            let mut inner = self.inner.lock();
-            if inner.power_hook_state == PowerHookState::Draining {
-                return Err(());
-            }
-            inner.power_hook_state = PowerHookState::Idle;
-            inner.power_state = DriverPowerState::Resumed;
-            if let Some(sender) = inner.resume_sender.take() {
-                sender.send(()).ok();
-            }
+        inner.power_hook_state = PowerHookState::Idle;
+        inner.power_state = DriverPowerState::Resumed;
+        if let Some(sender) = inner.resume_sender.take() {
+            sender.send(()).ok();
         }
         Ok(())
     }
@@ -341,6 +343,16 @@ impl Driver {
                                 e
                             );
                         }
+                    }
+                }
+
+                // Any exit of the runner while not `Resumed` (failed suspend/resume, `SetLevel(0)`
+                // rejected after `Stop`, peer-closed stream, FIDL error, or unknown method) leaves
+                // nothing to drive the driver back to `Resumed`, so unblock shutdown.
+                if let Some(driver) = weak_self.upgrade() {
+                    let mut inner = driver.inner.lock();
+                    if inner.power_state != DriverPowerState::Resumed {
+                        Self::signal_shutdown_fallbacks_locked(&mut inner);
                     }
                 }
             })
@@ -1052,5 +1064,126 @@ mod tests {
         );
 
         shutdown_test_driver(driver, fuchsia_async::Scope::new()).await;
+    }
+
+    // When the power element runner exits while non-`Resumed` (failed suspend/resume,
+    // `SetLevel(0)` after `Stop`, or closed `ElementRunner` stream) or a lease request fails,
+    // shutdown fallbacks must unblock both an already-parked `Stop` and a subsequent `Stop`.
+    #[fuchsia::test]
+    async fn stop_after_failed_power_transition_does_not_hang() {
+        let env = fdf_env::Environment::start(0).unwrap();
+
+        let start_runner = |initial_state| {
+            let (driver, power_broker) = create_test_driver(&env);
+            let client = create_driver_client(&driver);
+            let scope = fuchsia_async::Scope::new();
+            let (internal_stop_tx, internal_stop_rx) = oneshot::channel();
+            {
+                let mut inner = driver.inner.lock();
+                inner.internal_stop_tx = Some(internal_stop_tx);
+                inner.power_state = initial_state;
+            }
+            start_power_element_runner(&driver, client, &scope);
+            let runner_task = driver.inner.lock().power_element_runner_task.take().unwrap();
+            (driver, power_broker, scope, internal_stop_rx, runner_task)
+        };
+
+        let assert_immediate_stop = |driver: &Arc<Driver>, msg: &str| {
+            let (resume_sender, resume_receiver) = oneshot::channel();
+            assert!(Driver::handle_stop_request(Arc::downgrade(driver), resume_sender));
+            assert!(resume_receiver.now_or_never().is_some(), "{msg}");
+            let inner = driver.inner.lock();
+            assert!(inner.resume_sender.is_none());
+            assert!(inner.stop_lease.is_none());
+        };
+
+        // 1. Failed suspend in the runner leaves `power_state == SuspendRequested`.
+        {
+            let (driver, pb, scope, stop_rx, runner_task) = start_runner(DriverPowerState::Resumed);
+            assert!(pb.runner.set_level(0).await.is_err());
+            runner_task.await;
+            assert!(stop_rx.now_or_never().is_some());
+            assert_eq!(driver.inner.lock().power_state, DriverPowerState::SuspendRequested);
+            assert_immediate_stop(
+                &driver,
+                "Stop hung waiting on exited runner after failed suspend",
+            );
+            shutdown_test_driver(driver, scope).await;
+        }
+
+        // 2. Failed resume in the runner leaves `power_state == ResumeRequested`.
+        {
+            let (driver, pb, scope, stop_rx, runner_task) =
+                start_runner(DriverPowerState::Suspended);
+            assert!(pb.runner.set_level(1).await.is_err());
+            runner_task.await;
+            assert!(stop_rx.now_or_never().is_some());
+            assert_eq!(driver.inner.lock().power_state, DriverPowerState::ResumeRequested);
+            assert_immediate_stop(
+                &driver,
+                "Stop hung waiting on exited runner after failed resume",
+            );
+            shutdown_test_driver(driver, scope).await;
+        }
+
+        // 3. Failed `acquire_power_lease` leaves `power_state == Suspended`. Before
+        // `run_termination_watcher` wakes on `stop_rx`, `stop_requested` must already be set so
+        // concurrent `request_power_lease()` calls and `SetLevel(0)` transitions are rejected.
+        {
+            let (driver, mut pb, scope, stop_rx, runner_task) =
+                start_runner(DriverPowerState::Suspended);
+            driver.request_power_lease();
+            pb.expect_lease_err(LeaseError::Internal).await;
+            stop_rx.await.expect("internal stop not signaled after lease failure");
+
+            assert!(driver.inner.lock().stop_requested);
+            driver.inner.lock().active_lease = None;
+            driver.request_power_lease();
+            assert!(driver.inner.lock().active_lease.is_none());
+            assert!(pb.runner.set_level(0).await.is_err());
+            runner_task.await;
+
+            assert_immediate_stop(&driver, "Stop hung waiting after failed lease request");
+            shutdown_test_driver(driver, scope).await;
+        }
+
+        // 4a & 5. While `Suspended` with a parked `Stop` waiting on `resume_receiver`, both
+        // closing `ElementRunner` and sending `SetLevel(0)` exit the runner and unblock `Stop`.
+        for (send_suspend, msg) in [
+            (false, "Stop hung waiting after ElementRunner stream closed while suspended"),
+            (true, "Stop hung waiting after SetLevel(0) exited runner while suspended"),
+        ] {
+            let (driver, mut pb, scope, stop_rx, runner_task) =
+                start_runner(DriverPowerState::Suspended);
+            let (resume_sender, mut resume_receiver) = oneshot::channel();
+            assert!(Driver::handle_stop_request(Arc::downgrade(&driver), resume_sender));
+            pb.expect_lease().await;
+            assert!((&mut resume_receiver).now_or_never().is_none());
+
+            if send_suspend {
+                assert!(pb.runner.set_level(0).await.is_err());
+            } else {
+                drop(pb.runner);
+            }
+            runner_task.await;
+            assert!(resume_receiver.now_or_never().is_some(), "{msg}");
+            assert!(stop_rx.now_or_never().is_some());
+            assert!(driver.inner.lock().internal_stop_signaled);
+            shutdown_test_driver(driver, scope).await;
+        }
+
+        // 4b. `ElementRunner` closes while `Suspended` before `Stop` arrives.
+        {
+            let (driver, pb, scope, stop_rx, runner_task) =
+                start_runner(DriverPowerState::Suspended);
+            drop(pb.runner);
+            runner_task.await;
+            assert!(stop_rx.now_or_never().is_some());
+            assert_immediate_stop(
+                &driver,
+                "Stop hung waiting after ElementRunner stream closed before Stop",
+            );
+            shutdown_test_driver(driver, scope).await;
+        }
     }
 }
