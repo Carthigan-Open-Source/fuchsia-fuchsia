@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_inputs.gni")
+import("//build/bazel/bazel_test_suite.gni")
+import("//build/board.gni")
 import("//build/host.gni")
 import("//build/images/paths.gni")
 import("//build/sdk/sdk_host_tool.gni")
@@ -341,6 +343,25 @@ if (is_host) {
         "plugins:host_tests",
         "tools:host_tests",
       ]
+
+      # Bazel ffx_e2e_test() targets need assembly inputs, which are only
+      # available in builds with a board.
+      if (has_board) {
+        deps += [ ":bazel_e2e_tests" ]
+      }
+    }
+  }
+
+  if (is_linux && data_filesystem_format != "minfs" && has_board) {
+    # Bazel ffx_e2e_test() targets under //src/developer/ffx/plugins, which
+    # boot their own emulator.
+    bazel_test_suite("bazel_e2e_tests") {
+      tests = [ "//src/developer/ffx/plugins/..." ]
+      exclude_tests = [
+        # Device-bound Mobly test, routed via //src/developer:ffx_log_e2e_tests.
+        "//src/developer/ffx/plugins/log/tests/e2e:ffx_log_e2e_test",
+      ]
+      test_kinds = [ "e2e" ]
     }
   }
 }

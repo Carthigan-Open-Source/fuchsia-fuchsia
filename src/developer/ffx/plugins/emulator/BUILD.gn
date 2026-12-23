@@ -156,11 +156,6 @@ if (is_host) {
       "engines:tests",
     ]
   }
-
-  group("host_tests") {
-    testonly = true
-    deps = [ "tests:host_tests" ]
-  }
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
