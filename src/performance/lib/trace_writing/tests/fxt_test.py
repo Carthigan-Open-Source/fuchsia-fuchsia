@@ -334,6 +334,62 @@ class FxtTest(unittest.TestCase):
             with open(temp_path, "rb") as f:
                 self.assertEqual(f.read(), builder.to_bytes())
 
+    def test_add_blob_encoding_and_validation(self) -> None:
+        builder = fxt.Builder()
+        prefix_len = len(builder.to_bytes())
+        payload = b"\x01\x02\x03\x04\x05"
+        builder.add_blob(
+            name="perf", payload=payload, blob_type=fxt.BlobType.PERFETTO
+        )
+        data = builder.to_bytes()
+        # Magic + init = 24 bytes; blob record = header (8) + name (8) + payload (8).
+        self.assertEqual(len(data) - prefix_len, 24)
+        header = struct.unpack_from("<Q", data, prefix_len)[0]
+        self.assertEqual(header & 0xF, 5)  # BLOB_RECORD_TYPE
+        self.assertEqual((header >> 4) & 0xFFF, 3)  # 3 words
+        self.assertEqual((header >> 16) & 0xFFFF, 0x8000 | 4)  # inline "perf"
+        self.assertEqual((header >> 32) & 0x7FFF, len(payload))
+        self.assertEqual((header >> 48) & 0xFF, int(fxt.BlobType.PERFETTO))
+        self.assertEqual(
+            data[prefix_len + 8 : prefix_len + 16], b"perf\x00\x00\x00\x00"
+        )
+        self.assertEqual(
+            data[prefix_len + 16 : prefix_len + 24], payload + b"\x00\x00\x00"
+        )
+
+        with self.assertRaises(ValueError):
+            fxt.Builder().add_blob(name="", payload=b"x", blob_type=256)
+        with self.assertRaises(ValueError):
+            fxt.Builder().add_blob(name="", payload=b"x" * 32768)
+
+    def test_add_perfetto_blob_chunks_large_payloads(self) -> None:
+        builder = fxt.Builder()
+        prefix_len = len(builder.to_bytes())
+        payload = b"A" * 32_000 + b"B" * 10
+        builder.add_perfetto_blob(payload, name="prof")
+        data = builder.to_bytes()
+
+        # Walk the two blob records after the magic+init prefix.
+        offset = prefix_len
+        reassembled = bytearray()
+        records = 0
+        while offset < len(data):
+            header = struct.unpack_from("<Q", data, offset)[0]
+            self.assertEqual(header & 0xF, 5)
+            words = (header >> 4) & 0xFFF
+            name_len = (header >> 16) & 0x7FFF
+            payload_len = (header >> 32) & 0x7FFF
+            self.assertEqual((header >> 48) & 0xFF, int(fxt.BlobType.PERFETTO))
+            payload_start = offset + 8 + ((name_len + 7) & ~7)
+            reassembled.extend(
+                data[payload_start : payload_start + payload_len]
+            )
+            offset += words * 8
+            records += 1
+
+        self.assertEqual(records, 2)
+        self.assertEqual(bytes(reassembled), payload)
+
 
 if __name__ == "__main__":
     unittest.main()
