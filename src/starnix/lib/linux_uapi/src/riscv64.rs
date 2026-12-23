@@ -7424,6 +7424,7 @@ impl Default for fscrypt_remove_key_arg {
     }
 }
 #[repr(C)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout)]
 pub struct fscrypt_get_key_status_arg {
     pub key_spec: fscrypt_key_specifier,
     pub __reserved: [__u32; 6usize],
@@ -25216,6 +25217,7 @@ pub const FS_IOC_SET_ENCRYPTION_POLICY: __u32 = 2148296211;
 pub const FS_IOC_GET_ENCRYPTION_POLICY: __u32 = 1074554389;
 pub const FS_IOC_GET_ENCRYPTION_POLICY_EX: __u32 = 3221841430;
 pub const FS_IOC_REMOVE_ENCRYPTION_KEY: __u32 = 3225445912;
+pub const FS_IOC_GET_ENCRYPTION_KEY_STATUS: __u32 = 3229640218;
 pub const KGSL_MEMFLAGS_USERMEM_PMEM: __u32 = 32;
 pub const KGSL_MEMFLAGS_USERMEM_ASHMEM: __u32 = 64;
 pub const KGSL_MEMFLAGS_USERMEM_ADDR: __u32 = 96;
