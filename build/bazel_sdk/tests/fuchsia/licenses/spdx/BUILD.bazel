@@ -8,6 +8,7 @@ load(
     "fuchsia_component",
     "fuchsia_component_manifest",
     "fuchsia_package",
+    "fuchsia_package_resource",
 )
 load(
     "@rules_fuchsia//fuchsia:licenses.bzl",
@@ -15,7 +16,7 @@ load(
     "fuchsia_licenses_spdx",
 )
 load("@rules_license//rules:license.bzl", "license")
-load(":common_test.bzl", "to_package_str_test")
+load(":common_test.bzl", "to_package_str_test", "validation_fixture")
 
 package(
     default_applicable_licenses = [":default_license"],
@@ -130,4 +131,69 @@ to_package_str_test(
     name = "to_package_str_test",
     target_under_test = ":default_license",
     visibility = ["//:__pkg__"],
+)
+
+# Verifies that `fuchsia_licenses_collection` and `fuchsia_licenses_spdx`
+# ignore `validations` on package resources: neither an unlicensed external
+# non-executable input nor a license attached to a validation target should
+# fail license verification or appear in the package's SPDX output.
+license(
+    name = "validation_only_license",
+    package_name = "Validation Only License",
+    license_kinds = [],
+    license_text = "license_a.txt",
+)
+
+validation_fixture(
+    name = "validation_with_unlicensed_input",
+    applicable_licenses = [],
+    non_exec_input = "@bazel_skylib//:LICENSE",
+)
+
+validation_fixture(
+    name = "validation_with_extra_license",
+    applicable_licenses = [":validation_only_license"],
+)
+
+fuchsia_package_resource(
+    name = "validated_resource_for_spdx_test",
+    src = "default_license.txt",
+    dest = "data/validated.txt",
+    validations = [
+        ":validation_with_extra_license",
+        ":validation_with_unlicensed_input",
+    ],
+)
+
+fuchsia_package(
+    name = "test_package_with_validated_resource",
+    components = [
+        ":component_a",
+        ":component_b",
+    ],
+    fuchsia_api_level = "HEAD",
+    resources = [
+        ":validated_resource_for_spdx_test",
+    ],
+)
+
+fuchsia_licenses_collection(
+    name = "licenses_collection_validated_resource",
+    root_target = ":test_package_with_validated_resource",
+)
+
+fuchsia_licenses_spdx(
+    name = "actual_licenses_validated_resource.spdx.json",
+    document_namespace = "https://fuchsia.googlesource.com/sdk-integration/tests/fuchsia/licenses/spdx",
+    licenses = ":licenses_collection_validated_resource",
+    licenses_cross_refs_base_url = "https://fuchsia.googlesource.com/sdk-integration/tests/",
+    root_package_name = "my_root_package",
+)
+
+diff_test(
+    name = "validated_resource_golden_test",
+    failure_message = diff_failure_message,
+    file1 = "expected_licenses.spdx.json",
+    file2 = ":actual_licenses_validated_resource.spdx.json",
+    visibility = ["//visibility:public"],
 )

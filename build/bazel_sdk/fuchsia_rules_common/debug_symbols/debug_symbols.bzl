@@ -375,7 +375,12 @@ def _get_target_deps_from_attributes(rule_attr, rule_kind = None):
     Returns:
         A list of dependent Targets.
     """
-    return get_target_deps_from_attributes(rule_attr, rule_kind, known_rule_kinds = _KNOWN_RULE_KINDS_TO_DEP_ATTR_NAMES)
+    return get_target_deps_from_attributes(
+        rule_attr,
+        rule_kind,
+        known_rule_kinds = _KNOWN_RULE_KINDS_TO_DEP_ATTR_NAMES,
+        ignored_attr_names = ("validations",),
+    )
 
 def _fuchsia_collect_unstripped_binaries_aspect_impl(target, aspect_ctx):
     """Aspect implementation to collect unstripped binaries across dependencies.

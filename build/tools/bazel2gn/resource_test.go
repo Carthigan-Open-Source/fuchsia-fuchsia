@@ -234,6 +234,112 @@ resource("spirv_resources") {
 }`,
 		},
 		{
+			name: "resource with src, dest, and validations",
+			bazel: `resource(
+	name = "validated_config",
+	src = "config.json5",
+	dest = "config/config.json5",
+	validations = [":validate_config"],
+)`,
+			wantGN: `resource("validated_config") {
+	sources = [
+		"config.json5",
+	]
+	outputs = [
+		"config/config.json5",
+	]
+	validations = [
+		":validate_config",
+	]
+}`,
+		},
+		{
+			name: "resource_group with files and validations",
+			bazel: `resource_group(
+	name = "validated_group",
+	files = [
+		{
+			"source": "a.json5",
+			"dest": "data/a.json5",
+		},
+	],
+	validations = [":validate_a"],
+)`,
+			wantGN: `resource_group("validated_group") {
+	files = [
+		{
+			source = "a.json5"
+			dest = "data/a.json5"
+		},
+	]
+	validations = [
+		":validate_a",
+	]
+}`,
+		},
+		{
+			name: "fuchsia_package_resource_group with basename_only and validations",
+			bazel: `fuchsia_package_resource_group(
+	name = "validated_images",
+	srcs = ["a.json5"],
+	basename_only = True,
+	dest = "data",
+	validations = [":validate_a"],
+)`,
+			wantGN: `resource("validated_images") {
+	sources = [
+		"a.json5",
+	]
+	outputs = [
+		"data/{{source_file_part}}",
+	]
+	validations = [
+		":validate_a",
+	]
+}`,
+		},
+		{
+			name: "fuchsia_package_resource_group with strip_prefix and validations",
+			bazel: `fuchsia_package_resource_group(
+	name = "validated_assets",
+	srcs = ["res/a.json5"],
+	dest = "data/assets",
+	strip_prefix = "res/",
+	validations = [":validate_a"],
+)`,
+			wantGN: `resource_group("validated_assets") {
+	files = [
+		{
+			source = "res/a.json5"
+			dest = "data/assets/a.json5"
+		},
+	]
+	validations = [
+		":validate_a",
+	]
+}`,
+		},
+		{
+			name: "resource_tree with validations",
+			bazel: `resource_tree(
+	name = "validated_tree",
+	sources_root = "res",
+	sources = ["a.json5"],
+	dest_dir = "data/resources",
+	validations = [":validate_tree"],
+)`,
+			wantGN: `resource_tree("validated_tree") {
+	sources_root = "res"
+	sources = [
+		"a.json5",
+	]
+	dest_dir = "data/resources"
+	validations = [
+		":validate_tree",
+	]
+}`,
+		},
+		{
 			name: "fuchsia_package_resource_collection",
 			bazel: `fuchsia_package_resource_collection(
 	name = "all_resources",

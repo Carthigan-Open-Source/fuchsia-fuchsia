@@ -396,6 +396,7 @@ test_suite(
         "//build/bazel/rules/fuzzing/tests:analysis_tests",
         "//build/bazel/rules/go/tests:analysis_tests",
         "//build/bazel/rules/icu/tests:analysis_tests",
+        "//build/bazel/rules/packages/tests:analysis_tests",
         "//build/bazel/rules/tests/hwreg_asm_header:analysis_tests",
         "//tools/power_config/build/tests:analysis_tests",
     ],

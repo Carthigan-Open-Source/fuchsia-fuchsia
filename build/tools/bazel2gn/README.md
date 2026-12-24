@@ -580,6 +580,9 @@ counterparts in `//build/devicetree/devicetree.gni` and
     expands `srcs`, `dest`, and `strip_prefix` into `files` on GN
     `resource_group()` otherwise.
 *   `resource_tree()` syncs directly to GN `resource_tree()`.
+*   `validations` on `resource()`, `resource_group()`,
+    `fuchsia_package_resource_group()`, and `resource_tree()` maps to GN
+    `validations`.
 *   `fuchsia_package_resource_collection()` syncs to GN `group()` with
     `resources` mapped to `deps`.
 *   On C++ rules (`cc_library()`, `fx_cc_library()`, `cc_binary()`,

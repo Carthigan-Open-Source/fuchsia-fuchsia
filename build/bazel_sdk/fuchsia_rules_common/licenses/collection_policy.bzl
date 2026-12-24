@@ -10,6 +10,13 @@ visibility("public")
 
 # TODO(114260): Evolve policy to handle real-world projects.
 IGNORE_POLICY = struct(
+    # These attributes are ignored on all rules (for example build-time
+    # validation dependencies, which do not ship in packages and are excluded
+    # from GN's `generated_licenses_spdx`).
+    attributes = bool_dict([
+        "validations",
+    ]),
+
     # These rule attributes will be ignored:
     rule_attributes = {
         "fuchsia_component_manifest": ["_sdk_coverage_shard"],
@@ -111,6 +118,7 @@ def make_ignore_policy(
         `extension_repos`.
     """
     return struct(
+        attributes = IGNORE_POLICY.attributes,
         rule_attributes = IGNORE_POLICY.rule_attributes,
         rules = IGNORE_POLICY.rules,
         rules_without_self_license = IGNORE_POLICY.rules_without_self_license,
