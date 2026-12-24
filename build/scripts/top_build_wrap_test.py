@@ -273,10 +273,11 @@ class TopBuildWrapTest(unittest.TestCase):
         self.assertIn(str(expected_summary), prefix)
         self.assertNotIn("--headless", prefix)
         self.assertEqual(
-            context.tui.artifacts["unsuccessful_actions"], expected_report
+            context.tui.artifacts[top_build_wrap.ARTIFACT_UNSUCCESSFUL_ACTIONS],
+            expected_report,
         )
         self.assertEqual(
-            context.tui.artifacts["failure_summary"],
+            context.tui.artifacts[top_build_wrap.ARTIFACT_FAILURE_SUMMARY],
             expected_summary,
         )
 

@@ -45,10 +45,16 @@ _PYTHON_FORKSERVER_WRAPPER: pathlib.Path = pathlib.Path(
     "build/scripts/python_forkserver/forkserver_wrap.py"
 )
 
-_BUILD_LOGS_DIR: str = "_build_logs"
+# LINT.IfChange(build_logs_dir)
+BUILD_LOGS_DIR: str = "_build_logs"
+# LINT.ThenChange(//tools/devshell/lib/vars.sh:build_log_dir_structure)
 _TUI_LOGS_DIR: str = "tui_logs"
 _UNSUCCESSFUL_ACTIONS_JSON: str = "unsuccessful_actions.json"
 _FAILURE_SUMMARY_TXT: str = "failure_summary.txt"
+
+# Public artifact keys on the TUI FeatureLayer.artifacts mapping.
+ARTIFACT_UNSUCCESSFUL_ACTIONS: str = "unsuccessful_actions"
+ARTIFACT_FAILURE_SUMMARY: str = "failure_summary"
 
 # Public relative path to the unsuccessful actions report within the build log directory.
 UNSUCCESSFUL_ACTIONS_REPORT_RELPATH: pathlib.Path = (
@@ -273,8 +279,8 @@ class WrapContext:
                     str(summary_path),
                 ]
             )
-            artifacts["unsuccessful_actions"] = report_path
-            artifacts["failure_summary"] = summary_path
+            artifacts[ARTIFACT_UNSUCCESSFUL_ACTIONS] = report_path
+            artifacts[ARTIFACT_FAILURE_SUMMARY] = summary_path
 
         prefix = list(
             build_tui_wrap.generate_buildminder_prefix(
@@ -474,7 +480,7 @@ def resolve_log_dir(
         return config.log_dir
 
     out_dir_root = source_dir / "out"
-    build_logs_root = out_dir_root / _BUILD_LOGS_DIR
+    build_logs_root = out_dir_root / BUILD_LOGS_DIR
     log_dir_base = build_logs_root / config.build_dir.name
     log_dir_base.mkdir(parents=True, exist_ok=True)
     timestamp = time.strftime("%Y%m%d-%H%M%S")

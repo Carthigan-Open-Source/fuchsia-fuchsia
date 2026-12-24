@@ -1466,7 +1466,7 @@ class BuildInvocationTest(MainBuildTestBase):
 
                 mock_mkdir.assert_called_once_with(custom_path)
                 mock_write.assert_called_once_with(
-                    custom_path / "invocation_id", "uuid-123\n"
+                    custom_path / main_build.INVOCATION_ID_FILE, "uuid-123\n"
                 )
 
     def test_timeout_command_prefix(self) -> None:
@@ -4180,10 +4180,10 @@ class ContextPropertiesAndLoggingTest(MainBuildTestBase):
             ):
                 assert invocation.wrap_context.tui is not None
                 report_path = invocation.wrap_context.tui.artifacts[
-                    "unsuccessful_actions"
+                    top_build_wrap.ARTIFACT_UNSUCCESSFUL_ACTIONS
                 ]
                 summary_path = invocation.wrap_context.tui.artifacts[
-                    "failure_summary"
+                    top_build_wrap.ARTIFACT_FAILURE_SUMMARY
                 ]
                 self.assertEqual(
                     report_path,
@@ -4567,7 +4567,9 @@ class CollectTimeoutMetadataTest(MainBuildTestBase):
                 summary_file = tmp_path / "failure_summary.txt"
                 summary_file.write_text("failure text")
                 mock_tui = mock.Mock(
-                    artifacts={"failure_summary": summary_file}
+                    artifacts={
+                        top_build_wrap.ARTIFACT_FAILURE_SUMMARY: summary_file
+                    }
                 )
                 with mock.patch.object(
                     top_build_wrap.WrapContext,
