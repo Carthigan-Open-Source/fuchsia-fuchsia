@@ -103,8 +103,11 @@ PERFORMANCE_TESTS=(
 )
 
 # Additional Honeydew functional suites used by --test-remote.
-# Honeydew entries are qualified with `functional_tests/` so `fx test-remote`'s
-# substring matching does not pull in unit tests or alternate variants.
+# Honeydew entries are Bazel python_mobly_test() labels, qualified with
+# `functional_tests:` so that `fx test-remote`'s substring matching does not
+# pull in unit tests. Substring matching still pulls in variants whose names
+# extend these ones: `usb_test` and `usb_power_hub_test` also select their
+# `_using_cable_breaker` variants.
 REMOTE_USB_TESTS=(
   "${FUNCTIONAL_TESTS[@]}"
   "${USB_STRESS_TESTS[@]}"
@@ -114,17 +117,17 @@ REMOTE_USB_TESTS=(
   # minimal.* desk runs are unaffected; opt-in at desk via
   # --test usb_disconnect_battery_test).
   usb_disconnect_battery_test
-  functional_tests/fastboot_test.sh
-  functional_tests/fastboot_using_serial_test.sh
-  functional_tests/usb_test.sh
-  functional_tests/usb_power_hub_test.sh
+  functional_tests:fastboot_test
+  functional_tests:fastboot_using_serial_test
+  functional_tests:usb_test
+  functional_tests:usb_power_hub_test
 )
 
 REMOTE_ADB_TESTS=(
-  functional_tests/adb_test.sh
+  functional_tests:adb_test
   "${ADB_STRESS_TESTS[@]}"
   "${ADB_RESTART_STRESS_TESTS[@]}"
-  functional_tests/android_device_test.sh
+  functional_tests:android_device_test
 )
 
 function show_help() {
@@ -182,7 +185,7 @@ Other options:
 Anything after `--` is forwarded verbatim to `fx test` (desk) or
 `fx test-remote` (remote), for example:
   run_all_usb_tests_at_desk.sh -f -- --test-filter SomeCase
-  run_all_usb_tests_at_desk.sh --test-remote -b <builder> --test functional_tests/adb_test.sh -- --bot-id <bot>
+  run_all_usb_tests_at_desk.sh --test-remote -b <builder> --test functional_tests:adb_test -- --bot-id <bot>
 
 Default when no selection flag is given:
   At desk:       Functional + stress tests (excluding physical disconnect and

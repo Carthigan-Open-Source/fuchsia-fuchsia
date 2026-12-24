@@ -66,30 +66,6 @@ if (is_host) {
     package_deps = [ "//src/power/testing/fake-battery/tool:package" ]
     environments = [ emu_env ]
   }
-
-  python_mobly_test("composite_battery_restart_test") {
-    main_source = "composite_battery_restart_test.py"
-    sources = [ "utils.py" ]
-    libraries = _common_battery_test_libraries
-    params = {
-      has_real_battery = false
-    }
-    test_data_deps =
-        [ "//src/developer/ffx/tools/driver:ffx_driver_tool_test_data" ]
-    environments = [ iris_env ]
-  }
-
-  python_mobly_test("composite_battery_restart_real_battery_test") {
-    main_source = "composite_battery_restart_test.py"
-    sources = [ "utils.py" ]
-    libraries = _common_battery_test_libraries
-    params = {
-      has_real_battery = true
-    }
-    test_data_deps =
-        [ "//src/developer/ffx/tools/driver:ffx_driver_tool_test_data" ]
-    environments = [ iris_env ]
-  }
 }
 
 group("e2e_battery_emu_tests") {
@@ -105,7 +81,7 @@ group("e2e_battery_infra_tests") {
   testonly = true
   public_deps = [
     ":battery_test_fc",
-    ":composite_battery_restart_test($host_toolchain)",
+    ":composite_battery_restart_test",
   ]
 }
 
@@ -113,7 +89,7 @@ group("e2e_battery_real_battery_tests") {
   testonly = true
   public_deps = [
     ":battery_real_battery_test",
-    ":composite_battery_restart_real_battery_test($host_toolchain)",
+    ":composite_battery_restart_real_battery_test",
   ]
 }
 
@@ -142,5 +118,15 @@ bazel_test_suite("battery_test_fc") {
 
 bazel_test_suite("battery_real_battery_test") {
   tests = [ "//src/tests/end_to_end/battery:battery_real_battery_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("composite_battery_restart_test") {
+  tests = [ "//src/tests/end_to_end/battery:composite_battery_restart_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("composite_battery_restart_real_battery_test") {
+  tests = [ "//src/tests/end_to_end/battery:composite_battery_restart_real_battery_test" ]
   test_kinds = [ "e2e" ]
 }

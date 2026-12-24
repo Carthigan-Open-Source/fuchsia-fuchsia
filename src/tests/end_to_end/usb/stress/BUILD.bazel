@@ -6,16 +6,19 @@ load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test"
 
 package(default_applicable_licenses = ["//:license"])
 
+# Honeydew config shared by the Mobly tests in this package.
+_HONEYDEW_CONFIG = {
+    "transports": {
+        "adb": {
+            "attempts": 1,
+        },
+    },
+}
+
 python_mobly_test(
     name = "adb_fastboot_stress_test",
     environments = ["//build/testing/environments:iris_env"],
-    honeydew_config = {
-        "transports": {
-            "adb": {
-                "attempts": 1,
-            },
-        },
-    },
+    honeydew_config = _HONEYDEW_CONFIG,
     libraries = [
         "//src/testing/end_to_end/honeydew",
         "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
@@ -34,13 +37,7 @@ python_mobly_test(
 python_mobly_test(
     name = "adb_random_stress_test",
     environments = ["//build/testing/environments:iris_env"],
-    honeydew_config = {
-        "transports": {
-            "adb": {
-                "attempts": 1,
-            },
-        },
-    },
+    honeydew_config = _HONEYDEW_CONFIG,
     libraries = [
         "//src/testing/end_to_end/honeydew",
         "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
@@ -59,13 +56,7 @@ python_mobly_test(
 python_mobly_test(
     name = "adb_server_restart_stress_test",
     environments = ["//build/testing/environments:iris_env"],
-    honeydew_config = {
-        "transports": {
-            "adb": {
-                "attempts": 1,
-            },
-        },
-    },
+    honeydew_config = _HONEYDEW_CONFIG,
     libraries = [
         "//src/testing/end_to_end/honeydew",
         "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
@@ -86,13 +77,7 @@ python_mobly_test(
 python_mobly_test(
     name = "adbd_restart_stress_test",
     environments = ["//build/testing/environments:iris_env"],
-    honeydew_config = {
-        "transports": {
-            "adb": {
-                "attempts": 1,
-            },
-        },
-    },
+    honeydew_config = _HONEYDEW_CONFIG,
     libraries = [
         "//src/testing/end_to_end/honeydew",
         "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
@@ -107,4 +92,55 @@ python_mobly_test(
     # "no-pyrefly".
     tags = ["no-pyrefly"],
     timeout_secs = 700,
+)
+
+python_mobly_test(
+    name = "cdc_stress_test",
+    environments = [
+        "//build/testing/environments:sorrel_env",
+        "//build/testing/environments:iris_env",
+    ],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    local_config_source = "UsbDisconnectTestbed.yaml",
+    main = "test_cdc_stress.py",
+    params = {
+        "packet_iterations": 10,
+        "large_transfer_iterations": 5,
+        "transfer_size_mb": 5,
+        "varying_burst_count": 50,
+        "toggle_iterations": 10,
+        "power_iterations": 2,
+        "disconnect_duration_sec": 5,
+    },
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (implicit-any-empty-container and unbound-name in test_cdc_stress.py)
+    # and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    timeout_secs = 635,
+)
+
+python_mobly_test(
+    name = "usb_fastboot_loop_test",
+    environments = [
+        "//build/testing/environments:iris_env",
+        "//build/testing/environments:sorrel_env",
+    ],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    local_config_source = "UsbDisconnectTestbed.yaml",
+    main = "test_fastboot_loop.py",
+    params = {
+        "num_iterations": 5,
+        "disconnect_duration_sec": 1,
+    },
+    timeout_secs = 900,
 )

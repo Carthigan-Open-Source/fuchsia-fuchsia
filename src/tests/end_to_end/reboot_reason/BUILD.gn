@@ -2,20 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/python/python_mobly_test.gni")
-import("//build/testing/environments.gni")
+import("//build/bazel/bazel_test_suite.gni")
 
-assert(is_host, "the Python driver of the e2e test can only be run on the host")
-
-python_mobly_test("reboot_reason_test") {
-  main_source = "test.py"
-  libraries = [ "//src/tests/end_to_end/reboot_reason_test_cases" ]
-
-  environments = [
-    # Only enable for AEMU-x64 as host-tests aren't supported on QEMU-arm64.
-    aemu_env,
-    nelson_env,
-    sorrel_env,
-    vim3_env,
-  ]
+# Mobly E2E tests defined in BUILD.bazel. These suites keep the GN labels
+# that other GN targets (including downstream vendor bundles) reference.
+bazel_test_suite("reboot_reason_test") {
+  tests = [ "//src/tests/end_to_end/reboot_reason:reboot_reason_test" ]
+  test_kinds = [ "e2e" ]
 }

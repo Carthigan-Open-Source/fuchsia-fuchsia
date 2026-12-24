@@ -42,3 +42,33 @@ python_mobly_test(
     # (implicit-any-attribute in battery_test.py) and remove "no-pyrefly".
     tags = ["no-pyrefly"],
 )
+
+python_mobly_test(
+    name = "composite_battery_restart_test",
+    srcs = ["utils.py"],
+    environments = ["//build/testing/environments:iris_env"],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "composite_battery_restart_test.py",
+    params = {
+        "has_real_battery": False,
+    },
+    test_data_deps = ["//src/developer/ffx/tools/driver:ffx_driver_tool_test_data"],
+)
+
+python_mobly_test(
+    name = "composite_battery_restart_real_battery_test",
+    srcs = ["utils.py"],
+    environments = ["//build/testing/environments:iris_env"],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "composite_battery_restart_test.py",
+    params = {
+        "has_real_battery": True,
+    },
+    test_data_deps = ["//src/developer/ffx/tools/driver:ffx_driver_tool_test_data"],
+)
