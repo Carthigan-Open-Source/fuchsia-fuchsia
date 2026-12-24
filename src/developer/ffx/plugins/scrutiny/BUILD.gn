@@ -62,6 +62,11 @@ group("tests") {
 
     # Plugins migrated to Bazel define standalone unit test targets that are
     # not aggregated by `:ffx_scrutiny_tests`.
+    "extract/blobfs:tests",
+    "extract/fvm:tests",
+    "extract/package:tests",
+    "extract/structured_config:tests",
+    "extract/zbi:tests",
     "shell:tests",
     "verify:tests",
   ]
