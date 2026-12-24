@@ -716,6 +716,275 @@ func TestQuery(t *testing.T) {
 	}
 }
 
+func TestQueryDeadBlockers(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"tools/BUILD.gn": `bazel_test_suite("bazel_tests") {
+  tests = [ "//..." ]
+}
+`,
+		"app/BUILD.gn": `executable("app") {
+  deps = [
+    "//mixed:lib",
+  ]
+}
+`,
+		"dead/BUILD.gn": `source_set("dead_lib") {
+  deps = [
+    "//direct:lib",
+    "//mixed:lib",
+  ]
+}
+
+fuchsia_component("dead_comp") {
+  deps = [ "//direct:lib" ]
+}
+
+bootfs_files_for_assembly("dead_bootfs") {
+  deps = [ "//direct:lib" ]
+}
+
+group("dead_grp") {
+  testonly = true
+  deps = [
+    "//direct:lib",
+    "//via_top:top",
+    "//not_cleanup:not_cleanup_test",
+    ":chained_lib",
+  ]
+}
+
+source_set("chained_lib") {
+  deps = [ "//chained:lib" ]
+}
+
+# Testonly test group referencing a non-test synced target is a blocker, not cleanup.
+group("tests") {
+  testonly = true
+  deps = [ "//grp_blocks_lib:lib" ]
+}
+`,
+		"direct/BUILD.gn": sentinel + `source_set("lib") {
+}
+`,
+		"chained/BUILD.gn": sentinel + `source_set("lib") {
+}
+`,
+		// File scope kept alive only by a dead target in the same file.
+		"deadfile/BUILD.gn": `_unused = [ "//fscope:lib" ]
+
+source_set("only_dead") {
+}
+`,
+		"fscope/BUILD.gn": sentinel + `source_set("lib") {
+}
+`,
+		// Transitive blocker through a BLOCKED_BY_DEAD_GN synced directory.
+		"via_top/BUILD.gn": sentinel + `source_set("top") {
+  deps = [ "//via_bot:bot" ]
+}
+`,
+		"via_bot/BUILD.gn": sentinel + `source_set("bot") {
+}
+`,
+		// Mixed live blocker, dead blocker, and test-group cleanup entry.
+		"mixed/BUILD.gn": `group("tests") {
+  testonly = true
+  deps = [ ":mixed_test($host_toolchain)" ]
+}
+
+` + sentinel + `source_set("lib") {
+}
+
+if (is_host) {
+  rustc_test("mixed_test") {
+  }
+}
+`,
+		"mixed/BUILD.bazel": `host_rustc_test(name = "mixed_test")
+`,
+		// Non-IsTestGroup testonly group referencing a synced test IS a blocker.
+		"not_cleanup/BUILD.gn": sentinel + `rustc_test("not_cleanup_test") {
+}
+`,
+		// IsTestGroup referencing a non-test synced library IS a blocker.
+		"grp_blocks_lib/BUILD.gn": sentinel + `source_set("lib") {
+}
+`,
+		// READY directory referencing a downstream synced target is cleared by
+		// `unsync --waves`, not dead GN.
+		"wave/top/BUILD.gn": sentinel + `source_set("top") {
+  deps = [ "//wave/bot:bot" ]
+}
+`,
+		"wave/bot/BUILD.gn": sentinel + `source_set("bot") {
+}
+`,
+		// A targetless BUILD.gn file scope whose only reference targets an
+		// EMPTY_SENTINEL directory must stay live (not falsely annotated dead).
+		"empty/BUILD.gn": sentinel,
+		"emptyref/BUILD.gn": `_list = [ "//empty" ]
+`,
+		// Non-BUILD.gn files like BUILDCONFIG.gn must stay live at file scope.
+		"buildcfg/BUILD.gn": sentinel + `source_set("lib") {
+}
+`,
+		"build/config/BUILDCONFIG.gn": `default_deps = [ "//buildcfg:lib" ]
+`,
+	})
+	idx := load(t, root)
+
+	queryStrings := func(label string) []string {
+		t.Helper()
+		refs, err := idx.Query(label)
+		if err != nil {
+			t.Fatalf("Query(%q) error: %v", label, err)
+		}
+		var out []string
+		for _, r := range refs {
+			out = append(out, r.String())
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		label string
+		want  []string
+	}{
+		{
+			label: "//direct",
+			want: []string{
+				`dead/BUILD.gn:3 source_set("dead_lib") deps "//direct:lib" -> :lib [dead GN, high: //dead:dead_lib (library, high)]`,
+				`dead/BUILD.gn:9 fuchsia_component("dead_comp") deps "//direct:lib" -> :lib [dead GN, high: //dead:dead_comp (component, high)]`,
+				`dead/BUILD.gn:13 bootfs_files_for_assembly("dead_bootfs") deps "//direct:lib" -> :lib [dead GN, high: //dead:dead_bootfs (bootfs glue, high)]`,
+				`dead/BUILD.gn:19 group("dead_grp") deps "//direct:lib" -> :lib [dead GN, medium: //dead:dead_grp (testonly group, medium)]`,
+			},
+		},
+		{
+			label: "//chained",
+			want: []string{
+				`dead/BUILD.gn:27 source_set("chained_lib") deps "//chained:lib" -> :lib [dead GN, medium: //dead:chained_lib (library, high), //dead:dead_grp (testonly group, medium)]`,
+			},
+		},
+		{
+			label: "//fscope",
+			want: []string{
+				`deadfile/BUILD.gn:1 _unused "//fscope:lib" -> :lib [dead GN, high: //deadfile:only_dead (library, high), deadfile/BUILD.gn (file scope) (file scope, high)]`,
+			},
+		},
+		{
+			label: "//via_bot",
+			want: []string{
+				`via_top/BUILD.gn:6 source_set("top") deps "//via_bot:bot" -> :bot (synced in //via_top) [dead GN, medium: //dead:dead_grp (testonly group, medium); via //via_top]`,
+			},
+		},
+		{
+			label: "//not_cleanup",
+			want: []string{
+				`dead/BUILD.gn:21 group("dead_grp") deps "//not_cleanup:not_cleanup_test" -> :not_cleanup_test [dead GN, medium: //dead:dead_grp (testonly group, medium)]`,
+			},
+		},
+		{
+			label: "//grp_blocks_lib",
+			want: []string{
+				`dead/BUILD.gn:33 group("tests") deps "//grp_blocks_lib:lib" -> :lib [dead GN, medium: //dead:tests (testonly group, medium)]`,
+			},
+		},
+		{
+			label: "//wave/bot",
+			want: []string{
+				`wave/top/BUILD.gn:6 source_set("top") deps "//wave/bot:bot" -> :bot (synced in //wave/top)`,
+			},
+		},
+		{
+			label: "//empty",
+			want: []string{
+				`emptyref/BUILD.gn:1 _list "//empty" -> (any target)`,
+			},
+		},
+		{
+			label: "//buildcfg",
+			want: []string{
+				`build/config/BUILDCONFIG.gn:1 default_deps "//buildcfg:lib" -> :lib`,
+			},
+		},
+	} {
+		if diff := cmp.Diff(tc.want, queryStrings(tc.label)); diff != "" {
+			t.Errorf("Query(%s) diff (-want +got):\n%s", tc.label, diff)
+		}
+	}
+
+	// Only the dead blocker is annotated; live blocker and test-group cleanup stay unannotated.
+	mixedRefs, err := idx.Query("//mixed")
+	if err != nil {
+		t.Fatalf("Query(//mixed) error: %v", err)
+	}
+	var gotMixed []string
+	for _, r := range mixedRefs {
+		gotMixed = append(gotMixed, r.String())
+	}
+	wantMixed := []string{
+		`app/BUILD.gn:3 executable("app") deps "//mixed:lib" -> :lib`,
+		`dead/BUILD.gn:4 source_set("dead_lib") deps "//mixed:lib" -> :lib [dead GN, high: //dead:dead_lib (library, high)]`,
+		`mixed/BUILD.gn:3 group("tests") deps ":mixed_test($host_toolchain)" -> :mixed_test`,
+	}
+	if diff := cmp.Diff(wantMixed, gotMixed); diff != "" {
+		t.Errorf("Query(//mixed) diff (-want +got):\n%s", diff)
+	}
+
+	// Verify JSON omits dead_gn/dead_via/confidence for live and cleanup refs.
+	raw, err := json.Marshal(mixedRefs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var objs []map[string]any
+	if err := json.Unmarshal(raw, &objs); err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range []int{0, 2} {
+		for _, k := range []string{"dead_gn", "dead_via", "confidence"} {
+			if _, ok := objs[i][k]; ok {
+				t.Errorf("mixedRefs[%d] JSON unexpectedly contains %q: %v", i, k, objs[i])
+			}
+		}
+	}
+	if objs[1]["confidence"] != "high" || objs[1]["dead_gn"] == nil {
+		t.Errorf("mixedRefs[1] JSON missing dead_gn/confidence: %v", objs[1])
+	}
+	if _, ok := objs[1]["dead_via"]; ok {
+		t.Errorf("mixedRefs[1] JSON unexpectedly contains dead_via: %v", objs[1])
+	}
+
+	// PlanUnsync never acts on BLOCKED_BY_DEAD_GN directories.
+	reps := idx.ScanAll()
+	if got := idx.Follow(reps, true, false); got != nil {
+		t.Errorf("Follow(apply=true, rank=false) returned %v, want nil", got)
+	}
+	var deadReps []*DirReport
+	var buildcfgState State
+	for _, r := range reps {
+		if r.State == StateBlockedByDeadGN {
+			deadReps = append(deadReps, r)
+		}
+		if r.Dir == "buildcfg" {
+			buildcfgState = r.State
+		}
+	}
+	if buildcfgState != StateBlocked {
+		t.Errorf("scan+Follow state for //buildcfg = %q, want %q", buildcfgState, StateBlocked)
+	}
+	if len(deadReps) == 0 {
+		t.Fatal("expected at least one BLOCKED_BY_DEAD_GN directory")
+	}
+	plan := idx.PlanUnsync(deadReps)
+	if len(plan.Dirs) != 0 {
+		t.Errorf("PlanUnsync(BLOCKED_BY_DEAD_GN).Dirs = %v, want empty", plan.Dirs)
+	}
+	if plan.Skipped["direct"] != string(StateBlockedByDeadGN) {
+		t.Errorf("plan.Skipped[direct] = %q, want %q", plan.Skipped["direct"], StateBlockedByDeadGN)
+	}
+}
+
 func TestUnsync(t *testing.T) {
 	root := t.TempDir()
 	writeTree(t, root, fixtureTree())
@@ -3752,7 +4021,7 @@ rustc_library("dead_above") {
 	})
 	idx := load(t, root)
 	reps := idx.ScanAll()
-	roots := idx.Follow(reps, true)
+	roots := idx.Follow(reps, true, true)
 
 	type result struct {
 		State      State
@@ -3850,12 +4119,17 @@ rustc_library("dead_above") {
 		t.Errorf("Follow() roots diff (-want +got):\n%s", diff)
 	}
 
-	// Without apply, only the ranking is computed.
+	// Without apply, only the ranking is computed when rank is true.
 	reps = idx.ScanAll()
-	idx.Follow(reps, false)
+	if diff := cmp.Diff(wantRoots, idx.Follow(reps, false, true)); diff != "" {
+		t.Errorf("Follow(apply=false, rank=true) roots diff (-want +got):\n%s", diff)
+	}
 	for _, r := range reps {
 		if r.State == StateBlockedByDeadGN || len(r.GlueInBazel) > 0 {
 			t.Errorf("Follow(apply=false) changed //%s: %s %v", r.Dir, r.State, r.GlueInBazel)
 		}
+	}
+	if got := idx.Follow(reps, false, false); got != nil {
+		t.Errorf("Follow(apply=false, rank=false) = %v, want nil", got)
 	}
 }

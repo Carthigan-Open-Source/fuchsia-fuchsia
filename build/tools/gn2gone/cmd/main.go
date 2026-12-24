@@ -25,16 +25,17 @@ import (
 const usage = `Usage: gn2gone [flags] <command> [args]
 
 Commands:
-  scan [--follow] [--rank]
+  scan [--follow=false] [--rank]
                        Report every bazel2gn sentinel directory: READY,
                        EMPTY_SENTINEL, BLOCKED_DUAL_TESTED,
-                       BLOCKED_TESTS_UNWIRED, or BLOCKED. --follow follows
-                       blockers transitively: BLOCKED_BY_DEAD_GN for
-                       directories only dead hand-written GN code blocks,
-                       and glue that BUILD.bazel already defines. --rank
-                       lists the root blockers of BLOCKED directories.
+                       BLOCKED_TESTS_UNWIRED, BLOCKED_BY_DEAD_GN, or BLOCKED.
+                       By default, follows blockers transitively to mark
+                       directories blocked only by dead hand-written GN code
+                       (BLOCKED_BY_DEAD_GN) and list glue that BUILD.bazel
+                       already defines (pass --follow=false to disable). --rank
+                       lists the root blockers of live BLOCKED directories.
   query <label>        List GN references to synced targets: //dir, //dir:*,
-                       or //dir:target.
+                       or //dir:target, annotating blockers from dead GN code.
   empty-groups         Report hand-written empty GN test groups and their
                        callers across the checkout.
   unsync [--waves | --dry-run] [<dir>...]
@@ -58,7 +59,7 @@ func main() {
 	waves := fs.Bool("waves", false, "unsync: repeat scan and unsync until no READY directories remain.")
 	dryRun := fs.Bool("dry-run", false, "unsync: print the planned edits and touched files without changing anything.")
 	outFile := fs.String("o", "", "Write the report to this file instead of stdout.")
-	follow := fs.Bool("follow", false, "scan: follow blockers through dead hand-written GN code (BLOCKED_BY_DEAD_GN) and report glue already in BUILD.bazel.")
+	follow := fs.Bool("follow", true, "scan: follow blockers through dead hand-written GN code (BLOCKED_BY_DEAD_GN) and report glue already in BUILD.bazel (pass --follow=false to disable).")
 	rank := fs.Bool("rank", false, "scan: rank the root blockers of BLOCKED directories.")
 	workers := fs.Int("workers", runtime.NumCPU(), "Number of gn processes to run in parallel.")
 	batch := fs.Int("batch", 50, "Number of files per gn process.")
@@ -154,10 +155,7 @@ func main() {
 		reps := idx.ScanAll()
 		var roots []gn2gone.RootBlocker
 		if *follow || *rank {
-			roots = idx.Follow(reps, *follow)
-		}
-		if !*rank {
-			roots = nil
+			roots = idx.Follow(reps, *follow, *rank)
 		}
 		if *jsonOut {
 			res := scanJSON{Reports: reps, ParseErrors: []string{}, Unattributed: []string{}, RootBlockers: roots}
@@ -363,7 +361,7 @@ func printScan(w io.Writer, reps []*gn2gone.DirReport, stats *gn2gone.Stats, ver
 			case gn2gone.StateBlockedByDeadGN:
 				var dead []string
 				for _, d := range r.DeadGN {
-					dead = append(dead, fmt.Sprintf("%s (%s, %s)", d.Label, d.Kind, d.Confidence))
+					dead = append(dead, d.String())
 				}
 				line := fmt.Sprintf("  //%s  [%s]", r.Dir, r.Confidence)
 				if len(dead) > 0 {

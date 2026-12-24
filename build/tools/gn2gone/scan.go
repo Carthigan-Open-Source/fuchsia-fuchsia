@@ -68,6 +68,13 @@ type Reference struct {
 	// FromSentinelDir is set when the reference is itself below the sentinel
 	// of another directory, i.e. that directory must be unsynced first.
 	FromSentinelDir string `json:"from_sentinel_dir,omitempty"`
+	// DeadGN, DeadVia, and Confidence are set by Query on blockers whose source
+	// is dead GN code (directly or through dead synced directories); they
+	// mirror the fields on DirReport and are omitted for live references and
+	// test-group cleanup entries.
+	DeadGN     []DeadTarget `json:"dead_gn,omitempty"`
+	DeadVia    []string     `json:"dead_via,omitempty"`
+	Confidence Confidence   `json:"confidence,omitempty"`
 	// lit is the referencing string literal.
 	lit *Literal
 }
@@ -94,6 +101,17 @@ func (r Reference) String() string {
 	}
 	if r.FromSentinelDir != "" {
 		fmt.Fprintf(&sb, " (synced in //%s)", r.FromSentinelDir)
+	}
+	if len(r.DeadGN) > 0 {
+		dead := make([]string, len(r.DeadGN))
+		for i, d := range r.DeadGN {
+			dead[i] = d.String()
+		}
+		fmt.Fprintf(&sb, " [dead GN, %s: %s", r.Confidence, strings.Join(dead, ", "))
+		if len(r.DeadVia) > 0 {
+			fmt.Fprintf(&sb, "; via %s", strings.Join(r.DeadVia, ", "))
+		}
+		sb.WriteByte(']')
 	}
 	return sb.String()
 }
@@ -125,8 +143,9 @@ type DirReport struct {
 	DeadVia []string     `json:"dead_via,omitempty"`
 	// Confidence (BLOCKED_BY_DEAD_GN) is the lowest confidence of DeadGN.
 	Confidence Confidence `json:"confidence,omitempty"`
-	// GlueInBazel (`scan --follow`) lists the directory's own above-sentinel
-	// targets that are its only blockers, when BUILD.bazel defines them all.
+	// GlueInBazel (reported by `scan` by default; disabled with `--follow=false`)
+	// lists the directory's own above-sentinel targets that are its only
+	// blockers, when BUILD.bazel defines them all.
 	GlueInBazel []GlueTarget `json:"glue_in_bazel,omitempty"`
 }
 
@@ -268,6 +287,13 @@ func (idx *Index) isTestRef(r Ref, sentinel *FileIndex) bool {
 	return isTestTarget(sentinel.target(r.Target, RegionBelow))
 }
 
+// isTestGroupCleanup reports whether `r` (already known to hit a synced target
+// in `sentinel`) is a hand-written test-group entry pointing at a synced test,
+// which unsync removes rather than treating as a blocker.
+func (idx *Index) isTestGroupCleanup(r Ref, sentinel *FileIndex) bool {
+	return r.Lit.Region != RegionBelow && IsTestGroup(r.Lit.Target) && (r.Lit.Attr == "deps" || r.Lit.Attr == "public_deps") && idx.isTestRef(r, sentinel)
+}
+
 // isHostRef reports whether test group entry `r` runs a test on host: the
 // label names the host toolchain (":foo_test($host_toolchain)"), or the test
 // group or the synced test is defined in an `if (is_host)` block.
@@ -336,7 +362,7 @@ func (idx *Index) scan(dir string, unit map[string]bool) *DirReport {
 		// A reference from another directory's below-sentinel section is
 		// always a blocker: bazel2gn owns that section and would regenerate
 		// the entry, so that directory must be unsynced first.
-		if r.Lit.Region != RegionBelow && IsTestGroup(r.Lit.Target) && (r.Lit.Attr == "deps" || r.Lit.Attr == "public_deps") && idx.isTestRef(r, sentinel) {
+		if idx.isTestGroupCleanup(r, sentinel) {
 			rep.Cleanup = append(rep.Cleanup, idx.toReference(r))
 			tr := testRef{r.RefName, isHostRef(r, sentinel)}
 			if !seenTest[tr] {
@@ -1316,7 +1342,9 @@ func cycleUnits(reps []*DirReport) [][]string {
 // Query returns every GN reference to synced targets matching `label`, which
 // is "//dir", "//dir:*" or "//dir:target". References from the directory's
 // own below-sentinel section, and Bazel labels (see IsBazelLabel), are
-// omitted.
+// omitted. Blockers whose source is dead GN code (directly or through dead
+// synced directories) get DeadGN, DeadVia, and Confidence populated;
+// test-group cleanup entries (see isTestGroupCleanup) are left unannotated.
 func (idx *Index) Query(label string) ([]Reference, error) {
 	if !strings.HasPrefix(label, "//") {
 		return nil, fmt.Errorf("label %q must start with //", label)
@@ -1333,6 +1361,7 @@ func (idx *Index) Query(label string) ([]Reference, error) {
 	}
 	gnFile := path.Join(dir, "BUILD.gn")
 	var out []Reference
+	var candidates []int
 	for _, r := range idx.Refs[dir] {
 		if r.Lit.File == gnFile && r.Lit.Region == RegionBelow {
 			continue
@@ -1341,7 +1370,16 @@ func (idx *Index) Query(label string) ([]Reference, error) {
 			continue
 		}
 		if all || r.Target == name || r.Tier == TierDir {
+			if !idx.isTestGroupCleanup(r, sentinel) && sourceOf(r.Lit).kind != nodeRoot {
+				candidates = append(candidates, len(out))
+			}
 			out = append(out, idx.toReference(r))
+		}
+	}
+	if len(candidates) > 0 {
+		lv := idx.computeLiveness(idx.ScanAll())
+		for _, i := range candidates {
+			out[i].DeadGN, out[i].DeadVia, out[i].Confidence = lv.deadChain(sourceOf(out[i].lit), dir)
 		}
 	}
 	sortRefs(out)

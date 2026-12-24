@@ -74,12 +74,14 @@ the tool.
     static/dynamic callers.
 6.  `PlanUnsync` / `Apply` / `UnsyncWaves` ([`unsync.go`](./unsync.go)) edit
     `BUILD.gn` and `BUILD.bazel` files.
-7.  `Index.Follow` ([`liveness.go`](./liveness.go)), for `scan --follow` /
-    `--rank` only, resolves every literal again over all BUILD.gn
+7.  `Index.Follow` ([`liveness.go`](./liveness.go)), run by `scan` by default
+    (disabled with `--follow=false`), for `--rank`, and by `Index.Query` to
+    annotate dead blockers, resolves every literal again over all BUILD.gn
     directories (`newResolver(files, true)`), computes the least fixpoint of
     liveness over hand-written targets, file scopes, and synced directories
     (edges into synced directories are the scan's blockers, through
-    `Reference.lit`), and reads the result back into the reports.
+    `Reference.lit`), and reads the result back into the reports or queried
+    references.
 
 ## 3. Pitfalls
 
@@ -143,8 +145,9 @@ the tool.
     bazel2gn generated from a Bazel `test_suite` may be the only path from GN
     to hand-written GN test groups (or to the GN group holding a directory's
     `bazel_test_suite()`s). Those leaves block like unwired tests.
--   **Liveness is advisory.** `BLOCKED_BY_DEAD_GN` never makes `unsync` act:
-    references outside GN (infra, `fx build //x`) are invisible, which is
+-   **Liveness is advisory.** Even though `scan` runs `Follow` by default (and
+    `query` annotates dead blockers), `BLOCKED_BY_DEAD_GN` never makes `unsync`
+    act: references outside GN (infra, `fx build //x`) are invisible, which is
     why `testonly` groups are only `medium`. Keep `deadKind` narrow; widen it
     only with data.
 -   **Test groups are matched strictly** (`IsTestGroup`): a `testonly` group
