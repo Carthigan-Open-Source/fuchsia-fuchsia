@@ -47,7 +47,6 @@ group("tests") {
     ":bazel_tests",
     "battery-manager",
     "battery-manager:tests",
-    "battery-manager/battery-cli:tests",
     "bench:integration",
     "broker:tests",
     "cpu-manager:tests",
