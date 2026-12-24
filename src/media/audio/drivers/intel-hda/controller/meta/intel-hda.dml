@@ -12,6 +12,7 @@
     },
     capabilities: [
         { service: "fuchsia.hardware.intel.hda.CodecService" },
+        { devfs_class: "dai" },
     ],
     use: [
         {

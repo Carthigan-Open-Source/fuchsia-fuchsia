@@ -9,4 +9,7 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: { compat: "fuchsia,audio-test-codec2" },
     },
+    capabilities: [
+        { devfs_class: "codec" },
+    ],
 }

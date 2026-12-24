@@ -7,6 +7,9 @@
         compat: "driver/max98373.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
+    capabilities: [
+        { devfs_class: "codec" },
+    ],
     use: [
         { service: "fuchsia.hardware.gpio.Service" },
         { service: "fuchsia.hardware.i2c.Service" },

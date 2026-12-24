@@ -8,6 +8,9 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: { compat: "ti,tas5707" },
     },
+    capabilities: [
+        { devfs_class: "codec" },
+    ],
     use: [
         { service: "fuchsia.hardware.i2c.Service" },
     ],

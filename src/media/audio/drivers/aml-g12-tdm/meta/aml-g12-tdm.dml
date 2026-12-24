@@ -8,6 +8,14 @@
         compat: "driver/aml-g12-tdm.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
+    capabilities: [
+        {
+            devfs_class: [
+                "audio-input",
+                "audio-output",
+            ],
+        },
+    ],
     use: [
         {
             name: "pdev",
