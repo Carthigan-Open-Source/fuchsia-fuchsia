@@ -45,6 +45,8 @@ constexpr std::string_view kReplyServerOpenLabel =
     "test_u:test_r:test_binder_reply_server_open_t:s0";
 constexpr std::string_view kReplyDenyImpersonateLabel =
     "test_u:test_r:test_binder_reply_deny_impersonate_t:s0";
+constexpr std::string_view kReplyServerNoTransferLabel =
+    "test_u:test_r:test_binder_reply_server_no_transfer_t:s0";
 constexpr std::string_view kReplyThirdPartyLabel =
     "test_u:test_r:test_binder_reply_third_party_t:s0";
 constexpr std::string_view kImpersonationAllowCallPreLabel =
@@ -1305,6 +1307,186 @@ TEST_F(BinderTest, TransactionTransfersObjectsAndFdUnderImpersonation) {
   ASSERT_TRUE(helper_forks.WaitForChild(server_pid).determined_result);
   stop_p3.poke();
   ASSERT_TRUE(helper_forks.WaitForChildren());
+}
+
+// Verifies that `binder { transfer }` denials on `BC_REPLY` fail with `BR_FAILED_REPLY` and
+// `-EPERM` for both `BINDER_TYPE_BINDER` and registered `BINDER_TYPE_HANDLE` objects. On denial,
+// the server stack pops and delivers `BR_TRANSACTION_COMPLETE` with `BR_OK` to the replier,
+// with no `impersonate` AVC even after transitioning to a domain lacking `impersonate`.
+TEST_F(BinderTest, ReplyTransferBinderDeniedReportsEperm) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  static constexpr size_t kNumDeniedObjects = 2;
+
+  test_helper::ForkHelper helper_forks;
+  helper_forks.OnlyWaitForForkedChildren();
+  helper_forks.KillChildrenOnDestroy();
+
+  pid_t server_pid = ForkContextManagerWithLabel(
+      helper_forks, kReplyServerNoTransferLabel, 0, [this](const fbl::unique_fd& binder) {
+        uint32_t third_party_handle = AcceptRegisteredHandle(binder.get());
+        ASSERT_NE(third_party_handle, 0u);
+
+        ASSERT_THAT(WriteTaskAttr("current", kReplyDenyImpersonateLabel), SyscallResultIsOk());
+
+        const std::array<flat_binder_object, kNumDeniedObjects> denied_objects = {{
+            kLocalObject,
+            {
+                .hdr = {.type = BINDER_TYPE_HANDLE},
+                .flags = kLocalObject.flags,
+                .handle = third_party_handle,
+            },
+        }};
+        const binder_size_t offset = 0;
+
+        for (uint32_t i = 0; i < denied_objects.size(); ++i) {
+          auto req = ReadUntil(binder, BR_TRANSACTION);
+          ASSERT_TRUE(req.Contains(BR_TRANSACTION));
+          ASSERT_EQ(req.transactions.size(), 1u);
+          FreeBinderBuffer(binder, req.transactions[0].data.ptr.buffer);
+
+          auto rep_res = SendReply(binder.get(), i + 1, &denied_objects[i],
+                                   sizeof(denied_objects[i]), &offset, sizeof(offset));
+          ASSERT_TRUE(rep_res.Contains(BR_TRANSACTION_COMPLETE));
+          ExpectExtendedError(binder, has_extended_error(), BR_OK, 0);
+          ASSERT_NO_FATAL_FAILURE(
+              ExpectDuplicateReplyEproto(binder.get(), has_extended_error(), i + 1));
+        }
+      });
+  ASSERT_GT(server_pid, 0);
+  ASSERT_FALSE(HasFailure());
+
+  test_helper::Poker stop_p3 = StartThirdPartyHandleProvider(helper_forks, temp_dir_.path());
+  ASSERT_TRUE(stop_p3);
+
+  ASSERT_TRUE(RunSubprocessAs(kReplyClientLabel, [&] {
+    auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
+
+    for (uint32_t i = 0; i < kNumDeniedObjects; ++i) {
+      auto res =
+          SendEmptyTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, i + 1, 0, BR_REPLY);
+      ASSERT_TRUE(res.Contains(BR_TRANSACTION_COMPLETE));
+      ASSERT_TRUE(res.Contains(BR_FAILED_REPLY));
+      ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_FAILED_REPLY, -EPERM);
+    }
+  }));
+
+  ASSERT_TRUE(helper_forks.WaitForChild(server_pid).determined_result);
+  stop_p3.poke();
+  ASSERT_TRUE(helper_forks.WaitForChildren());
+}
+
+// Verifies that `fd { use }` denial on `BC_REPLY` carrying `BINDER_TYPE_FD` evaluates the file's
+// open-time label rather than the sender's binder open-time domain: the server opens `/dev/binder`
+// as `kReplyServerOpenLabel` (which `kReplyClientLabel` holds `fd { use }` on), transitions to
+// `kReplyDenyImpersonateLabel` (which `kReplyClientLabel` lacks `fd { use }` on), and opens the
+// file after transitioning. On denial, the server stack pops (`BR_TRANSACTION_COMPLETE` / `BR_OK`
+// to replier) and the caller receives `BR_FAILED_REPLY` (`ee.param = -EPERM`).
+TEST_F(BinderTest, ReplyTransferFileDeniedReportsEperm) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  test_helper::ScopedTempDir file_dir;
+  std::string file_path = file_dir.path() + "/denied_reply_file";
+
+  test_helper::ForkHelper server_fork;
+  server_fork.OnlyWaitForForkedChildren();
+  server_fork.KillChildrenOnDestroy();
+
+  pid_t server_pid = ForkContextManagerWithLabel(
+      server_fork, kReplyServerOpenLabel, 0, [this, file_path](const fbl::unique_fd& binder) {
+        auto req = ReadUntil(binder, BR_TRANSACTION);
+        ASSERT_TRUE(req.Contains(BR_TRANSACTION));
+        ASSERT_EQ(req.transactions.size(), 1u);
+        FreeBinderBuffer(binder, req.transactions[0].data.ptr.buffer);
+
+        ASSERT_THAT(WriteTaskAttr("current", kReplyDenyImpersonateLabel), SyscallResultIsOk());
+        fbl::unique_fd file_fd = CreateTempFileWithContent(file_path, "secret");
+        ASSERT_TRUE(file_fd);
+
+        const binder_fd_object fd_obj = {
+            .hdr = {.type = BINDER_TYPE_FD},
+            .pad_flags = kLocalObject.flags,
+            .fd = static_cast<uint32_t>(file_fd.get()),
+        };
+        const binder_size_t offset = 0;
+        auto rep_res = SendReply(binder.get(), 1, &fd_obj, sizeof(fd_obj), &offset, sizeof(offset));
+        ASSERT_TRUE(rep_res.Contains(BR_TRANSACTION_COMPLETE));
+        ExpectExtendedError(binder, has_extended_error(), BR_OK, 0);
+        ASSERT_NO_FATAL_FAILURE(ExpectDuplicateReplyEproto(binder.get(), has_extended_error(), 1));
+      });
+  ASSERT_GT(server_pid, 0);
+  ASSERT_FALSE(HasFailure());
+
+  ASSERT_TRUE(RunSubprocessAs(kReplyClientLabel, [&] {
+    auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
+
+    auto res = SendEmptyTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, 1,
+                                    TF_ACCEPT_FDS, BR_REPLY);
+    ASSERT_TRUE(res.Contains(BR_TRANSACTION_COMPLETE));
+    ASSERT_TRUE(res.Contains(BR_FAILED_REPLY));
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_FAILED_REPLY, -EPERM);
+  }));
+
+  ASSERT_TRUE(server_fork.WaitForChildren());
+}
+
+// Verifies that `binder { transfer }` and `fd { use }` denials on `BC_TRANSACTION` fail before
+// queuing without emitting `BR_TRANSACTION_COMPLETE`, reporting `BR_FAILED_REPLY` with
+// `BINDER_GET_EXTENDED_ERROR` `ee.param == -EPERM`.
+TEST_F(BinderTest, TransactionTransferBinderAndFileDeniedReportEperm) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  test_helper::ScopedTempDir file_dir;
+  std::string file_path = file_dir.path() + "/denied_tx_file";
+
+  test_helper::Rendezvous server_done = test_helper::MakeRendezvous();
+  test_helper::ForkHelper server_fork;
+  server_fork.OnlyWaitForForkedChildren();
+  server_fork.KillChildrenOnDestroy();
+
+  pid_t server_pid = ForkContextManagerWithLabel(
+      server_fork, kReplyServerNoTransferLabel, FLAT_BINDER_FLAG_ACCEPTS_FDS,
+      [done = std::move(server_done.holder)](const fbl::unique_fd&) mutable { done.hold(); });
+  ASSERT_GT(server_pid, 0);
+  ASSERT_FALSE(HasFailure());
+
+  ASSERT_TRUE(RunSubprocessAs(kReplyClientLabel, [&] {
+    auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
+
+    const binder_size_t offset = 0;
+
+    // 1. `BINDER_TYPE_BINDER` transfer denied -> `BR_FAILED_REPLY`, `ee.param = -EPERM`.
+    auto res1 = SendTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, 1, TF_ONE_WAY,
+                                &kLocalObject, sizeof(kLocalObject), &offset, sizeof(offset),
+                                BR_TRANSACTION_COMPLETE);
+    ASSERT_TRUE(res1.Contains(BR_FAILED_REPLY));
+    ASSERT_FALSE(res1.Contains(BR_TRANSACTION_COMPLETE));
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_FAILED_REPLY, -EPERM);
+
+    // 2. `BINDER_TYPE_FD` `fd { use }` denied -> `BR_FAILED_REPLY`, `ee.param = -EPERM`.
+    fbl::unique_fd file_fd = CreateTempFileWithContent(file_path, "denied");
+    ASSERT_TRUE(file_fd);
+    const binder_fd_object fd_obj = {
+        .hdr = {.type = BINDER_TYPE_FD},
+        .pad_flags = kLocalObject.flags,
+        .fd = static_cast<uint32_t>(file_fd.get()),
+    };
+    auto res2 =
+        SendTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, 2, TF_ONE_WAY, &fd_obj,
+                        sizeof(fd_obj), &offset, sizeof(offset), BR_TRANSACTION_COMPLETE);
+    ASSERT_TRUE(res2.Contains(BR_FAILED_REPLY));
+    ASSERT_FALSE(res2.Contains(BR_TRANSACTION_COMPLETE));
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_FAILED_REPLY, -EPERM);
+  }));
+
+  server_done.poker.poke();
+  ASSERT_TRUE(server_fork.WaitForChildren());
 }
 
 }  // namespace

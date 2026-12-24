@@ -90,6 +90,26 @@
             ]
         },
         {
+            "name": "BinderTest.ReplyTransferBinderDeniedReportsEperm",
+            "audit_expectations": [
+                "avc:  denied  { transfer } for scontext=test_u:test_r:test_binder_reply_server_no_transfer_t:s0 tcontext=test_u:test_r:test_binder_reply_client_t:s0 tclass=binder permissive=0",
+                "avc:  denied  { transfer } for scontext=test_u:test_r:test_binder_reply_server_no_transfer_t:s0 tcontext=test_u:test_r:test_binder_reply_client_t:s0 tclass=binder permissive=0"
+            ]
+        },
+        {
+            "name": "BinderTest.ReplyTransferFileDeniedReportsEperm",
+            "audit_expectations": [
+                "avc:  denied  { use } for path=\"/tmp/testdirIJ9NfO/denied_reply_file\" dev=\"tmpfs\" ino=22 scontext=test_u:test_r:test_binder_reply_client_t:s0 tcontext=test_u:test_r:test_binder_reply_deny_impersonate_t:s0 tclass=fd permissive=0"
+            ]
+        },
+        {
+            "name": "BinderTest.TransactionTransferBinderAndFileDeniedReportEperm",
+            "audit_expectations": [
+                "avc:  denied  { transfer } for scontext=test_u:test_r:test_binder_reply_client_t:s0 tcontext=test_u:test_r:test_binder_reply_server_no_transfer_t:s0 tclass=binder permissive=0",
+                "avc:  denied  { use } for path=\"/tmp/testdirYs98r8/denied_tx_file\" dev=\"tmpfs\" ino=25 scontext=test_u:test_r:test_binder_reply_server_no_transfer_t:s0 tcontext=test_u:test_r:test_binder_reply_client_t:s0 tclass=fd permissive=0"
+            ]
+        },
+        {
             "name": "BinderTest.TransactionTransfersObjectsAndFdUnderImpersonation",
             "audit_expectations": [
                 "avc:  granted  { call } for scontext=test_u:test_r:test_binder_tx_impersonate_open_t:s0 tcontext=test_u:test_r:test_binder_reply_server_open_t:s0 tclass=binder",
