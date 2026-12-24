@@ -46,7 +46,6 @@ group("bootfs-tests") {
     "//src/zircon/tests/job-policy:policy-bootfs-test",
     "//zircon/system/ulib:bazel_bootfs_tests",
     "//zircon/system/utest:bazel_bootfs_tests",
-    "//zircon/system/utest/channel-fatal:channel-fatal-bootfs-test",
     "//zircon/system/utest/core:bootfs-tests",
     "//zircon/system/utest/runtests-utils:runtests-utils-bootfs-test",
     "//zircon/system/utest/trace:trace-bootfs-test",
