@@ -90,7 +90,7 @@ rust_library(
         "//third_party/rust_crates/vendor/chacha20-0.10.2:chacha20",
         "//third_party/rust_crates/vendor/core_detect-1.0.0:core_detect",
         "//third_party/rust_crates/vendor/num-traits-0.2.19:num_traits",
-        "//third_party/rust_crates/vendor/rand-0.10.4:rand",
+        "//third_party/rust_crates/vendor/rand-0.10.5:rand",
         "//third_party/rust_crates/vendor/rand_xorshift-0.5.0:rand_xorshift",
         "//third_party/rust_crates/vendor/regex-syntax-0.8.12:regex_syntax",
         "//third_party/rust_crates/vendor/rusty-fork-0.3.1:rusty_fork",

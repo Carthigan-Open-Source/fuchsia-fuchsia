@@ -85,7 +85,7 @@ rust_library(
         "//third_party/rust_crates/vendor/hickory-proto-0.26.3:hickory_proto",
         "//third_party/rust_crates/vendor/idna-1.1.0:idna",
         "//third_party/rust_crates/vendor/ipnet-2.12.3:ipnet",
-        "//third_party/rust_crates/vendor/rand-0.10.4:rand",
+        "//third_party/rust_crates/vendor/rand-0.10.5:rand",
         "//third_party/rust_crates/vendor/thiserror-2.0.21:thiserror",
         "//third_party/rust_crates/vendor/tinyvec-1.13.3:tinyvec",
         "//third_party/rust_crates/vendor/tracing-0.1.44:tracing",

@@ -2272,14 +2272,14 @@ alias(
 )
 
 alias(
-    name = "rand-0.10.4",
-    actual = "//third_party/rust_crates/vendor/rand-0.10.4:rand",
+    name = "rand-0.10.5",
+    actual = "//third_party/rust_crates/vendor/rand-0.10.5:rand",
     tags = ["manual"],
 )
 
 alias(
     name = "rand",
-    actual = "//third_party/rust_crates/vendor/rand-0.10.4:rand",
+    actual = "//third_party/rust_crates/vendor/rand-0.10.5:rand",
     tags = ["manual"],
 )
 

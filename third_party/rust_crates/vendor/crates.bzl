@@ -460,7 +460,7 @@ _NORMAL_DEPENDENCIES = {
             "proptest": Label("//third_party/rust_crates/vendor/proptest-1.12.0:proptest"),
             "prost": Label("//third_party/rust_crates/vendor/prost-0.14.6:prost"),
             "prost-build": Label("//third_party/rust_crates/vendor/prost-build-0.14.6:prost_build"),
-            "rand": Label("//third_party/rust_crates/vendor/rand-0.10.4:rand"),
+            "rand": Label("//third_party/rust_crates/vendor/rand-0.10.5:rand"),
             "rand_core": Label("//third_party/rust_crates/vendor/rand_core-0.10.1:rand_core"),
             "rand_xorshift": Label("//third_party/rust_crates/vendor/rand_xorshift-0.5.0:rand_xorshift"),
             "range-alloc": Label("//third_party/rust_crates/vendor/range-alloc-0.1.5:range_alloc"),
