@@ -35,9 +35,11 @@ type Node struct {
 	// Value is the function name for FUNCTION, the operator for BINARY,
 	// the identifier for IDENTIFIER, and the source text (including quotes
 	// for strings) for LITERAL.
-	Value    string    `json:"value"`
-	Child    []*Node   `json:"child"`
-	Location *Location `json:"location"`
+	Value string `json:"value"`
+	// AccessorKind is "member" or "subscript" for ACCESSOR nodes.
+	AccessorKind string    `json:"accessor_kind"`
+	Child        []*Node   `json:"child"`
+	Location     *Location `json:"location"`
 }
 
 // Line returns the node's first line, or 0 if unknown.

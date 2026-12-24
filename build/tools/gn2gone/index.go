@@ -159,6 +159,10 @@ type FileIndex struct {
 	// FileScopeForward is true if `forward_variables_from` is called outside
 	// a template, which may define or shadow any variable.
 	FileScopeForward bool
+	// bareDirLists maps each simple, single-assignment, file-scope literal-list
+	// variable in a BUILD.gn whose every use is accounted for to its resolved
+	// uses (see analyzeBareDirLists).
+	bareDirLists map[string]*bareDirInfo
 }
 
 // substitutable returns the values `name` may hold at `useLine` in this
@@ -250,6 +254,7 @@ func IndexFile(relPath string, sentinelLine int, tree *Node) *FileIndex {
 	}
 	w.walk(tree, walkCtx{}, "", "")
 	fi.DefAssignLine = definiteAssigns(tree)
+	analyzeBareDirLists(fi, tree)
 	return fi
 }
 
@@ -320,12 +325,22 @@ func isLiteralList(n *Node) bool {
 }
 
 func hasBlock(n *Node) bool {
+	_, block := funcArgsAndBlock(n)
+	return block != nil
+}
+
+func funcArgsAndBlock(n *Node) (args, block *Node) {
 	for _, c := range n.Child {
-		if c.Type == "BLOCK" {
-			return true
+		switch c.Type {
+		case "LIST":
+			if args == nil {
+				args = c
+			}
+		case "BLOCK":
+			block = c
 		}
 	}
-	return false
+	return args, block
 }
 
 type walker struct {
@@ -463,17 +478,7 @@ func (w *walker) noSubst(name string) {
 func (w *walker) walk(n *Node, ctx walkCtx, parentType, parentValue string) {
 	switch n.Type {
 	case "FUNCTION":
-		var args, block *Node
-		for _, c := range n.Child {
-			switch c.Type {
-			case "LIST":
-				if args == nil {
-					args = c
-				}
-			case "BLOCK":
-				block = c
-			}
-		}
+		args, block := funcArgsAndBlock(n)
 		nctx := ctx
 		var newTarget *Target
 		if block != nil && !nonTargetFuncs[n.Value] && ctx.target == nil {

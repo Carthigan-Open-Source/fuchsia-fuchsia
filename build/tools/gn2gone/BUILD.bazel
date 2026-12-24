@@ -20,6 +20,7 @@ exports_files(
 go_library(
     name = "gn2gone_lib",
     srcs = [
+        "baredir.go",
         "emptygroups.go",
         "gnast.go",
         "index.go",
