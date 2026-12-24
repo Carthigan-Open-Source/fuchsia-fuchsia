@@ -82,7 +82,6 @@ host_rustc_test(
     ],
 )
 
-# LINT.IfChange(goldens)
 _FIDL_TESTDATA_INFO_FILTERED = [
     info
     for info in fidl_testdata_info
@@ -139,4 +138,3 @@ verify_golden_files(
         "//tools/fidl:__subpackages__",
     ],
 )
-# LINT.ThenChange(BUILD.gn:goldens)

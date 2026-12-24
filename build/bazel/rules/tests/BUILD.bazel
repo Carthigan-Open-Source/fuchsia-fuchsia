@@ -263,6 +263,7 @@ filegroup(
         "//tools/fidl/fidlgen_cpp:goldens",
         "//tools/fidl/fidlgen_hlcpp:fidlgen_hlcpp_golden_tests",
         "//tools/fidl/fidlgen_hlcpp:goldens",
+        "//tools/fidl/fidlgen_python:bindings_example",
         "//tools/fidl/fidlgen_rust:fidlgen_rust_golden_tests",
         "//tools/fidl/fidlgen_rust:goldens",
         "//tools/fidl/fidlgen_rust_next:fidlgen_rust_next_golden_tests",

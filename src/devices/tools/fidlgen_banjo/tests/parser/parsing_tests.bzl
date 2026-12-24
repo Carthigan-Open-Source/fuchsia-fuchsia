@@ -10,7 +10,6 @@ load("//tools/fidl/fidlc/testdata:info.bzl", "fidl_testdata_info")
 
 visibility("private")
 
-# LINT.IfChange(parsing_tests)
 def _fidlgen_banjo_parsing_tests_impl(name, visibility):
     test_targets = []
 
@@ -50,5 +49,3 @@ fidlgen_banjo_parsing_tests = macro(
     implementation = _fidlgen_banjo_parsing_tests_impl,
     attrs = {},
 )
-
-# LINT.ThenChange(//src/devices/tools/fidlgen_banjo/tests/parser/BUILD.gn:parsing_tests)

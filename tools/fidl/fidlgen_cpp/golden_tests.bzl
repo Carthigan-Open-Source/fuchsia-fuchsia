@@ -11,7 +11,6 @@ load("//tools/fidl/fidlc/testdata:info.bzl", "fidl_testdata_info")
 
 visibility("private")
 
-# LINT.IfChange(golden_tests)
 _CPP_GOLDEN_SUFFIXES = [
     ("wire.h", "wire.h"),
     ("wire_test_base.h", "wire_test_base.h"),
@@ -104,5 +103,3 @@ def fidlgen_cpp_golden_tests(*, name, visibility = None):
         target_compatible_with = HOST_OS_CONSTRAINTS,
         visibility = visibility,
     )
-
-# LINT.ThenChange(BUILD.gn:golden_tests)

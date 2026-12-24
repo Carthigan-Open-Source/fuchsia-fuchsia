@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "go_binary_host_tool")
 load(":golden_tests.bzl", "fidlgen_python_golden_tests")
@@ -39,6 +40,21 @@ go_binary_host_tool(
     deps = [
         ":codegen",
         "//tools/fidl/lib/fidlgen",
+    ],
+)
+
+py_binary(
+    name = "bindings_example",
+    testonly = True,
+    srcs = ["examples/bindings.py"],
+    main = "examples/bindings.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+    deps = [
+        "//tools/fidl/fidlc/testdata:test.bits_python",
+        "//tools/fidl/fidlc/testdata:test.struct_python",
+        "//tools/fidl/fidlc/testdata:test.table_python",
+        "//tools/fidl/fidlc/testdata:test.union_python",
     ],
 )
 

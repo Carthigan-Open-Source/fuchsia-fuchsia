@@ -43,13 +43,7 @@ group("tests") {
   deps = [
     "abi-compat:tests",
     "fidlc:tests",
-    "fidldoc:tests",
-    "fidlgen_cpp:tests",
-    "fidlgen_hlcpp:tests",
     "fidlgen_python:tests",
-    "fidlgen_rust:tests",
-    "fidlgen_rust_next:tests",
-    "fidlgen_syzkaller:tests",
     "lib:tests",
   ]
 }

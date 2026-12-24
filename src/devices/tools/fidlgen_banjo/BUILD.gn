@@ -8,10 +8,7 @@ group("fidlgen_banjo") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":fidlgen_banjo_lib_test($host_toolchain)",
-    "tests",
-  ]
+  deps = [ ":fidlgen_banjo_lib_test($host_toolchain)" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
