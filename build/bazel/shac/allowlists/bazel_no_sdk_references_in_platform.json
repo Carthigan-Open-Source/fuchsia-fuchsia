@@ -184,13 +184,6 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/connectivity/bluetooth/hci/transport/uart/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "uart"
-            ]
-        },
-        {
             "path": "src/connectivity/bluetooth/hci/vendor/broadcom/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [

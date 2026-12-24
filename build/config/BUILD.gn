@@ -1187,7 +1187,6 @@ config("Wno-conversion") {
     "//sdk/lib/fidl/cpp/wire/tests/conformance:*",
     "//sdk/lib/fidl/cpp/wire/tests/integration:*",
     "//sdk/lib/fidl/cpp/wire/tests/wire_types:*",
-    "//src/connectivity/bluetooth/hci/transport/uart/cpp:*",
     "//src/connectivity/bluetooth/hci/vendor/broadcom:*",
     "//src/connectivity/bluetooth/hci/vendor/intel:*",
     "//src/connectivity/openthread/drivers/ot-radio:*",
