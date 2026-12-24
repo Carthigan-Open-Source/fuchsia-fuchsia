@@ -1160,7 +1160,6 @@ group("power_framework_testing_sag") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/power/system-activity-governor:config-use-suspender",
     "//bundles/assembly/bazel_inputs/src/power/system-activity-governor:config-wait-for-token",
-    "//bundles/assembly/bazel_inputs/src/power/system-activity-governor/fake:package",
     "//bundles/assembly/bazel_inputs/src/power/testing/fake-shutdown-shim:package",
   ]
 }
