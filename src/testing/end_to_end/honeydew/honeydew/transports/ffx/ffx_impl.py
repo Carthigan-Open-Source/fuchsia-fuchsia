@@ -23,6 +23,11 @@ from honeydew.transports.ffx.types import (
 )
 from honeydew.typing import custom_types
 from honeydew.utils import common, host_shell, properties
+from honeydew.utils.deadline import (
+    Deadline,
+    deadline_from_timeout,
+    step_timeout,
+)
 
 _FFX_BINARY: str = "ffx"
 
@@ -58,8 +63,22 @@ _DEVICE_NOT_CONNECTED: str = "Timeout attempting to reach target"
 # )
 
 # Extra host-side time allowed for `ffx target wait --timeout N` to exit on
-# its own before the process is killed.
-_TARGET_WAIT_HOST_SLACK_SEC: float = 10.0
+# its own before the process is killed. Some slack is needed because ffx only
+# takes whole seconds (N is rounded up) and needs a moment to start and exit.
+# It is kept small because it is time spent past the caller's `timeout`. On
+# failure `ffx target wait` also runs its own diagnostics for up to N seconds;
+# the slack doesn't cover those, so a timed-out wait may end with the process
+# killed, and `run()` collects `ffx target status` instead.
+_TARGET_WAIT_HOST_SLACK_SEC: float = 2.0
+
+# Polling interval for `ffx target list` while waiting for RCS by target name.
+_TARGET_LIST_POLL_INTERVAL_SECS: float = 2.0
+
+# Limit for the diagnostic `ffx target status` that `run()` collects after a
+# failed command whose caller set a `timeout`, so the diagnostics don't add up
+# to `DEFAULT_TARGET_STATUS_TIMEOUT_SECS` to a call that already failed or
+# timed out.
+_FAILURE_TRIAGE_TARGET_STATUS_TIMEOUT_SECS: float = 5.0
 
 # Polling interval when waiting for a specific target address family (IP or USB)
 # to appear in `ffx target list` (e.g. when USB enumerates before mDNS/IP is
@@ -119,7 +138,11 @@ class FfxImpl(ffx_interface.FFX):
         self.verify_supported()
         init_timeout = ffx_interface.DEFAULT_INIT_TIMEOUT_SECS
         if isinstance(self._target_addr, custom_types.UsbAddress):
-            deadline = time.monotonic() + init_timeout
+            deadline = deadline_from_timeout(init_timeout)
+            timeout_message = (
+                f"Timed out after {init_timeout}s refreshing USB target "
+                f"address during FFX initialization for {self._target_name}"
+            )
             # USB CIDs are ephemeral across reboots, so a UsbAddress supplied
             # from a static testbed config (e.g. FUCHSIA_TESTBED_CONFIG after an
             # earlier test binary rebooted the target) may hold a stale CID.
@@ -128,20 +151,16 @@ class FfxImpl(ffx_interface.FFX):
             try:
                 self.get_target_address(refresh=True, timeout=init_timeout)
             except ffx_errors.FfxCommandError as err:
-                if time.monotonic() >= deadline:
+                if deadline.is_due():
                     raise ffx_errors.FfxTimeoutError(
-                        f"Timed out after {init_timeout}s refreshing USB "
-                        f"target address during FFX initialization for "
-                        f"{self._target_name}: {err}"
+                        f"{timeout_message}: {err}"
                     ) from err
                 raise
-            check_timeout = deadline - time.monotonic()
-            if check_timeout <= 0:
-                raise ffx_errors.FfxTimeoutError(
-                    f"Timed out after {init_timeout}s refreshing USB "
-                    f"target address during FFX initialization for "
-                    f"{self._target_name}"
-                )
+            check_timeout: float | None = step_timeout(
+                deadline,
+                message=timeout_message,
+                exception_type=ffx_errors.FfxTimeoutError,
+            )
         else:
             check_timeout = init_timeout
         self.check_connection(timeout=check_timeout)
@@ -296,8 +315,11 @@ class FfxImpl(ffx_interface.FFX):
                 offline/unknown target.
             timeout: Maximum time in seconds to wait for target address
                 resolution (including retries). Defaults to
-                `DEFAULT_TARGET_ADDRESS_TIMEOUT_SECS`. If None, no time limit
-                is applied.
+                `DEFAULT_TARGET_ADDRESS_TIMEOUT_SECS`. Must be positive and
+                not NaN. If None, no time limit is applied.
+
+        Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
         """
         cmd: list[str] = _FFX_CMDS["TARGET_ADDRESS"] + [self._target_name]
         expected_type: str | None = None
@@ -306,19 +328,15 @@ class FfxImpl(ffx_interface.FFX):
         elif isinstance(self._target_addr, custom_types.UsbAddress):
             expected_type = "Usb"
 
-        deadline: float | None = (
-            time.monotonic() + timeout if timeout is not None else None
-        )
+        deadline = deadline_from_timeout(timeout)
         run_timeout: float | None = timeout
         address_obj: dict[str, Any] | None = None
         not_found_msg = f"Device {self._target_name} not found."
 
         def _can_retry() -> bool:
             nonlocal run_timeout
-            if deadline is None:
-                return True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            remaining = deadline.remaining_seconds()
+            if remaining is not None and remaining <= 0:
                 return False
             run_timeout = remaining
             return True
@@ -532,22 +550,41 @@ class FfxImpl(ffx_interface.FFX):
 
         Args:
             timeout: Maximum time in seconds to wait for the FFX command to
-                finish. Defaults to `DEFAULT_TARGET_STATUS_TIMEOUT_SECS`. If
-                None, no time limit is applied.
+                finish, including the target address lookup when the address
+                isn't cached. Defaults to `DEFAULT_TARGET_STATUS_TIMEOUT_SECS`.
+                Must be positive and not NaN. If None, no time limit is
+                applied.
 
         Returns:
             Output of FFX command when capture_output is set to True, otherwise
             an empty string.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             FfxTargetStatusError: In case of HostCmdError.
             FfxTimeoutError: If timeout is set and the FFX command does not
                 finish in time.
         """
         cmd: list[str] = _FFX_CMDS["TARGET_STATUS"]
-        ffx_cmd = self.generate_ffx_cmd(
+        deadline = deadline_from_timeout(timeout)
+        timeout_message = (
+            f"No time left of the {timeout}s timeout to run `ffx target "
+            f"status` on {self._target_name}"
+        )
+        ffx_cmd = self._generate_ffx_cmd(
             cmd=cmd,
             include_target=True,
+            target_address_timeout=step_timeout(
+                deadline,
+                ffx_interface.DEFAULT_TARGET_ADDRESS_TIMEOUT_SECS,
+                message=timeout_message,
+                exception_type=ffx_errors.FfxTimeoutError,
+            ),
+        )
+        cmd_timeout = step_timeout(
+            deadline,
+            message=timeout_message,
+            exception_type=ffx_errors.FfxTimeoutError,
         )
         # Use host_shell.run() directly instead of self.run() because
         # get_target_status() is invoked inside self.run()'s exception handler
@@ -559,7 +596,7 @@ class FfxImpl(ffx_interface.FFX):
                     cmd=ffx_cmd,
                     capture_output=True,
                     log_output=False,
-                    timeout=timeout,
+                    timeout=cmd_timeout,
                 )
                 or ""
             )
@@ -585,26 +622,28 @@ class FfxImpl(ffx_interface.FFX):
             timeout: Maximum time in seconds to wait for the monitor check and
                 `ffx monitor intentional-disconnect` command to finish.
                 Defaults to `DEFAULT_NOTIFY_INTENTIONAL_DISCONNECT_TIMEOUT_SECS`.
-                If None, no time limit is applied.
+                Must be positive and not NaN. If None, no time limit is
+                applied.
+
+        Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
         """
-        deadline: float | None = (
-            time.monotonic() + timeout if timeout is not None else None
-        )
+        deadline = deadline_from_timeout(timeout)
         if not self._check_running_monitor(timeout=timeout):
             _LOGGER.debug(
                 "FFX monitor is not running; skipping intentional disconnect notification."
             )
             return
 
-        remaining_timeout: float | None = None
-        if deadline is not None:
-            remaining_timeout = deadline - time.monotonic()
-            if remaining_timeout <= 0:
-                _LOGGER.debug(
-                    "Timed out checking for running FFX monitor; skipping "
-                    "intentional disconnect notification."
-                )
-                return
+        # Best effort: skip the notification instead of raising when the
+        # monitor check used up the timeout.
+        remaining_timeout = deadline.remaining_seconds()
+        if remaining_timeout is not None and remaining_timeout <= 0:
+            _LOGGER.debug(
+                "Timed out checking for running FFX monitor; skipping "
+                "intentional disconnect notification."
+            )
+            return
 
         cmd = _FFX_CMDS["MONITOR_INTENTIONAL_DISCONNECT"][:]
         cmd.extend(["--nodename", self._target_name])
@@ -690,8 +729,9 @@ class FfxImpl(ffx_interface.FFX):
 
         Args:
             cmd: FFX command to run.
-            timeout: Timeout to wait for the ffx command to return. By default,
-                timeout is not set.
+            timeout: Timeout to wait for the ffx command to return, including
+                the target address lookup when the address isn't cached. Must
+                be positive and not NaN. By default, timeout is not set.
             capture_output: When True, the stdout/err from the command will be
                 captured and returned. When False, the output of the command
                 will be streamed to stdout/err accordingly and it won't be
@@ -704,7 +744,9 @@ class FfxImpl(ffx_interface.FFX):
             machine: Specifies the machine format used for the ffx command (defaults
                 to "json")
             log_status_on_failure: Whether to run diagnostic triage ('ffx target status')
-                if the command fails or times out. Defaults to True.
+                if the command fails or times out. Defaults to True. When
+                `timeout` is set, the triage gets at most
+                `_FAILURE_TRIAGE_TARGET_STATUS_TIMEOUT_SECS`.
             disable_controlmaster: When True (default), sets
                 `ssh.controlmaster.mode` to `"none"` so `ffx --strict` does not
                 spawn or reuse persistent ffx-managed ControlMaster sockets
@@ -721,16 +763,40 @@ class FfxImpl(ffx_interface.FFX):
             an empty string.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             DeviceNotConnectedError: If FFX fails to reach target.
             FfxTimeoutError: In case of FFX command timeout.
             FfxCommandError: In case of other FFX command failure.
         """
-        ffx_cmd: list[str] = self.generate_ffx_cmd(
+        # The target address lookup (when the address isn't cached) counts
+        # against `timeout` too, so the whole call finishes within it.
+        deadline = deadline_from_timeout(timeout)
+        timeout_message = (
+            f"No time left of the {timeout}s timeout to run FFX command {cmd} "
+            f"on {self._target_name}"
+        )
+        target_address_timeout = (
+            step_timeout(
+                deadline,
+                ffx_interface.DEFAULT_TARGET_ADDRESS_TIMEOUT_SECS,
+                message=timeout_message,
+                exception_type=ffx_errors.FfxTimeoutError,
+            )
+            if include_target
+            else None
+        )
+        ffx_cmd: list[str] = self._generate_ffx_cmd(
             cmd=cmd,
             include_target=include_target,
             machine=machine,
             disable_controlmaster=disable_controlmaster,
             config_overrides=config_overrides,
+            target_address_timeout=target_address_timeout,
+        )
+        cmd_timeout = step_timeout(
+            deadline,
+            message=timeout_message,
+            exception_type=ffx_errors.FfxTimeoutError,
         )
         try:
             # TODO(b/484362368): when machine == `JSON`, we should parse the output
@@ -740,7 +806,7 @@ class FfxImpl(ffx_interface.FFX):
                     cmd=ffx_cmd,
                     capture_output=capture_output,
                     log_output=log_output,
-                    timeout=timeout,
+                    timeout=cmd_timeout,
                 )
                 or ""
             )
@@ -752,8 +818,15 @@ class FfxImpl(ffx_interface.FFX):
                     cmd,
                     err,
                 )
+                # When the caller set a timeout, keep the diagnostics short so
+                # they don't add much to a call that already failed.
+                status_timeout = (
+                    ffx_interface.DEFAULT_TARGET_STATUS_TIMEOUT_SECS
+                    if deadline == Deadline.infinite()
+                    else _FAILURE_TRIAGE_TARGET_STATUS_TIMEOUT_SECS
+                )
                 try:
-                    output: str = self.get_target_status()
+                    output: str = self.get_target_status(timeout=status_timeout)
                     _LOGGER.info(
                         "FFX Triage: State captured after command failure (ffx target status):\n%s",
                         output,
@@ -932,19 +1005,23 @@ class FfxImpl(ffx_interface.FFX):
             include_target_name: If set to True, target will be specified by query.
                 Otherwise, target will be specified by address.
             timeout: Maximum time in seconds to wait for the RCS connection.
-                If None (default), waits indefinitely.
+                Must be positive and not NaN. If None (default) or positive
+                infinity, waits indefinitely.
+
         Raises:
-            DeviceNotConnectedError: If FFX fails to reach target within the
-                timeout.
+            ValueError: If `timeout` is NaN or `<= 0`.
+            FfxTimeoutError: If the target does not connect within the
+                timeout. The last FFX error, if any, is chained.
+            DeviceNotConnectedError: If FFX fails to reach target before the
+                timeout expires (or `timeout` is None).
             FfxCommandError: In case of other FFX command failure.
         """
-        _LOGGER.info("Waiting for %s to connect to host...", self._target_name)
-        deadline: float | None = (
-            time.monotonic() + timeout if timeout is not None else None
+        deadline = deadline_from_timeout(timeout)
+        timeout_message = (
+            f"{self._target_name} did not connect to host within {timeout} "
+            f"seconds."
         )
-
-        def _remaining_timeout() -> float | None:
-            return None if deadline is None else deadline - time.monotonic()
+        _LOGGER.info("Waiting for %s to connect to host...", self._target_name)
 
         if include_target_name:
             # In strict mode, we cannot use nodename with `-t` for `target wait`.
@@ -953,33 +1030,39 @@ class FfxImpl(ffx_interface.FFX):
             _LOGGER.info(
                 "Waiting for RCS connection via target list polling..."
             )
-            while True:
-                remaining = _remaining_timeout()
-                if remaining is not None and remaining <= 0:
-                    raise errors.DeviceNotConnectedError(
-                        f"{self._target_name} did not connect to host within "
-                        f"{timeout} seconds."
+            last_err: Exception | None = None
+
+            # Like step_timeout(), but chains the last polling error so
+            # callers can see why RCS never connected.
+            def _time_left(step_cap: float | None = None) -> float | None:
+                try:
+                    return step_timeout(
+                        deadline,
+                        step_cap,
+                        message=timeout_message,
+                        exception_type=ffx_errors.FfxTimeoutError,
                     )
+                except ffx_errors.FfxTimeoutError as err:
+                    raise err from last_err
+
+            while True:
+                poll_timeout = _time_left()
                 try:
                     # Run target list without `-t` but with nodename filter as positional arg
                     cmd = ["target", "list", self._target_name]
-                    if remaining is None:
-                        output = self.run(
-                            cmd=cmd,
-                            include_target=False,
-                            log_status_on_failure=False,
-                        )
-                    else:
-                        output = self.run(
-                            cmd=cmd,
-                            timeout=remaining,
-                            include_target=False,
-                            log_status_on_failure=False,
-                        )
+                    output = self.run(
+                        cmd=cmd,
+                        include_target=False,
+                        log_status_on_failure=False,
+                        timeout=poll_timeout,
+                    )
                     targets = json.loads(output)
                     if targets and targets[0].get("rcs_state") == "Y":
                         _LOGGER.info("RCS connected!")
                         break
+                    # The poll worked, so an earlier error no longer explains
+                    # why RCS isn't connected.
+                    last_err = None
                 except (
                     errors.DeviceNotConnectedError,
                     ffx_errors.FfxCommandError,
@@ -987,30 +1070,46 @@ class FfxImpl(ffx_interface.FFX):
                     json.JSONDecodeError,
                 ) as e:
                     _LOGGER.debug("Error polling target list: %s", e)
-                remaining = _remaining_timeout()
-                if remaining is not None and remaining <= 0:
-                    raise errors.DeviceNotConnectedError(
-                        f"{self._target_name} did not connect to host within "
-                        f"{timeout} seconds."
-                    )
-                time.sleep(2 if remaining is None else min(2, remaining))
+                    last_err = e
+                sleep_secs = _time_left(_TARGET_LIST_POLL_INTERVAL_SECS)
+                assert sleep_secs is not None  # Set because step_cap is.
+                time.sleep(sleep_secs)
         else:
             # Let ffx enforce the timeout itself, and bound the host-side
             # process slightly beyond it in case ffx stalls. A value of "0"
-            # tells ffx target wait not to time out.
+            # tells ffx target wait not to time out, so never pass 0 for a
+            # finite timeout.
+            wait_timeout = step_timeout(
+                deadline,
+                message=timeout_message,
+                exception_type=ffx_errors.FfxTimeoutError,
+            )
             cmd = _FFX_CMDS["TARGET_WAIT"] + [
-                "0" if timeout is None else str(math.ceil(timeout))
+                "0"
+                if wait_timeout is None
+                else str(max(1, math.ceil(wait_timeout)))
             ]
             host_timeout: float | None = (
                 None
-                if timeout is None
-                else timeout + _TARGET_WAIT_HOST_SLACK_SEC
+                if wait_timeout is None
+                else wait_timeout + _TARGET_WAIT_HOST_SLACK_SEC
             )
-            self.run(
-                cmd=cmd,
-                timeout=host_timeout,
-                disable_controlmaster=True,
-            )
+            try:
+                self.run(
+                    cmd=cmd,
+                    timeout=host_timeout,
+                    disable_controlmaster=True,
+                )
+            except (
+                errors.DeviceNotConnectedError,
+                ffx_errors.FfxCommandError,
+                ffx_errors.FfxTimeoutError,
+            ) as err:
+                # Waiting is this method's job, so running out of time is a
+                # timeout even when ffx reports it as a connection failure.
+                if deadline.is_due():
+                    raise ffx_errors.FfxTimeoutError(timeout_message) from err
+                raise
 
         _LOGGER.info("%s is connected to host", self._target_name)
         return
@@ -1023,33 +1122,58 @@ class FfxImpl(ffx_interface.FFX):
 
         Args:
             timeout: Maximum time in seconds to wait for the RCS disconnection.
-                If None (default), waits indefinitely.
+                Must be positive and not NaN. If None (default) or positive
+                infinity, waits indefinitely.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             DeviceNotConnectedError: If FFX fails to reach target.
             FfxTimeoutError: If the target does not disconnect within the
                 timeout.
             FfxCommandError: In case of other FFX command failure.
         """
+        deadline = deadline_from_timeout(timeout)
+        timeout_message = (
+            f"{self._target_name} did not disconnect from host within "
+            f"{timeout} seconds."
+        )
         _LOGGER.info(
             "Waiting for %s to disconnect from host...",
             self._target_name,
         )
+        wait_timeout = step_timeout(
+            deadline,
+            message=timeout_message,
+            exception_type=ffx_errors.FfxTimeoutError,
+        )
         cmd = _FFX_CMDS["TARGET_WAIT_DOWN"] + [
-            "0" if timeout is None else str(math.ceil(timeout))
+            "0"
+            if wait_timeout is None
+            else str(max(1, math.ceil(wait_timeout)))
         ]
         host_timeout: float | None = (
-            None if timeout is None else timeout + _TARGET_WAIT_HOST_SLACK_SEC
+            None
+            if wait_timeout is None
+            else wait_timeout + _TARGET_WAIT_HOST_SLACK_SEC
         )
-        self.run(
-            cmd=cmd,
-            timeout=host_timeout,
-            disable_controlmaster=True,
-            config_overrides={
-                "ssh.connect_timeout": 2,
-                "ssh.connection_attempts": 1,
-            },
-        )
+        try:
+            self.run(
+                cmd=cmd,
+                timeout=host_timeout,
+                disable_controlmaster=True,
+                config_overrides={
+                    "ssh.connect_timeout": 2,
+                    "ssh.connection_attempts": 1,
+                },
+            )
+        except (
+            errors.DeviceNotConnectedError,
+            ffx_errors.FfxCommandError,
+            ffx_errors.FfxTimeoutError,
+        ) as err:
+            if deadline.is_due():
+                raise ffx_errors.FfxTimeoutError(timeout_message) from err
+            raise
         _LOGGER.info("%s is not connected to host", self._target_name)
         return
 
@@ -1082,6 +1206,42 @@ class FfxImpl(ffx_interface.FFX):
         Returns:
             FFX command to be run as list of string.
         """
+        return self._generate_ffx_cmd(
+            cmd=cmd,
+            include_target=include_target,
+            machine=machine,
+            disable_controlmaster=disable_controlmaster,
+            config_overrides=config_overrides,
+            target_address_timeout=(
+                ffx_interface.DEFAULT_TARGET_ADDRESS_TIMEOUT_SECS
+            ),
+        )
+
+    def _generate_ffx_cmd(
+        self,
+        cmd: list[str],
+        include_target: bool = True,
+        machine: MachineFormat = MachineFormat.JSON,
+        disable_controlmaster: bool = True,
+        config_overrides: dict[str, Any] | None = None,
+        target_address_timeout: float | None = None,
+    ) -> list[str]:
+        """Like `generate_ffx_cmd()`, with a limit for the target address lookup.
+
+        Args:
+            cmd: See `generate_ffx_cmd()`.
+            include_target: See `generate_ffx_cmd()`.
+            machine: See `generate_ffx_cmd()`.
+            disable_controlmaster: See `generate_ffx_cmd()`.
+            config_overrides: See `generate_ffx_cmd()`.
+            target_address_timeout: Maximum time in seconds for
+                `get_target_address()` when `include_target` is True. Callers
+                with a deadline pass the time they have left so the lookup
+                counts against it. If None, no time limit is applied.
+
+        Returns:
+            FFX command to be run as list of string.
+        """
         ffx_args: list[str] = []
 
         # Specifying strict mode and isolate dir are mutually exclusive in ffx.
@@ -1089,7 +1249,7 @@ class FfxImpl(ffx_interface.FFX):
         ffx_args.extend(["--strict"])
 
         if include_target:
-            target = self.get_target_address()
+            target = self.get_target_address(timeout=target_address_timeout)
             ffx_args.extend(["-t", str(target)])
 
         # Don't add "--machine" if the machine type is already specified
