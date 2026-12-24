@@ -13,13 +13,12 @@ import (
 	"strings"
 )
 
-// StateBlockedByDeadGN: every GN reference to the synced targets comes,
-// directly or through other BLOCKED synced directories, from hand-written GN
-// code that nothing live uses. Reported by `scan` by default (disabled with
-// `--follow=false`).
+// StateBlockedByDeadGN: (`scan --follow` only) every GN reference to the
+// synced targets comes, directly or through other BLOCKED synced
+// directories, from hand-written GN code that nothing live uses.
 const StateBlockedByDeadGN State = "BLOCKED_BY_DEAD_GN"
 
-// Confidence says how sure liveness analysis is that a hand-written target is
+// Confidence says how sure `scan --follow` is that a hand-written target is
 // dead when nothing in GN references it.
 type Confidence string
 
@@ -39,10 +38,6 @@ type DeadTarget struct {
 	Label      string     `json:"label"`
 	Kind       string     `json:"kind"`
 	Confidence Confidence `json:"confidence"`
-}
-
-func (d DeadTarget) String() string {
-	return fmt.Sprintf("%s (%s, %s)", d.Label, d.Kind, d.Confidence)
 }
 
 // GlueTarget is a hand-written target above the sentinel that blocks its own
@@ -159,30 +154,10 @@ type liveness struct {
 // If `apply`, BLOCKED directories that aren't live become
 // BLOCKED_BY_DEAD_GN with DeadGN, DeadVia, and Confidence set, and BLOCKED
 // directories blocked only by their own above-sentinel targets, all of which
-// BUILD.bazel also defines, get GlueInBazel. When `rank` is true, Follow
-// returns the root blockers of live BLOCKED directories (see RootBlocker),
-// most sole first; otherwise it returns nil.
-func (idx *Index) Follow(reps []*DirReport, apply, rank bool) []RootBlocker {
-	lv := idx.computeLiveness(reps)
-	if apply {
-		for _, r := range reps {
-			if r.State != StateBlocked {
-				continue
-			}
-			if !lv.live[liveNode{kind: nodeDir, s: r.Dir}] {
-				lv.markDead(r)
-			} else {
-				r.GlueInBazel = lv.glue(r)
-			}
-		}
-	}
-	if !rank {
-		return nil
-	}
-	return lv.rank(reps)
-}
-
-func (idx *Index) computeLiveness(reps []*DirReport) *liveness {
+// BUILD.bazel also defines, get GlueInBazel. Follow returns the root
+// blockers of live BLOCKED directories (see RootBlocker), most sole
+// first.
+func (idx *Index) Follow(reps []*DirReport, apply bool) []RootBlocker {
 	lv := &liveness{
 		idx:         idx,
 		reps:        map[string]*DirReport{},
@@ -197,13 +172,7 @@ func (idx *Index) computeLiveness(reps []*DirReport) *liveness {
 	seeds := []liveNode{rootNode}
 	byName := map[string]map[string][]*Target{}
 	for _, fi := range idx.Files {
-		base := path.Base(fi.Path)
-		if base != "BUILD.gn" {
-			// Seed other .gn files (such as BUILDCONFIG.gn) as live; they have
-			// no indexed targets in fileTargets.
-			if !strings.HasSuffix(fi.Path, ".gni") && base != ".gn" {
-				seeds = append(seeds, liveNode{kind: nodeFile, s: fi.Path})
-			}
+		if path.Base(fi.Path) != "BUILD.gn" {
 			continue
 		}
 		if fi.IsSentinelFile() {
@@ -227,9 +196,6 @@ func (idx *Index) computeLiveness(reps []*DirReport) *liveness {
 			}
 			byName[d][t.Name] = append(byName[d][t.Name], t)
 			lv.fileTargets[fi.Path] = append(lv.fileTargets[fi.Path], t)
-		}
-		if len(lv.fileTargets[fi.Path]) == 0 {
-			seeds = append(seeds, liveNode{kind: nodeFile, s: fi.Path})
 		}
 	}
 
@@ -307,6 +273,11 @@ func (idx *Index) computeLiveness(reps []*DirReport) *liveness {
 			}
 		}
 	}
+	for src := range keeps {
+		if src.kind == nodeFile && len(lv.fileTargets[src.s]) == 0 {
+			seeds = append(seeds, src)
+		}
+	}
 	for len(seeds) > 0 {
 		n := seeds[len(seeds)-1]
 		seeds = seeds[:len(seeds)-1]
@@ -317,7 +288,19 @@ func (idx *Index) computeLiveness(reps []*DirReport) *liveness {
 		seeds = append(seeds, keeps[n]...)
 	}
 
-	return lv
+	if apply {
+		for _, r := range reps {
+			if r.State != StateBlocked {
+				continue
+			}
+			if !lv.live[liveNode{kind: nodeDir, s: r.Dir}] {
+				lv.markDead(r)
+			} else {
+				r.GlueInBazel = lv.glue(r)
+			}
+		}
+	}
+	return lv.rank(reps)
 }
 
 // markDead sets `r` (a dead BLOCKED directory) to BLOCKED_BY_DEAD_GN, with
@@ -325,40 +308,21 @@ func (idx *Index) computeLiveness(reps []*DirReport) *liveness {
 // its blocker chains. A directory with no dead hand-written target (blocked
 // only by READY directories, which `unsync --waves` clears) stays BLOCKED.
 func (lv *liveness) markDead(r *DirReport) {
-	dead, via, conf := lv.deadChain(liveNode{kind: nodeDir, s: r.Dir}, r.Dir)
-	if len(dead) == 0 {
-		return
-	}
-	r.State = StateBlockedByDeadGN
-	r.DeadGN = dead
-	r.DeadVia = via
-	r.Confidence = conf
-}
-
-// deadChain walks backward from dead node `start` along blocker and reference
-// edges, returning every dead hand-written target reached, every dead synced
-// directory traversed other than `excludeDir`, and the lowest confidence among
-// those targets. If `start` is live or no dead hand-written target is reached
-// (for example when blocked only by READY directories), it returns nil, nil, "".
-func (lv *liveness) deadChain(start liveNode, excludeDir string) ([]DeadTarget, []string, Confidence) {
-	if start.kind == nodeRoot || lv.live[start] {
-		return nil, nil, ""
-	}
 	targets := map[string]DeadTarget{}
 	via := map[string]bool{}
-	seen := map[liveNode]bool{}
-	var queue []liveNode
+	start := liveNode{kind: nodeDir, s: r.Dir}
+	seen := map[liveNode]bool{start: true}
+	queue := []liveNode{start}
 	enqueue := func(n liveNode) {
-		if n.kind == nodeRoot || lv.live[n] || seen[n] {
+		if n.kind == nodeRoot || seen[n] {
 			return
 		}
 		seen[n] = true
-		if n.kind == nodeDir && n.s != excludeDir {
+		if n.kind == nodeDir && n.s != r.Dir {
 			via["//"+n.s] = true
 		}
 		queue = append(queue, n)
 	}
-	enqueue(start)
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
@@ -398,21 +362,19 @@ func (lv *liveness) deadChain(start liveNode, excludeDir string) ([]DeadTarget, 
 		}
 	}
 	if len(targets) == 0 {
-		return nil, nil, ""
+		return
 	}
-	conf := ConfidenceHigh
-	dead := make([]DeadTarget, 0, len(targets))
+	r.State = StateBlockedByDeadGN
+	r.Confidence = ConfidenceHigh
 	for _, k := range slices.Sorted(maps.Keys(targets)) {
-		dead = append(dead, targets[k])
+		r.DeadGN = append(r.DeadGN, targets[k])
 		if targets[k].Confidence == ConfidenceMedium {
-			conf = ConfidenceMedium
+			r.Confidence = ConfidenceMedium
 		}
 	}
-	var viaList []string
 	if len(via) > 0 {
-		viaList = slices.Sorted(maps.Keys(via))
+		r.DeadVia = slices.Sorted(maps.Keys(via))
 	}
-	return dead, viaList, conf
 }
 
 // glue returns the glue targets of live BLOCKED `r` if every blocker comes
