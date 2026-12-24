@@ -6,6 +6,10 @@ load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test"
 
 package(default_applicable_licenses = ["//:license"])
 
+# The ffx inspect and log subtools that these tests use come with the
+# runtime data of //src/testing/end_to_end/honeydew, so they are not
+# listed in `test_data_deps`.
+
 python_mobly_test(
     name = "powerstats_and_cpuidle_test",
     srcs = ["utils.py"],
@@ -18,5 +22,20 @@ python_mobly_test(
     # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
     # (bad-override-mutable-attribute on PowerstatsAndCpuidleTest.dut) and
     # remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+)
+
+python_mobly_test(
+    name = "odpm_telemetry_test",
+    srcs = ["utils.py"],
+    environments = ["//build/testing/environments:iris_env"],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "odpm_telemetry_test.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (bad-override-mutable-attribute on OdpmTelemetryTest.dut) and remove
+    # "no-pyrefly".
     tags = ["no-pyrefly"],
 )

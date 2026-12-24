@@ -4,71 +4,8 @@
 
 import("//build/bazel/bazel_test_suite.gni")
 import("//build/python/python_host_test.gni")
-import("//build/python/python_mobly_test.gni")
-import("//build/testing/environments.gni")
 
 if (is_host) {
-  _honeydew_config = {
-    transports = {
-      adb = {
-        attempts = 1
-      }
-    }
-  }
-
-  python_mobly_test("usb_enumeration_test") {
-    main_source = "usb_enumeration_test.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-      "//src/tests/end_to_end/usb/lib:usb_lib",
-    ]
-    test_data_deps = [
-      "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data",
-      "//src/developer/ffx/tools/driver:ffx_driver_tool_test_data",
-    ]
-    params = {
-      # Speed the peripheral link must negotiate, one of "low", "full",
-      # "high", "super".
-      expected_usb_link_speed = "high"
-    }
-    environments = [
-      sorrel_env,
-      iris_env,
-    ]
-    honeydew_config = _honeydew_config
-  }
-
-  python_mobly_test("usb_fastboot_e2e_test") {
-    main_source = "test_fastboot_usb.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-      "//src/tests/end_to_end/usb/lib:usb_lib",
-    ]
-    test_data_deps = [
-      "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data",
-      "//src/developer/ffx/tools/driver:ffx_driver_tool_test_data",
-    ]
-    environments = [
-      sorrel_env,
-      iris_env,
-    ]
-    honeydew_config = _honeydew_config
-  }
-
-  python_mobly_test("usb_host_mode_test") {
-    main_source = "test_usb_host_mode.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-    ]
-    test_data_deps =
-        [ "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data" ]
-    environments = [ iris_env ]
-    honeydew_config = _honeydew_config
-  }
-
   python_host_test("usb_host_mode_unittest") {
     main_source = "test_usb_host_mode_unittest.py"
     sources = [ "test_usb_host_mode.py" ]
@@ -97,9 +34,9 @@ group("tests") {
   public_deps = [
     ":host_tests",
     ":usb_config_switch_test",
-    ":usb_enumeration_test($host_toolchain)",
-    ":usb_fastboot_e2e_test($host_toolchain)",
-    ":usb_host_mode_test($host_toolchain)",
+    ":usb_enumeration_test",
+    ":usb_fastboot_e2e_test",
+    ":usb_host_mode_test",
     "zero_function:tests($host_toolchain)",
   ]
 }
@@ -108,5 +45,20 @@ group("tests") {
 # that other GN targets (including downstream vendor bundles) reference.
 bazel_test_suite("usb_config_switch_test") {
   tests = [ "//src/tests/end_to_end/usb/functional:usb_config_switch_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("usb_enumeration_test") {
+  tests = [ "//src/tests/end_to_end/usb/functional:usb_enumeration_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("usb_fastboot_e2e_test") {
+  tests = [ "//src/tests/end_to_end/usb/functional:usb_fastboot_e2e_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("usb_host_mode_test") {
+  tests = [ "//src/tests/end_to_end/usb/functional:usb_host_mode_test" ]
   test_kinds = [ "e2e" ]
 }

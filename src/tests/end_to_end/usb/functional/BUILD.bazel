@@ -6,16 +6,23 @@ load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test"
 
 package(default_applicable_licenses = ["//:license"])
 
+# Honeydew config shared by the Mobly tests in this package.
+_HONEYDEW_CONFIG = {
+    "transports": {
+        "adb": {
+            "attempts": 1,
+        },
+    },
+}
+
+# The ffx inspect and log subtools that these tests use come with the
+# runtime data of //src/testing/end_to_end/honeydew, so they are not
+# listed in `test_data_deps`.
+
 python_mobly_test(
     name = "usb_config_switch_test",
     environments = ["//build/testing/environments:iris_env"],
-    honeydew_config = {
-        "transports": {
-            "adb": {
-                "attempts": 1,
-            },
-        },
-    },
+    honeydew_config = _HONEYDEW_CONFIG,
     libraries = [
         "//src/testing/end_to_end/honeydew",
         "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
@@ -26,4 +33,50 @@ python_mobly_test(
     # (bad-override-mutable-attribute on UsbConfigSwitchTest.dut) and remove
     # "no-pyrefly".
     tags = ["no-pyrefly"],
+)
+
+python_mobly_test(
+    name = "usb_enumeration_test",
+    environments = [
+        "//build/testing/environments:sorrel_env",
+        "//build/testing/environments:iris_env",
+    ],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    main = "usb_enumeration_test.py",
+    params = {
+        "expected_usb_link_speed": "high",
+    },
+    test_data_deps = ["//src/developer/ffx/tools/driver:ffx_driver_tool_test_data"],
+)
+
+python_mobly_test(
+    name = "usb_fastboot_e2e_test",
+    environments = [
+        "//build/testing/environments:sorrel_env",
+        "//build/testing/environments:iris_env",
+    ],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    main = "test_fastboot_usb.py",
+    test_data_deps = ["//src/developer/ffx/tools/driver:ffx_driver_tool_test_data"],
+)
+
+python_mobly_test(
+    name = "usb_host_mode_test",
+    environments = ["//build/testing/environments:iris_env"],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "test_usb_host_mode.py",
 )
