@@ -26,6 +26,7 @@ cml_shard(
         "//src/connectivity/network/dns:__pkg__",
         "//src/diagnostics/detect/integration/target:__pkg__",
         "//src/lib/fake-clock/examples/rust:__pkg__",
+        "//src/power/battery-manager:__pkg__",
         "//src/power/power-manager/integration/lib:__pkg__",
         "//src/power/system-activity-governor:__pkg__",
         "//src/sys/time/testing:__pkg__",
