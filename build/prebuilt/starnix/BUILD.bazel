@@ -7,6 +7,20 @@ load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
 package(default_applicable_licenses = ["//:license"])
 
 cipd_prebuilt_file(
+    name = "alpine_amd64",
+    path = "//prebuilt/starnix/alpine-image-amd64/amd64/alpine.tar",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    visibility = ["//src/starnix/containers/alpine:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "alpine_arm64",
+    path = "//prebuilt/starnix/alpine-image-arm64/arm64/alpine.tar",
+    target_compatible_with = ["@platforms//cpu:arm64"],
+    visibility = ["//src/starnix/containers/alpine:__pkg__"],
+)
+
+cipd_prebuilt_file(
     name = "linux_amd64",
     path = "//prebuilt/starnix/linux-amd64/amd64_system.img",
     target_compatible_with = ["@platforms//cpu:x86_64"],

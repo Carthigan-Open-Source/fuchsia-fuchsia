@@ -1,0 +1,39 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//src/starnix/build:starnix_docker_container.bzl",
+    "starnix_docker_container",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# The Alpine system image was created using the Dockerfile in this directory.
+#
+# bazel2gn cannot express starnix_docker_container(), so the GN equivalent
+# stays hand-written in BUILD.gn while GN targets still use it.
+# LINT.IfChange
+starnix_docker_container(
+    name = "alpine_package",
+    package_name = "alpine",
+    container_features = [
+        "rootfs_rw",
+        "container",
+    ],
+    input = select({
+        "@platforms//cpu:arm64": "//build/prebuilt/starnix:alpine_arm64",
+        "@platforms//cpu:x86_64": "//build/prebuilt/starnix:alpine_amd64",
+    }),
+    # The Alpine image is only available for x64 and arm64.
+    target_compatible_with = ["@platforms//os:fuchsia"] + select({
+        "@platforms//cpu:arm64": [],
+        "@platforms//cpu:x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = [
+        "//src/starnix/tests/alpine:__pkg__",
+        "//src/testing/fuzzing/syzkaller/starnix:__pkg__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn)
