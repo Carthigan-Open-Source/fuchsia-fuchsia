@@ -1,0 +1,45 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//src/starnix/build:starnix_linux_executable.bzl", "starnix_linux_executable")
+
+package(default_applicable_licenses = ["//:license"])
+
+starnix_linux_executable(
+    name = "zombie_shutdown_bin",
+    testonly = True,
+    srcs = ["zombie_shutdown.cc"],
+)
+
+starnix_linux_executable(
+    name = "exit_on_sigterm_bin",
+    testonly = True,
+    srcs = ["exit_on_sigterm.cc"],
+)
+
+starnix_linux_executable(
+    name = "crash_during_shutdown_bin",
+    testonly = True,
+    srcs = ["crash_during_shutdown.cc"],
+)
+
+rustc_test(
+    name = "starnix_shutdown_test_runner",
+    srcs = ["src/test_runner.rs"],
+    crate_root = "src/test_runner.rs",
+    edition = "2024",
+    # Depends on Fuchsia-only FIDL, zx, and fuchsia-component-test targets.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
