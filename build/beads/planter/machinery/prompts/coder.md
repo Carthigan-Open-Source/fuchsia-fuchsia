@@ -386,7 +386,7 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `host_test_data("<name>_test_data")`), let the `//src/developer/ffx` `bazel_test_suite()`
   patterns pick up host tests, and when deleting `group("tests")` remove
   `<dir>:tests($host_toolchain)` from `//src/developer/ffx/BUILD.gn`
-  as well as adding `<dir>` to `_bazel_tested_tools` in `//src/developer/ffx/tools/BUILD.gn`. When
+  and `<dir>:tests` from `group("tests")` in `//src/developer/ffx/tools/BUILD.gn`. When
   adding `//<dir>` to `*_visibility` in `third_party/rust_crates/BUILD.bazel`, remove `//<dir>:*`
   from `third_party/rust_crates/visibility.gni` if no GN target in `<dir>/BUILD.gn` still uses that
   crate. Always format modified Starlark/GN files (`fx format-code --include-untracked`; if that
