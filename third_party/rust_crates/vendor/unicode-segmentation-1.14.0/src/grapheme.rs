@@ -117,6 +117,18 @@ impl<'a> Iterator for Graphemes<'a> {
         if start == self.cursor_back.cur_cursor() {
             return None;
         }
+        // Fast path: two ASCII bytes other than CR LF always have a boundary
+        // between them (GB3 is the only rule joining ASCII pairs). Checked by
+        // `test_ascii_fast_path_matches_cursor`.
+        let bytes = self.string.as_bytes();
+        if bytes[start] < 0x80 {
+            if let Some(&b) = bytes.get(start + 1) {
+                if b < 0x80 && !(bytes[start] == b'\r' && b == b'\n') {
+                    self.cursor.skip_ascii_char();
+                    return Some(&self.string[start..start + 1]);
+                }
+            }
+        }
         let next = self.cursor.next_boundary(self.string, 0).unwrap().unwrap();
         Some(&self.string[start..next])
     }
@@ -167,9 +179,8 @@ enum GraphemeState {
     /// It is known to be a boundary.
     Break,
     /// The codepoint after it has Indic_Conjunct_Break=Consonant,
-    /// so there is a break before so a boundary if it is preceded by another
-    /// InCB=Consonant follwoed by a sequence consisting of one or more InCB=Linker
-    /// and zero or more InCB = Extend (in any order).
+    /// so there is a break before it unless preceded (after skipping
+    /// zero or more InCB=Extend) by an InCB=Linker. (GB9c, Unicode 18)
     InCbConsonant,
     /// The codepoint after is a Regional Indicator Symbol, so a boundary iff
     /// it is preceded by an even number of RIS codepoints. (GB12, GB13)
@@ -253,9 +264,8 @@ enum PairResult {
     /// a break iff not in extended mode
     Extended,
     /// a break unless in extended mode and preceded by
-    /// a sequence of 0 or more InCB=Extend and one or more
-    /// InCB = Linker (in any order),
-    /// preceded by another InCB=Consonant
+    /// an InCB=Linker (possibly followed by InCB=Extend characters).
+    /// (GB9c, Unicode 18)
     InCbConsonant,
     /// a break if preceded by an even number of RIS
     Regional,
@@ -282,6 +292,38 @@ fn check_pair(before: GraphemeCat, after: GraphemeCat) -> PairResult {
         (GC_Regional_Indicator, GC_Regional_Indicator) => Regional, // GB12, GB13
         (_, _) => Break,                                            // GB999
     }
+}
+
+/// Whether `ch`, whose grapheme category is `cat`, has `Indic_Conjunct_Break=Extend`.
+///
+/// `InCB=Extend` is defined as
+/// `[\p{gcb=Extend} \p{gcb=ZWJ}] - \p{InCB=Linker} - \p{InCB=Consonant} - U+200C`,
+/// and no `InCB=Consonant` is `gcb=Extend` or `gcb=ZWJ`,
+/// so the grapheme category the caller already has, plus two equality tests, decides it.
+///
+/// Note: since Unicode 18, some `InCB=Linker` characters (e.g. U+1CF5, U+1CF6, U+11A3A)
+/// have gcb categories other than `Extend` or `ZWJ`. This does not affect correctness:
+/// those characters are not in `InCB=Extend` either, and `is_incb_extend` correctly
+/// returns false for them because `may_be_incb` returns false for their gcb category.
+/// The callers that need to handle `InCB=Linker` (e.g. GB9c) must check
+/// `is_incb_linker` separately.
+///
+/// `scripts/unicode.py` checks the derivation against the UCD when it regenerates `src/tables.rs`,
+/// so a future Unicode version cannot silently invalidate it.
+#[inline]
+fn is_incb_extend(cat: GraphemeCat, ch: char) -> bool {
+    // ZWNJ is `gcb=Extend` but `InCB=None`.
+    may_be_incb(cat) && ch != '\u{200c}' && !crate::tables::is_incb_linker(ch)
+}
+
+/// `InCB=Extend` is a subset of `gcb=Extend` and `gcb=ZWJ`, so any category
+/// other than those rules out the `InCB=Extend` role without inspecting the codepoint.
+/// However, `InCB=Linker` is *not* necessarily a subset of those categories (since
+/// Unicode 18), so callers that handle Indic conjunct break must check
+/// `is_incb_linker` independently of this function.
+#[inline]
+fn may_be_incb(cat: GraphemeCat) -> bool {
+    matches!(cat, GraphemeCat::GC_Extend | GraphemeCat::GC_ZWJ)
 }
 
 impl GraphemeCursor {
@@ -320,6 +362,21 @@ impl GraphemeCursor {
         }
     }
 
+    /// Step forward over one ASCII byte whose following byte is also ASCII
+    /// (and not CR LF), leaving the same state `next_boundary` would.
+    /// Only valid when the whole text is passed as a single chunk.
+    #[inline]
+    fn skip_ascii_char(&mut self) {
+        debug_assert!(!self.resuming && self.offset + 1 < self.len);
+        self.offset += 1;
+        self.state = GraphemeState::Break;
+        // Recomputed lazily; ASCII categories need no table lookup.
+        self.cat_before = None;
+        self.cat_after = None;
+        self.incb_linker_count = Some(0);
+        self.ris_count = Some(0);
+    }
+
     fn grapheme_category(&mut self, ch: char) -> GraphemeCat {
         use crate::tables::grapheme as gr;
         use crate::tables::grapheme::GraphemeCat::*;
@@ -352,6 +409,8 @@ impl GraphemeCursor {
 
     /// Set the cursor to a new location in the same string.
     ///
+    /// Moving the cursor cancels any pending request for more input.
+    ///
     /// ```rust
     /// # use unicode_segmentation::GraphemeCursor;
     /// let s = "abcd";
@@ -371,8 +430,10 @@ impl GraphemeCursor {
             // reset state derived from text around cursor
             self.cat_before = None;
             self.cat_after = None;
+            self.pre_context_offset = None;
             self.incb_linker_count = None;
             self.ris_count = None;
+            self.resuming = false;
         }
     }
 
@@ -415,9 +476,23 @@ impl GraphemeCursor {
     /// ```
     pub fn provide_context(&mut self, chunk: &str, chunk_start: usize) {
         use crate::tables::grapheme as gr;
-        assert!(chunk_start.saturating_add(chunk.len()) == self.pre_context_offset.unwrap());
+        // Defensive guard: callers are expected to invoke this only in response
+        // to a `GraphemeIncomplete::PreContext` request with a non-empty chunk
+        // whose end matches the requested offset. Ignore mismatched or empty
+        // chunks instead of panicking (#170).
+        let Some(chunk_end) = chunk_start.checked_add(chunk.len()) else {
+            return;
+        };
+        if chunk.is_empty() || self.pre_context_offset != Some(chunk_end) {
+            return;
+        }
         self.pre_context_offset = None;
-        if self.is_extended && chunk_start + chunk.len() == self.offset {
+        // GB4 and GB5 come before GB9b, so a Control, CR or LF after the
+        // Prepend still breaks; only apply the GB9b shortcut when the
+        // following category cannot be decided by an earlier rule.
+        let after_breaks_first =
+            matches!(self.cat_after, Some(gr::GC_Control | gr::GC_CR | gr::GC_LF));
+        if self.is_extended && !after_breaks_first && chunk_end == self.offset {
             let ch = chunk.chars().next_back().unwrap();
             if self.grapheme_category(ch) == gr::GC_Prepend {
                 self.decide(false); // GB9b
@@ -429,7 +504,7 @@ impl GraphemeCursor {
             GraphemeState::Regional => self.handle_regional(chunk, chunk_start),
             GraphemeState::Emoji { seen_zwj } => self.handle_emoji(chunk, chunk_start, seen_zwj),
             _ => {
-                if self.cat_before.is_none() && self.offset == chunk.len() + chunk_start {
+                if self.cat_before.is_none() && self.offset == chunk_end {
                     let ch = chunk.chars().next_back().unwrap();
                     self.cat_before = Some(self.grapheme_category(ch));
                 }
@@ -465,19 +540,20 @@ impl GraphemeCursor {
         }
     }
 
-    /// For handling rule GB9c:
+    /// For handling rule GB9c (Unicode 18):
     ///
     /// There's an `InCB=Consonant` after this, and we need to look back
     /// to verify whether there should be a break.
     ///
-    /// Seek backward to find an `InCB=Linker` preceded by an `InCB=Consonsnt`
-    /// (potentially separated by some number of `InCB=Linker` or `InCB=Extend`).
-    /// If we find the consonant in question, then there's no break; if we find a consonant
-    /// with no linker, or a non-linker non-extend non-consonant, or the start of text, there's a break;
-    /// otherwise we need more context
+    /// GB9c: `\p{InCB=Linker} \p{InCB=Extend}* × \p{InCB=Consonant}`
+    ///
+    /// Seek backward to find an `InCB=Linker` (potentially preceded by some
+    /// number of `InCB=Extend`). If we find a linker, then there's no break;
+    /// if we find a non-linker non-extend, or the start of text, there's a break;
+    /// otherwise we need more context.
     #[inline]
     fn handle_incb_consonant(&mut self, chunk: &str, chunk_start: usize) {
-        use crate::tables::{self, grapheme as gr};
+        use crate::tables::is_incb_linker;
 
         // GB9c only applies to extended grapheme clusters
         if !self.is_extended {
@@ -485,26 +561,23 @@ impl GraphemeCursor {
             return;
         }
 
-        let mut incb_linker_count = self.incb_linker_count.unwrap_or(0);
-
         for ch in chunk.chars().rev() {
-            if tables::is_incb_linker(ch) {
-                // We found an InCB linker
-                incb_linker_count += 1;
-                self.incb_linker_count = Some(incb_linker_count);
-            } else if tables::derived_property::InCB_Extend(ch) {
-                // We ignore InCB extends, continue
+            if is_incb_extend(self.grapheme_category(ch), ch) {
+                // Skip InCB extends
+                continue;
+            } else if is_incb_linker(ch) {
+                // Found a linker, suppress break
+                self.decide(false);
+                return;
             } else {
-                // Prev character is neither linker nor extend, break suppressed iff it's InCB=Consonant
-                let result = !(self.incb_linker_count.unwrap_or(0) > 0
-                    && self.grapheme_category(ch) == gr::GC_InCB_Consonant);
-                self.decide(result);
+                // Not extend, not linker — break
+                self.decide(true);
                 return;
             }
         }
 
         if chunk_start == 0 {
-            // Start of text and we still haven't found a consonant, so break
+            // Start of text and we still haven't found a linker, so break
             self.decide(true);
         } else {
             // We need more context
@@ -606,15 +679,25 @@ impl GraphemeCursor {
         if self.state == GraphemeState::NotBreak {
             return Ok(false);
         }
-        if (self.offset < chunk_start || self.offset >= chunk_start.saturating_add(chunk.len()))
-            && (self.offset > chunk_start.saturating_add(chunk.len()) || self.cat_after.is_none())
+        let Some(chunk_end) = chunk_start.checked_add(chunk.len()) else {
+            return Err(GraphemeIncomplete::InvalidOffset);
+        };
+        if self.offset > self.len
+            || self.offset < chunk_start
+            || self.offset > chunk_end
+            || (self.offset == chunk_end && self.cat_after.is_none())
         {
             return Err(GraphemeIncomplete::InvalidOffset);
         }
         if let Some(pre_context_offset) = self.pre_context_offset {
             return Err(GraphemeIncomplete::PreContext(pre_context_offset));
         }
-        let offset_in_chunk = self.offset.saturating_sub(chunk_start);
+        let offset_in_chunk = self.offset - chunk_start;
+        // The cursor offset is required to be a codepoint boundary. Reject
+        // inconsistent input rather than panicking while slicing the chunk.
+        if !chunk.is_char_boundary(offset_in_chunk) {
+            return Err(GraphemeIncomplete::InvalidOffset);
+        }
         if self.cat_after.is_none() {
             let ch = chunk[offset_in_chunk..].chars().next().unwrap();
             self.cat_after = Some(self.grapheme_category(ch));
@@ -623,7 +706,10 @@ impl GraphemeCursor {
             let mut need_pre_context = true;
             match self.cat_after.unwrap() {
                 gr::GC_InCB_Consonant => self.state = GraphemeState::InCbConsonant,
-                gr::GC_Regional_Indicator => self.state = GraphemeState::Regional,
+                // Only look back for the RI count if it isn't known already.
+                gr::GC_Regional_Indicator if self.ris_count.is_none() => {
+                    self.state = GraphemeState::Regional
+                }
                 gr::GC_Extended_Pictographic => {
                     self.state = GraphemeState::Emoji { seen_zwj: false }
                 }
@@ -704,7 +790,20 @@ impl GraphemeCursor {
         if self.offset == self.len {
             return Ok(None);
         }
-        let mut iter = chunk[self.offset.saturating_sub(chunk_start)..].chars();
+        // Defensive guard: the cursor must stay within the text and on a
+        // codepoint boundary within `chunk`. Out-of-range or mid-codepoint
+        // offsets used to slice out of bounds or mid-character (#170).
+        let Some(offset_in_chunk) = self.offset.checked_sub(chunk_start) else {
+            return Err(GraphemeIncomplete::InvalidOffset);
+        };
+        if self.offset > self.len
+            || chunk_start.checked_add(chunk.len()).is_none()
+            || offset_in_chunk > chunk.len()
+            || !chunk.is_char_boundary(offset_in_chunk)
+        {
+            return Err(GraphemeIncomplete::InvalidOffset);
+        }
+        let mut iter = chunk[offset_in_chunk..].chars();
         let mut ch = match iter.next() {
             Some(ch) => ch,
             None => return Err(GraphemeIncomplete::NextChunk),
@@ -721,9 +820,14 @@ impl GraphemeCursor {
                 if self.cat_before.is_none() {
                     self.cat_before = Some(self.grapheme_category(ch));
                 }
-                if crate::tables::is_incb_linker(ch) {
+                // ZWNJ is the one `gcb=Extend` that is `InCB=None`.
+                // Since Unicode 18, some InCB=Linker characters have gcb categories
+                // other than Extend or ZWJ, so check is_incb_linker first.
+                if ch == '\u{200c}' {
+                    self.incb_linker_count = Some(0);
+                } else if crate::tables::is_incb_linker(ch) {
                     self.incb_linker_count = Some(self.incb_linker_count.map_or(1, |c| c + 1));
-                } else if !crate::tables::derived_property::InCB_Extend(ch) {
+                } else if !may_be_incb(self.cat_before.unwrap()) {
                     self.incb_linker_count = Some(0);
                 }
                 if self.cat_before.unwrap() == GraphemeCat::GC_Regional_Indicator {
@@ -791,12 +895,23 @@ impl GraphemeCursor {
         if self.offset == 0 {
             return Ok(None);
         }
-        if self.offset == chunk_start {
+        // Defensive guard: the cursor must stay within the text and on a
+        // codepoint boundary within `chunk`. Out-of-range or mid-codepoint
+        // offsets used to slice out of bounds or unwrap an empty iterator (#170).
+        let Some(offset_in_chunk) = self.offset.checked_sub(chunk_start) else {
+            return Err(GraphemeIncomplete::InvalidOffset);
+        };
+        if self.offset > self.len
+            || chunk_start.checked_add(chunk.len()).is_none()
+            || offset_in_chunk > chunk.len()
+            || !chunk.is_char_boundary(offset_in_chunk)
+        {
+            return Err(GraphemeIncomplete::InvalidOffset);
+        }
+        if offset_in_chunk == 0 {
             return Err(GraphemeIncomplete::PrevChunk);
         }
-        let mut iter = chunk[..self.offset.saturating_sub(chunk_start)]
-            .chars()
-            .rev();
+        let mut iter = chunk[..offset_in_chunk].chars().rev();
         let mut ch = iter.next().unwrap();
         loop {
             if self.offset == chunk_start {
@@ -810,14 +925,17 @@ impl GraphemeCursor {
                 self.cat_after = self.cat_before.take();
                 self.state = GraphemeState::Unknown;
                 if let Some(incb_linker_count) = self.incb_linker_count {
-                    self.incb_linker_count =
-                        if incb_linker_count > 0 && crate::tables::is_incb_linker(ch) {
+                    self.incb_linker_count = if crate::tables::is_incb_linker(ch) {
+                        if incb_linker_count > 0 {
                             Some(incb_linker_count - 1)
-                        } else if crate::tables::derived_property::InCB_Extend(ch) {
-                            Some(incb_linker_count)
                         } else {
-                            None
-                        };
+                            Some(0)
+                        }
+                    } else if is_incb_extend(self.grapheme_category(ch), ch) {
+                        Some(incb_linker_count)
+                    } else {
+                        None
+                    };
                 }
                 if let Some(ris_count) = self.ris_count {
                     self.ris_count = if ris_count > 0 {
@@ -848,6 +966,48 @@ impl GraphemeCursor {
 }
 
 #[test]
+fn test_grapheme_cursor_set_cursor_cancels_pending_requests() {
+    use GraphemeIncomplete::*;
+
+    let s = "abcd";
+    for is_extended in [false, true] {
+        let mut c = GraphemeCursor::new(0, s.len(), is_extended);
+        assert_eq!(c.next_boundary(&s[..1], 0), Err(NextChunk));
+        c.set_cursor(2);
+        assert_eq!(c.next_boundary(s, 0), Ok(Some(3)));
+
+        c.set_cursor(s.len());
+        assert_eq!(c.prev_boundary(&s[3..], 3), Err(PrevChunk));
+        c.set_cursor(2);
+        assert_eq!(c.prev_boundary(s, 0), Ok(Some(1)));
+
+        c.set_cursor(2);
+        assert_eq!(c.is_boundary(&s[2..], 2), Err(PreContext(2)));
+        c.set_cursor(1);
+        assert_eq!(c.is_boundary(s, 0), Ok(true));
+    }
+}
+
+#[test]
+fn test_grapheme_cursor_ris_count_across_chunks() {
+    use GraphemeIncomplete::*;
+
+    let chunk0 = "a"; // 1 byte
+    let chunk1 = "\u{1f1e6}"; // 4 bytes
+    let chunk2 = "\u{1f1e6}"; // 4 bytes
+    let full_len = chunk0.len() + chunk1.len() + chunk2.len(); // 9
+    let chunk1_start = chunk0.len();
+    let chunk2_start = chunk0.len() + chunk1.len();
+
+    let mut c = GraphemeCursor::new(0, full_len, true);
+    assert_eq!(c.next_boundary(chunk0, 0), Err(NextChunk));
+    assert_eq!(c.next_boundary(chunk1, chunk1_start), Ok(Some(1)));
+    assert_eq!(c.next_boundary(chunk1, chunk1_start), Err(NextChunk));
+    assert_eq!(c.next_boundary(chunk2, chunk2_start), Ok(Some(9)));
+    assert_eq!(c.next_boundary(chunk2, chunk2_start), Ok(None));
+}
+
+#[test]
 fn test_grapheme_cursor_ris_precontext() {
     let s = "\u{1f1fa}\u{1f1f8}\u{1f1fa}\u{1f1f8}\u{1f1fa}\u{1f1f8}";
     let mut c = GraphemeCursor::new(8, s.len(), true);
@@ -869,6 +1029,176 @@ fn test_grapheme_cursor_chunk_start_require_precontext() {
     );
     c.provide_context(&s[..1], 0);
     assert_eq!(c.is_boundary(&s[1..], 1), Ok(false));
+}
+
+#[test]
+fn test_grapheme_cursor_prepend_before_control_on_chunk_start() {
+    // GB4 and GB5 take precedence over GB9b, so `Prepend` does not glue a
+    // following `Control`, `CR` or `LF` to itself.  GraphemeBreakTest.txt:
+    //     ÷ 06DD ÷ 000D ÷  # ÷ [0.2] ARABIC END OF AYAH (Prepend) ÷ [5.0] <CR> (CR) ÷ [0.3]
+    for s in ["\u{06dd}\r", "\u{06dd}\n", "\u{06dd}\0"] {
+        let prepend_len = "\u{06dd}".len();
+        // The whole-string answer, which the `Graphemes` iterator already gets right.
+        assert_eq!(
+            GraphemeCursor::new(prepend_len, s.len(), true).is_boundary(s, 0),
+            Ok(true)
+        );
+        // The same query answered from separate chunks must agree.
+        let mut c = GraphemeCursor::new(prepend_len, s.len(), true);
+        assert_eq!(
+            c.is_boundary(&s[prepend_len..], prepend_len),
+            Err(GraphemeIncomplete::PreContext(prepend_len))
+        );
+        c.provide_context(&s[..prepend_len], 0);
+        assert_eq!(c.is_boundary(&s[prepend_len..], prepend_len), Ok(true));
+    }
+}
+
+#[test]
+fn test_grapheme_cursor_is_boundary_rejects_non_char_boundary() {
+    // The cursor API requires offsets on codepoint boundaries. An offset in
+    // the middle of a multi-byte character should be rejected rather than
+    // panic while slicing the caller's chunk (issue #119).
+    let mut c = GraphemeCursor::new(1, "Ë".len(), false);
+    assert_eq!(
+        c.is_boundary("Ë", 0),
+        Err(GraphemeIncomplete::InvalidOffset)
+    );
+}
+
+#[test]
+fn test_grapheme_cursor_next_and_prev_reject_non_char_boundary() {
+    use GraphemeIncomplete::InvalidOffset;
+
+    let mut c = GraphemeCursor::new(1, "Ë".len(), false);
+    assert_eq!(c.next_boundary("Ë", 0), Err(InvalidOffset));
+
+    let mut c = GraphemeCursor::new(1, "Ë".len(), false);
+    assert_eq!(c.prev_boundary("Ë", 0), Err(InvalidOffset));
+
+    // Issue #170 case (3a): offset 16 falls inside two-byte 'ʙ' (bytes 15..17).
+    let s = "\0\0\u{1}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}ʙ\0W";
+    let mut c = GraphemeCursor::new(16, usize::MAX, false);
+    assert_eq!(c.prev_boundary(s, 0), Err(InvalidOffset));
+    assert_eq!(c.next_boundary(s, 0), Err(InvalidOffset));
+}
+
+#[test]
+fn test_grapheme_cursor_rejects_out_of_range_chunks_and_offsets() {
+    use GraphemeIncomplete::*;
+
+    // Chunk ends strictly before cursor offset.
+    let mut c = GraphemeCursor::new(5, 10, true);
+    assert_eq!(c.next_boundary("ab", 0), Err(InvalidOffset));
+    assert_eq!(c.prev_boundary("ab", 0), Err(InvalidOffset));
+    assert_eq!(c.next_boundary("", 0), Err(InvalidOffset));
+    assert_eq!(c.prev_boundary("", 0), Err(InvalidOffset));
+
+    // Chunk ends right at cursor offset: NextChunk for next_boundary; valid
+    // pre-chunk or PrevChunk for prev_boundary.
+    let mut c = GraphemeCursor::new(2, 4, true);
+    assert_eq!(c.next_boundary("ab", 0), Err(NextChunk));
+    assert_eq!(c.prev_boundary("", 2), Err(PrevChunk));
+
+    // `is_boundary` when `offset < chunk_start` even after `cat_after` is cached,
+    // or when `offset > len`, or when `chunk_start + chunk.len()` overflows.
+    let mut c = GraphemeCursor::new(2, 10, true);
+    assert_eq!(c.prev_boundary("a", 1), Err(PrevChunk));
+    assert_eq!(c.cur_cursor(), 1);
+    assert_eq!(c.is_boundary("b", 5), Err(InvalidOffset));
+
+    let mut c = GraphemeCursor::new(5, 2, true);
+    assert_eq!(c.is_boundary("abcdef", 0), Err(InvalidOffset));
+
+    let mut c = GraphemeCursor::new(usize::MAX - 1, usize::MAX, false);
+    assert_eq!(c.is_boundary("ab", usize::MAX), Err(InvalidOffset));
+    assert_eq!(c.next_boundary("ab", usize::MAX), Err(InvalidOffset));
+    assert_eq!(c.prev_boundary("ab", usize::MAX), Err(InvalidOffset));
+}
+
+#[test]
+fn test_grapheme_cursor_provide_context_ignores_empty_or_overflowing_chunk() {
+    use GraphemeIncomplete::PreContext;
+
+    for s in ["\r\n", "\u{06dd}a", "\u{1f1f7}\u{1f1f8}", "🍒\u{200d}🥑"] {
+        let split = s.char_indices().nth(1).unwrap().0;
+        let mut c = GraphemeCursor::new(split, s.len(), true);
+        assert_eq!(c.is_boundary(&s[split..], split), Err(PreContext(split)));
+
+        // Empty chunk and overflowing `chunk_start + chunk.len()` must be ignored
+        // without panicking or clearing the pending `PreContext` request (#170).
+        c.provide_context("", split);
+        c.provide_context("a", usize::MAX);
+        assert_eq!(c.is_boundary(&s[split..], split), Err(PreContext(split)));
+
+        c.provide_context(&s[..split], 0);
+        let expected = GraphemeCursor::new(split, s.len(), true)
+            .is_boundary(s, 0)
+            .unwrap();
+        assert_eq!(c.is_boundary(&s[split..], split), Ok(expected));
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn test_grapheme_cursor_issue_170_fuzz_reproducers() {
+    use GraphemeIncomplete::InvalidOffset;
+
+    let mut c = GraphemeCursor::new(18229554450312027253, 8877211129670018651, true);
+    assert_eq!(
+        c.prev_boundary(" \\u{", 8969870161476615468),
+        Err(InvalidOffset)
+    );
+
+    let mut c = GraphemeCursor::new(9165160804024148064, 6944656592455360608, true);
+    assert_eq!(
+        c.next_boundary("`111", 6944656592455360608),
+        Err(InvalidOffset)
+    );
+
+    let mut c = GraphemeCursor::new(3544668469065756977, 3544668469065756977, false);
+    assert_eq!(
+        c.prev_boundary("1111", 14857710733020442929),
+        Err(InvalidOffset)
+    );
+
+    let mut c = GraphemeCursor::new(6712945236183381371, 7017505629193139579, true);
+    c.provide_context("}}}}}}", 3493998360278433149);
+
+    let mut c = GraphemeCursor::new(3544668469065756985, 3472609582225829921, true);
+    assert_eq!(
+        c.prev_boundary("\u{740}ြ\u{740}\u{740}[\\E100", 3544668469065756976),
+        Err(InvalidOffset)
+    );
+    assert_eq!(
+        c.next_boundary("1\u{740}\u{740}[\\[|0\u{f}11-[D", 9251902466196254769),
+        Err(InvalidOffset)
+    );
+
+    let mut c = GraphemeCursor::new(16, 17870283321406128129, false);
+    assert_eq!(
+        c.prev_boundary(
+            "\0\0\u{1}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}ʙ\0W",
+            0,
+        ),
+        Err(InvalidOffset)
+    );
+
+    let mut c = GraphemeCursor::new(8935127994137148074, 13811976078547984555, true);
+    assert_eq!(
+        c.next_boundary("\u{600}\u{600}\u{b4d}ꦓ\u{f}", 8935127994137148075),
+        Err(InvalidOffset)
+    );
+
+    let mut c = GraphemeCursor::new(9042521604759584127, 6727108446334188925, false);
+    assert_eq!(c.is_boundary("}Ԟ", 9042521604759584125), Err(InvalidOffset));
+
+    let mut c = GraphemeCursor::new(14323354221939181254, 14339398540424824518, true);
+    assert_eq!(
+        c.is_boundary("\u{7f}", 14323354221939181254),
+        Err(GraphemeIncomplete::PreContext(14323354221939181254))
+    );
+    c.provide_context("\0R", 18410714726934759110);
 }
 
 #[test]
@@ -993,4 +1323,93 @@ fn test_grapheme_cursor_emoji_zwj_across_chunks() {
     c.provide_context(chunk0, 0);
     assert_eq!(c.next_boundary(chunk2, chunk2_start), Ok(Some(11)));
     assert_eq!(c.next_boundary(chunk2, chunk2_start), Ok(None));
+}
+
+#[test]
+fn test_incb_consonant_basic() {
+    // GB9c (Unicode 18): \p{InCB=Linker} \p{InCB=Extend}* × \p{InCB=Consonant}
+    // U+094D = Devanagari Sign Virama (InCB=Linker, gcb=Extend)
+    // U+0915 = Devanagari Letter Ka (InCB=Consonant, gcb=InCB_Consonant)
+    // U+093C = Devanagari Sign Nukta (gcb=Extend)
+
+    // Linker + Consonant → no break (extended), break (legacy)
+    let s = "\u{94d}\u{915}";
+    let mut c = GraphemeCursor::new(0, s.len(), true);
+    assert_eq!(c.next_boundary(s, 0), Ok(Some(s.len())));
+
+    let mut c = GraphemeCursor::new(0, s.len(), false);
+    assert_eq!(c.next_boundary(s, 0), Ok(Some(3)));
+
+    // Linker + Extend + Consonant → no break (extended)
+    // U+093C is GC_Extend, so the extend is skipped and the linker is found
+    let s = "\u{94d}\u{93c}\u{915}";
+    let mut c = GraphemeCursor::new(0, s.len(), true);
+    assert_eq!(c.next_boundary(s, 0), Ok(Some(s.len())));
+}
+
+#[test]
+fn test_incb_consonant_no_linker() {
+    // Non-linker + Consonant → break in both modes
+    // U+0903 = Devanagari Sign Anusvara (gcb=SpacingMark)
+    // U+0915 = Devanagari Letter Ka (gcb=InCB_Consonant)
+    let s = "\u{903}\u{915}";
+    let mut c = GraphemeCursor::new(0, s.len(), true);
+    assert_eq!(c.next_boundary(s, 0), Ok(Some(3)));
+    let mut c = GraphemeCursor::new(0, s.len(), false);
+    assert_eq!(c.next_boundary(s, 0), Ok(Some(3)));
+}
+
+#[test]
+fn test_grapheme_cursor_incb_consonant_across_chunks() {
+    use GraphemeIncomplete::*;
+    // U+094D = Virama (Linker, 3 bytes), U+0915 = Ka (Consonant, 3 bytes)
+    // Split so the boundary falls between linker and consonant.
+    let chunk0 = "\u{94d}"; // 3 bytes
+    let chunk1 = "\u{915}"; // 3 bytes
+    let full_len = chunk0.len() + chunk1.len();
+
+    let mut c = GraphemeCursor::new(0, full_len, true);
+    assert_eq!(c.next_boundary(chunk0, 0), Err(NextChunk));
+    // The consonant triggers GB9c lookback; linker is in a previous chunk.
+    assert_eq!(
+        c.next_boundary(chunk1, chunk0.len()),
+        Err(PreContext(chunk0.len()))
+    );
+    c.provide_context(chunk0, 0);
+    assert_eq!(c.next_boundary(chunk1, chunk0.len()), Ok(Some(full_len)));
+}
+
+#[test]
+fn test_incb_extend_excludes_linkers() {
+    // U+1CF5 and U+1CF6 are InCB=Linker, not InCB=Extend.
+    // is_incb_linker must return true for them.
+    assert!(!crate::tables::is_incb_linker('\u{200c}')); // ZWNJ is not a linker
+    assert!(crate::tables::is_incb_linker('\u{94d}')); // Virama is a linker
+    assert!(crate::tables::is_incb_linker('\u{1cf5}')); // Vedic Jihvamuliya (Unicode 18 linker)
+    assert!(crate::tables::is_incb_linker('\u{1cf6}')); // Vedic Upadhmaniya (Unicode 18 linker)
+    assert!(crate::tables::is_incb_linker('\u{11a3a}')); // Zanabazar Square (Unicode 18 linker)
+}
+
+#[test]
+fn test_ascii_fast_path_matches_cursor() {
+    use std::vec::Vec;
+
+    // `Graphemes::next` assumes every ASCII pair except CR LF has a boundary
+    // between them; check that against the full rules for all 128 * 128 pairs.
+    for is_extended in [false, true] {
+        for a in 0u8..0x80 {
+            for b in 0u8..0x80 {
+                let bytes = [a, b];
+                let s = core::str::from_utf8(&bytes).unwrap();
+                let mut c = GraphemeCursor::new(1, s.len(), is_extended);
+                let expected = !(a == b'\r' && b == b'\n');
+                assert_eq!(c.is_boundary(s, 0), Ok(expected), "{a:#04x} {b:#04x}");
+
+                let fwd: Vec<&str> = new_graphemes(s, is_extended).collect();
+                let mut back: Vec<&str> = new_graphemes(s, is_extended).rev().collect();
+                back.reverse();
+                assert_eq!(fwd, back, "{a:#04x} {b:#04x}");
+            }
+        }
+    }
 }
