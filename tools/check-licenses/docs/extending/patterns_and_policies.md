@@ -2,9 +2,10 @@
 
 All compliance rules live as declarative data under `assets/` (in public
 `//tools/check-licenses/assets/` or in a companion vendor overlay). Any `.json`
-file under an included `assets/` tree (outside `patterns/`, excluding
-`config.json` and `template.json`) is parsed with the unified `ConfigFile`
-schema in [`config/types.go`](../../config/types.go).
+file under an included overlay's `configs/` subtree (excluding `config.json`
+and `template.json`) is strictly decoded with the unified `ConfigFile` schema
+in [`config/types.go`](../../config/types.go) (unknown JSON fields and trailing
+tokens are rejected, and `.json` files outside `configs/` are ignored).
 
 ## 1. License Classifier Patterns (`assets/patterns/`)
 

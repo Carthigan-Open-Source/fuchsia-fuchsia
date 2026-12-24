@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <fidl/fuchsia.ui.input/cpp/fidl.h>
 #include <fidl/fuchsia.ui.input3/cpp/fidl.h>
+#include <fidl/fuchsia.web/cpp/fidl.h>
 #include <lib/async/cpp/task.h>
 #include <lib/fidl/cpp/channel.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
@@ -116,10 +117,10 @@ class VirtualKeyboardTest : public ui_testing::PortableUITest {
 
   void ExtendRealm() override {
     ui_testing::WebViewClient::AddToRealm(realm_builder().root(), dispatcher(), &web_client_,
-                                          fuchsia::web::ContextFeatureFlags::VULKAN |
-                                              fuchsia::web::ContextFeatureFlags::NETWORK |
-                                              fuchsia::web::ContextFeatureFlags::KEYBOARD |
-                                              fuchsia::web::ContextFeatureFlags::VIRTUAL_KEYBOARD);
+                                          fuchsia_web::ContextFeatureFlags::kVulkan |
+                                              fuchsia_web::ContextFeatureFlags::kNetwork |
+                                              fuchsia_web::ContextFeatureFlags::kKeyboard |
+                                              fuchsia_web::ContextFeatureFlags::kVirtualKeyboard);
   }
 
   std::vector<Route> GetTestRoutes() override {

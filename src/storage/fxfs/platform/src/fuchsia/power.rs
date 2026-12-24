@@ -98,6 +98,7 @@ mod tests {
         PowerSourceWaiterWaitForPowerSourceResponse, WaitError,
     };
     use std::task::Poll;
+    use test_case::test_case;
 
     async fn expect_wait_for_power_source(
         waiter_stream: &mut PowerSourceWaiterRequestStream,
@@ -280,5 +281,65 @@ mod tests {
             fasync::TestExecutor::poll_until_stalled(&mut next_fut).await,
             Poll::Ready(None)
         );
+    }
+
+    #[test_case(true; "wait_error")]
+    #[test_case(false; "peer_closed")]
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_watch_power_source_battery_wait_failure_ends_immediately(
+        return_wait_error: bool,
+    ) {
+        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::from_nanos(1_000_000_000)).await;
+        let (proxy, mut waiter_stream) =
+            fidl::endpoints::create_proxy_and_stream::<PowerSourceWaiterMarker>();
+
+        let delay = Duration::from_secs(60);
+        let expected_initial_deadline = fasync::BootInstant::after(delay.into()).into_zx();
+        let mut power_stream = FuchsiaPowerManager::watch_power_source_with_proxy(proxy, delay);
+
+        let server_task = fasync::Task::spawn(async move {
+            let (lease_token, _lease_peer) = zx::EventPair::create();
+            expect_wait_for_power_source(
+                &mut waiter_stream,
+                PowerSourceCondition::ExternalPower,
+                Some(expected_initial_deadline),
+                Ok(Some(lease_token)),
+            )
+            .await;
+
+            // Second call waits for `Battery` with no deadline.
+            match waiter_stream.next().await {
+                Some(Ok(PowerSourceWaiterRequest::WaitForPowerSource { payload, responder })) => {
+                    assert_eq!(payload.name.as_deref(), Some(FXFS_TRIM_POWER_SOURCE_WATCHER_NAME));
+                    assert_eq!(payload.condition, Some(PowerSourceCondition::Battery));
+                    assert_eq!(payload.deadline, None);
+                    if return_wait_error {
+                        responder.send(Err(WaitError::WakeLeaseUnavailable)).unwrap();
+                        // The client must drop `proxy` before ending the stream.
+                        assert!(waiter_stream.next().await.is_none());
+                    } else {
+                        drop(responder);
+                        drop(waiter_stream);
+                    }
+                }
+                other => panic!("Unexpected request: {:?}", other),
+            }
+        });
+
+        // Advance past `initial_deadline` before completing the first wait.
+        fasync::TestExecutor::advance_to(
+            fasync::MonotonicInstant::now() + zx::MonotonicDuration::from_seconds(60),
+        )
+        .await;
+        assert_matches!(power_stream.next().await, Some(PowerSource::External(Some(_))));
+
+        // Failure on the `Battery` wait after `initial_deadline` must end immediately without
+        // re-waiting `delay`.
+        let mut next_fut = power_stream.next();
+        assert_matches!(
+            fasync::TestExecutor::poll_until_stalled(&mut next_fut).await,
+            Poll::Ready(None)
+        );
+        server_task.await;
     }
 }

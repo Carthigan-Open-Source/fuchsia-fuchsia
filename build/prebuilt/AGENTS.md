@@ -133,6 +133,20 @@ direct-prebuilt SHAC ratchet). For consumer how-tos, see
       -s build/prebuilt/on_demand_migration/scripts/ratchet -p '*_test.py' -v
     ```
 
+-   **Run prebuilt pin probe Python unit tests**:
+
+    ```bash
+    fx test //build/prebuilt/on_demand_migration/scripts/prebuilt_metrics
+    ```
+
+    Or invoke `unittest` directly without a GN build:
+
+    ```bash
+    ./scripts/fuchsia-vendored-python -m unittest discover \
+      -s build/prebuilt/on_demand_migration/scripts/prebuilt_metrics \
+      -p '*_test.py' -v
+    ```
+
 -   **Run Bazel prebuilt fetch script unit tests**:
 
     ```bash
@@ -192,6 +206,8 @@ Maintain this list of all documentation files under `//build/prebuilt/`:
         Conceptual design for on-demand CIPD prebuilt fetching and the
         direct-prebuilt SHAC ratchet.
 -   **On-Demand Migration & Ratchet Docs (`on_demand_migration/`)**:
+    -   [`on_demand_migration/scripts/prebuilt_metrics/README.md`](on_demand_migration/scripts/prebuilt_metrics/README.md):
+        CIPD prebuilt pin audit and cache invalidation probe CLI.
     -   [`on_demand_migration/scripts/ratchet/README.md`](on_demand_migration/scripts/ratchet/README.md):
         Direct-prebuilt language scanners, CLI usage, and testing.
     -   [`on_demand_migration/shac/README.md`](on_demand_migration/shac/README.md):

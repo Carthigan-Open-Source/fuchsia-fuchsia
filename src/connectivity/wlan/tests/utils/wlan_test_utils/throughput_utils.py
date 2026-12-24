@@ -8,7 +8,7 @@ import html
 import json
 import logging
 import os
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Literal, NotRequired, TypedDict, get_args, overload
@@ -248,8 +248,8 @@ class ThroughputReportJson(TypedDict):
 
 @dataclass(frozen=True)
 class DutLinkMetrics:
-    rssi: int
-    tx_rate_mbps: float
+    rssi: int | None = None
+    tx_rate_mbps: float | None = None
     rx_rate_mbps: float | None = None
 
 
@@ -611,26 +611,26 @@ def format_band(band: Band) -> str:
             return str(band)
 
 
-def get_phy_avg_mbps(measurement: MeasurementRecord) -> float | None:
+def get_phy_avg_mbps(
+    direction: Literal["tx", "rx"],
+    link_metrics: LinkMetricsDict,
+) -> float | None:
     """Returns the average PHY rate in Mbps in the data-carrying direction.
 
     Direction is relative to the DUT: AP RX rate for DUT TX ("tx"), and
     AP TX rate for DUT RX ("rx").
     """
     metric_key: LinkMetricKey = (
-        "ap_rx_rate_mbps"
-        if measurement["direction"] == "tx"
-        else "ap_tx_rate_mbps"
+        "ap_rx_rate_mbps" if direction == "tx" else "ap_tx_rate_mbps"
     )
-    return measurement["link_metrics"][metric_key]["avg"]
+    return link_metrics[metric_key]["avg"]
 
 
-def compute_phy_avg_pct(measurement: MeasurementRecord) -> float | None:
-    phy_possible_mbps = measurement["phy_possible_mbps"]
-    if phy_possible_mbps <= 0:
-        return None
-    avg_rate = get_phy_avg_mbps(measurement)
-    if avg_rate is None:
+def compute_phy_avg_pct(
+    avg_rate: float | None,
+    phy_possible_mbps: float | None,
+) -> float | None:
+    if avg_rate is None or phy_possible_mbps is None or phy_possible_mbps <= 0:
         return None
     return round((avg_rate / phy_possible_mbps) * 100.0, 1)
 
@@ -640,7 +640,9 @@ def is_phy_rate_below_target(
     target_ratio: float,
 ) -> bool:
     phy_possible = measurement["phy_possible_mbps"]
-    avg_rate = get_phy_avg_mbps(measurement)
+    avg_rate = get_phy_avg_mbps(
+        measurement["direction"], measurement["link_metrics"]
+    )
     return avg_rate is None or avg_rate < phy_rate_target_mbps(
         phy_possible, target_ratio=target_ratio
     )
@@ -774,35 +776,51 @@ def _log_udp_correction(
 
 async def sample_dut_link_metrics(
     iface: wlan_core.ClientIface,
+    *,
+    best_effort: bool = False,
 ) -> DutLinkMetrics:
-    """Samples RSSI and TX PHY rate from a Fuchsia WLAN client interface."""
+    """Samples RSSI and TX PHY rate from a Fuchsia WLAN client interface.
+
+    When best_effort is True, missing signal reports or non-positive TX rates
+    leave the corresponding fields as None instead of failing.
+    """
     signal_report = await iface.get_signal_report()
     conn_report = getattr(signal_report, "connection_signal_report", None)
     if conn_report is None:
+        if best_effort:
+            return DutLinkMetrics()
         raise signals.TestFailure(
             f"DUT signal report missing connection_signal_report: {signal_report}"
         )
     dut_rssi = getattr(conn_report, "rssi_dbm", None)
-    if dut_rssi is None:
+    if dut_rssi is None and not best_effort:
         raise signals.TestFailure(
             f"DUT connection signal report missing rssi_dbm: {conn_report}"
         )
 
     tx_rate_500kbps = getattr(conn_report, "tx_rate_500kbps", None)
     if tx_rate_500kbps is None:
-        raise signals.TestFailure(
-            f"DUT connection signal report missing tx_rate_500kbps: {conn_report}"
-        )
-    asserts.assert_greater(
-        tx_rate_500kbps,
-        0,
-        f"DUT connection signal report non-positive tx_rate_500kbps: {tx_rate_500kbps}",
-    )
+        if not best_effort:
+            raise signals.TestFailure(
+                f"DUT connection signal report missing tx_rate_500kbps: {conn_report}"
+            )
+        dut_tx_rate_mbps = None
+    elif tx_rate_500kbps <= 0:
+        if not best_effort:
+            asserts.assert_greater(
+                tx_rate_500kbps,
+                0,
+                f"DUT connection signal report non-positive tx_rate_500kbps: {tx_rate_500kbps}",
+            )
+        dut_tx_rate_mbps = None
+    else:
+        dut_tx_rate_mbps = round(tx_rate_500kbps * 0.5, 2)
+
     # Note: ConnectionSignalReport does not include an RX rate, so
     # rx_rate_mbps remains None.
     return DutLinkMetrics(
         rssi=dut_rssi,
-        tx_rate_mbps=round(tx_rate_500kbps * 0.5, 2),
+        tx_rate_mbps=dut_tx_rate_mbps,
     )
 
 
@@ -832,6 +850,7 @@ async def query_ap_sta_status(
     raise RuntimeError(f"Unsupported AP controller: {type(ap)}")
 
 
+@overload
 async def measure_link_metrics(
     ap: OpenWrtAP | AccessPoint,
     dut_mac: MacAddress,
@@ -839,58 +858,172 @@ async def measure_link_metrics(
     sample_dut_metrics: DutMetricsSampler,
     *,
     require_phy_rates: bool,
+    best_effort: Literal[False] = False,
 ) -> LinkMetricSample:
-    """Samples AP and DUT link metrics for a connected client."""
+    ...
+
+
+@overload
+async def measure_link_metrics(
+    ap: OpenWrtAP | AccessPoint,
+    dut_mac: MacAddress,
+    band: Band,
+    sample_dut_metrics: DutMetricsSampler,
+    *,
+    require_phy_rates: Literal[False] = False,
+    best_effort: Literal[True],
+) -> LinkMetricSample | None:
+    ...
+
+
+async def measure_link_metrics(
+    ap: OpenWrtAP | AccessPoint,
+    dut_mac: MacAddress,
+    band: Band,
+    sample_dut_metrics: DutMetricsSampler,
+    *,
+    require_phy_rates: bool = False,
+    best_effort: bool = False,
+) -> LinkMetricSample | None:
+    """Samples AP and DUT link metrics for a connected client.
+
+    When best_effort is True, AP and DUT queries are performed independently
+    without failing on missing RSSI/PHY fields or query exceptions, returning
+    None only if neither side yields any metric.
+    """
     metrics = LinkMetricSample()
+    has_ap_metrics = False
+    has_dut_metrics = False
 
     # 1. Query AP perspective
-    ap_status = await query_ap_sta_status(
-        ap=ap,
-        dut_mac=dut_mac,
-        band=band,
-    )
-    if ap_status.rssi is None:
-        raise signals.TestFailure(
-            f"Expected AP RSSI to be present for {dut_mac}: {ap_status}"
+    try:
+        ap_status = await query_ap_sta_status(
+            ap=ap,
+            dut_mac=dut_mac,
+            band=band,
         )
-    if require_phy_rates:
-        if ap_status.tx_rate_mbps is None:
-            raise signals.TestFailure(
-                f"Expected AP TX PHY rate to be present for {dut_mac}: {ap_status}"
+    except Exception as e:
+        if not best_effort:
+            raise
+        logger.debug(
+            "Best-effort AP station status query failed for %s: %s",
+            dut_mac,
+            e,
+        )
+    else:
+        if not best_effort:
+            if ap_status.rssi is None:
+                raise signals.TestFailure(
+                    f"Expected AP RSSI to be present for {dut_mac}: {ap_status}"
+                )
+            if require_phy_rates:
+                if ap_status.tx_rate_mbps is None:
+                    raise signals.TestFailure(
+                        f"Expected AP TX PHY rate to be present for {dut_mac}: {ap_status}"
+                    )
+                asserts.assert_greater(
+                    ap_status.tx_rate_mbps,
+                    0,
+                    f"Expected positive AP TX PHY rate for {dut_mac}: {ap_status}",
+                )
+                if ap_status.rx_rate_mbps is None:
+                    raise signals.TestFailure(
+                        f"Expected AP RX PHY rate to be present for {dut_mac}: {ap_status}"
+                    )
+                asserts.assert_greater(
+                    ap_status.rx_rate_mbps,
+                    0,
+                    f"Expected positive AP RX PHY rate for {dut_mac}: {ap_status}",
+                )
+        metrics.ap_rssi = ap_status.rssi
+        metrics.ap_rssi_per_chain = (
+            ap_status.rssi_per_chain
+            if isinstance(ap_status, OpenWrtStationStatus)
+            else None
+        )
+        metrics.ap_snr = ap_status.snr
+        metrics.ap_tx_rate_mbps = ap_status.tx_rate_mbps
+        metrics.ap_rx_rate_mbps = ap_status.rx_rate_mbps
+        metrics.ap_phy_mode = ap_status.phy_mode
+        metrics.ap_nss = ap_status.nss
+        has_ap_metrics = any(
+            val is not None
+            for val in (
+                metrics.ap_rssi,
+                metrics.ap_rssi_per_chain,
+                metrics.ap_snr,
+                metrics.ap_tx_rate_mbps,
+                metrics.ap_rx_rate_mbps,
+                metrics.ap_phy_mode,
+                metrics.ap_nss,
             )
-        asserts.assert_greater(
-            ap_status.tx_rate_mbps,
-            0,
-            f"Expected positive AP TX PHY rate for {dut_mac}: {ap_status}",
         )
-        if ap_status.rx_rate_mbps is None:
-            raise signals.TestFailure(
-                f"Expected AP RX PHY rate to be present for {dut_mac}: {ap_status}"
-            )
-        asserts.assert_greater(
-            ap_status.rx_rate_mbps,
-            0,
-            f"Expected positive AP RX PHY rate for {dut_mac}: {ap_status}",
-        )
-    metrics.ap_rssi = ap_status.rssi
-    metrics.ap_rssi_per_chain = (
-        ap_status.rssi_per_chain
-        if isinstance(ap_status, OpenWrtStationStatus)
-        else None
-    )
-    metrics.ap_snr = ap_status.snr
-    metrics.ap_tx_rate_mbps = ap_status.tx_rate_mbps
-    metrics.ap_rx_rate_mbps = ap_status.rx_rate_mbps
-    metrics.ap_phy_mode = ap_status.phy_mode
-    metrics.ap_nss = ap_status.nss
 
     # 2. Query DUT perspective
-    dut_metrics = await sample_dut_metrics()
-    metrics.dut_rssi = dut_metrics.rssi
-    metrics.dut_tx_rate_mbps = dut_metrics.tx_rate_mbps
-    metrics.dut_rx_rate_mbps = dut_metrics.rx_rate_mbps
+    try:
+        dut_metrics = await sample_dut_metrics()
+    except Exception as e:
+        if not best_effort:
+            raise
+        logger.debug("Best-effort DUT link metrics query failed: %s", e)
+    else:
+        metrics.dut_rssi = dut_metrics.rssi
+        metrics.dut_tx_rate_mbps = dut_metrics.tx_rate_mbps
+        metrics.dut_rx_rate_mbps = dut_metrics.rx_rate_mbps
+        has_dut_metrics = any(
+            val is not None
+            for val in (
+                metrics.dut_rssi,
+                metrics.dut_tx_rate_mbps,
+                metrics.dut_rx_rate_mbps,
+            )
+        )
 
+    if best_effort and not has_ap_metrics and not has_dut_metrics:
+        return None
     return metrics
+
+
+async def run_with_periodic_link_metrics(
+    *,
+    run_task: Callable[[], Coroutine[Any, Any, str]],
+    duration_secs: int,
+    sample_link_metrics: Callable[
+        [], Coroutine[Any, Any, LinkMetricSample | None]
+    ],
+) -> tuple[str, list[LinkMetricSample]]:
+    """Runs an async command while sampling link metrics every second.
+
+    Samples once per second starting at t = 1s and ending before duration_secs
+    elapses, compensating for measurement drift and stopping early if the task
+    completes. Drops None samples returned by best-effort samplers.
+    """
+    task = asyncio.create_task(run_task())
+    loop = asyncio.get_running_loop()
+    start_time = loop.time()
+    samples: list[LinkMetricSample] = []
+    try:
+        for target_second in range(1, duration_secs):
+            # Compensate for measurement drift to maintain 1-second intervals.
+            sleep_duration = (start_time + target_second) - loop.time()
+            if sleep_duration > 0:
+                done, _ = await asyncio.wait([task], timeout=sleep_duration)
+                if done:
+                    break
+            elif task.done():
+                break
+
+            sample = await sample_link_metrics()
+            if sample is not None:
+                samples.append(sample)
+
+        output = await task
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    return output, samples
 
 
 def parse_iperf_json(output: str) -> dict[str, Any]:
@@ -973,42 +1106,17 @@ async def get_iperf_throughput_bps(
         raise RuntimeError("No AP controller available to query station status")
 
     # Launch iperf3 in the background so link measurements can be taken mid-test
-    iperf_task = asyncio.create_task(run_iperf_client(args))
-
-    start_time = asyncio.get_running_loop().time()
-    samples: list[LinkMetricSample] = []
-    try:
-        loop = asyncio.get_running_loop()
-        # Sample link metrics once every second during the test run, starting at
-        # t = 1s and ending before the iperf duration elapses.
-        for target_second in range(1, int(IPERF_DURATION.total_seconds())):
-            # Compensate for measurement drift to maintain 1-second intervals.
-            sleep_duration = (start_time + target_second) - loop.time()
-            if sleep_duration > 0:
-                done, _ = await asyncio.wait(
-                    [iperf_task], timeout=sleep_duration
-                )
-                if done:
-                    break
-            elif iperf_task.done():
-                break
-
-            samples.append(
-                await measure_link_metrics(
-                    ap,
-                    dut_mac,
-                    band,
-                    sample_dut_metrics,
-                    require_phy_rates=True,
-                )
-            )
-
-        # Wait for iperf3 to complete
-        output = await iperf_task
-    finally:
-        if not iperf_task.done():
-            iperf_task.cancel()
-        await asyncio.gather(iperf_task, return_exceptions=True)
+    output, samples = await run_with_periodic_link_metrics(
+        run_task=lambda: run_iperf_client(args),
+        duration_secs=int(IPERF_DURATION.total_seconds()),
+        sample_link_metrics=lambda: measure_link_metrics(
+            ap,
+            dut_mac,
+            band,
+            sample_dut_metrics,
+            require_phy_rates=True,
+        ),
+    )
 
     # Check for iperf3 errors before verifying samples were collected
     data = parse_iperf_json(output)
@@ -1232,17 +1340,10 @@ def assert_phy_rate_targets(
         ("UDP RX", measurements["udp_rx"]),
     ]:
         if is_phy_rate_below_target(record, target_ratio=target_ratio):
-            # `direction` is relative to the DUT, and the DUT does not
-            # always report RX PHY rates. Check the AP's rate in the
-            # data-carrying direction: AP RX rate when the DUT is transmitting
-            # ("tx"), and AP TX rate when the DUT is receiving ("rx").
-            metric_key: LinkMetricKey = (
-                "ap_rx_rate_mbps"
-                if record["direction"] == "tx"
-                else "ap_tx_rate_mbps"
+            avg_rate = get_phy_avg_mbps(
+                record["direction"], record["link_metrics"]
             )
-            avg_rate = record["link_metrics"][metric_key]["avg"]
-            pct = compute_phy_avg_pct(record)
+            pct = compute_phy_avg_pct(avg_rate, record["phy_possible_mbps"])
             failures.append(
                 f"{label}: avg PHY {avg_rate} Mbps ({pct}%) "
                 f"< {target_mbps} Mbps ({target_ratio:.0%} of {max_phy_mbps} Mbps for {dut_board})"
@@ -1251,6 +1352,151 @@ def assert_phy_rate_targets(
         raise signals.TestFailure(
             "PHY rate below target:\n" + "\n".join(failures)
         )
+
+
+def render_html_table(
+    *,
+    title: str,
+    headers: Sequence[str],
+    rows: Sequence[tuple[bool, Sequence[Any]]],
+) -> str:
+    """Renders tabular WLAN performance results into a standalone HTML page."""
+    escaped_title = html.escape(title)
+    html_lines: list[str] = [
+        "<!DOCTYPE html>",
+        '<html lang="en">',
+        "<head>",
+        '  <meta charset="utf-8">',
+        f"  <title>{escaped_title}</title>",
+        "  <style>",
+        "    body {",
+        '      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;',
+        "      margin: 24px;",
+        "      color: #202124;",
+        "      background-color: #ffffff;",
+        "    }",
+        "    h2 {",
+        "      margin-bottom: 16px;",
+        "    }",
+        "    table {",
+        "      border-collapse: collapse;",
+        "      font-size: 14px;",
+        "      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);",
+        "    }",
+        "    th, td {",
+        "      border: 1px solid #dadce0;",
+        "      padding: 8px 14px;",
+        "      white-space: nowrap;",
+        "    }",
+        "    th {",
+        "      background-color: #f1f3f4;",
+        "      font-weight: 600;",
+        "      text-align: center;",
+        "    }",
+        "    tr:nth-child(even) {",
+        "      background-color: #f8f9fa;",
+        "    }",
+        "    tr:hover {",
+        "      background-color: #f1f3f4;",
+        "    }",
+        "    tr.fail, tr.fail:nth-child(even) {",
+        "      background-color: #fce8e6;",
+        "      color: #c5221f;",
+        "    }",
+        "    tr.fail:hover {",
+        "      background-color: #fad2cf;",
+        "    }",
+        "    .num {",
+        "      text-align: right;",
+        "      font-variant-numeric: tabular-nums;",
+        "    }",
+        "    .str {",
+        "      text-align: left;",
+        "    }",
+        "    .na {",
+        "      color: #9aa0a6;",
+        "      text-align: center;",
+        "    }",
+        "  </style>",
+        "</head>",
+        "<body>",
+        f"  <h2>{escaped_title}</h2>",
+        "  <table>",
+        "    <thead>",
+        "      <tr>",
+    ]
+
+    for h in headers:
+        html_lines.append(f"        <th>{html.escape(h)}</th>")
+    html_lines.extend(
+        [
+            "      </tr>",
+            "    </thead>",
+            "    <tbody>",
+        ]
+    )
+
+    for is_fail, row in rows:
+        html_lines.append(
+            '      <tr class="fail">' if is_fail else "      <tr>"
+        )
+        for cell in row:
+            if cell is None or cell == "":
+                html_lines.append('        <td class="na">N/A</td>')
+            elif isinstance(cell, (int, float)):
+                html_lines.append(
+                    f'        <td class="num">{html.escape(str(cell))}</td>'
+                )
+            else:
+                html_lines.append(
+                    f'        <td class="str">{html.escape(str(cell))}</td>'
+                )
+        html_lines.append("      </tr>")
+
+    html_lines.extend(
+        [
+            "    </tbody>",
+            "  </table>",
+            "</body>",
+            "</html>\n",
+        ]
+    )
+    return "\n".join(html_lines)
+
+
+def publish_fuchsiaperf_entries(
+    fuchsiaperf_data: Sequence[Mapping[str, Any]],
+    *,
+    fuchsiaperf_file_path: str,
+    expected_metrics_filename: str,
+    log_path: str,
+) -> None:
+    """Writes fuchsiaperf JSON + runtime expected metrics and invokes perf_publish."""
+    if not fuchsiaperf_data:
+        return
+
+    with open(fuchsiaperf_file_path, "w", encoding="utf-8") as f:
+        json.dump(list(fuchsiaperf_data), f, indent=2)
+        f.write("\n")
+
+    expected_metrics_path = os.path.join(log_path, expected_metrics_filename)
+    expected_lines = [
+        "[no-summarize-metrics]",
+        *sorted(
+            {
+                f"{entry['test_suite']}: {entry['label']}"
+                for entry in fuchsiaperf_data
+            }
+        ),
+    ]
+    with open(expected_metrics_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(expected_lines) + "\n")
+
+    publish.publish_fuchsiaperf(
+        [fuchsiaperf_file_path],
+        expected_metrics_filename,
+        runtime_deps_dir=log_path,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1361,6 +1607,9 @@ class ThroughputReporter:
                 ("udp", measurements["udp_rx"]),
             ):
                 link_metrics = measurement["link_metrics"]
+                phy_avg = get_phy_avg_mbps(
+                    measurement["direction"], link_metrics
+                )
                 row: list[Any] = [
                     test_case["ap"],
                     test_case["security"],
@@ -1372,8 +1621,10 @@ class ThroughputReporter:
                     proto,
                     measurement["direction"],
                     measurement["throughput_mbps"],
-                    get_phy_avg_mbps(measurement),
-                    compute_phy_avg_pct(measurement),
+                    phy_avg,
+                    compute_phy_avg_pct(
+                        phy_avg, measurement["phy_possible_mbps"]
+                    ),
                     measurement["phy_possible_mbps"],
                 ]
                 for m_key in LINK_METRIC_KEYS:
@@ -1388,108 +1639,14 @@ class ThroughputReporter:
                     )
                 )
 
-        html_lines: list[str] = [
-            "<!DOCTYPE html>",
-            '<html lang="en">',
-            "<head>",
-            '  <meta charset="utf-8">',
-            "  <title>Throughput Test Results</title>",
-            "  <style>",
-            "    body {",
-            '      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;',
-            "      margin: 24px;",
-            "      color: #202124;",
-            "      background-color: #ffffff;",
-            "    }",
-            "    h2 {",
-            "      margin-bottom: 16px;",
-            "    }",
-            "    table {",
-            "      border-collapse: collapse;",
-            "      font-size: 14px;",
-            "      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);",
-            "    }",
-            "    th, td {",
-            "      border: 1px solid #dadce0;",
-            "      padding: 8px 14px;",
-            "      white-space: nowrap;",
-            "    }",
-            "    th {",
-            "      background-color: #f1f3f4;",
-            "      font-weight: 600;",
-            "      text-align: center;",
-            "    }",
-            "    tr:nth-child(even) {",
-            "      background-color: #f8f9fa;",
-            "    }",
-            "    tr:hover {",
-            "      background-color: #f1f3f4;",
-            "    }",
-            "    tr.fail, tr.fail:nth-child(even) {",
-            "      background-color: #fce8e6;",
-            "      color: #c5221f;",
-            "    }",
-            "    tr.fail:hover {",
-            "      background-color: #fad2cf;",
-            "    }",
-            "    .num {",
-            "      text-align: right;",
-            "      font-variant-numeric: tabular-nums;",
-            "    }",
-            "    .str {",
-            "      text-align: left;",
-            "    }",
-            "    .na {",
-            "      color: #9aa0a6;",
-            "      text-align: center;",
-            "    }",
-            "  </style>",
-            "</head>",
-            "<body>",
-            "  <h2>Throughput Test Results</h2>",
-            "  <table>",
-            "    <thead>",
-            "      <tr>",
-        ]
-
-        for h in header_row:
-            html_lines.append(f"        <th>{html.escape(h)}</th>")
-        html_lines.extend(
-            [
-                "      </tr>",
-                "    </thead>",
-                "    <tbody>",
-            ]
-        )
-
-        for is_fail, row in data_rows:
-            html_lines.append(
-                '      <tr class="fail">' if is_fail else "      <tr>"
-            )
-            for cell in row:
-                if cell is None or cell == "":
-                    html_lines.append('        <td class="na">N/A</td>')
-                elif isinstance(cell, (int, float)):
-                    html_lines.append(
-                        f'        <td class="num">{html.escape(str(cell))}</td>'
-                    )
-                else:
-                    html_lines.append(
-                        f'        <td class="str">{html.escape(str(cell))}</td>'
-                    )
-            html_lines.append("      </tr>")
-
-        html_lines.extend(
-            [
-                "    </tbody>",
-                "  </table>",
-                "</body>",
-                "</html>\n",
-            ]
-        )
-
         with open(self.html_file_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(html_lines))
+            f.write(
+                render_html_table(
+                    title="Throughput Test Results",
+                    headers=header_row,
+                    rows=data_rows,
+                )
+            )
 
     def _build_fuchsiaperf_data(
         self,
@@ -1550,30 +1707,9 @@ class ThroughputReporter:
             return
 
         fuchsiaperf_data = self._build_fuchsiaperf_data(test_cases)
-        if not fuchsiaperf_data:
-            return
-
-        with open(self.fuchsiaperf_file_path, "w", encoding="utf-8") as f:
-            json.dump(fuchsiaperf_data, f, indent=2)
-            f.write("\n")
-
-        expected_metrics_path = os.path.join(
-            self.log_path, EXPECTED_METRICS_FILENAME
-        )
-        expected_lines = [
-            "[no-summarize-metrics]",
-            *sorted(
-                {
-                    f"{entry['test_suite']}: {entry['label']}"
-                    for entry in fuchsiaperf_data
-                }
-            ),
-        ]
-        with open(expected_metrics_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(expected_lines) + "\n")
-
-        publish.publish_fuchsiaperf(
-            [self.fuchsiaperf_file_path],
-            EXPECTED_METRICS_FILENAME,
-            runtime_deps_dir=self.log_path,
+        publish_fuchsiaperf_entries(
+            fuchsiaperf_data,
+            fuchsiaperf_file_path=self.fuchsiaperf_file_path,
+            expected_metrics_filename=EXPECTED_METRICS_FILENAME,
+            log_path=self.log_path,
         )

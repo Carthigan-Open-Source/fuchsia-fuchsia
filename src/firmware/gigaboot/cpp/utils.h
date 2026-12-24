@@ -6,7 +6,6 @@
 #define SRC_FIRMWARE_GIGABOOT_CPP_UTILS_H_
 
 #include <lib/abr/ops.h>
-#include <lib/zircon_boot/zircon_boot.h>
 #include <lib/zx/time.h>
 #include <xefi.h>
 
@@ -171,7 +170,7 @@ std::optional<RebootMode> GetOneShotRebootMode(AbrDataOneShotFlags one_shot_flag
 //   1. UEFI commandline arguments
 //   2. ABR one-shot flags and/or legacy EFI bootbyte (cleared once read)
 //   3. Default to normal boot
-RebootMode LoadRebootMode(ZirconBootOps zb_ops, bool allow_cmdline_disk_fallback);
+RebootMode LoadRebootMode(AbrOps abr_ops, bool allow_cmdline_disk_fallback);
 
 // Convert hex string to `efi_guid`
 // Input string should be in RFC4122 "registry format"

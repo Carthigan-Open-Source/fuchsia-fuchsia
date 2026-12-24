@@ -19,7 +19,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_binary(
     name = "lifecycle_example",
     srcs = ["lifecycle.cc"],
-    gn_output_name = "lifecycle_example_cpp",
     deps = [
         "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_hlcpp",
         "//sdk/lib/async",
@@ -64,7 +63,6 @@ fx_package(
 fx_cc_binary(
     name = "lifecycle_manager",
     srcs = ["manager.cc"],
-    gn_output_name = "lifecycle_manager_cpp",
     tags = ["manual"],
     deps = [
         "//examples/components/routing/fidl:echo_hlcpp",

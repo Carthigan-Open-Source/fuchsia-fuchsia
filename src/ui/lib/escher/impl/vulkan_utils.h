@@ -104,6 +104,25 @@ void ClipToRect(vk::Rect2D* clippee, const vk::Rect2D& clipper);
 // using the Vulkan physical device.
 bool IsYuvConversionSupported(vk::PhysicalDevice device, vk::Format format);
 
+// Normalizes explicit identity component mappings (`eR` on `r`, `eG` on `g`, `eB` on `b`, `eA` on
+// `a`) to `vk::ComponentSwizzle::eIdentity` so semantically identical `vk::ComponentMapping`
+// values (for example from different Vulkan ICDs) map to the same sampler and cache entry.
+constexpr vk::ComponentMapping CanonicalizeComponentMapping(vk::ComponentMapping mapping) {
+  if (mapping.r == vk::ComponentSwizzle::eR) {
+    mapping.r = vk::ComponentSwizzle::eIdentity;
+  }
+  if (mapping.g == vk::ComponentSwizzle::eG) {
+    mapping.g = vk::ComponentSwizzle::eIdentity;
+  }
+  if (mapping.b == vk::ComponentSwizzle::eB) {
+    mapping.b = vk::ComponentSwizzle::eIdentity;
+  }
+  if (mapping.a == vk::ComponentSwizzle::eA) {
+    mapping.a = vk::ComponentSwizzle::eIdentity;
+  }
+  return mapping;
+}
+
 template <class S, class T>
 S* GetFromStructChain(T* from) {
   static_assert(offsetof(T, sType) == offsetof(vk::BaseOutStructure, sType));

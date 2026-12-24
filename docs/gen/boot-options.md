@@ -115,7 +115,7 @@ Selecting `none` effectively disables compression.
 
 ### kernel.compression.threshold=\<u32>
 
-**Default:** `0x46`
+**Default:** `0x50`
 
 This option controls the compression threshold that must be achieved for a compressed page
 to be stored. Pages that do not achieve this threshold will continue to be stored
@@ -1566,6 +1566,14 @@ those points, not only when `k amu` is run.
 **Default:** `true`
 
 This enables use of ASIDs. True by default if the underlying hardware supports 16-bit ASIDs.
+
+### kernel.arm64.enable-hw-af=\<bool>
+
+**Default:** `true`
+
+Enables hardware Access Flag management (`FEAT_HAFDBS`, `TCR_EL1.HA`) for user address
+spaces when supported by the CPU. When disabled or unsupported, the kernel falls back to
+software Access Flag faults.
 
 ### kernel.arm64.event-stream.enable=\<bool>
 

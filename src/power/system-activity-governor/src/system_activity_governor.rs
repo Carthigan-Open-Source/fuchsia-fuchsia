@@ -120,6 +120,8 @@ const SUSPEND_BLOCKER_WARNING_TIMEOUT: fasync::MonotonicDuration =
     fasync::MonotonicDuration::from_seconds(10);
 const NO_SUSPEND_CRASH_SIGNATURE: &str = "fuchsia-no-suspend-in-5-application-activity-cycles";
 const SUSPEND_LOOP_SIGNATURE: &str = "fuchsia-sag-suspend-callback-loop-detected";
+const LEASE_SATISFIED_SIGNAL: zx::Signals =
+    zx::Signals::from_bits_truncate(fbroker::LEASE_SIGNAL_SATISFIED);
 
 type NotifyFn = Box<dyn Fn(&fsuspend::SuspendStats, fsuspend::StatsWatchResponder) -> bool>;
 type StatsHangingGet = HangingGet<fsuspend::SuspendStats, fsuspend::StatsWatchResponder, NotifyFn>;
@@ -411,6 +413,10 @@ struct LeaseManager {
     /// active. This lease is owned by async Tasks spawned inside of LeaseManager; when all Tasks
     /// complete, this lease is dropped.
     execution_state_suspending_lease: Rc<Mutex<std::rc::Weak<fbroker::LeaseToken>>>,
+    /// Shared direct lease token holding Application Activity at Active while any client
+    /// Application Activity lease is alive, so multiple concurrent leases do not trigger
+    /// duplicate Power Broker solves.
+    application_activity_lease: Mutex<std::rc::Weak<fbroker::LeaseToken>>,
     /// Dependency token for Application Activity.
     application_activity_assertive_dependency_token: fbroker::DependencyToken,
     /// Used to block suspension in CpuManager while a lease is in-flight but not yet satisfied.
@@ -512,6 +518,7 @@ impl LeaseManager {
             topology,
             execution_state_token: Rc::new(execution_state_token),
             execution_state_suspending_lease: Rc::new(Mutex::new(std::rc::Weak::new())),
+            application_activity_lease: Mutex::new(std::rc::Weak::new()),
             application_activity_assertive_dependency_token,
             suspend_block_manager: suspend_blocker,
             max_lease_id: Rc::new(AtomicU64::new(0)),
@@ -669,16 +676,59 @@ impl LeaseManager {
         }
     }
 
+    async fn acquire_application_activity_broker_lease(&self) -> Result<Rc<fbroker::LeaseToken>> {
+        let mut guard = self.application_activity_lease.lock().await;
+        if let Some(lease) = guard.upgrade() {
+            return Ok(lease);
+        }
+        let token = self
+            .application_activity_assertive_dependency_token
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .context("Failed to duplicate application activity token")?;
+        // With `should_return_pending_lease`, Power Broker answers as soon as it holds the lease
+        // rather than waiting for satisfaction. Callers that need satisfaction wait on
+        // `LEASE_SIGNAL_SATISFIED` on the returned token.
+        let broker_lease = acquire_direct_lease_inner(
+            &self.topology,
+            token,
+            ApplicationActivityLevel::Active.into_primitive(),
+            "application_activity_shared",
+            true,
+        )
+        .await?;
+        let lease = Rc::new(broker_lease);
+        *guard = Rc::downgrade(&lease);
+        Ok(lease)
+    }
+
+    async fn acquire_satisfied_application_activity_broker_lease(
+        &self,
+    ) -> Result<Rc<fbroker::LeaseToken>> {
+        let broker_lease = self.acquire_application_activity_broker_lease().await?;
+        let signals = fasync::OnSignals::new(
+            &*broker_lease,
+            LEASE_SATISFIED_SIGNAL | zx::Signals::EVENTPAIR_PEER_CLOSED,
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!("Error waiting for application activity lease satisfaction: {e}")
+        })?;
+        // Check `EVENTPAIR_PEER_CLOSED` explicitly because Zircon keeps `LEASE_SIGNAL_SATISFIED`
+        // asserted after the peer closes.
+        if signals.contains(zx::Signals::EVENTPAIR_PEER_CLOSED)
+            || !signals.contains(LEASE_SATISFIED_SIGNAL)
+        {
+            anyhow::bail!("Shared application activity lease closed");
+        }
+        Ok(broker_lease)
+    }
+
     async fn create_application_activity_lease(
         &self,
         name: String,
         loop_detector: Option<std::rc::Rc<NoSuspendDetector>>,
     ) -> Result<fsystem::LeaseToken> {
         let (server_token, client_token) = fsystem::LeaseToken::create();
-        // Back the client's lease with a Power Broker lease that only SAG holds. If Power Broker
-        // watched the client's token itself, it could lower Application Activity before SAG had
-        // recorded that the client dropped its lease.
-        let (broker_lease, broker_lease_server) = fbroker::LeaseToken::create();
 
         log::debug!("Acquiring application activity lease for '{}'", name);
         let sag_event_logger = self.sag_event_logger.clone();
@@ -689,29 +739,18 @@ impl LeaseManager {
             replaces_lease_id: None,
         });
 
-        self.topology
-            .lease(fbroker::LeaseSchema {
-                lease_token: Some(broker_lease_server),
-                lease_name: Some(name.clone()),
-                dependencies: Some(vec![fbroker::LeaseDependency {
-                    requires_token: Some(
-                        self.application_activity_assertive_dependency_token
-                            .duplicate_handle(zx::Rights::SAME_RIGHTS)?,
-                    ),
-                    requires_level: Some(ApplicationActivityLevel::Active.into_primitive()),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            })
+        // Back all client leases with a single shared Power Broker lease that only SAG holds. If
+        // Power Broker watched the client's token itself, it could lower Application Activity
+        // before SAG had recorded that the client dropped its lease.
+        let broker_lease = self
+            .acquire_satisfied_application_activity_broker_lease()
             .await
-            .map_err(|e| anyhow::anyhow!("FIDL error while leasing application activity: {e}"))?
-            .map_err(|e| {
+            .inspect_err(|error| {
                 sag_event_logger.log(SagEvent::WakeLeaseSatisfactionFailed {
                     name: name.clone(),
                     id: lease_id,
-                    error: format!("{e:?}"),
+                    error: format!("{error:?}"),
                 });
-                anyhow::anyhow!("Lease error while leasing application activity: {e:?}")
             })?;
 
         sag_event_logger.log(SagEvent::WakeLeaseSatisfied { name: name.clone(), id: lease_id });
@@ -1058,6 +1097,16 @@ async fn acquire_direct_lease(
     level: fbroker::PowerLevel,
     name: &str,
 ) -> Result<fbroker::LeaseToken> {
+    acquire_direct_lease_inner(topology, token, level, name, false).await
+}
+
+async fn acquire_direct_lease_inner(
+    topology: &fbroker::TopologyProxy,
+    token: fbroker::DependencyToken,
+    level: fbroker::PowerLevel,
+    name: &str,
+    should_return_pending_lease: bool,
+) -> Result<fbroker::LeaseToken> {
     let (client_token, server_token) = fbroker::LeaseToken::create();
     topology
         .lease(fbroker::LeaseSchema {
@@ -1068,6 +1117,7 @@ async fn acquire_direct_lease(
                 requires_level: Some(level),
                 ..Default::default()
             }]),
+            should_return_pending_lease: should_return_pending_lease.then_some(true),
             ..Default::default()
         })
         .await
@@ -2671,6 +2721,7 @@ fn generate_element_power_level_names(
 mod tests {
     use super::*;
     use diagnostics_assertions::{AnyProperty, assert_data_tree};
+    use zx::Peered as _;
 
     #[fuchsia::test]
     fn test_suspend_loop_detector() {
@@ -3814,5 +3865,230 @@ mod tests {
             );
             assert!(lease_guard.upgrade().is_none(), "failed lease must not be cached");
         }
+    }
+
+    fn new_test_lease_manager(
+        topology: fbroker::TopologyProxy,
+        aa_token: fbroker::DependencyToken,
+    ) -> LeaseManager {
+        let inspector = Inspector::default();
+        let sag_event_logger = SagEventLogger::new(inspector.root(), 100);
+        let suspend_block_manager = Rc::new(SuspendBlockManager::new(sag_event_logger.clone()));
+        let (report_sender, _report_receiver) = futures::channel::mpsc::unbounded();
+        LeaseManager::new(
+            inspector.root(),
+            sag_event_logger,
+            topology,
+            fbroker::DependencyToken::create(),
+            aa_token,
+            suspend_block_manager,
+            Rc::new(RefCell::new(None)),
+            10,
+            report_sender,
+            None,
+        )
+    }
+
+    fn next_topology_lease_request(
+        exec: &mut fasync::TestExecutor,
+        topology_stream: &mut fbroker::TopologyRequestStream,
+    ) -> (fbroker::LeaseSchema, fbroker::TopologyLeaseResponder) {
+        match exec.run_until_stalled(&mut topology_stream.next()) {
+            std::task::Poll::Ready(Some(Ok(req))) => {
+                req.into_lease().expect("expected Topology.Lease")
+            }
+            other => panic!("expected Topology.Lease request, got {other:?}"),
+        }
+    }
+
+    fn acquire_satisfied_test_application_activity_lease(
+        exec: &mut fasync::TestExecutor,
+        lease_manager: &LeaseManager,
+        topology_stream: &mut fbroker::TopologyRequestStream,
+        name: &str,
+    ) -> (fsystem::LeaseToken, fbroker::LeaseToken) {
+        let mut fut =
+            std::pin::pin!(lease_manager.create_application_activity_lease(name.into(), None));
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+        let (payload, responder) = next_topology_lease_request(exec, topology_stream);
+        let server_broker_token = payload.lease_token.expect("lease_token");
+        responder.send(Ok(())).expect("send Topology.Lease reply");
+        server_broker_token.signal_peer(zx::Signals::NONE, LEASE_SATISFIED_SIGNAL).unwrap();
+        let client_token = match exec.run_until_stalled(&mut fut) {
+            std::task::Poll::Ready(Ok(token)) => token,
+            other => panic!("expected lease '{name}' to succeed, got {other:?}"),
+        };
+        (client_token, server_broker_token)
+    }
+
+    #[fuchsia::test]
+    fn test_application_activity_lease_coalesces_concurrent_requests() {
+        let mut exec = fasync::TestExecutor::new();
+        let (topology, mut topology_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fbroker::TopologyMarker>();
+        let aa_token = fbroker::DependencyToken::create();
+        let expected_aa_koid = aa_token.koid().expect("aa_token koid");
+        let lease_manager = new_test_lease_manager(topology, aa_token);
+
+        let mut first =
+            std::pin::pin!(lease_manager.create_application_activity_lease("first".into(), None));
+        let mut second =
+            std::pin::pin!(lease_manager.create_application_activity_lease("second".into(), None));
+
+        // Both callers wait while a single pending shared lease is requested from Power Broker.
+        assert!(exec.run_until_stalled(&mut first).is_pending());
+        assert!(exec.run_until_stalled(&mut second).is_pending());
+
+        let (payload, responder) = next_topology_lease_request(&mut exec, &mut topology_stream);
+        assert_eq!(payload.lease_name.as_deref(), Some("application_activity_shared"));
+        assert_eq!(payload.should_return_pending_lease, Some(true));
+        let deps = payload.dependencies.expect("dependencies");
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].requires_level, Some(ApplicationActivityLevel::Active.into_primitive()));
+        assert_eq!(
+            deps[0].requires_token.as_ref().expect("requires_token").koid().unwrap(),
+            expected_aa_koid
+        );
+        let server_broker_token = payload.lease_token.expect("lease_token");
+        responder.send(Ok(())).expect("send Topology.Lease reply");
+
+        // Still pending until Power Broker asserts LEASE_SIGNAL_SATISFIED, and no second
+        // Topology.Lease request is issued.
+        assert!(exec.run_until_stalled(&mut first).is_pending());
+        assert!(exec.run_until_stalled(&mut second).is_pending());
+        assert!(exec.run_until_stalled(&mut topology_stream.next()).is_pending());
+
+        // Signaling satisfaction resolves both clients.
+        server_broker_token.signal_peer(zx::Signals::NONE, LEASE_SATISFIED_SIGNAL).unwrap();
+        let client_1 = match exec.run_until_stalled(&mut first) {
+            std::task::Poll::Ready(Ok(token)) => token,
+            other => panic!("expected first lease to succeed, got {other:?}"),
+        };
+        let client_2 = match exec.run_until_stalled(&mut second) {
+            std::task::Poll::Ready(Ok(token)) => token,
+            other => panic!("expected second lease to succeed, got {other:?}"),
+        };
+
+        // A third lease while the shared broker lease is active reuses it immediately without a
+        // new Topology.Lease call.
+        let mut third =
+            std::pin::pin!(lease_manager.create_application_activity_lease("third".into(), None));
+        let client_3 = match exec.run_until_stalled(&mut third) {
+            std::task::Poll::Ready(Ok(token)) => token,
+            other => panic!("expected third lease to succeed, got {other:?}"),
+        };
+        assert!(exec.run_until_stalled(&mut topology_stream.next()).is_pending());
+
+        // Dropping two clients leaves the shared broker lease open while client_3 remains alive.
+        drop(client_1);
+        drop(client_2);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert_eq!(lease_manager.active_wake_leases.borrow().len(), 1);
+        assert_eq!(
+            server_broker_token
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+        drop(client_3);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert_eq!(lease_manager.active_wake_leases.borrow().len(), 0);
+        assert!(
+            server_broker_token
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result()
+                .is_ok()
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_application_activity_lease_recreates_after_all_clients_drop() {
+        let mut exec = fasync::TestExecutor::new();
+        let (topology, mut topology_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fbroker::TopologyMarker>();
+        let lease_manager = new_test_lease_manager(topology, fbroker::DependencyToken::create());
+
+        let (client_1, server_broker_token_1) = acquire_satisfied_test_application_activity_lease(
+            &mut exec,
+            &lease_manager,
+            &mut topology_stream,
+            "first",
+        );
+
+        // Dropping the last client closes the shared Power Broker lease.
+        drop(client_1);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(
+            server_broker_token_1
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result()
+                .is_ok()
+        );
+
+        // Acquiring another lease creates a fresh Power Broker lease.
+        let (_client_2, _server_broker_token_2) = acquire_satisfied_test_application_activity_lease(
+            &mut exec,
+            &lease_manager,
+            &mut topology_stream,
+            "second",
+        );
+        assert_eq!(lease_manager.active_wake_leases.borrow().len(), 1);
+    }
+
+    #[fuchsia::test]
+    fn test_application_activity_lease_fails_when_broker_lease_closes_before_satisfaction() {
+        let mut exec = fasync::TestExecutor::new();
+        let (topology, mut topology_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fbroker::TopologyMarker>();
+        let lease_manager = new_test_lease_manager(topology, fbroker::DependencyToken::create());
+
+        let mut pending =
+            std::pin::pin!(lease_manager.create_application_activity_lease("before".into(), None));
+        assert!(exec.run_until_stalled(&mut pending).is_pending());
+        let (payload, responder) = next_topology_lease_request(&mut exec, &mut topology_stream);
+        responder.send(Ok(())).expect("send reply");
+        drop(payload.lease_token);
+        let err = match exec.run_until_stalled(&mut pending) {
+            std::task::Poll::Ready(Err(err)) => err,
+            other => panic!("expected peer-closed failure, got {other:?}"),
+        };
+        assert!(
+            format!("{err:#}").contains("Shared application activity lease closed"),
+            "unexpected err: {err}"
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_application_activity_lease_fails_when_satisfied_broker_lease_closes() {
+        let mut exec = fasync::TestExecutor::new();
+
+        // Power Broker signals satisfaction, then closes the cached shared lease while a previous
+        // client still holds it. Zircon leaves LEASE_SIGNAL_SATISFIED asserted alongside
+        // EVENTPAIR_PEER_CLOSED, so a subsequent caller must still reject it.
+        let (topology, mut topology_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fbroker::TopologyMarker>();
+        let lease_manager = new_test_lease_manager(topology, fbroker::DependencyToken::create());
+
+        let (_client_1, server_broker_token) = acquire_satisfied_test_application_activity_lease(
+            &mut exec,
+            &lease_manager,
+            &mut topology_stream,
+            "first",
+        );
+
+        // Close the server side of the already-satisfied shared lease.
+        drop(server_broker_token);
+        let mut second =
+            std::pin::pin!(lease_manager.create_application_activity_lease("second".into(), None));
+        let err = match exec.run_until_stalled(&mut second) {
+            std::task::Poll::Ready(Err(err)) => err,
+            other => {
+                panic!("expected peer-closed failure on already-satisfied lease, got {other:?}")
+            }
+        };
+        assert!(
+            format!("{err:#}").contains("Shared application activity lease closed"),
+            "unexpected err: {err}"
+        );
     }
 }

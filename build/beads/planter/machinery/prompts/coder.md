@@ -386,7 +386,7 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `host_test_data("<name>_test_data")`), let the `//src/developer/ffx` `bazel_test_suite()`
   patterns pick up host tests, and when deleting `group("tests")` remove
   `<dir>:tests($host_toolchain)` from `//src/developer/ffx/BUILD.gn`
-  as well as adding `<dir>` to `_bazel_tested_tools` in `//src/developer/ffx/tools/BUILD.gn`. When
+  and `<dir>:tests` from `group("tests")` in `//src/developer/ffx/tools/BUILD.gn`. When
   adding `//<dir>` to `*_visibility` in `third_party/rust_crates/BUILD.bazel`, remove `//<dir>:*`
   from `third_party/rust_crates/visibility.gni` if no GN target in `<dir>/BUILD.gn` still uses that
   crate. Always format modified Starlark/GN files (`fx format-code --include-untracked`; if that
@@ -442,17 +442,43 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   ":<bin>", test_name = "<gn_name>")` (`//build/bazel/rules/testing:fx_bootfs_test.bzl`; omit
   `test_name` when equal to `name`), and migrate its C++ test binary to `fx_cc_test_binary`.
   `fx_bootfs_test` is `noGNEquivalent` in `bazel2gn`: keep GN `bootfs_test()` above the sentinel
-  (and `distribution_entries` metadata on the binary) while GN callers remain, and exclude
-  bringup-only `fx_bootfs_test` targets in the area `bazel_test_suite`.
-- **Exporting to CQ**: Keep leaf tests private; don't add `test_suite()` or per-package
-  `bazel_test_suite()`. Area `bazel_test_suite(tests = [...])` patterns (`"//<area>/..."`) pick up
-  new tests automatically; if an area suite exists without covering `<dir>`, add `"//<dir>/..."` or
-  the label to its `tests`. Put matched tests that shouldn't run yet in `exclude_tests`: GN/Bazel
-  twins, bringup-only `fx_bootfs_test` targets, or external-repo-blocked tests in `third_party/`
-  repos (still migrate and sync those below the sentinel). If no area suite exists or ownership is
-  unclear, don't create one: report it in `CoderReport.disputed_findings` (`source`, `category`,
-  `file`, `reason`) and `summary`, suggesting asking a member of `//build/bazel/BAZEL_OWNERS`. Never
-  wrap `bazel_test_suite` or `group("tests")` lists in `LINT.IfChange`.
+  (and `distribution_entries` metadata on the binary) while GN callers remain, and ensure any
+  matching area `bazel_test_suite` excludes bringup-only `fx_bootfs_test` targets via
+  `test_kinds = [ "device", "host" ]` (like `//src/bringup:bazel_tests`) or `exclude_tests` when
+  the suite includes `"bootfs"`.
+- **Exporting to CQ**: Keep leaf `*_test` targets package-private (omit `visibility`) and don't add
+  package or area `test_suite()` targets for them. GN `bazel_test_suite(tests = [...])` targets find
+  tests through recursive patterns (`"//<area>/..."`) and labels, filtered by `test_kinds` (default
+  `["bootfs", "device", "host"]`, which skips `"e2e"`), so a non-E2E package under an existing area
+  pattern needs no wiring; `fx gen` picks up new tests automatically. If an area `bazel_test_suite()`
+  exists without covering `<dir>`, add `"//<dir>/..."` or the test label to its `tests`. If no area
+  suite exists, don't create one (see below).
+  - **E2E tests** (`python_mobly_test`, `emulator_go_test`, and `host_test` with device `environments`
+    and `E2E_TAG` / `"fuchsia:e2e"`): area suites with default `test_kinds` already skip `"e2e"`
+    tests, so **never** add E2E tests to the parent area suite's `exclude_tests` (`fx gen` fails on
+    unused exclusions). Instead, add the test or `"//<dir>/..."` to a `bazel_test_suite()` with
+    `test_kinds = [ "e2e" ]` where the GN E2E tests live (for example `:e2e_tests` or a
+    `product_bundle_test_group()`, never under a `no_e2e` group because `"e2e"` adds a GN dep on
+    `//build/bazel:e2e_test_marker` in `e2e_test_libs`). If external/vendor GN callers still
+    reference `//<dir>:<test>` directly, keep a forwarding `bazel_test_suite("<test>")` with
+    `test_kinds = [ "e2e" ]` in `BUILD.gn`.
+  - **BootFS & split-kind suites**: when an area suite already filters kinds with `test_kinds` (such
+    as `test_kinds = [ "device", "host" ]` on `//src/bringup:bazel_tests`), don't add `fx_bootfs_test`
+    targets to its `exclude_tests`; wire them into the `test_kinds = [ "bootfs" ]` suite (and
+    `//src/bringup/tests/BUILD.bazel`).
+  - **Exclusions (`exclude_tests`)**: Put matched tests that shouldn't run yet in the selecting
+    suite's `exclude_tests`: GN/Bazel twins that only GN should run for now, bringup-only
+    `fx_bootfs_test` targets under a suite whose `test_kinds` still includes `"bootfs"`, variant
+    exclusions (`if (is_asan)`), or external-repo-blocked tests in `third_party/` repos
+    (`external_repo_*_bazel_test_export`, `unbuildable_external_dep_device_test`, or `gn_build`
+    failures; still migrate and keep those synced below the sentinel).
+  - Delete `BUILD.gn` if no GN consumers remain (Case 1). Never declare a per-package
+    `bazel_test_suite("bazel_tests")` in an individual package's `BUILD.gn` when an area suite of
+    that kind covers the area. If no area suite exists or ownership is unclear, don't create one:
+    report it in `CoderReport.disputed_findings` (`source`, `category`, `file`, `reason`) and
+    `summary`, suggesting asking a member of `//build/bazel/BAZEL_OWNERS`. Never wrap
+    `bazel_test_suite` or `group("tests")` lists in `LINT.IfChange`: Bazel and GN test lists
+    diverge by design as more packages migrate.
 - **Dual-build test copies & `# @bazel2gn:skip`**: While a library has GN users, `bazel2gn`
   generates GN test copies below the sentinel (`<package_name>-gn` for test packages), listed in
   `group("tests")` (host copies as `":<name>($host_toolchain)"`). Skip a test rule or attribute

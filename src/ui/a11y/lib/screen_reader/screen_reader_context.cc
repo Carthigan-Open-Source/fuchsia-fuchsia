@@ -22,12 +22,11 @@ ScreenReaderContext::ScreenReaderContext(std::unique_ptr<A11yFocusManager> a11y_
   FX_CHECK(tts_manager);
   FX_CHECK(view_source_);
   FX_CHECK(virtual_keyboard_manager_);
-  tts_manager_->OpenEngine(tts_engine_ptr_.NewRequest(),
-                           [](fuchsia::accessibility::tts::TtsManager_OpenEngine_Result result) {
-                             if (result.is_err()) {
-                               FX_LOGS(ERROR) << "Unable to connect to TTS service";
-                             }
-                           });
+  if (auto result = tts_manager_->OpenEngine(fidl::ServerEnd<fuchsia_accessibility_tts::Engine>(
+          tts_engine_ptr_.NewRequest().TakeChannel()));
+      result.is_error()) {
+    FX_LOGS(ERROR) << "Unable to connect to TTS service";
+  }
 
   // Note that en-US is passed here so that we can fallback to use it in case the first locale is
   // not available.

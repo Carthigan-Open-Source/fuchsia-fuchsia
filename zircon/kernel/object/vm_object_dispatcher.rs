@@ -4,12 +4,14 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::dispatcher::{Dispatcher, DispatcherOps, free_exposed};
+use super::dispatcher::{
+    Dispatcher, DispatcherKind, DispatcherState, TypedDispatcher, free_exposed,
+};
 use super::handle::KernelHandle;
 use crate::counters::define_kcounter;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::{UserInOutPtr, UserInPtr, UserOutPtr};
-use crate::vm::arch_vm_aspace::ArchMmuFlags;
+use crate::vm::arch_vm_aspace::CachePolicy;
 use crate::vm::stream_size_manager::{Operation as StreamSizeManagerOperation, StreamSizeManager};
 use crate::vm::vm_object::{
     CacheOpType, ChildType, EvictionHint, RangeChangeOp, Resizability, SnapshotType, VmObject,
@@ -29,15 +31,14 @@ use zx_types::{
     ZX_DEFAULT_VMO_RIGHTS, ZX_INFO_VMO_CONTIGUOUS, ZX_INFO_VMO_DISCARDABLE, ZX_INFO_VMO_IMMUTABLE,
     ZX_INFO_VMO_IS_COW_CLONE, ZX_INFO_VMO_PAGER_BACKED, ZX_INFO_VMO_RESIZABLE,
     ZX_INFO_VMO_TYPE_PAGED, ZX_INFO_VMO_VIA_HANDLE, ZX_INFO_VMO_VIA_IOB_HANDLE,
-    ZX_INFO_VMO_VIA_MAPPING, ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_VMO, ZX_RIGHT_READ,
-    ZX_RIGHT_RESIZE, ZX_RIGHT_WRITE, ZX_VMO_CHILD_REFERENCE, ZX_VMO_CHILD_RESIZABLE,
-    ZX_VMO_CHILD_SLICE, ZX_VMO_CHILD_SNAPSHOT, ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE,
-    ZX_VMO_CHILD_SNAPSHOT_MODIFIED, ZX_VMO_DISCARDABLE, ZX_VMO_OP_ALWAYS_NEED,
-    ZX_VMO_OP_CACHE_CLEAN, ZX_VMO_OP_CACHE_CLEAN_INVALIDATE, ZX_VMO_OP_CACHE_INVALIDATE,
-    ZX_VMO_OP_CACHE_SYNC, ZX_VMO_OP_COMMIT, ZX_VMO_OP_DECOMMIT, ZX_VMO_OP_DONT_NEED,
-    ZX_VMO_OP_LOCK, ZX_VMO_OP_PREFETCH, ZX_VMO_OP_TRY_LOCK, ZX_VMO_OP_UNLOCK, ZX_VMO_OP_ZERO,
-    ZX_VMO_RESIZABLE, ZX_VMO_UNBOUNDED, ZX_VMO_ZERO_CHILDREN, zx_info_vmo_t, zx_koid_t,
-    zx_rights_t,
+    ZX_INFO_VMO_VIA_MAPPING, ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_RIGHT_READ, ZX_RIGHT_RESIZE,
+    ZX_RIGHT_WRITE, ZX_VMO_CHILD_REFERENCE, ZX_VMO_CHILD_RESIZABLE, ZX_VMO_CHILD_SLICE,
+    ZX_VMO_CHILD_SNAPSHOT, ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE, ZX_VMO_CHILD_SNAPSHOT_MODIFIED,
+    ZX_VMO_DISCARDABLE, ZX_VMO_OP_ALWAYS_NEED, ZX_VMO_OP_CACHE_CLEAN,
+    ZX_VMO_OP_CACHE_CLEAN_INVALIDATE, ZX_VMO_OP_CACHE_INVALIDATE, ZX_VMO_OP_CACHE_SYNC,
+    ZX_VMO_OP_COMMIT, ZX_VMO_OP_DECOMMIT, ZX_VMO_OP_DONT_NEED, ZX_VMO_OP_LOCK, ZX_VMO_OP_PREFETCH,
+    ZX_VMO_OP_TRY_LOCK, ZX_VMO_OP_UNLOCK, ZX_VMO_OP_ZERO, ZX_VMO_RESIZABLE, ZX_VMO_UNBOUNDED,
+    ZX_VMO_ZERO_CHILDREN, zx_info_vmo_t, zx_koid_t, zx_rights_t,
 };
 
 const LOCAL_TRACE: u32 = 0;
@@ -126,39 +127,40 @@ impl PinnedDrop for VmObjectDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    pub struct VmObjectDispatcher,
-    VmObjectDispatcherState,
-    ZX_OBJ_TYPE_VMO
-);
+pub type VmObjectDispatcher = TypedDispatcher<VmObjectDispatcherState>;
 
-impl VmObjectDispatcher {
-    pub(crate) const IS_WAITABLE: bool = true;
-}
+// SAFETY: `VmObjectDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_VMO` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for VmObjectDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::VmObject;
+    const IS_WAITABLE: bool = true;
+    type LockClass = VmObjectDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for VmObjectDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &VmObjectDispatcher) {
+        VmObjectDispatcher::on_zero_handles(disp);
     }
 
     #[inline]
     fn get_name(
-        &self,
-        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
-    ) -> Result<(), zx_status::Status> {
-        self.state().canary.assert();
-        self.vmo().get_name_into_bytes(out_name);
+        disp: &VmObjectDispatcher,
+        out_name: &mut [u8; ZX_MAX_NAME_LEN],
+    ) -> Result<(), Status> {
+        disp.state().canary.assert();
+        disp.vmo().get_name_into_bytes(out_name);
         Ok(())
     }
 
     #[inline]
-    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
-        Self::set_name_from_bytes(self, name)
+    fn set_name(disp: &VmObjectDispatcher, name: &[u8]) -> Result<(), Status> {
+        disp.set_name_from_bytes(name)
     }
 }
 
@@ -180,7 +182,7 @@ pub fn vmo_to_info_entry(
     entry.num_children = vmo.num_children() as usize;
     entry.num_mappings = vmo.num_mappings() as usize;
     entry.share_count = vmo.share_count() as usize;
-    entry.cache_policy = vmo.get_mapping_cache_policy() as u32;
+    entry.cache_policy = vmo.get_mapping_cache_policy().to_zx_cache_policy();
     match vmo.as_typed() {
         VmObjectRef::Paged(paged) => {
             entry.size_bytes = paged.size();
@@ -292,8 +294,8 @@ impl VmObjectDispatcher {
     /// `observer` must point to the `child_observer` field of a live [`VmObjectDispatcher`]
     /// allocated via `allocate_exposed`.
     unsafe fn on_zero_child_observer(observer: *const VmObjectChildObserver) {
-        let offset = core::mem::offset_of!(Self, state)
-            + core::mem::offset_of!(VmObjectDispatcherState, child_observer);
+        let offset =
+            Self::STATE_OFFSET + core::mem::offset_of!(VmObjectDispatcherState, child_observer);
         let disp_ptr =
             core::ptr::with_exposed_provenance::<Self>(observer.addr().wrapping_sub(offset));
         // SAFETY: Caller guarantees `observer` points to `child_observer` inside a live
@@ -717,9 +719,7 @@ impl VmObjectDispatcher {
     /// # Safety
     ///
     /// Caller must uphold [`VmObjectInterface::set_mapping_cache_policy`]'s `# Safety` contract.
-    pub unsafe fn set_mapping_cache_policy(&self, cache_policy: u32) -> Result<(), Status> {
-        let cache_policy =
-            ArchMmuFlags::try_from(cache_policy).map_err(|_| Status::INVALID_ARGS)?;
+    pub unsafe fn set_mapping_cache_policy(&self, cache_policy: CachePolicy) -> Result<(), Status> {
         // SAFETY: Forwarded from caller.
         unsafe { self.vmo().set_mapping_cache_policy(cache_policy) }
     }
@@ -1008,6 +1008,7 @@ const fn round_down_page_size(val: u64) -> u64 {
 mod tests {
     use super::{InitialMutability, VmObject, VmObjectDispatcher, VmoOwnership, vmo_to_info_entry};
     use crate::user_copy::UserInOutPtr;
+    use crate::vm::arch_vm_aspace::CachePolicy;
     use crate::vm::stream_size_manager::StreamSizeManager;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use fbl::NameArray;
@@ -1250,17 +1251,13 @@ mod tests {
         unittest::expect_true!((mapping_info.flags & ZX_INFO_VMO_VIA_MAPPING) != 0);
         unittest::expect_eq!(mapping_info.handle_rights, 0);
 
-        // Verify set_mapping_cache_policy rejects invalid flags and updates cache_policy on valid
-        // flags.
+        // Verify set_mapping_cache_policy updates cache_policy.
         // SAFETY: `paged_vmo` is an unmapped, childless RAM-backed paged VMO created in this test.
-        let bad_policy = unsafe { disp.set_mapping_cache_policy(u32::MAX) };
-        unittest::expect_eq!(Status::result_into_raw(bad_policy), Status::INVALID_ARGS.into_raw());
-        // SAFETY: As above, `paged_vmo` is an unmapped, childless RAM-backed paged VMO.
-        unittest::assert_ok!(unsafe { disp.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED) });
+        unittest::assert_ok!(unsafe { disp.set_mapping_cache_policy(CachePolicy::Uncached) });
         let updated_info = disp.get_vmo_info(rights);
         unittest::expect_eq!(updated_info.cache_policy, ZX_CACHE_POLICY_UNCACHED);
         // SAFETY: As above, `paged_vmo` is an unmapped, childless RAM-backed paged VMO.
-        unittest::assert_ok!(unsafe { disp.set_mapping_cache_policy(ZX_CACHE_POLICY_CACHED) });
+        unittest::assert_ok!(unsafe { disp.set_mapping_cache_policy(CachePolicy::Cached) });
 
         // Commit, zero, and decommit via range_op.
         let null_buf = UserInOutPtr::new(core::ptr::null_mut());

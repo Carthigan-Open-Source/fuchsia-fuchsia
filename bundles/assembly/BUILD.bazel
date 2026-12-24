@@ -688,7 +688,7 @@ assembly_input_bundle(
         "userdebug",
         "eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:psutils.bootfs_files_package",
+    bootfs_files_package = "//src/sys/bin/psutils:bootfs",
 )
 
 fx_bootfs_files_package(
@@ -1019,6 +1019,34 @@ assembly_input_bundle(
     ],
 )
 
+fx_bootfs_files_package(
+    name = "bootstrap_eng.bootfs_files_package",
+    resources = [
+        "//src/devices/acpi/bin/acpidump:acpidump_packaged",
+        "//src/devices/block/bin/sdio:sdio_packaged",
+        "//src/devices/cpu/bin/cpuctl:cpuctl_packaged",
+        "//src/devices/gpio/bin/gpioutil:gpioutil_packaged",
+        "//src/devices/i2c/bin:i2cutil2_packaged",
+        "//src/devices/i2c/bin:i2cutil_packaged",
+        "//src/devices/power/bin/lspwr:lspwr_packaged",
+        "//src/devices/ram/bin/ram-info:ram-info_packaged",
+        "//src/devices/registers/bin/register-util:register-util_packaged",
+        "//src/devices/serial/bin/serialutil:serialutil_packaged",
+        "//src/devices/spi/bin/spiutil:spiutil_packaged",
+        "//src/devices/suspend/bin/suspendctl:suspendctl_packaged",
+        "//src/devices/tee/bin:tee-test_packaged",
+        "//src/devices/thermal/bin/temperature-cli:temperature-cli_packaged",
+        "//src/devices/thermal/bin/thermal-cli:thermal-cli_packaged",
+        "//src/devices/usb/bin/lsusb:lsusb_packaged",
+        "//src/devices/usb/bin/usb-cli:wrapper_script",
+        "//src/security/bin/syscall-check:syscall-check_packaged",
+        "//src/ui/backlight/bin/backlight:backlight_packaged",
+        "//src/ui/input/bin/hid:hid_packaged",
+        "//src/ui/tools/print-input-report:print-input-report_packaged",
+        "//src/zircon/tests/evil:evil-tests_packaged",
+    ],
+)
+
 # The most minimal AIB that is included in eng assembled systems that are meant
 # to be standalone.
 #
@@ -1030,7 +1058,7 @@ assembly_input_bundle(
         "utility::eng",
         "standard::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:bootstrap_eng.bootfs_files_package",
+    bootfs_files_package = ":bootstrap_eng.bootfs_files_package",
     bootfs_packages = [
         "//src/devices/power/bin/vreg-ctl:vreg_ctl_pkg",
         "//src/power/thermal-sensor-manager-cli:thermal-sensor-manager-cli",
@@ -1430,13 +1458,23 @@ assembly_input_bundle(
 )
 
 # Includes the CLIs necessary for the Fuchsia installer.
+fx_bootfs_files_package(
+    name = "partitioning_tools.bootfs_files_package",
+    resources = [
+        "//src/storage/bin:mount",
+        "//src/storage/bin:umount",
+        "//src/storage/bin/disk-pave:install-disk-image_packaged",
+        "//src/storage/tools/logs/run-with-logs:run-with-logs_packaged",
+    ],
+)
+
 # buildifier: leave-alone
 assembly_input_bundle(
     name = "partitioning_tools",
     allowed_in = [
         "eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:partitioning_tools.bootfs_files_package",
+    bootfs_files_package = ":partitioning_tools.bootfs_files_package",
 )
 
 ########
@@ -2179,6 +2217,20 @@ assembly_input_bundle(
     ],
 )
 
+resource(
+    name = "vsock_sshd_config",
+    src = "//third_party/openssh-portable:sshd_config",
+    dest = "config/sshd_config",
+)
+
+fx_bootfs_files_package(
+    name = "bootstrap_realm_vsock_development_access.bootfs_files_package",
+    resources = [
+        ":vsock_sshd_config",
+        "//src/developer/remote-control/runner:remote_control_runner_packaged",
+    ],
+)
+
 # buildifier: leave-alone
 assembly_input_bundle(
     name = "bootstrap_realm_vsock_development_access",
@@ -2187,7 +2239,7 @@ assembly_input_bundle(
         "embeddable::userdebug",
         "embeddable::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:bootstrap_realm_vsock_development_access.bootfs_files_package",
+    bootfs_files_package = ":bootstrap_realm_vsock_development_access.bootfs_files_package",
     bootfs_packages = [
         # SSH is necessary for remote access for development
         "//bundles/assembly/bazel_inputs/src/developer/vsock-sshd-host",
@@ -4834,8 +4886,8 @@ assembly_input_bundle(
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/power/system-activity-governor:config-use-suspender",
         "//bundles/assembly/bazel_inputs/src/power/system-activity-governor:config-wait-for-token",
-        "//bundles/assembly/bazel_inputs/src/power/system-activity-governor/fake:package",
         "//bundles/assembly/bazel_inputs/src/power/testing/fake-shutdown-shim:package",
+        "//src/power/system-activity-governor/fake:package",
         "//src/power/testing/fake-suspend:fake-suspend-pkg",
     ],
 )

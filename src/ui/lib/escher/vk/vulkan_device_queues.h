@@ -5,6 +5,7 @@
 #ifndef SRC_UI_LIB_ESCHER_VK_VULKAN_DEVICE_QUEUES_H_
 #define SRC_UI_LIB_ESCHER_VK_VULKAN_DEVICE_QUEUES_H_
 
+#include <cstdint>
 #include <set>
 #include <string>
 
@@ -52,6 +53,9 @@ class VulkanDeviceQueues : public fxl::RefCountedThreadSafe<VulkanDeviceQueues> 
     std::set<size_t> msaa_sample_counts;
     std::set<std::string> extensions;
     uint32_t device_api_version = 0;
+    // Device-wide `VkPhysicalDeviceMaintenance6Properties::maxCombinedImageSamplerDescriptorCount`
+    // when YCbCr and `VK_KHR_maintenance6` (or Vulkan 1.4) are enabled; 1 otherwise.
+    uint32_t max_combined_image_sampler_descriptor_count = 1;
     bool allow_protected_memory = false;
     bool allow_ycbcr = false;
     bool is_virtual_gpu = false;

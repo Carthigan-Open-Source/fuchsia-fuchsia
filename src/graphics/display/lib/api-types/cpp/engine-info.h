@@ -70,11 +70,15 @@ class EngineInfo {
   // Guaranteed to meet the requirements in the FIDL documentation.
   constexpr bool is_capture_supported() const { return is_capture_supported_; }
 
+  // Guaranteed to meet the requirements in the FIDL documentation.
+  constexpr bool is_split_vsync_supported() const { return is_split_vsync_supported_; }
+
  private:
   struct ConstructorArgs {
     int max_layer_count = 1;
     int max_connected_display_count = 1;
     bool is_capture_supported = false;
+    bool is_split_vsync_supported = false;
   };
 
   // In debug mode, asserts that IsValid() would return true.
@@ -87,6 +91,7 @@ class EngineInfo {
   int max_layer_count_;
   int max_connected_display_count_;
   bool is_capture_supported_;
+  bool is_split_vsync_supported_;
 };
 
 // static
@@ -112,7 +117,8 @@ constexpr bool EngineInfo::IsValid(
 constexpr EngineInfo::EngineInfo(const EngineInfo::ConstructorArgs& args)
     : max_layer_count_(args.max_layer_count),
       max_connected_display_count_(args.max_connected_display_count),
-      is_capture_supported_(args.is_capture_supported) {
+      is_capture_supported_(args.is_capture_supported),
+      is_split_vsync_supported_(args.is_split_vsync_supported) {
   DebugAssertIsValid(args);
 }
 
@@ -128,13 +134,15 @@ constexpr EngineInfo EngineInfo::From(
       .max_connected_display_count =
           static_cast<int16_t>(fidl_engine_info.max_connected_display_count),
       .is_capture_supported = fidl_engine_info.is_capture_supported,
+      .is_split_vsync_supported = fidl_engine_info.is_split_vsync_supported,
   });
 }
 
 constexpr bool operator==(const EngineInfo& lhs, const EngineInfo& rhs) {
   return lhs.max_layer_count_ == rhs.max_layer_count_ &&
          lhs.max_connected_display_count_ == rhs.max_connected_display_count_ &&
-         lhs.is_capture_supported_ == rhs.is_capture_supported_;
+         lhs.is_capture_supported_ == rhs.is_capture_supported_ &&
+         lhs.is_split_vsync_supported_ == rhs.is_split_vsync_supported_;
 }
 
 constexpr bool operator!=(const EngineInfo& lhs, const EngineInfo& rhs) { return !(lhs == rhs); }
@@ -146,6 +154,7 @@ constexpr fuchsia_hardware_display_engine::wire::EngineInfo EngineInfo::ToFidl()
       .max_layer_count = static_cast<uint16_t>(max_layer_count_),
       .max_connected_display_count = static_cast<uint16_t>(max_connected_display_count_),
       .is_capture_supported = is_capture_supported_,
+      .is_split_vsync_supported = is_split_vsync_supported_,
   };
 }
 

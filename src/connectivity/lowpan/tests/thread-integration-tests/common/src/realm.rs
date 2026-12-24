@@ -174,6 +174,26 @@ pub(crate) async fn wait_for_routable_address(
     .await
 }
 
+/// The IPv4 addresses of `interface`, assigned or not.
+///
+/// Panics if the netstack fails to report them.
+#[cfg(test)]
+pub(crate) async fn ipv4_addresses(
+    interface: &netemul::TestInterface<'_>,
+) -> HashSet<fnet::Subnet> {
+    interface
+        .get_addrs(fnet_interfaces_ext::IncludedAddresses::All)
+        .await
+        .expect("getting the interface's addresses")
+        .into_iter()
+        .map(|address| address.addr)
+        .filter(|subnet| match subnet.addr {
+            fnet::IpAddress::Ipv4(_) => true,
+            fnet::IpAddress::Ipv6(_) => false,
+        })
+        .collect()
+}
+
 /// Whether a route sends packets to their destination on the link, or through a router.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RouteKind {

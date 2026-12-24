@@ -3276,6 +3276,66 @@ class ExecuteDelayedActionsTest(unittest.TestCase):
         self.assertIn("ERROR: compile failed in //pkg:bad", statuses[1].output)
         self.assertIn("//pkg:unaccounted", statuses[1].output)
 
+    @mock.patch.object(
+        bazel_ninja_delayed_actions,
+        "update_gn_targets_symlink",
+        autospec=True,
+    )
+    def test_caches_relpath_across_owners_in_batch(
+        self, _mock_symlink: mock.MagicMock
+    ) -> None:
+        request, targets_by_platform, target_request_map = self._make_batch(
+            (
+                (1, "//pkg:first", _FUCHSIA),
+                (2, "//pkg:second", _FUCHSIA),
+            )
+        )
+        runner = mock.create_autospec(
+            bazel_action_impl.BazelActionRunner, instance=True
+        )
+        shared_src = os.path.abspath("src/shared.cc")
+        ignored_src = (
+            "build/bazel/ninja_delayed_action.gn_targets/pkg/BUILD.bazel"
+        )
+        only_second_src = os.path.abspath("src/second.cc")
+        runner.run.return_value = bazel_action_impl.BazelActionResult(
+            configured_args=[],
+            output_files=[Path("obj/first.out"), Path("obj/second.out")],
+            source_files={
+                "//pkg:first": [shared_src, ignored_src],
+                "//pkg:second": [shared_src, only_second_src],
+            },
+            rust_crates=[],
+            successful_targets={"//pkg:first", "//pkg:second"},
+        )
+
+        with mock.patch("os.path.relpath", wraps=os.path.relpath) as relpath:
+            statuses = _execute_delayed_actions(
+                ninja_request=request,
+                targets_by_platform=targets_by_platform,
+                target_request_map=target_request_map,
+                extra_targets_by_owner={},
+                bazel_paths=self.bazel_paths,
+                global_bazel_args=self.global_args,
+                bazel_action_runner=runner,
+                time_profile=build_utils.TimeProfile(),
+                env={},
+            )
+
+        self.assertEqual([s.status for s in statuses], [0, 0])
+        source_calls = [
+            call.args[0]
+            for call in relpath.call_args_list
+            if call.args[0] in (shared_src, only_second_src, ignored_src)
+        ]
+        self.assertEqual(source_calls, [shared_src, only_second_src])
+        first_depfile = request.actions[0].ninja_depfile.read_text()
+        second_depfile = request.actions[1].ninja_depfile.read_text()
+        self.assertIn("src/shared.cc", first_depfile)
+        self.assertNotIn(ignored_src, first_depfile)
+        self.assertIn("src/shared.cc", second_depfile)
+        self.assertIn("src/second.cc", second_depfile)
+
 
 if __name__ == "__main__":
     unittest.main()

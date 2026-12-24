@@ -88,7 +88,7 @@ impl TargetConnector {
     /// Creates a `TargetConnector` with an explicit discovery timeout (`None` for indefinite).
     pub fn new_with_timeout(context: &EnvironmentContext, timeout: Option<Duration>) -> Self {
         log::info!("Initializing TargetConnector with timeout {:?}", timeout);
-        let mut discovery = build_discovery_from_config(context);
+        let mut discovery = crate::resolve::build_discovery_builder_common(context).build(context);
         discovery.set_timeout(timeout);
         Self::from_resolver(context, DefaultTargetResolver::new(discovery))
     }

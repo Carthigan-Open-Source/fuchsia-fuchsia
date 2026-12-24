@@ -153,11 +153,11 @@ stopping the daemon.
 
 11. **Inspect address space** (`aspace`):
    ```bash
-   fx debug cli aspace -p 12345 --filter code
+   fx debug cli aspace -p 1234
    ```
    Output:
    ```
-   {"success": true, "body": {"pid": 12345, "regions": [{"start": "0x1000", "end": "0x2000", "prot": "r--", "size": "0x1000", "vmo_koid": null, "vmo_offset": null, "committed_pages": 1, "name": "code", "depth": 0}], "page_size": 4096, "total_mapped_bytes": 4096, "total_committed_pages": 1, "total_committed_bytes": 4096}}
+   {"success": true, "body": {"process_id": 1234, "regions": [{"name": "root", "base": "0x1000000", "size": 140737471578112, "depth": 0, "mmu_flags": "---", "vmo_koid": 0, "vmo_offset": 0, "committed_pages": 0, "committed_bytes": 0}]}}
    ```
 
 12. **Inspect Zircon handles** (`handles`):
@@ -301,11 +301,11 @@ For programmatic environments or agents, the same operations can be invoked via 
 
 11. **Inspect address space**:
    ```bash
-   fx debug cli --json '{"command": "aspace", "pid": 12345, "filter": "code"}'
+   fx debug cli --json '{"command": "aspace", "pid": 1234}'
    ```
    Output:
    ```
-   {"success": true, "body": {"pid": 12345, "regions": [{"start": "0x1000", "end": "0x2000", "prot": "r--", "size": "0x1000", "vmo_koid": null, "vmo_offset": null, "committed_pages": 1, "name": "code", "depth": 0}], "page_size": 4096, "total_mapped_bytes": 4096, "total_committed_pages": 1, "total_committed_bytes": 4096}}
+   {"success": true, "body": {"process_id": 1234, "regions": [{"name": "root", "base": "0x1000000", "size": 140737471578112, "depth": 0, "mmu_flags": "---", "vmo_koid": 0, "vmo_offset": 0, "committed_pages": 0, "committed_bytes": 0}]}}
    ```
 
 12. **Inspect Zircon handles**:
@@ -372,7 +372,7 @@ For programmatic environments or agents, the same operations can be invoked via 
 | `continue` | `continue <thread_id>` | `continue` |
 | `stack-trace` | `stack-trace (-t <id> \| -p <pid>) [-r] [--force-remote-unwind] [--unwinder <name>]` | `stack-trace` |
 | `modules` | `modules [-p <pid>] [-f <filter>] [-r]` | `modules` |
-| `aspace` | `aspace [addr] [-p <pid>] [-f <filter>]` | `aspace` |
+| `aspace` | `aspace [<addr>] [-p <pid>] [-f <filter>]` | `aspace` |
 | `handles` | `handles [-p <pid>] [--type <t>] [-k <koid>] [--detail]` | `handles` |
 | `mem-read` | `mem-read <addr> [-s <size>] [-p <pid>] [-t <id>]` | `mem-read` |
 | `tracepoint` | `tracepoint (<target> \| --list \| --clear \| --enable <id> \| --disable <id> \| <id> -d)` | `tracepoint` |

@@ -14,6 +14,8 @@
 #include <lib/inspect/testing/cpp/inspect.h>
 #include <lib/zx/time.h>
 
+#include <map>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -176,6 +178,10 @@ struct MetricCounts {
   uint64_t dropped_bucket_count = 0;
   uint64_t delayed_bucket_count = 0;
   uint64_t render_time_bucket_count = 0;
+  std::map<cobalt_registry::ScenicLatchToActualPresentationMigratedMetricDimensionFrameStatus,
+           std::map<uint32_t, uint64_t>>
+      last_latch_to_actual_presentation_buckets;
+  std::map<uint32_t, uint64_t> last_render_time_buckets;
 };
 class MockMetrics final : public metrics::Metrics {
  public:
@@ -190,10 +196,13 @@ class MockMetrics final : public metrics::Metrics {
           frame_status,
       std::vector<fuchsia_metrics::HistogramBucket> histogram) override {
     counts_->log_latch_to_actual_presentation_count += 1;
+    auto& last_buckets = counts_->last_latch_to_actual_presentation_buckets[frame_status];
+    last_buckets.clear();
     EXPECT_FALSE(histogram.empty());
     uint64_t total_count = 0;
     for (const auto& bucket : histogram) {
       total_count += bucket.count();
+      last_buckets[bucket.index()] += bucket.count();
     }
     using FrameStatus =
         cobalt_registry::ScenicLatchToActualPresentationMigratedMetricDimensionFrameStatus;
@@ -208,9 +217,11 @@ class MockMetrics final : public metrics::Metrics {
 
   void LogRenderTime(std::vector<fuchsia_metrics::HistogramBucket> histogram) override {
     counts_->log_render_time_count += 1;
+    counts_->last_render_time_buckets.clear();
     EXPECT_FALSE(histogram.empty());
     for (const auto& bucket : histogram) {
       counts_->render_time_bucket_count += bucket.count();
+      counts_->last_render_time_buckets[bucket.index()] += bucket.count();
     }
   }
 
@@ -518,6 +529,50 @@ TEST_F(FrameStatsMetricsTest, LogFrameTimes) {
   EXPECT_EQ(metric_counts.dropped_bucket_count, 1U);
   EXPECT_EQ(metric_counts.delayed_bucket_count, 1U);
   EXPECT_EQ(metric_counts.render_time_bucket_count, 6U);
+
+  using FrameStatus =
+      cobalt_registry::ScenicLatchToActualPresentationMigratedMetricDimensionFrameStatus;
+  EXPECT_EQ(metric_counts.last_latch_to_actual_presentation_buckets[FrameStatus::OnTime],
+            (std::map<uint32_t, uint64_t>{{25, 3}}));
+  EXPECT_EQ(metric_counts.last_latch_to_actual_presentation_buckets[FrameStatus::Dropped],
+            (std::map<uint32_t, uint64_t>{{141, 1}}));
+  EXPECT_EQ(metric_counts.last_latch_to_actual_presentation_buckets[FrameStatus::Delayed],
+            (std::map<uint32_t, uint64_t>{{57, 1}}));
+}
+
+TEST_F(FrameStatsMetricsTest, LinearBucketBoundaries) {
+  MetricCounts metric_counts;
+  MockMetrics metrics(&metric_counts);
+  FrameStats stats(Node(), &metrics);
+
+  const zx::duration vsync_interval = zx::msec(16);
+  const zx::time base = zx::time(0) + zx::sec(1);
+  auto record_render = [&](zx::duration render_dur) {
+    stats.RecordFrame(
+        {
+            .latch_point_time = base,
+            .render_start_time = base,
+            .render_done_time = base + render_dur,
+            .target_presentation_time = base + vsync_interval,
+            .actual_presentation_time = base + vsync_interval,
+        },
+        vsync_interval);
+  };
+
+  // Floor = 0, num_buckets = 140, step_size = 5 (500us per bucket, after to_usecs() / 100).
+  record_render(zx::usec(-100));   // underflow -> 0
+  record_render(zx::usec(0));      // [0, 5) -> 1
+  record_render(zx::usec(499));    // [0, 5) -> 1
+  record_render(zx::usec(500));    // [5, 10) -> 2
+  record_render(zx::usec(69999));  // [695, 700) -> 140
+  record_render(zx::usec(70000));  // overflow -> 141
+  record_render(zx::sec(1));       // overflow -> 141
+
+  EXPECT_TRUE(RunLoopFor(FrameStats::kCobaltDataCollectionInterval));
+  const std::map<uint32_t, uint64_t> expected = {
+      {0, 1}, {1, 2}, {2, 1}, {140, 1}, {141, 2},
+  };
+  EXPECT_EQ(metric_counts.last_render_time_buckets, expected);
 }
 
 }  // namespace test

@@ -17,7 +17,7 @@ type ModeFlags = flexible bits : uint32 {
     /// `refresh_rate_millihertz` is the maximum refresh rate.
     ///
     /// This flag says nothing about the cadence of
-    /// [`fuchsia.hardware.display/CoordinatorListener.OnVsync`] events.
+    /// [`fuchsia.hardware.display/CoordinatorListener.OnVsync2`] events.
     VARIABLE_REFRESH_RATE = 0x1;
 };
 

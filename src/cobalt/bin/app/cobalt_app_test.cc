@@ -5,18 +5,21 @@
 #include "src/cobalt/bin/app/cobalt_app.h"
 
 #include <fidl/fuchsia.net.reachability/cpp/fidl.h>
+#include <fuchsia/cobalt/cpp/fidl.h>
 #include <fuchsia/metrics/cpp/fidl.h>
 #include <fuchsia/process/lifecycle/cpp/fidl.h>
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/inspect/testing/cpp/inspect.h>
 #include <lib/sys/cpp/testing/component_context_provider.h>
 #include <lib/sys/cpp/testing/service_directory_provider.h>
+#include <lib/syslog/cpp/macros.h>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "src/cobalt/bin/app/diagnostics_impl.h"
 #include "src/cobalt/bin/app/fake_network_reachability.h"
+#include "src/cobalt/bin/app/internal_metrics_registry.cb.h"
 #include "src/cobalt/bin/app/key_fetcher.h"
 #include "src/cobalt/bin/app/testapp_metrics_registry.cb.h"
 #include "src/cobalt/bin/app/utils.h"
@@ -74,6 +77,35 @@ class StubHTTPClient : public lib::HTTPClient {
   std::string response_body_;
 };
 
+[[nodiscard]] zx_status_t BindReachabilityMonitor(
+    async_dispatcher_t* dispatcher, sys::testing::ComponentContextProvider* context_provider,
+    FakeReachabilityMonitor* reachability_monitor) {
+  return context_provider->service_directory_provider()
+      ->AddService<fuchsia_net_reachability::Monitor>(
+          [dispatcher, reachability_monitor](
+              fidl::InterfaceRequest<fuchsia_net_reachability::Monitor> request) {
+            reachability_monitor->Bind(
+                dispatcher,
+                fidl::ServerEnd<fuchsia_net_reachability::Monitor>(request.TakeChannel()));
+          },
+          fidl::DiscoverableProtocolName<fuchsia_net_reachability::Monitor>);
+}
+
+class FakeCountingKeyFetchLogger : public logger::testing::FakeLogger {
+ public:
+  explicit FakeCountingKeyFetchLogger(uint32_t* occurrence_calls)
+      : occurrence_calls_(occurrence_calls) {}
+
+  Status LogOccurrence(uint32_t metric_id, uint64_t count,
+                       const std::vector<uint32_t>& event_codes) override {
+    ++(*occurrence_calls_);
+    return FakeLogger::LogOccurrence(metric_id, count, event_codes);
+  }
+
+ private:
+  uint32_t* const occurrence_calls_;
+};
+
 }  // namespace
 
 class CreateCobaltConfigTest : public gtest::TestLoopFixture {
@@ -123,6 +155,11 @@ class CreateCobaltConfigTest : public gtest::TestLoopFixture {
     return CobaltApp::ConfigureKeyRotation(dispatcher(), target_pipeline, std::move(http_client),
                                            encryption_clock, diagnostics, kTestDir,
                                            kTestPublicKeysUrl);
+  }
+
+  static std::unique_ptr<logger::LoggerInterface> CreateKeyFetchLogger(
+      CobaltServiceInterface* cobalt_service) {
+    return CobaltApp::CreateKeyFetchLogger(cobalt_service);
   }
 
   sys::testing::ServiceDirectoryProvider service_directory_provider_;
@@ -621,6 +658,42 @@ TEST_F(CreateCobaltConfigTest, ConfigureKeyRotationScheduledFetchSuccessUpdatesI
   EXPECT_EQ(success_count->value(), 1u);
 }
 
+TEST_F(CreateCobaltConfigTest, CreateKeyFetchLoggerReturnsPausedLogger) {
+  class FakeRecordingCobaltService : public testing::FakeCobaltService {
+   public:
+    std::unique_ptr<logger::LoggerInterface> NewLogger(uint32_t customer_id,
+                                                       uint32_t project_id) override {
+      last_customer_id_ = customer_id;
+      last_project_id_ = project_id;
+      return testing::FakeCobaltService::NewLogger(customer_id, project_id);
+    }
+
+    uint32_t last_customer_id() const { return last_customer_id_; }
+    uint32_t last_project_id() const { return last_project_id_; }
+
+   private:
+    uint32_t last_customer_id_ = 0;
+    uint32_t last_project_id_ = 0;
+  };
+
+  FakeRecordingCobaltService fake_service;
+  std::unique_ptr<logger::LoggerInterface> logger = CreateKeyFetchLogger(&fake_service);
+  ASSERT_NE(logger, nullptr);
+  ASSERT_NE(fake_service.last_logger_created(), nullptr);
+  EXPECT_EQ(fake_service.last_customer_id(), cobalt_internal_registry::kCustomerId);
+  EXPECT_EQ(fake_service.last_project_id(), cobalt_internal_registry::kProjectId);
+
+  logger->RecordLoggerCall(
+      logger::LoggerCallsMadeMigratedMetricDimensionLoggerMethod::LogOccurrence);
+  EXPECT_TRUE(fake_service.last_logger_created()->internal_logger_calls().empty());
+}
+
+TEST_F(CreateCobaltConfigTest, CreateKeyFetchLoggerMissingInternalProjectReturnsNull) {
+  testing::FakeCobaltService fake_service;
+  fake_service.FailNextNewLogger();
+  EXPECT_EQ(CreateKeyFetchLogger(&fake_service), nullptr);
+}
+
 using inspect::testing::ChildrenMatch;
 using inspect::testing::NameMatches;
 using inspect::testing::NodeMatches;
@@ -653,21 +726,16 @@ class CobaltAppTest : public gtest::TestLoopFixture {
             inspect::Node(), std::unique_ptr<testing::FakeCobaltService>(fake_service_),
             std::unique_ptr<FakeFuchsiaSystemClock>(clock_), true,
             /*test_dont_backfill_empty_reports=*/false, false,
-            std::make_unique<util::SystemClock>(), std::unique_ptr<KeyFetcher>(key_fetcher_)) {}
+            std::make_unique<util::SystemClock>(), std::unique_ptr<KeyFetcher>(key_fetcher_),
+            /*key_fetch_logger=*/nullptr) {}
 
  protected:
   void SetUp() override {
     ASSERT_TRUE(files::DeletePath(kTestDir, /*recursive=*/true));
     ASSERT_TRUE(files::CreateDirectory(kTestDir));
-    ASSERT_EQ(context_provider_.service_directory_provider()
-                  ->AddService<fuchsia_net_reachability::Monitor>(
-                      [this](fidl::InterfaceRequest<fuchsia_net_reachability::Monitor> request) {
-                        fake_reachability_monitor_.Bind(
-                            dispatcher(), fidl::ServerEnd<fuchsia_net_reachability::Monitor>(
-                                              request.TakeChannel()));
-                      },
-                      fidl::DiscoverableProtocolName<fuchsia_net_reachability::Monitor>),
-              ZX_OK);
+    ASSERT_EQ(
+        BindReachabilityMonitor(dispatcher(), &context_provider_, &fake_reachability_monitor_),
+        ZX_OK);
     context_provider_.ConnectToPublicService(metric_event_logger_factory_.NewRequest());
     ASSERT_NE(metric_event_logger_factory_.get(), nullptr);
   }
@@ -941,6 +1009,301 @@ TEST_F(CobaltAppTest, NoNewLoggersAfterShutDown) {
   EXPECT_TRUE(metrics_result.is_err());
   EXPECT_EQ(metrics_result.err(), fuchsia::metrics::Error::SHUT_DOWN);
   EXPECT_FALSE(metric_logger.is_bound());
+}
+
+class CobaltAppKeyFetchTelemetryTest : public gtest::TestLoopFixture {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(files::DeletePath(kTestDir, /*recursive=*/true));
+    ASSERT_TRUE(files::CreateDirectory(kTestDir));
+    ASSERT_EQ(BindReachabilityMonitor(dispatcher(), &context_provider_, &reachability_monitor_),
+              ZX_OK);
+  }
+
+  static KeyFetcher::ScheduleOptions ImmediateScheduleOptions() {
+    return KeyFetcher::ScheduleOptions{
+        .max_initial_jitter = zx::sec(0),
+        .steady_state_interval = zx::hour(24),
+        .steady_state_jitter = zx::sec(0),
+        .poll_interval = zx::hour(1),
+        .boot_clock = zx::clock::get_boot,
+        .urgent_expiry_threshold = zx::hour(int64_t{24} * 7),
+        .urgent_poll_interval = zx::hour(1),
+        .urgent_poll_jitter = zx::sec(0),
+    };
+  }
+
+  std::unique_ptr<CobaltApp> CreateApp(
+      fidl::InterfaceRequest<fuchsia::process::lifecycle::Lifecycle> lifecycle_handle,
+      fit::callback<void()> shutdown, std::unique_ptr<KeyFetcher> key_fetcher,
+      std::unique_ptr<logger::LoggerInterface> key_fetch_logger) {
+    return std::unique_ptr<CobaltApp>(new CobaltApp(
+        context_provider_.TakeContext(), dispatcher(), std::move(lifecycle_handle),
+        std::move(shutdown), inspect::Node(), inspect::Node(),
+        std::make_unique<testing::FakeCobaltService>(),
+        std::make_unique<FakeFuchsiaSystemClock>(dispatcher()),
+        /*start_event_aggregator_worker=*/true, /*test_dont_backfill_empty_reports=*/false,
+        /*watch_for_user_consent=*/false, std::make_unique<util::SystemClock>(),
+        std::move(key_fetcher), std::move(key_fetch_logger)));
+  }
+
+  struct KeyFetchLogResult {
+    uint32_t call_count = 0;
+    Event last_event;
+  };
+
+  static std::string BuildPublicKeysBody(const std::string& shuffler_keyset,
+                                         const std::string& analyzer_keyset,
+                                         int64_t expiration_secs) {
+    constexpr uint32_t kShufflerKeyIndex = 9;
+    constexpr uint32_t kAnalyzerKeyIndex = 10;
+    CobaltPublicKeys keys;
+    keys.mutable_dev_shuffler_key()->set_public_tink_keyset(shuffler_keyset);
+    keys.mutable_dev_shuffler_key()->set_key_index(kShufflerKeyIndex);
+    keys.mutable_dev_shuffler_key()->set_expiration_timestamp_secs(expiration_secs);
+    keys.mutable_dev_analyzer_key()->set_public_tink_keyset(analyzer_keyset);
+    keys.mutable_dev_analyzer_key()->set_key_index(kAnalyzerKeyIndex);
+    keys.mutable_dev_analyzer_key()->set_expiration_timestamp_secs(expiration_secs);
+    std::string serialized;
+    FX_CHECK(keys.SerializeToString(&serialized));
+    return serialized;
+  }
+
+  // TODO(https://fxbug.dev/539564173): Replace reading bundled devel public keys with an embedded
+  // test Tink public keyset once legacy bundled static keys are removed.
+  static std::string BuildBundledPublicKeysBody(int64_t expiration_secs) {
+    CobaltEncryptionKey bundled_shuffler;
+    FX_CHECK(
+        bundled_shuffler.ParseFromString(ReadPublicKeyPem("/pkg/data/keys/shuffler_devel_public")));
+    CobaltEncryptionKey bundled_analyzer;
+    FX_CHECK(
+        bundled_analyzer.ParseFromString(ReadPublicKeyPem("/pkg/data/keys/analyzer_devel_public")));
+    return BuildPublicKeysBody(bundled_shuffler.serialized_key(), bundled_analyzer.serialized_key(),
+                               expiration_secs);
+  }
+
+  KeyFetchLogResult RunInitialKeyFetch(int64_t now_secs, int64_t http_code, std::string body) {
+    FakeSystemClock clock(now_secs);
+    util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+    util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+    auto key_fetcher = std::make_unique<KeyFetcher>(
+        dispatcher(),
+        std::make_unique<StubHTTPClient>(http_code, Status::OkStatus(), std::move(body)),
+        &shuffler_maker, &analyzer_maker, &clock, system_data::Environment::DEVEL, kTestDir,
+        kTestPublicKeysUrl, ImmediateScheduleOptions());
+    auto fake_logger = std::make_unique<logger::testing::FakeLogger>();
+    logger::testing::FakeLogger* logger_ptr = fake_logger.get();
+
+    fuchsia::process::lifecycle::LifecyclePtr lifecycle;
+    std::unique_ptr<CobaltApp> app = CreateApp(
+        lifecycle.NewRequest(dispatcher()), [] {}, std::move(key_fetcher), std::move(fake_logger));
+
+    RunLoopUntilIdle();
+    return {
+        .call_count = logger_ptr->call_count(),
+        .last_event = logger_ptr->last_event_logged(),
+    };
+  }
+
+  static void ExpectSingleKeyFetchStatusEvent(
+      const KeyFetchLogResult& result,
+      cobalt_internal_registry::KeyFetchStatusMetricDimensionResult expected_result) {
+    ASSERT_EQ(result.call_count, 1u);
+    EXPECT_EQ(result.last_event.metric_id(), cobalt_internal_registry::kKeyFetchStatusMetricId);
+    ASSERT_TRUE(result.last_event.has_occurrence_event());
+    EXPECT_EQ(result.last_event.occurrence_event().count(), 1u);
+    EXPECT_THAT(result.last_event.occurrence_event().event_code(),
+                ::testing::ElementsAre(static_cast<uint32_t>(expected_result)));
+  }
+
+  static void LogKeyFetchStatus(CobaltApp* app, KeyFetchStatus status) {
+    app->LogKeyFetchStatus(status);
+  }
+
+  sys::testing::ComponentContextProvider context_provider_;
+  FakeReachabilityMonitor reachability_monitor_;
+};
+
+TEST_F(CobaltAppKeyFetchTelemetryTest, NoKeyFetchStatusLoggedBeforeClockSync) {
+  FakeSystemClock clock(/*now_secs=*/1000);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+  auto key_fetcher = std::make_unique<KeyFetcher>(
+      dispatcher(), std::make_unique<lib::EmptyHTTPClient>(), &shuffler_maker, &analyzer_maker,
+      &clock, system_data::Environment::DEVEL, kTestDir, kTestPublicKeysUrl,
+      ImmediateScheduleOptions());
+  KeyFetcher* key_fetcher_ptr = key_fetcher.get();
+  auto fake_logger = std::make_unique<logger::testing::FakeLogger>();
+  logger::testing::FakeLogger* logger_ptr = fake_logger.get();
+
+  fuchsia::process::lifecycle::LifecyclePtr lifecycle;
+  std::unique_ptr<CobaltApp> app = CreateApp(
+      lifecycle.NewRequest(dispatcher()), [] {}, std::move(key_fetcher), std::move(fake_logger));
+
+  // Even if a network reconnect arrives before the system clock synchronizes,
+  // no key fetch attempt occurs and no status is logged.
+  key_fetcher_ptr->OnNetworkReconnect();
+  EXPECT_EQ(logger_ptr->call_count(), 0u);
+}
+
+TEST_F(CobaltAppKeyFetchTelemetryTest, LogKeyFetchStatusIgnoresUninitialized) {
+  auto fake_logger = std::make_unique<logger::testing::FakeLogger>();
+  logger::testing::FakeLogger* logger_ptr = fake_logger.get();
+
+  fuchsia::process::lifecycle::LifecyclePtr lifecycle;
+  std::unique_ptr<CobaltApp> app = CreateApp(
+      lifecycle.NewRequest(dispatcher()), [] {}, /*key_fetcher=*/nullptr, std::move(fake_logger));
+
+  LogKeyFetchStatus(app.get(), KeyFetchStatus::kUninitialized);
+  EXPECT_EQ(logger_ptr->call_count(), 0u);
+}
+
+TEST_F(CobaltAppKeyFetchTelemetryTest, LogsNetworkErrorOnHttpFailure) {
+  const KeyFetchLogResult result =
+      RunInitialKeyFetch(/*now_secs=*/1000, /*http_code=*/503, /*body=*/"service unavailable");
+
+  ExpectSingleKeyFetchStatusEvent(
+      result, cobalt_internal_registry::KeyFetchStatusMetricDimensionResult::NetworkError);
+}
+
+TEST_F(CobaltAppKeyFetchTelemetryTest, LogsParseErrorOnCorruptProto) {
+  const KeyFetchLogResult result =
+      RunInitialKeyFetch(/*now_secs=*/1000, /*http_code=*/200, /*body=*/"not-a-valid-proto");
+
+  ExpectSingleKeyFetchStatusEvent(
+      result, cobalt_internal_registry::KeyFetchStatusMetricDimensionResult::ParseError);
+}
+
+TEST_F(CobaltAppKeyFetchTelemetryTest, LogsInvalidTinkKeysetOnMalformedKeyset) {
+  const std::string body =
+      BuildPublicKeysBody("invalid-tink-bytes", "invalid-tink-bytes", /*expiration_secs=*/2000);
+
+  const KeyFetchLogResult result = RunInitialKeyFetch(/*now_secs=*/1000, /*http_code=*/200, body);
+
+  ExpectSingleKeyFetchStatusEvent(
+      result, cobalt_internal_registry::KeyFetchStatusMetricDimensionResult::InvalidTinkKeyset);
+}
+
+TEST_F(CobaltAppKeyFetchTelemetryTest, LogsExpiredKeyOnExpiredPublicKeys) {
+  const std::string body = BuildBundledPublicKeysBody(/*expiration_secs=*/500);
+
+  const KeyFetchLogResult result = RunInitialKeyFetch(/*now_secs=*/1000, /*http_code=*/200, body);
+
+  ExpectSingleKeyFetchStatusEvent(
+      result, cobalt_internal_registry::KeyFetchStatusMetricDimensionResult::ExpiredKey);
+}
+
+TEST_F(CobaltAppKeyFetchTelemetryTest, LogsSuccessOnValidPublicKeys) {
+  const std::string body = BuildBundledPublicKeysBody(/*expiration_secs=*/2000);
+
+  const KeyFetchLogResult result = RunInitialKeyFetch(/*now_secs=*/1000, /*http_code=*/200, body);
+
+  ExpectSingleKeyFetchStatusEvent(
+      result, cobalt_internal_registry::KeyFetchStatusMetricDimensionResult::Success);
+}
+
+TEST_F(CobaltAppKeyFetchTelemetryTest, KeyFetchStatusNotLoggedAfterLifecycleStop) {
+  uint32_t occurrence_calls = 0;
+  bool shutdown_called = false;
+  FakeSystemClock clock(/*now_secs=*/1000);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+  auto key_fetcher = std::make_unique<KeyFetcher>(
+      dispatcher(), std::make_unique<lib::EmptyHTTPClient>(), &shuffler_maker, &analyzer_maker,
+      &clock, system_data::Environment::DEVEL, kTestDir, kTestPublicKeysUrl,
+      ImmediateScheduleOptions());
+  KeyFetcher* key_fetcher_ptr = key_fetcher.get();
+
+  fuchsia::process::lifecycle::LifecyclePtr lifecycle;
+  std::unique_ptr<CobaltApp> app = CreateApp(
+      lifecycle.NewRequest(dispatcher()), [&shutdown_called] { shutdown_called = true; },
+      std::move(key_fetcher), std::make_unique<FakeCountingKeyFetchLogger>(&occurrence_calls));
+
+  RunLoopUntilIdle();
+  ASSERT_EQ(occurrence_calls, 1u);
+  ASSERT_EQ(key_fetcher_ptr->consecutive_fetch_failures(), 1u);
+
+  lifecycle->Stop();
+  RunLoopUntilIdle();
+  EXPECT_TRUE(shutdown_called);
+
+  key_fetcher_ptr->OnNetworkReconnect();
+  EXPECT_EQ(key_fetcher_ptr->consecutive_fetch_failures(), 2u);
+  EXPECT_EQ(occurrence_calls, 1u);
+}
+
+TEST_F(CobaltAppKeyFetchTelemetryTest, KeyFetchStatusNotLoggedAfterAggregateAndUpload) {
+  uint32_t occurrence_calls = 0;
+  FakeSystemClock clock(/*now_secs=*/1000);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+  auto key_fetcher = std::make_unique<KeyFetcher>(
+      dispatcher(), std::make_unique<lib::EmptyHTTPClient>(), &shuffler_maker, &analyzer_maker,
+      &clock, system_data::Environment::DEVEL, kTestDir, kTestPublicKeysUrl,
+      ImmediateScheduleOptions());
+  KeyFetcher* key_fetcher_ptr = key_fetcher.get();
+
+  fuchsia::process::lifecycle::LifecyclePtr lifecycle;
+  std::unique_ptr<CobaltApp> app = CreateApp(
+      lifecycle.NewRequest(dispatcher()), [] {}, std::move(key_fetcher),
+      std::make_unique<FakeCountingKeyFetchLogger>(&occurrence_calls));
+
+  RunLoopUntilIdle();
+  ASSERT_EQ(occurrence_calls, 1u);
+  ASSERT_EQ(key_fetcher_ptr->consecutive_fetch_failures(), 1u);
+
+  fuchsia::cobalt::AggregateAndUploadPtr aggregate_and_upload;
+  context_provider_.ConnectToPublicService(aggregate_and_upload.NewRequest());
+  bool aggregate_complete = false;
+  aggregate_and_upload->AggregateAndUploadMetricEvents(
+      [&aggregate_complete] { aggregate_complete = true; });
+  RunLoopUntilIdle();
+  ASSERT_TRUE(aggregate_complete);
+
+  key_fetcher_ptr->OnNetworkReconnect();
+  EXPECT_EQ(key_fetcher_ptr->consecutive_fetch_failures(), 2u);
+  EXPECT_EQ(occurrence_calls, 1u);
+}
+
+TEST_F(CobaltAppKeyFetchTelemetryTest, KeyFetchStatusLogFailureStillLogsNextStatus) {
+  class StubFailingKeyFetchLogger : public logger::testing::FakeLogger {
+   public:
+    StubFailingKeyFetchLogger(Status error_status, uint32_t* occurrence_calls)
+        : error_status_(std::move(error_status)), occurrence_calls_(occurrence_calls) {}
+
+    Status LogOccurrence(uint32_t metric_id, uint64_t count,
+                         const std::vector<uint32_t>& event_codes) override {
+      ++(*occurrence_calls_);
+      FakeLogger::LogOccurrence(metric_id, count, event_codes).IgnoreError();
+      return error_status_;
+    }
+
+   private:
+    const Status error_status_;
+    uint32_t* occurrence_calls_;
+  };
+
+  uint32_t occurrence_calls = 0;
+  FakeSystemClock clock(/*now_secs=*/1000);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+  auto key_fetcher = std::make_unique<KeyFetcher>(
+      dispatcher(), std::make_unique<lib::EmptyHTTPClient>(), &shuffler_maker, &analyzer_maker,
+      &clock, system_data::Environment::DEVEL, kTestDir, kTestPublicKeysUrl,
+      ImmediateScheduleOptions());
+  KeyFetcher* key_fetcher_ptr = key_fetcher.get();
+  auto failing_logger = std::make_unique<StubFailingKeyFetchLogger>(
+      Status(StatusCode::RESOURCE_EXHAUSTED, "quota exceeded"), &occurrence_calls);
+
+  fuchsia::process::lifecycle::LifecyclePtr lifecycle;
+  std::unique_ptr<CobaltApp> app = CreateApp(
+      lifecycle.NewRequest(dispatcher()), [] {}, std::move(key_fetcher), std::move(failing_logger));
+
+  RunLoopUntilIdle();
+  ASSERT_EQ(occurrence_calls, 1u);
+
+  key_fetcher_ptr->OnNetworkReconnect();
+  EXPECT_EQ(occurrence_calls, 2u);
 }
 
 }  // namespace cobalt

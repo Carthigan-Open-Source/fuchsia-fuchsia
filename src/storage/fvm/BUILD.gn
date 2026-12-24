@@ -399,6 +399,7 @@ rustc_binary("fvm_rust") {
     "//build/config/lto:lto-if-compatible",
   ]
   output_name = "fvm"
+  configs -= [ "//build/config:default_optimize" ]
   edition = "2024"
   deps = [
     ":fvm_lib",
@@ -432,7 +433,6 @@ rustc_binary("fvm_rust") {
     "//third_party/rust_crates:uuid",
     "//third_party/rust_crates:zerocopy",
   ]
-  configs -= [ "//build/config:default_optimize" ]
 }
 
 fuchsia_component_manifest("manifest") {

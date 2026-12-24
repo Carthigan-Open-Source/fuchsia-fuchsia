@@ -11,12 +11,12 @@
 
 use crate::security;
 use crate::task::CurrentTask;
-use crate::vfs::posix_acl::UnvalidatedPosixAcl;
 use crate::vfs::{
     FsNode, FsNodeFlags, FsNodeInfo, FsStr, FsString, PosixAcl, ValueOrSize, XattrOp,
 };
 use fuchsia_runtime::UtcInstant;
 use linux_uapi::{XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT};
+use posix_acl::UnvalidatedPosixAcl;
 use starnix_sync::{FsNodePosixAclLock, LockDepGuard, LockDepMutex, WriteProofToken};
 use starnix_uapi::auth::{CAP_FOWNER, CAP_FSETID};
 use starnix_uapi::errors::{EINVAL, ENODATA, ENOTSUP, Errno};

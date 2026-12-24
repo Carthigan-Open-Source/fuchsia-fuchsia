@@ -11,7 +11,18 @@ python_host_test("parsers_test") {
   sources = [ "parsers.py" ]
 }
 
+python_host_test("prebuilt_metrics_test") {
+  main_source = "prebuilt_metrics_test.py"
+  sources = [
+    "parsers.py",
+    "prebuilt_metrics.py",
+  ]
+}
+
 group("tests") {
   testonly = true
-  deps = [ ":parsers_test" ]
+  deps = [
+    ":parsers_test",
+    ":prebuilt_metrics_test",
+  ]
 }

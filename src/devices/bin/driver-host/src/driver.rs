@@ -86,6 +86,13 @@ struct DriverInner {
     // (e.g. if a power transition fails).
     internal_stop_tx: Option<oneshot::Sender<()>>,
 
+    // Set once `signal_shutdown_fallbacks` fires after a power transition or lease failure so a
+    // concurrent `Stop` winning selection over `internal_stop_rx` does not wait on a dead runner.
+    internal_stop_signaled: bool,
+
+    // Whether a `Driver.Suspend` or `Driver.Resume` call is in flight or draining for stop.
+    power_hook_state: PowerHookState,
+
     // The handle to the task running the power element runner for this driver.
     power_element_runner_task: Option<fuchsia_async::Task<()>>,
 
@@ -120,6 +127,8 @@ impl DriverInner {
             stop_requested: false,
             resume_sender: None,
             internal_stop_tx: None,
+            internal_stop_signaled: false,
+            power_hook_state: PowerHookState::Idle,
             power_element_runner_task: None,
             resume_requester: None,
         }
@@ -542,6 +551,9 @@ impl Driver {
                 }
                 res = &mut internal_stop_receiver => {
                     log::warn!("Power transition failed, stopping driver internally {:?}", res);
+                    if let Some(driver) = weak_self.upgrade() {
+                        driver.inner.lock().stop_requested = true;
+                    }
                     // Unblock the resume_receiver.
                     resume_sender.send(()).ok();
                     break true;
@@ -570,6 +582,12 @@ impl Driver {
             // Ignore the result as its possible we dropped the sender by not assigning it
             // if we did not need to wait for a resume (ie. the driver was already resumed).
             resume_receiver.await.ok();
+            // Wait for any in-flight power hook, stop a stale runner, and ensure runtime
+            // dispatchers are resumed before invoking `Driver.Stop`.
+            if let Some(driver) = weak_self.upgrade() {
+                stop_stale_power_runner(&driver).await;
+                driver.resume_runtime_dispatchers();
+            }
             if let Err(e) = client.stop().await {
                 log::warn!("Failed to send stop request: {e:?}");
                 client.close();
@@ -625,6 +643,12 @@ impl Driver {
         })
     }
 
+    fn resume_runtime_dispatchers(&self) {
+        if let Some(runtime_handle) = self.runtime_handle.lock().as_ref() {
+            runtime_handle.driver_resume();
+        }
+    }
+
     /// Shutdown the driver. The process is asynchronous. All references to the driver should be
     /// dropped prior to invoking this method.
     /// This method will do nothing if invoked multiple times or if runtime_handle was never
@@ -669,10 +693,11 @@ mod tests {
     use super::*;
     use fdf::DispatcherBuilder;
     use fidl_fuchsia_power_broker::{
-        ElementRunnerMarker, ElementRunnerProxy, LeaseSchema, TopologyMarker, TopologyRequest,
-        TopologyRequestStream,
+        ElementRunnerMarker, ElementRunnerProxy, LeaseError, LeaseSchema, TopologyMarker,
+        TopologyRequest, TopologyRequestStream,
     };
     use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     unsafe extern "C" fn fake_initialize(
         _server_handle: fdf_sys::fdf_handle_t,
@@ -703,6 +728,17 @@ mod tests {
             match self.topology.try_next().await {
                 Ok(Some(TopologyRequest::Lease { payload, responder })) => {
                     responder.send(Ok(())).expect("failed to respond to lease request");
+                    payload
+                }
+                other => panic!("expected a lease request, got {other:?}"),
+            }
+        }
+
+        /// Waits for the driver host to lease the driver's power element and rejects it with `err`.
+        pub async fn expect_lease_err(&mut self, err: LeaseError) -> LeaseSchema {
+            match self.topology.try_next().await {
+                Ok(Some(TopologyRequest::Lease { payload, responder })) => {
+                    responder.send(Err(err)).expect("failed to respond to lease request");
                     payload
                 }
                 other => panic!("expected a lease request, got {other:?}"),
@@ -742,6 +778,8 @@ mod tests {
                 stop_requested: false,
                 resume_sender: None,
                 internal_stop_tx: None,
+                internal_stop_signaled: false,
+                power_hook_state: PowerHookState::Idle,
                 power_element_runner_task: None,
                 resume_requester: None,
             }),
@@ -917,6 +955,52 @@ mod tests {
             }
         }
         scope.abort().await;
+    }
+
+    // `Driver::shutdown` must release `Driver::inner` before calling
+    // `ResumeRequesterRegistration::unregister`, because the runtime's unregister drain can wait
+    // on an in-flight resume requester callback that acquires `Driver::inner`.
+    #[fuchsia::test]
+    async fn shutdown_unregisters_resume_requester_without_holding_inner_lock() {
+        struct LockOrderProbe {
+            driver: Weak<Driver>,
+            unlocked_on_unregister: Arc<AtomicBool>,
+        }
+
+        impl Drop for LockOrderProbe {
+            fn drop(&mut self) {
+                if let Some(driver) = self.driver.upgrade()
+                    && driver.inner.try_lock().is_some()
+                {
+                    self.unlocked_on_unregister.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let env = fdf_env::Environment::start(0).unwrap();
+        let (driver, _power_broker) = create_test_driver(&env);
+        let unlocked_on_unregister = Arc::new(AtomicBool::new(false));
+        let probe = LockOrderProbe {
+            driver: Arc::downgrade(&driver),
+            unlocked_on_unregister: unlocked_on_unregister.clone(),
+        };
+        let resume_requester = fdf_env::ResumeRequester::new(move || {
+            let _ = &probe;
+            Ok(())
+        });
+        let registration = driver
+            .runtime_handle
+            .lock()
+            .as_ref()
+            .unwrap()
+            .register_resume_requester(resume_requester);
+        driver.inner.lock().resume_requester = Some(registration);
+
+        shutdown_test_driver(driver, fuchsia_async::Scope::new()).await;
+        assert!(
+            unlocked_on_unregister.load(Ordering::SeqCst),
+            "Driver::inner was still locked during ResumeRequesterRegistration::unregister"
+        );
     }
 }
 

@@ -2804,8 +2804,9 @@ static std::optional<uint32_t> brcmf_get_rx_rate_500kbps(net_device* ndev, const
   if (brcmf_cfg80211_get_station(ndev, bssid, &sta_info) != ZX_OK) {
     return std::nullopt;
   }
-  // Firmware reports rx_rate in kbps, with 0 meaning that no rx rate is available.
-  if (sta_info.rx_rate == 0) {
+  // Firmware reports rx_rate in kbps, with 0 or uint32_t max (-1) meaning that no rx rate is
+  // available.
+  if (sta_info.rx_rate == 0 || sta_info.rx_rate == std::numeric_limits<uint32_t>::max()) {
     return std::nullopt;
   }
   return sta_info.rx_rate / 500;

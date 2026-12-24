@@ -33,6 +33,7 @@ fx_cc_library(
         ":omitted_layer_tracker",
         "//:glm",
         "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/lib/async:async-cpp",
         "//sdk/lib/fit",
         "//src/lib/fidl/contrib/fpromise",
         "//src/ui/lib/escher",
@@ -42,6 +43,7 @@ fx_cc_library(
         "//src/ui/scenic/lib/flatland/buffers",
         "//src/ui/scenic/lib/flatland/image_import",
         "//src/ui/scenic/lib/flatland/image_import:oplock_participant",
+        "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
 )

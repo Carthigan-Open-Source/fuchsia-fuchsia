@@ -6,16 +6,23 @@ load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test"
 
 package(default_applicable_licenses = ["//:license"])
 
+# Honeydew config shared by the Mobly tests in this package.
+_HONEYDEW_CONFIG = {
+    "transports": {
+        "adb": {
+            "attempts": 1,
+        },
+    },
+}
+
+# The ffx inspect and log subtools that these tests use come with the
+# runtime data of //src/testing/end_to_end/honeydew, so they are not
+# listed in `test_data_deps`.
+
 python_mobly_test(
     name = "adb_fastboot_stress_test",
     environments = ["//build/testing/environments:iris_env"],
-    honeydew_config = {
-        "transports": {
-            "adb": {
-                "attempts": 1,
-            },
-        },
-    },
+    honeydew_config = _HONEYDEW_CONFIG,
     libraries = [
         "//src/testing/end_to_end/honeydew",
         "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
@@ -34,13 +41,7 @@ python_mobly_test(
 python_mobly_test(
     name = "adb_random_stress_test",
     environments = ["//build/testing/environments:iris_env"],
-    honeydew_config = {
-        "transports": {
-            "adb": {
-                "attempts": 1,
-            },
-        },
-    },
+    honeydew_config = _HONEYDEW_CONFIG,
     libraries = [
         "//src/testing/end_to_end/honeydew",
         "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
@@ -59,13 +60,7 @@ python_mobly_test(
 python_mobly_test(
     name = "adb_server_restart_stress_test",
     environments = ["//build/testing/environments:iris_env"],
-    honeydew_config = {
-        "transports": {
-            "adb": {
-                "attempts": 1,
-            },
-        },
-    },
+    honeydew_config = _HONEYDEW_CONFIG,
     libraries = [
         "//src/testing/end_to_end/honeydew",
         "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
@@ -86,13 +81,7 @@ python_mobly_test(
 python_mobly_test(
     name = "adbd_restart_stress_test",
     environments = ["//build/testing/environments:iris_env"],
-    honeydew_config = {
-        "transports": {
-            "adb": {
-                "attempts": 1,
-            },
-        },
-    },
+    honeydew_config = _HONEYDEW_CONFIG,
     libraries = [
         "//src/testing/end_to_end/honeydew",
         "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
@@ -107,4 +96,302 @@ python_mobly_test(
     # "no-pyrefly".
     tags = ["no-pyrefly"],
     timeout_secs = 700,
+)
+
+python_mobly_test(
+    name = "cdc_stress_test",
+    environments = [
+        "//build/testing/environments:sorrel_env",
+        "//build/testing/environments:iris_env",
+    ],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    local_config_source = "UsbDisconnectTestbed.yaml",
+    main = "test_cdc_stress.py",
+    params = {
+        "packet_iterations": 10,
+        "large_transfer_iterations": 5,
+        "transfer_size_mb": 5,
+        "varying_burst_count": 50,
+        "toggle_iterations": 10,
+        "power_iterations": 2,
+        "disconnect_duration_sec": 5,
+    },
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (implicit-any-empty-container and unbound-name in test_cdc_stress.py)
+    # and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    timeout_secs = 635,
+)
+
+python_mobly_test(
+    name = "usb_fastboot_loop_test",
+    environments = [
+        "//build/testing/environments:iris_env",
+        "//build/testing/environments:sorrel_env",
+    ],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    local_config_source = "UsbDisconnectTestbed.yaml",
+    main = "test_fastboot_loop.py",
+    params = {
+        "num_iterations": 5,
+        "disconnect_duration_sec": 1,
+    },
+    timeout_secs = 900,
+)
+
+python_mobly_test(
+    name = "usb_virtual_disconnect_test",
+    environments = ["//build/testing/environments:iris_env"],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    main = "test_usb_disconnect.py",
+    params = {
+        "num_iterations": 8,
+        "disconnect_duration_sec": 10,
+        "use_virtual_usb_hub": True,
+        "expected_usb_link_speed": "high",
+        "bus_id_lookup_attempts": 10,
+        "bus_id_lookup_timeout_sec": 15,
+        "test_case_prefix": "test_usb_virtual_disconnect",
+    },
+    timeout_secs = 600,
+)
+
+python_mobly_test(
+    name = "usb_reset_test",
+    environments = ["//build/testing/environments:iris_env"],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    main = "test_usb_disconnect.py",
+    params = {
+        "num_iterations": 10,
+        "use_virtual_usb_hub": True,
+        "virtual_usb_hub_mode": "reset",
+        "disconnect_method": "reset",
+        "expected_usb_link_speed": "high",
+        "bus_id_lookup_attempts": 10,
+        "bus_id_lookup_timeout_sec": 15,
+        "test_case_prefix": "test_usb_reset",
+    },
+    timeout_secs = 600,
+)
+
+python_mobly_test(
+    name = "usb_disconnect_test",
+    environments = [
+        "//build/testing/environments:iris_env",
+        "//build/testing/environments:vim3_env",
+        "//build/testing/environments:nuc11_env",
+        "//build/testing/environments:nelson_env",
+        "//build/testing/environments:sherlock_env",
+        "//build/testing/environments:sorrel_env",
+    ],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    local_config_source = "UsbDisconnectTestbed.yaml",
+    main = "test_usb_disconnect.py",
+    params = {
+        "num_usb_disconnects": 5,
+        "verify_mdns": True,
+        "mdns_timeout_sec": 12,
+        "expected_usb_link_speed": "high",
+    },
+    timeout_secs = 600,
+)
+
+python_mobly_test(
+    name = "usb_disconnect_stress_test",
+    environments = ["//build/testing/environments:iris_env"],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    local_config_source = "UsbDisconnectTestbed.yaml",
+    main = "test_usb_disconnect.py",
+    params = {
+        "num_usb_disconnects": 100,
+        "verify_mdns": True,
+        "mdns_timeout_sec": 12,
+        "dwell_ranges": [
+            [
+                "500ms",
+                "2s",
+            ],
+            [
+                "2s",
+                "8s",
+            ],
+            [
+                "8s",
+                "20s",
+            ],
+        ],
+        "settle_delay_ranges": [
+            [
+                "0s",
+                "500ms",
+            ],
+            [
+                "1s",
+                "4s",
+            ],
+            [
+                "5s",
+                "15s",
+            ],
+        ],
+    },
+    # The DWC3 IRQ check reads Inspect through `ffx inspect`.
+    timeout_secs = 3900,
+)
+
+# Verifies that the device stays discoverable over mDNS across repeated
+# physical cable replugs with a shorter disconnect window.
+python_mobly_test(
+    name = "usb_mdns_hotplug_test",
+    environments = [
+        "//build/testing/environments:iris_env",
+        "//build/testing/environments:sorrel_env",
+    ],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    local_config_source = "UsbDisconnectTestbed.yaml",
+    main = "test_usb_disconnect.py",
+    params = {
+        "num_iterations": 10,
+        "disconnect_duration_sec": 2,
+        "verify_mdns": True,
+        "mdns_timeout_sec": 12,
+        "test_case_prefix": "test_usb_mdns_hotplug",
+    },
+    timeout_secs = 1800,
+)
+
+# Verifies that CDC and ADB still carry bulk data, and that no DWC3
+# endpoint is left stuck, after every physical cable replug. A separate
+# target so that it can soak on FYI before verify_traffic is enabled on
+# usb_disconnect_test.
+python_mobly_test(
+    name = "usb_disconnect_traffic_test",
+    environments = [
+        "//build/testing/environments:iris_env",
+        "//build/testing/environments:sorrel_env",
+    ],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    local_config_source = "UsbDisconnectTestbed.yaml",
+    main = "test_usb_disconnect.py",
+    params = {
+        "num_iterations": 10,
+        "verify_traffic": True,
+        "traffic_functions": [
+            "cdc",
+            "adb",
+        ],
+        "traffic_size_mb": 5,
+        "expected_usb_link_speed": "high",
+        "test_case_prefix": "test_usb_disconnect_traffic",
+    },
+    timeout_secs = 1800,
+)
+
+# Verifies that `core/battery_manager` Inspect (and Android `dumpsys battery`
+# when ADB is enabled) records exactly one disconnect and one reconnect
+# charge-source transition per physical USB disconnect cycle. Kept separate
+# while soaking on FYI (like `usb_disconnect_traffic_test`) because
+# `usb_disconnect_test` also runs on batteryless boards and `minimal.*`
+# products; once soaked, `check_battery_status = true` can graduate into
+# `iris_env`-only `usb_disconnect_stress_test` or an Iris
+# `usb_disconnect_test` variant.
+python_mobly_test(
+    name = "usb_disconnect_battery_test",
+    environments = ["//build/testing/environments:iris_env"],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    local_config_source = "UsbDisconnectTestbed.yaml",
+    main = "test_usb_disconnect.py",
+    params = {
+        "num_iterations": 5,
+        "check_battery_status": True,
+        "expected_usb_link_speed": "high",
+        "test_case_prefix": "test_usb_disconnect_battery",
+    },
+    timeout_secs = 600,
+)
+
+python_mobly_test(
+    name = "cdc_10gb_streaming_test",
+    environments = ["//build/testing/environments:iris_env"],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/tests/end_to_end/usb/lib:usb_lib",
+    ],
+    main = "test_cdc_10gb_streaming.py",
+    params = {
+        "transfer_size_mb": 10240,
+        "chunk_size_bytes": 1048576,
+        "probe_interval_sec": 30,
+        "stream_timeout_sec": 1500,
+        "probe_timeout_sec": 30,
+        "max_dwc3_unhandled_irq_delta": 100,
+    },
+    timeout_secs = 2400,
+)
+
+python_mobly_test(
+    name = "adb_root_unroot_stress_test",
+    environments = ["//build/testing/environments:iris_env"],
+    honeydew_config = _HONEYDEW_CONFIG,
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "test_adb_root_unroot_stress.py",
+    params = {
+        "num_iterations": 10,
+    },
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (bad-override-mutable-attribute on AdbRootUnrootStressTest.dut) and
+    # remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    test_data_deps = ["//src/developer/ffx/tools/driver:ffx_driver_tool_test_data"],
+    timeout_secs = 720,
 )

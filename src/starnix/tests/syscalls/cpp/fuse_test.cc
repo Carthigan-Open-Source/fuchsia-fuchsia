@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -6082,6 +6083,25 @@ TEST_F(FuseServerTest, FsyncAndFdatasyncIgnoreEnosys) {
 
 namespace {
 
+ssize_t SendNotifyInvalInode(int fuse_fd, uint64_t nodeid) {
+  struct {
+    fuse_out_header header;
+    fuse_notify_inval_inode_out out;
+  } msg = {
+      .header = {
+          .len = sizeof(msg),
+          .error = FUSE_NOTIFY_INVAL_INODE,
+          .unique = 0,
+      },
+      .out = {
+          .ino = nodeid,
+          .off = 0,
+          .len = 0,
+      },
+  };
+  return HANDLE_EINTR(write(fuse_fd, &msg, sizeof(msg)));
+}
+
 ssize_t SendNotifyInvalEntry(int fuse_fd, uint64_t parent, std::string_view name, uint32_t flags) {
   std::vector<uint8_t> buf(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_entry_out) +
                            name.size() + 1);
@@ -6346,6 +6366,439 @@ TEST_F(FuseServerTest, NotifyInvalInodeInvalidatesCachedAttributes) {
   };
   EXPECT_THAT(HANDLE_EINTR(write(server->fuse_fd().get(), &short_msg, sizeof(short_msg))),
               SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(FuseServerTest, NotifyInvalInodeRacesWithInFlightGetAttr) {
+  class InFlightGetAttrServer : public FuseServer {
+   public:
+    void SetTargetNodeId(uint64_t nodeid) {
+      target_nodeid_.store(nodeid, std::memory_order_relaxed);
+    }
+
+   protected:
+    testing::AssertionResult HandleGetAttr(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_getattr_in* getattr_in) override {
+      if (in_header.nodeid == target_nodeid_.load(std::memory_order_relaxed) &&
+          !injected_.exchange(true, std::memory_order_relaxed)) {
+        // Snapshot the stale attributes (size 123, attr_valid = MAX) before the concurrent update.
+        fuse_attr_out stale_attr = {};
+        node->PopulateAttr(stale_attr);
+        // Update size out-of-band and send INVAL_INODE while this GETATTR is still in flight.
+        node->SetSize(456);
+        const ssize_t expected =
+            static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+        if (SendNotifyInvalInode(fuse_fd().get(), in_header.nodeid) != expected) {
+          const int err = errno;
+          (void)WriteDataFreeResponse(in_header, -EIO);
+          return testing::AssertionFailure() << "INVAL_INODE failed: " << strerror(err);
+        }
+        return WriteStructResponse(in_header, stale_attr);
+      }
+      return FuseServer::HandleGetAttr(node, in_header, getattr_in);
+    }
+
+   private:
+    std::atomic<uint64_t> target_nodeid_{0};
+    std::atomic<bool> injected_{false};
+  };
+
+  auto server = std::make_shared<InFlightGetAttrServer>();
+  auto file = server->fs().AddFileAtRoot("file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetSize(123);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  struct stat st = {};
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  const uint64_t nodeid = st.st_ino;
+  EXPECT_EQ(st.st_size, 123);
+
+  // Trigger a fresh GETATTR during which the daemon mutates the file and sends INVAL_INODE before
+  // replying with the pre-invalidation attributes.
+  server->SetTargetNodeId(nodeid);
+  const ssize_t expected_inval =
+      static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+  ASSERT_EQ(SendNotifyInvalInode(server->fuse_fd().get(), nodeid), expected_inval)
+      << strerror(errno);
+
+  // The racing stat itself may still return the pre-invalidation size; only the follow-up stat
+  // below proves the stale reply was not cached for attr_valid = MAX.
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 456);
+}
+
+namespace {
+
+class HeldGetAttrServer : public FuseServer {
+ public:
+  void SetTargetNodeId(uint64_t nodeid) { target_nodeid_.store(nodeid, std::memory_order_relaxed); }
+
+  void SetInvalOnHold(uint64_t new_size) {
+    std::scoped_lock lock(mtx_);
+    inval_new_size_ = new_size;
+  }
+
+  bool WaitForHeldGetAttr() {
+    std::unique_lock lock(mtx_);
+    if (!cv_.wait_for(lock, std::chrono::seconds(10), [this] { return notified_; })) {
+      return false;
+    }
+    return held_header_.has_value();
+  }
+
+  testing::AssertionResult ReleaseHeldGetAttr() {
+    fuse_in_header header = {};
+    fuse_attr_out attr = {};
+    {
+      std::scoped_lock lock(mtx_);
+      released_ = true;
+      if (!held_header_.has_value()) {
+        return testing::AssertionFailure() << "no held GETATTR to release";
+      }
+      header = *held_header_;
+      held_header_.reset();
+      attr = held_attr_;
+    }
+    return WriteStructResponse(header, attr);
+  }
+
+ protected:
+  testing::AssertionResult HandleGetAttr(const std::shared_ptr<Node>& node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_getattr_in* getattr_in) override {
+    if (in_header.nodeid == target_nodeid_.load(std::memory_order_relaxed) &&
+        !captured_.exchange(true, std::memory_order_relaxed)) {
+      fuse_attr_out stale_attr = {};
+      node->PopulateAttr(stale_attr);
+      std::optional<uint64_t> inval_new_size;
+      {
+        std::scoped_lock lock(mtx_);
+        inval_new_size = inval_new_size_;
+      }
+      if (inval_new_size.has_value()) {
+        node->SetSize(*inval_new_size);
+        const ssize_t expected =
+            static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+        if (SendNotifyInvalInode(fuse_fd().get(), in_header.nodeid) != expected) {
+          const int err = errno;
+          (void)WriteDataFreeResponse(in_header, -EIO);
+          {
+            std::scoped_lock lock(mtx_);
+            notified_ = true;
+          }
+          cv_.notify_all();
+          return testing::AssertionFailure() << "INVAL_INODE failed: " << strerror(err);
+        }
+      }
+      bool already_released = false;
+      {
+        std::scoped_lock lock(mtx_);
+        if (released_) {
+          already_released = true;
+        } else {
+          held_header_ = in_header;
+          held_attr_ = stale_attr;
+        }
+        notified_ = true;
+      }
+      cv_.notify_all();
+      if (already_released) {
+        return WriteStructResponse(in_header, stale_attr);
+      }
+      return testing::AssertionSuccess();
+    }
+    return FuseServer::HandleGetAttr(node, in_header, getattr_in);
+  }
+
+  testing::AssertionResult HandleSetAttr(const std::shared_ptr<Node>& node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_setattr_in* setattr_in) override {
+    if ((setattr_in->valid & FATTR_MODE) != 0) {
+      node->SetPermissions(setattr_in->mode & 0777);
+    }
+    return FuseServer::HandleSetAttr(node, in_header, setattr_in);
+  }
+
+ private:
+  std::atomic<uint64_t> target_nodeid_{0};
+  std::atomic<bool> captured_{false};
+  std::mutex mtx_;
+  std::condition_variable cv_;
+  std::optional<uint64_t> inval_new_size_;
+  bool notified_ = false;
+  bool released_ = false;
+  std::optional<fuse_in_header> held_header_;
+  fuse_attr_out held_attr_ = {};
+};
+
+}  // namespace
+
+TEST_F(FuseServerTest, StaleGetAttrDoesNotClobberFreshAttributes) {
+  auto server = std::make_shared<HeldGetAttrServer>();
+  server->SetInvalOnHold(456);
+  auto file = server->fs().AddFileAtRoot("file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetSize(123);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  struct stat st = {};
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  const uint64_t nodeid = st.st_ino;
+  EXPECT_EQ(st.st_size, 123);
+
+  server->SetTargetNodeId(nodeid);
+  const ssize_t expected_inval =
+      static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+  ASSERT_EQ(SendNotifyInvalInode(server->fuse_fd().get(), nodeid), expected_inval)
+      << strerror(errno);
+
+  // Start GETATTR #1 on a background thread; the server holds its stale reply and sends
+  // INVAL_INODE.
+  std::thread stale_stat([&path] {
+    struct stat stale_st = {};
+    EXPECT_THAT(stat(path.c_str(), &stale_st), SyscallSucceeds());
+  });
+  auto join_stale_stat = fit::defer([&] {
+    (void)server->ReleaseHeldGetAttr();
+    stale_stat.join();
+  });
+  ASSERT_TRUE(server->WaitForHeldGetAttr());
+
+  // Run GETATTR #2 to completion, caching size 456 with attr_valid = MAX.
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 456);
+
+  // Now release the stale GETATTR #1 reply (size 123, attr_valid = MAX). It must not overwrite
+  // the fresher cached attributes under GETATTR #2's MAX deadline.
+  ASSERT_TRUE(server->ReleaseHeldGetAttr());
+  join_stale_stat.cancel();
+  stale_stat.join();
+
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 456);
+}
+
+TEST_F(FuseServerTest, NotifyInvalEntryRacesWithRevalidate) {
+  class InFlightRevalidateServer : public FuseServer {
+   public:
+    void ArmInjection() { armed_.store(true, std::memory_order_relaxed); }
+    int lookup_calls() const { return lookup_calls_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleLookup(const std::shared_ptr<Node>& node,
+                                          const struct fuse_in_header& in_header,
+                                          const char* name) override {
+      if (in_header.nodeid == FUSE_ROOT_ID && std::string_view(name) == "file") {
+        lookup_calls_.fetch_add(1, std::memory_order_relaxed);
+        if (armed_.load(std::memory_order_relaxed) &&
+            !injected_.exchange(true, std::memory_order_relaxed)) {
+          // Send INVAL_ENTRY (FUSE_EXPIRE_ONLY) while this revalidate LOOKUP is in flight, before
+          // replying with entry_valid = MAX.
+          const ssize_t expected = static_cast<ssize_t>(
+              sizeof(fuse_out_header) + sizeof(fuse_notify_inval_entry_out) + sizeof("file"));
+          if (SendNotifyInvalEntry(fuse_fd().get(), FUSE_ROOT_ID, "file", FUSE_EXPIRE_ONLY) !=
+              expected) {
+            const int err = errno;
+            (void)WriteDataFreeResponse(in_header, -EIO);
+            return testing::AssertionFailure() << "INVAL_ENTRY failed: " << strerror(err);
+          }
+        }
+      }
+      return FuseServer::HandleLookup(node, in_header, name);
+    }
+
+   private:
+    std::atomic<bool> armed_{false};
+    std::atomic<bool> injected_{false};
+    std::atomic<int> lookup_calls_{0};
+  };
+
+  auto server = std::make_shared<InFlightRevalidateServer>();
+  auto file = server->fs().AddFileAtRoot("file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  struct stat st = {};
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(server->lookup_calls(), 1);
+
+  // Expire the cached entry so the next stat triggers a revalidate LOOKUP.
+  server->ArmInjection();
+  const ssize_t expected_inval = static_cast<ssize_t>(
+      sizeof(fuse_out_header) + sizeof(fuse_notify_inval_entry_out) + sizeof("file"));
+  ASSERT_EQ(SendNotifyInvalEntry(server->fuse_fd().get(), FUSE_ROOT_ID, "file", FUSE_EXPIRE_ONLY),
+            expected_inval)
+      << strerror(errno);
+
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(server->lookup_calls(), 2);
+
+  // Because INVAL_ENTRY arrived while the revalidate LOOKUP was in flight, Starnix must not cache
+  // its entry_valid = MAX reply and the next stat must revalidate again. Linux currently updates
+  // dentry timeout unconditionally on revalidate, so allow >= 2 lookups there.
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  if (test_helper::IsStarnix()) {
+    EXPECT_EQ(server->lookup_calls(), 3);
+  } else {
+    EXPECT_GE(server->lookup_calls(), 2);
+  }
+}
+
+TEST_F(FuseServerTest, StaleGetAttrDoesNotClobberTruncate) {
+  auto server = std::make_shared<HeldGetAttrServer>();
+  auto file = server->fs().AddFileAtRoot("file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetSize(123);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  fbl::unique_fd fd(open(path.c_str(), O_RDWR));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  const uint64_t nodeid = st.st_ino;
+  EXPECT_EQ(st.st_size, 123);
+
+  server->SetTargetNodeId(nodeid);
+  const ssize_t expected_inval =
+      static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+  ASSERT_EQ(SendNotifyInvalInode(server->fuse_fd().get(), nodeid), expected_inval)
+      << strerror(errno);
+
+  std::thread stale_stat([&path] {
+    struct stat stale_st = {};
+    EXPECT_THAT(stat(path.c_str(), &stale_st), SyscallSucceeds());
+  });
+  auto join_stale_stat = fit::defer([&] {
+    (void)server->ReleaseHeldGetAttr();
+    stale_stat.join();
+  });
+  ASSERT_TRUE(server->WaitForHeldGetAttr());
+
+  // Complete ftruncate while the pre-truncate GETATTR (size 123, attr_valid = MAX) is held.
+  ASSERT_THAT(ftruncate(fd.get(), 456), SyscallSucceeds());
+
+  ASSERT_TRUE(server->ReleaseHeldGetAttr());
+  join_stale_stat.cancel();
+  stale_stat.join();
+
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 456);
+}
+
+TEST_F(FuseServerTest, StaleGetAttrDoesNotClobberChmod) {
+  auto server = std::make_shared<HeldGetAttrServer>();
+  auto file = server->fs().AddFileAtRoot("file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetPermissions(0644);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  struct stat st = {};
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  const uint64_t nodeid = st.st_ino;
+  EXPECT_EQ(st.st_mode & 0777u, 0644u);
+
+  server->SetTargetNodeId(nodeid);
+  const ssize_t expected_inval =
+      static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+  ASSERT_EQ(SendNotifyInvalInode(server->fuse_fd().get(), nodeid), expected_inval)
+      << strerror(errno);
+
+  std::thread stale_stat([&path] {
+    struct stat stale_st = {};
+    EXPECT_THAT(stat(path.c_str(), &stale_st), SyscallSucceeds());
+  });
+  auto join_stale_stat = fit::defer([&] {
+    (void)server->ReleaseHeldGetAttr();
+    stale_stat.join();
+  });
+  ASSERT_TRUE(server->WaitForHeldGetAttr());
+
+  // Complete chmod while the pre-chmod GETATTR (mode 0644, attr_valid = MAX) is held.
+  ASSERT_THAT(chmod(path.c_str(), 0600), SyscallSucceeds());
+
+  ASSERT_TRUE(server->ReleaseHeldGetAttr());
+  join_stale_stat.cancel();
+  stale_stat.join();
+
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 0777u, 0600u);
+}
+
+TEST_F(FuseServerTest, NotifyInvalInodeRacesWithTruncate) {
+  if (!test_helper::IsStarnix()) {
+    // Linux's fuse_do_setattr applies SETATTR reply attributes unconditionally without checking a
+    // pre-request attr_version snapshot, so it caches the stale reply even after an intervening
+    // FUSE_NOTIFY_INVAL_INODE. Starnix guards SETATTR replies with attr_version.
+    GTEST_SKIP() << "Linux fuse_do_setattr does not guard SETATTR replies with attr_version";
+  }
+
+  class InFlightTruncateServer : public FuseServer {
+   protected:
+    testing::AssertionResult HandleSetAttr(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_setattr_in* setattr_in) override {
+      if ((setattr_in->valid & FATTR_SIZE) != 0 &&
+          !injected_.exchange(true, std::memory_order_relaxed)) {
+        node->SetSize(setattr_in->size);
+        fuse_attr_out stale_attr = {};
+        node->PopulateAttr(stale_attr);
+        // Mutate the file out-of-band and send INVAL_INODE before replying to SETATTR.
+        node->SetSize(789);
+        const ssize_t expected =
+            static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+        if (SendNotifyInvalInode(fuse_fd().get(), in_header.nodeid) != expected) {
+          const int err = errno;
+          (void)WriteDataFreeResponse(in_header, -EIO);
+          return testing::AssertionFailure() << "INVAL_INODE failed: " << strerror(err);
+        }
+        return WriteStructResponse(in_header, stale_attr);
+      }
+      return FuseServer::HandleSetAttr(node, in_header, setattr_in);
+    }
+
+   private:
+    std::atomic<bool> injected_{false};
+  };
+
+  auto server = std::make_shared<InFlightTruncateServer>();
+  auto file = server->fs().AddFileAtRoot("file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetSize(123);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  fbl::unique_fd fd(open(path.c_str(), O_RDWR));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  // Trigger ftruncate during which the daemon mutates the file to 789 and sends INVAL_INODE
+  // before replying with size 456 and attr_valid = MAX.
+  ASSERT_THAT(ftruncate(fd.get(), 456), SyscallSucceeds());
+
+  // The stale SETATTR reply must not have cached size 456 for attr_valid = MAX.
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 789);
 }
 
 namespace {

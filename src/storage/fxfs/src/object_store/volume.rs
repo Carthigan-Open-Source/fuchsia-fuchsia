@@ -62,6 +62,8 @@ impl RootVolume {
             matches!(self.volume_directory().lookup(volume_name).await?, None),
             FxfsError::AlreadyExists
         );
+        let root_directory_object_id = options.root_directory_object_id;
+        let graveyard_directory_object_id = options.graveyard_directory_object_id;
         store = root_store
             .new_child_store(&mut transaction, options, Some(Box::new(TreeCache::new())))
             .await?;
@@ -84,7 +86,9 @@ impl RootVolume {
         let clean_up = CleanUp(&store);
 
         // Actually create the store in the transaction.
-        store.create(&mut transaction).await?;
+        store
+            .create(&mut transaction, root_directory_object_id, graveyard_directory_object_id)
+            .await?;
 
         self.volume_directory()
             .add_child_volume(&mut transaction, volume_name, store.store_object_id())

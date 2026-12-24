@@ -443,6 +443,19 @@ TEST_F(Dwc3CommandsTest, CmdEpClearStall) {
     ASSERT_NE(out_uep, nullptr);
     ASSERT_NE(in_uep, nullptr);
 
+    // Default test fixture core version is DWC_usb3 1.60a (< 2.60a), where DEPCMD.CLEARPENDIN is
+    // reserved and must remain 0 even on SuperSpeed+ IN endpoints.
+    EXPECT_FALSE(drv.supports_clear_pend_in());
+    Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kSuper);
+    EXPECT_EQ(Dwc3TestHelper::CmdEpClearStall(drv, in_uep->ep), ZX_OK);
+    EXPECT_EQ(DEPCMD::Get(3).FromValue(last_depcmd_raw_.load()).CLEARPENDIN(), 0u);
+
+    Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kEnhancedSuper);
+    EXPECT_EQ(Dwc3TestHelper::CmdEpClearStall(drv, in_uep->ep), ZX_OK);
+    EXPECT_EQ(DEPCMD::Get(3).FromValue(last_depcmd_raw_.load()).CLEARPENDIN(), 0u);
+
+    // On DWC_usb3 >= 2.60a and DWC_usb31, CLEARPENDIN is set on SuperSpeed+ IN endpoints only.
+    Dwc3TestHelper::SetSupportsClearPendIn(drv, true);
     Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kSuper);
     EXPECT_EQ(Dwc3TestHelper::CmdEpClearStall(drv, in_uep->ep), ZX_OK);
     const auto ss_in_cmd = DEPCMD::Get(3).FromValue(last_depcmd_raw_.load());

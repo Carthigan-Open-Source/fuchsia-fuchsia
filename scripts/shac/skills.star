@@ -191,9 +191,6 @@ def _agents_md_size(ctx):
         "!**/third_party/**",
         "/third_party/AGENTS.md",
     ])
-    if not agents_files:
-        return
-
     for path, meta in agents_files.items():
         size = len(ctx.io.read_file(path))
         if size > _AGENTS_MD_MAX_BYTES:
@@ -208,6 +205,7 @@ def _agents_md_size(ctx):
                 ) % (path, size, _AGENTS_MD_MAX_BYTES, _AGENTS_MD_MAX_BYTES),
             )
         elif size > _AGENTS_MD_WARN_BYTES and meta.action:
+            # Skip warnings on untouched files (empty action under `--all`).
             ctx.emit.finding(
                 level = "warning",
                 filepath = path,
@@ -220,4 +218,4 @@ def _agents_md_size(ctx):
 def register_skills_checks():
     shac.register_check(shac.check(_skill_format, formatter = True))
     shac.register_check(_agent_customizations_lint)
-    shac.register_check(shac.check(_agents_md_size, name = "agents_md_size"))
+    shac.register_check(_agents_md_size)

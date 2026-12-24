@@ -4744,31 +4744,20 @@ mod tests {
 
         let extents =
             mapping::Extents::try_new([mapping::Extent::new(0..4096, Some(0))], 0).unwrap();
-        let data_extent_words: Vec<u64> = mapping::Extents::encode_extents(&extents).collect();
-        let mut payload_bytes = Vec::new();
-        for w in &data_extent_words {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
-
         let mut sender = vmo_fifo::SyncSender::<mapping::RawMappingCommand>::new(
             mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
             vmo_fifo::Alignment::SIZE_1KIB,
             256,
         )
         .unwrap();
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        let cmd = mapping::RawMappingCommand {
-            opcode: mapping::MAPPINGS_COMMAND,
-            offset: payload_buf.offset(),
-            key,
+        mapping::MappingPayload::Blob {
             stored_size: 4096,
             uncompressed_size: 4096,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: data_extent_words.len() as u32,
-        };
-        payload_buf.commit(cmd).unwrap();
+            data_extents: extents.as_ref(),
+            metadata_extents: mapping::ExtentsRef::EMPTY,
+        }
+        .send_sync(&mut sender, key)
+        .unwrap();
 
         let res = mapper_proxy
             .open_session(mapper_session_server, mapping_vmo, Some(port), Some(delivery_queue))
@@ -4826,30 +4815,20 @@ mod tests {
         let partition_key = 500u64;
         let extents =
             mapping::Extents::try_new([mapping::Extent::new(0..8192, Some(4096))], 0).unwrap();
-        let partition_extents: Vec<u64> = mapping::Extents::encode_extents(&extents).collect();
-        let mut payload_bytes = Vec::new();
-        for w in &partition_extents {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
         let mut sender = vmo_fifo::SyncSender::<mapping::RawMappingCommand>::new(
             root_mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
             vmo_fifo::Alignment::SIZE_1KIB,
             256,
         )
         .unwrap();
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        let cmd = mapping::RawMappingCommand {
-            opcode: mapping::MAPPINGS_COMMAND,
-            offset: payload_buf.offset(),
-            key: partition_key,
+        mapping::MappingPayload::Blob {
             stored_size: 8192,
             uncompressed_size: 8192,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: partition_extents.len() as u32,
-        };
-        payload_buf.commit(cmd).unwrap();
+            data_extents: extents.as_ref(),
+            metadata_extents: mapping::ExtentsRef::EMPTY,
+        }
+        .send_sync(&mut sender, partition_key)
+        .unwrap();
 
         let res = mapper_proxy
             .open_session(root_session_server, root_mapping_vmo, None, None)
@@ -4885,31 +4864,20 @@ mod tests {
 
         let extents =
             mapping::Extents::try_new([mapping::Extent::new(0..4096, Some(0))], 0).unwrap();
-        let child_extents: Vec<u64> = mapping::Extents::encode_extents(&extents).collect();
-        let mut child_payload_bytes = Vec::new();
-        for w in &child_extents {
-            child_payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
         let mut child_sender = vmo_fifo::SyncSender::<mapping::RawMappingCommand>::new(
             child_mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
             vmo_fifo::Alignment::SIZE_1KIB,
             256,
         )
         .unwrap();
-        let mut child_payload_buf =
-            child_sender.reserve_payload(child_payload_bytes.len()).unwrap();
-        child_payload_buf.data().copy_from_slice(&child_payload_bytes);
-        let child_cmd = mapping::RawMappingCommand {
-            opcode: mapping::MAPPINGS_COMMAND,
-            offset: child_payload_buf.offset(),
-            key: child_key,
+        mapping::MappingPayload::Blob {
             stored_size: 4096,
             uncompressed_size: 4096,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: child_extents.len() as u32,
-        };
-        child_payload_buf.commit(child_cmd).unwrap();
+            data_extents: extents.as_ref(),
+            metadata_extents: mapping::ExtentsRef::EMPTY,
+        }
+        .send_sync(&mut child_sender, child_key)
+        .unwrap();
 
         let (_child_session_proxy, child_session_server) =
             fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
@@ -4962,30 +4930,20 @@ mod tests {
         let partition_key = 500u64;
         let extents =
             mapping::Extents::try_new([mapping::Extent::new(0..8192, Some(4096))], 0).unwrap();
-        let partition_extents: Vec<u64> = mapping::Extents::encode_extents(&extents).collect();
-        let mut payload_bytes = Vec::new();
-        for w in &partition_extents {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
         let mut sender = vmo_fifo::SyncSender::<mapping::RawMappingCommand>::new(
             root_mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
             vmo_fifo::Alignment::SIZE_1KIB,
             256,
         )
         .unwrap();
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        let cmd = mapping::RawMappingCommand {
-            opcode: mapping::MAPPINGS_COMMAND,
-            offset: payload_buf.offset(),
-            key: partition_key,
+        mapping::MappingPayload::Blob {
             stored_size: 8192,
             uncompressed_size: 8192,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: partition_extents.len() as u32,
-        };
-        payload_buf.commit(cmd).unwrap();
+            data_extents: extents.as_ref(),
+            metadata_extents: mapping::ExtentsRef::EMPTY,
+        }
+        .send_sync(&mut sender, partition_key)
+        .unwrap();
 
         let res = mapper_proxy
             .open_session(root_session_server, root_mapping_vmo, None, None)

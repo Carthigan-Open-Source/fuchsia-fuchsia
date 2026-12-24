@@ -53,7 +53,8 @@ Fxfs is built around a few core design elements:
 * **Quotas and space sharing**: All volumes draw from a single extent allocator
   so free space is dynamically shared. Callers can bound a volume's storage
   footprint via [`fuchsia.fs.startup.Volume`][startup-fidl] and manage
-  per-directory project quotas via [`fuchsia.fxfs.ProjectId`][fxfs-fidl].
+  per-directory project quotas and user/group usage tracking via
+  [`fuchsia.fxfs.Quota`][fxfs-fidl].
 * **Demand paging and Zircon streams**: Fxfs serves regular files via
   pager-backed VMOs and returns Zircon [streams][stream-doc] (`zx::Stream`) on
   open so clients can perform reads, writes, and `mmap` with minimal FIDL IPC
@@ -78,7 +79,7 @@ container-specific capabilities and behaviors:
 * **Container services**: Exposes `/debug` and the [`fuchsia.fxfs`][fxfs-fidl]
   protocols `Debug`, `ProfileManager`, and `VolumeInstaller`.
 * **Fxfs-specific per-volume services**: Under `/svc/` in each volume's
-  outgoing directory, exposes `fuchsia.fxfs.ProjectId`,
+  outgoing directory, exposes `fuchsia.fxfs.Quota`,
   `fuchsia.fxfs.FileBackedVolumeProvider`, and the filesystem-wide
   `fuchsia.fxfs.Debug` service (operations on it affect the whole container).
   Volumes mounted with `MountOptions.as_blob = true` ([Fxblob][fxblob-doc])

@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use ffx_usb::UsbSuiteTool;
+use ffx_usb::UsbCommand;
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
-    fho::execute_tool!(UsbSuiteTool).await
+    fho::execute_suite!(UsbCommand).await
 }

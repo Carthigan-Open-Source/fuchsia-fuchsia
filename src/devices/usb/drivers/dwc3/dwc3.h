@@ -149,6 +149,7 @@ class Dwc3 : public fdf::DriverBase2,
 
   // For testing.
   bool supports_gfladj() const { return supports_gfladj_; }
+  bool supports_clear_pend_in() const { return supports_clear_pend_in_; }
   std::optional<uint32_t> fladj() const { return fladj_; }
   bool fladj_refclk_lpm_sel() const { return fladj_refclk_lpm_sel_; }
   bool io_coherent_dma() const { return io_coherent_dma_; }
@@ -185,6 +186,18 @@ class Dwc3 : public fdf::DriverBase2,
     // DEPEVT_CMD_CMPLT. With the core stopped there is nothing left to end and the requests are
     // completed immediately.
     void CancelAll(zx_status_t reason);
+    // Cancels only the active hardware transfer (active_reqs) via DEPENDXFER (CMDIOC=1) while
+    // preserving software-queued requests in queued_reqs (for example, requests parked while an
+    // endpoint is stalled so UserEpQueueNext starts them immediately after DEPCSTALL).
+    void CancelActive(zx_status_t reason);
+    // Moves all queued_reqs accepted before `halt_seq` into halted_reqs so EndpointClearStall
+    // aborts pre-halt requests with ZX_ERR_IO_REFUSED while preserving requests parked after stall.
+    void HoldPreHaltRequests(uint64_t halt_seq);
+    // Completes all held pre-halt requests in halted_reqs with `reason`.
+    void AbortPreHaltRequests(zx_status_t reason);
+    // Completes all requests in halted_reqs followed by queued_reqs with `reason` without sending
+    // completions; callers invoke SendCompletions() once ready.
+    void DrainHaltedAndQueuedRequests(zx_status_t reason);
     // Teardown counterpart of CancelAll(): ends the active transfer synchronously (DEPENDXFER
     // with CMDIOC=0, waiting for DEPCMD.CMDACT to clear) and completes every active and queued
     // request right away. Only for the moment the core is about to be stopped, reset or powered
@@ -192,7 +205,13 @@ class Dwc3 : public fdf::DriverBase2,
     // disabled their endpoints through CancelAll() before.
     void RemoveRequests(zx_status_t reason);
 
-    std::queue<usb::RequestVariant> queued_reqs;  // requests waiting to be processed
+    struct QueuedRequest {
+      usb::RequestVariant request;
+      uint64_t seq;
+    };
+    std::queue<QueuedRequest> queued_reqs;        // requests waiting to be processed
+    std::queue<usb::RequestVariant> halted_reqs;  // pre-halt queued requests held until ClearStall
+    uint64_t next_queued_seq{0};
     struct RequestState {
       usb::RequestVariant request;
       size_t total_trbs;
@@ -219,7 +238,7 @@ class Dwc3 : public fdf::DriverBase2,
 
    protected:
     bool HasPendingRequests() const override {
-      return !CanUnpinDeferredVmos() || !queued_reqs.empty();
+      return !CanUnpinDeferredVmos() || !halted_reqs.empty() || !queued_reqs.empty();
     }
 
    private:
@@ -230,6 +249,8 @@ class Dwc3 : public fdf::DriverBase2,
       FlushCancelCompleters(ZX_ERR_CANCELED);
       usb::EndpointServer::OnUnbound(info, std::move(server_end));
     }
+
+    void CancelTransfer(zx_status_t reason, bool cancel_queued);
 
     // fuchsia_hardware_usb_endpoint::Endpoint protocol implementation.
     void GetInfo(GetInfoCompleter::Sync& completer) override;
@@ -292,6 +313,15 @@ class Dwc3 : public fdf::DriverBase2,
     // state.
     bool got_not_ready{false};
     bool stalled{false};
+    // Latches Synopsys STAR 9000614252 ClearPendIN when a stalled SuperSpeed+ IN endpoint defers
+    // DEPCSTALL across a transfer drain (e.g., HandleResetEvent / HandleDisconnectedEvent, which
+    // clear connection_speed_ before the deferred EpEnable(false) runs).
+    bool deferred_clear_pend_in{false};
+
+    void ClearStallState() {
+      stalled = false;
+      deferred_clear_pend_in = false;
+    }
     uint64_t total_transfers{0};
     uint64_t total_bytes{0};
     uint64_t command_failures{0};
@@ -325,6 +355,12 @@ class Dwc3 : public fdf::DriverBase2,
         case TransferState::kActiveOngoing:
           return true;
       }
+    }
+
+    bool HasTransferDrainInFlight() const {
+      return transfer_state == TransferState::kPendingCancel ||
+             transfer_state == TransferState::kCanceling || stale_starts_to_end > 0 ||
+             stale_cancels_to_ignore > 0;
     }
   };
 
@@ -572,9 +608,8 @@ class Dwc3 : public fdf::DriverBase2,
   void NotifyEndpointIdle(UserEndpoint& uep);
   void CancelAllEndpointIdleCallbacks();
   void FlushAllHardwareIdleCallbacks();
+  [[nodiscard]] zx::result<UserEndpoint*> ValidateEnabledUserEndpoint(uint8_t ep_address);
   [[nodiscard]] zx_status_t ApplyEndpointStall(Endpoint& ep, bool stall);
-  template <typename Completer>
-  void SetOrClearEndpointStall(uint8_t ep_address, bool stall, Completer& completer);
 
   // Resets only user endpoints without touching EP0 or its state.
   void ResetUserEndpoints();
@@ -708,6 +743,10 @@ class Dwc3 : public fdf::DriverBase2,
             (connection_watcher_state_ == ConnectionWatcherState::kActive && link_connected_));
   }
   fuchsia_hardware_usb_descriptor::UsbSpeed connection_speed() const { return connection_speed_; }
+  bool IsSuperSpeed() const {
+    return connection_speed_ == fuchsia_hardware_usb_descriptor::UsbSpeed::kSuper ||
+           connection_speed_ == fuchsia_hardware_usb_descriptor::UsbSpeed::kEnhancedSuper;
+  }
 
   fuchsia_hardware_usb_descriptor::UsbSpeed connection_speed_{
       fuchsia_hardware_usb_descriptor::UsbSpeed::kUndefined};
@@ -755,6 +794,7 @@ class Dwc3 : public fdf::DriverBase2,
   bool fladj_refclk_lpm_sel_ = false;
   bool io_coherent_dma_ = false;
   bool supports_gfladj_ = false;
+  bool supports_clear_pend_in_ = false;
 
   std::optional<inspect::ComponentInspector> inspector_;
 

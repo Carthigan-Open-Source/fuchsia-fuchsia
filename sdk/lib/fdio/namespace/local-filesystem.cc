@@ -123,7 +123,7 @@ zx_status_t fdio_namespace::WalkLocked(fbl::RefPtr<LocalVnode>* in_out_vn,
 }
 
 zx::result<fdio_ptr> fdio_namespace::OpenAt(fbl::RefPtr<LocalVnode> vn, std::string_view path,
-                                            fio::Flags flags) const {
+                                            fio::Flags flags, zxio_open_options_t options) const {
   {
     std::lock_guard lock(lock_);
     zx_status_t status = WalkLocked(&vn, &path);
@@ -134,8 +134,24 @@ zx::result<fdio_ptr> fdio_namespace::OpenAt(fbl::RefPtr<LocalVnode> vn, std::str
 
   return std::visit(
       fdio_internal::overloaded{
-          [&](LocalVnode::Local& l) -> zx::result<fdio_ptr> { return l.Open(); },
-          [&](LocalVnode::Intermediate& c) -> zx::result<fdio_ptr> { return CreateConnection(vn); },
+          [&](LocalVnode::Local& l) -> zx::result<fdio_ptr> {
+            zx::result io = l.Open();
+            if (io.is_ok() && options.inout_attr != nullptr) {
+              if (zx_status_t status = io->get_attr(options.inout_attr); status != ZX_OK) {
+                return zx::error(status);
+              }
+            }
+            return io;
+          },
+          [&](LocalVnode::Intermediate& c) -> zx::result<fdio_ptr> {
+            zx::result io = CreateConnection(vn);
+            if (io.is_ok() && options.inout_attr != nullptr) {
+              if (zx_status_t status = io->get_attr(options.inout_attr); status != ZX_OK) {
+                return zx::error(status);
+              }
+            }
+            return io;
+          },
           [&](LocalVnode::Remote& s) -> zx::result<fdio_ptr> {
             if ((flags & fio::Flags::kFlagMustCreate) && path == ".") {
               return zx::error(ZX_ERR_ALREADY_EXISTS);
@@ -143,7 +159,7 @@ zx::result<fdio_ptr> fdio_namespace::OpenAt(fbl::RefPtr<LocalVnode> vn, std::str
             fdio_ptr io = fbl::MakeRefCounted<fdio_internal::remote>();
             return zx::make_result(
                 zxio_open(s.Connection(), path.data(), path.length(), zxio_open_flags_t{flags},
-                          /*options*/ {}, &io->zxio_storage()),
+                          &options, &io->zxio_storage()),
                 io);
           },
       },

@@ -6,10 +6,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN-only: rustc_library has no Bazel equivalent of `disable_rustdoc`.
-# TODO(https://fxbug.dev/543568916): Remove raw_attribute once rustc_library
-# supports disable_rustdoc.
-# @bazel2gn:raw_attribute:disable_rustdoc = true
 rustc_library(
     name = "utils",
     testonly = True,

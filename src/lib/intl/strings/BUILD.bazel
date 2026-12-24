@@ -36,6 +36,4 @@ rustc_library(
 host_rustc_test(
     name = "lib_test",
     crate = ":lib",
-    crate_name = "intl_strings_lib_test",
-    edition = "2024",
 )

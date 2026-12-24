@@ -985,7 +985,8 @@ class BuildContext:
         try:
             self._export_debug_symbols(targets=targets)
         except RuntimeError as e:
-            msg(f"Error: {e}", file=sys.stderr)
+            first_line = str(e).partition("\n")[0].rstrip(":")
+            msg(f"Error: {first_line}", file=sys.stderr)
             result.exit_code = 1
             result.failure_summary = f"Failed to export debug symbols: {e}"
             return
@@ -993,7 +994,8 @@ class BuildContext:
         try:
             self._find_affected_tests(result)
         except (RuntimeError, ValueError) as e:
-            msg(f"Error: {e}", file=sys.stderr)
+            first_line = str(e).partition("\n")[0].rstrip(":")
+            msg(f"Error: {first_line}", file=sys.stderr)
             result.exit_code = 1
             result.failure_summary = f"Failed to find affected tests: {e}"
             return
@@ -1049,11 +1051,26 @@ class BuildContext:
         if self.verbose:
             msg(f"Command: {shlex.join(cmd)}")
 
-        res = subprocess.run(cmd)
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"export_last_build_debug_symbols failed with exit code {res.returncode}"
+        res = subprocess.run(
+            cmd,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        stderr = res.stderr or ""
+        if stderr:
+            print(
+                stderr,
+                end="" if stderr.endswith("\n") else "\n",
+                file=sys.stderr,
             )
+        if res.returncode != 0:
+            err_msg = f"export_last_build_debug_symbols failed with exit code {res.returncode}"
+            stripped_stderr = stderr.strip()
+            if stripped_stderr:
+                err_msg = f"{err_msg}:\n{stripped_stderr}"
+            raise RuntimeError(err_msg)
 
     def _find_affected_tests(self, result: BuildExecution) -> None:
         """Populates result with the tests affected by the changed files.
@@ -1083,14 +1100,37 @@ class BuildContext:
             msg("Finding affected tests...")
             if self.verbose:
                 msg(f"Command: {shlex.join(cmd)}")
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+
+        stderr = res.stderr or ""
+        stdout = res.stdout or ""
+        if stderr:
+            print(
+                stderr,
+                end="" if stderr.endswith("\n") else "\n",
+                file=sys.stderr,
+            )
 
         if res.returncode != 0:
-            raise RuntimeError(
-                f"affected_tests failed with exit code {res.returncode}"
-            )
+            if stdout:
+                print(
+                    stdout,
+                    end="" if stdout.endswith("\n") else "\n",
+                    file=sys.stderr,
+                )
+            err_msg = f"affected_tests failed with exit code {res.returncode}"
+            stripped_stderr = stderr.strip()
+            if stripped_stderr:
+                err_msg = f"{err_msg}:\n{stripped_stderr}"
+            raise RuntimeError(err_msg)
         try:
-            output = json.loads(res.stdout)
+            output = json.loads(stdout)
         except json.JSONDecodeError as e:
             raise RuntimeError(
                 f"Failed to decode affected_tests output: {e}"

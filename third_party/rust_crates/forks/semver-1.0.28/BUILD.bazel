@@ -40,7 +40,7 @@ rust_library(
         allow_empty = False,
     ),
     aliases = {
-        "//third_party/rust_crates/vendor/serde_core-1.0.229:serde_core": "serde",
+        "//third_party/rust_crates/vendor/serde_core-1.0.230:serde_core": "serde",
     },
     compile_data = glob(
         include = ["**"],
@@ -82,6 +82,6 @@ rust_library(
     version = "1.0.28",
     visibility = ["//:__subpackages__"],
     deps = [
-        "//third_party/rust_crates/vendor/serde_core-1.0.229:serde_core",
+        "//third_party/rust_crates/vendor/serde_core-1.0.230:serde_core",
     ],
 )

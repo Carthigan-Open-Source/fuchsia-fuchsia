@@ -26,13 +26,15 @@ namespace {
 using fuchsia_ui_composition::ContentId;
 using fuchsia_ui_composition::Flatland;
 using fuchsia_ui_composition::FlatlandDisplay;
+using fuchsia_ui_composition::ParentViewportStatus;
+using fuchsia_ui_composition::ParentViewportWatcher;
 using fuchsia_ui_composition::TransformId;
 using fuchsia_ui_display_singleton::VsyncSource;
 
 class FlatlandEventHandler : public fidl::AsyncEventHandler<Flatland> {
  public:
   void OnFramePresented(fidl::Event<Flatland::OnFramePresented>&) override { ++frames_presented_; }
-  void OnNextFrameBegin(fidl::Event<Flatland::OnNextFrameBegin>&) override {}
+  void OnNextFrameBegin(fidl::Event<Flatland::OnNextFrameBegin>&) override { ++next_frame_begins_; }
   void OnError(fidl::Event<Flatland::OnError>& event) override {
     has_error_ = true;
     ADD_FAILURE() << "Flatland error: " << static_cast<uint32_t>(event.error());
@@ -44,10 +46,12 @@ class FlatlandEventHandler : public fidl::AsyncEventHandler<Flatland> {
   void handle_unknown_event(fidl::UnknownEventMetadata<Flatland>) override {}
 
   uint32_t frames_presented() const { return frames_presented_; }
+  uint32_t next_frame_begins() const { return next_frame_begins_; }
   bool has_error() const { return has_error_; }
 
  private:
   uint32_t frames_presented_ = 0;
+  uint32_t next_frame_begins_ = 0;
   bool has_error_ = false;
 };
 
@@ -107,12 +111,41 @@ class ScenicVsyncModeIntegrationTest : public gtest::RealLoopFixture {
                     .is_ok());
 
     auto [parent_watcher_client, parent_watcher_server] =
-        *fidl::CreateEndpoints<fuchsia_ui_composition::ParentViewportWatcher>();
+        *fidl::CreateEndpoints<ParentViewportWatcher>();
     ASSERT_TRUE(flatland_
                     ->CreateView2({{.token = std::move(child_token),
                                     .view_identity = scenic::cpp::NewViewIdentityOnCreation(),
                                     .parent_viewport_watcher = std::move(parent_watcher_server)}})
                     .is_ok());
+
+    // Present the empty view and wait until it is connected to the display before presenting
+    // content. FlatlandDisplay::SetContent() and Flatland::Present() run on separate Flatland
+    // threads, so presenting content immediately can race ahead of SetContent(), get skipped as an
+    // empty initial frame, and fire OnFramePresented before fake-display-stack latches a config.
+    ASSERT_NO_FATAL_FAILURE(BlockingPresent());
+
+    std::optional<ParentViewportStatus> parent_status;
+    bool watcher_error = false;
+    bool got_status = false;
+    fidl::Client<ParentViewportWatcher> parent_watcher(std::move(parent_watcher_client),
+                                                       dispatcher());
+    while (!watcher_error && !flatland_events_.has_error() &&
+           parent_status != ParentViewportStatus::kConnectedToDisplay) {
+      got_status = false;
+      parent_watcher->GetStatus().Then([&](fidl::Result<ParentViewportWatcher::GetStatus>& result) {
+        got_status = true;
+        if (result.is_ok()) {
+          parent_status = result->status();
+        } else {
+          watcher_error = true;
+          ADD_FAILURE() << "ParentViewportWatcher::GetStatus failed: "
+                        << result.error_value().FormatDescription();
+        }
+      });
+      RunLoopUntil([&] { return got_status || flatland_events_.has_error(); });
+    }
+    ASSERT_FALSE(watcher_error);
+    ASSERT_FALSE(flatland_events_.has_error());
 
     const TransformId kRootTransform(1);
     const ContentId kRectContent(1);
@@ -128,12 +161,7 @@ class ScenicVsyncModeIntegrationTest : public gtest::RealLoopFixture {
     ASSERT_TRUE(
         flatland_->SetContent({{.transform_id = kRootTransform, .content_id = kRectContent}})
             .is_ok());
-    ASSERT_TRUE(flatland_->Present({}).is_ok());
-
-    RunLoopUntil([this] {
-      return flatland_events_.frames_presented() >= 1 || flatland_events_.has_error();
-    });
-    ASSERT_FALSE(flatland_events_.has_error());
+    ASSERT_NO_FATAL_FAILURE(BlockingPresent());
 
     auto [vsync_client, vsync_server] = *fidl::CreateEndpoints<VsyncSource>();
     ASSERT_EQ(ZX_OK, exposed_services_->Connect(VsyncSource::kDiscoverableName,
@@ -195,6 +223,18 @@ class ScenicVsyncModeIntegrationTest : public gtest::RealLoopFixture {
       return std::nullopt;
     }
     return value.GetString();
+  }
+
+  void BlockingPresent() {
+    const uint32_t expected_frames = flatland_events_.frames_presented() + 1;
+    const uint32_t expected_begins = flatland_events_.next_frame_begins() + 1;
+    ASSERT_TRUE(flatland_->Present({}).is_ok());
+    RunLoopUntil([this, expected_frames, expected_begins] {
+      return (flatland_events_.frames_presented() >= expected_frames &&
+              flatland_events_.next_frame_begins() >= expected_begins) ||
+             flatland_events_.has_error();
+    });
+    ASSERT_FALSE(flatland_events_.has_error());
   }
 
   void ExpectGetLastVsyncSucceeds() {

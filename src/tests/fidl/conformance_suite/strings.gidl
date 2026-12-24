@@ -47,7 +47,6 @@ success("EmptyOptionalStringWithNullPtrBody") {
 }
 
 decode_failure("OptionalStringWithInvalidPresenceIndicator") {
-    bindings_denylist = [dart],
     bytes = {
         v2 = [
             repeat(0x00):8, // length of string data
@@ -81,8 +80,6 @@ decode_failure("NonEmptyOptionalStringWithNullPtrBody") {
 }
 
 decode_failure("StringWrongPointerValue") {
-    // TODO(https://fxbug.dev/42170063) Fix this on dart.
-    bindings_denylist = [dart],
     type = StringWrapper,
     bytes = {
         v2 = [
@@ -94,8 +91,6 @@ decode_failure("StringWrongPointerValue") {
 }
 
 decode_failure("OptionalStringWrongPointerValue") {
-    // TODO(https://fxbug.dev/42170063) Fix this on dart.
-    bindings_denylist = [dart],
     type = OptionalStringWrapper,
     bytes = {
         v2 = [

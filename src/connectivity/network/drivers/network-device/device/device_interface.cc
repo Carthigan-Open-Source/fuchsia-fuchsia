@@ -586,6 +586,13 @@ void DeviceInterface::RequestRxSpace(
   };
 }
 
+void DeviceInterface::AttachInterfaceManagementConnector(
+    netdriver::wire::NetworkDeviceIfcAttachInterfaceManagementConnectorRequest* request,
+    fdf::Arena& arena, AttachInterfaceManagementConnectorCompleter::Sync& completer) {
+  // TODO(https://fxbug.dev/597515513): Serve the connector on the port.
+  completer.buffer(arena).Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+}
+
 void DeviceInterface::GetInfo(GetInfoCompleter::Sync& completer) {
   LOGF_TRACE("%s", __FUNCTION__);
 

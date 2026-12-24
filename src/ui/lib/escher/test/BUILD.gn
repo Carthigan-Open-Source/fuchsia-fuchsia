@@ -81,6 +81,7 @@ if (is_linux && !has_prebuilt_vulkan_runtime) {
       "vk/render_pass_unittest.cc",
       "vk/texture_unittest.cc",
       "vk/validation_layer_test.cc",
+      "vk/vulkan_device_queues_unittest.cc",
       "vk/vulkan_utils_unittest.cc",
     ]
 

@@ -17,8 +17,8 @@ use crate::object_store::transaction::{
 };
 use crate::object_store::{
     AttributeId, DataObjectHandle, HandleOptions, HandleOwner, LocalHandleOwner, ObjectStore,
-    ObjectStoreTrait, SetExtendedAttributeMode, StoreObjectHandle, TombstoneMode, TrimMode,
-    TrimResult,
+    ObjectStoreTrait, ReservedId, SetExtendedAttributeMode, StoreObjectHandle, TombstoneMode,
+    TrimMode, TrimResult,
 };
 use anyhow::{Error, anyhow, bail, ensure};
 use fidl_fuchsia_io as fio;
@@ -643,10 +643,20 @@ impl<S: LocalHandleOwner> Directory<S> {
     ) -> Result<Directory<S>, Error> {
         let store = owner.store();
         let object_id = store.get_next_object_id(transaction).await?;
+        Self::create_with_id(transaction, owner, object_id, dir_type).await
+    }
+
+    pub async fn create_with_id(
+        transaction: &mut Transaction<'_>,
+        owner: &Arc<S>,
+        reserved_object_id: ReservedId<'_>,
+        dir_type: DirType,
+    ) -> Result<Directory<S>, Error> {
+        let store = owner.store();
         let now = Timestamp::now();
 
         // The transaction takes ownership of the ID.
-        let object_id = object_id.release().get();
+        let object_id = reserved_object_id.release().get();
         transaction.add(
             store.store_object_id(),
             Mutation::insert_object(

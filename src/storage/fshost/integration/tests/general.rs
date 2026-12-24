@@ -421,7 +421,12 @@ mod fxblob {
     use fidl::endpoints::{DiscoverableProtocolMarker as _, Proxy};
     use fidl_fuchsia_fshost::{MountMode, StarnixVolumeProviderProxy};
     use fidl_fuchsia_fxfs::{LayerSet, RemoteVolumeMarker, RemoteVolumeProxy, VolumeInfo};
+    use fidl_fuchsia_power_battery::PowerSourceCondition;
+    use fidl_fuchsia_storage_block::DeviceFlag;
     use fshost_test_fixture::{STARNIX_VOLUME_NAME, TestFixture};
+    use fuchsia_async::TimeoutExt as _;
+    use futures::StreamExt as _;
+    use std::time::Duration;
 
     async fn shutdown_starnix_volume(exposed_dir: fio::DirectoryProxy) {
         let (proxy, server_end) = fidl::endpoints::create_proxy::<fidl_fuchsia_fs::AdminMarker>();
@@ -1034,6 +1039,33 @@ mod fxblob {
             .expect("connect_to_protcol_at_exposed_dir failed");
         let status = blobfs_health_check.get_health_status().await.expect("FIDL failure");
         assert_eq!(status, HealthStatus::Healthy);
+
+        fixture.tear_down().await;
+    }
+
+    #[fuchsia::test]
+    async fn fxfs_requests_power_source_waiter_on_mount() {
+        let mut builder = new_builder().with_ramdisk_device_flags(DeviceFlag::TRIM_SUPPORT);
+        builder.with_disk().format_volumes(volumes_spec()).format_data(data_fs_spec());
+        let mut fixture = builder.build().await;
+
+        fixture.check_fs_type("blob", blob_fs_type()).await;
+        fixture.check_fs_type("data", data_fs_type()).await;
+
+        // Initial wait on mount requests external power with a future boot-clock deadline.
+        // The mock leaves the hanging get unanswered so fxfs never starts its real-time
+        // `trim_charger_wait` timer against ramdisk (which rejects `Operation::Trim` with
+        // `NOT_SUPPORTED`).
+        let request = fixture
+            .power_source_requests
+            .next()
+            .on_timeout(Duration::from_secs(60), || None)
+            .await
+            .expect("expected fxfs to call PowerSourceWaiter::WaitForPowerSource on mount");
+        assert_eq!(request.name.as_deref(), Some("fxfs-trim"));
+        assert_eq!(request.condition, Some(PowerSourceCondition::ExternalPower));
+        let deadline = request.deadline.expect("expected initial trim deadline");
+        assert!(deadline > fasync::BootInstant::now().into_zx());
 
         fixture.tear_down().await;
     }

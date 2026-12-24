@@ -145,7 +145,7 @@ humansize = "2.1.3"
 # TODO(https://fxbug.dev/100964): We intentionally did not enable http2, since we're
 # currently not using it on Fuchsia. Please see this ticket if you want to
 # enable it.
-hyper = { version = "1.13.0", default-features = false, features = ["client", "http1", "server"] }
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client", "http1", "service", "server"] }
 indexmap = { version = "2.14.2", features = ["serde"] }
 iota = "0.2.3"
@@ -163,7 +163,7 @@ macro_rules_attribute = "0.2.3"
 maplit = "1.0"
 maybe-owned = "0.3.4"
 md-5 = "0.11.0"
-memchr = "2.8.3"
+memchr = "2.8.4"
 memoffset = "0.9.1"
 metrics = "0.24.6"
 mockall = "0.15"
@@ -200,7 +200,7 @@ proptest = "1.12.0"
 proptest-derive = "0.9.0"
 prost = "0.14.6"
 prost-build = "0.14.6"
-rand = "0.10.4"
+rand = "0.10.5"
 rand_core = "0.10.1"
 rand_xorshift = "0.5.0"
 range-alloc = "0.1.5"
@@ -215,7 +215,7 @@ ring = "0.17.14"
 ringbuf = "0.6.0"
 rkyv = { version = "0.8.18", features = ["little_endian", "unaligned", "pointer_width_32"] }
 rsa = { version = "0.10.0", default-features = false }
-rustc-hash = "2.1.3"
+rustc-hash = "2.1.4"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 rustls-pemfile = "2"
 rustls-webpki = { version = "0.103.17", features = ["ring", "std"] }
@@ -234,9 +234,9 @@ sapphire-rpc-macro = "0.1.0"
 sapphire-sync = { version = "0.1.0", features = ["std"] }
 schemars = { version = "1.2.3", features = ["chrono04", "preserve_order"] }
 scopeguard = "1.2.0"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_derive = "1.0.229"
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_derive = "1.0.230"
+serde_json = "1.0.157"
 serde_json5 = "0.2.1"
 serde_repr = "0.1.21"
 sha1 = "0.11.0"
@@ -274,7 +274,7 @@ typed-builder = "0.23.2"
 unic-char-range = "0.9"
 unic-ucd-block = "0.9"
 unicase = "2.10.0"
-unicode-segmentation = "1.13.3"
+unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
 unicode-xid = "0.2.6"
 untrusted = "0.9"
@@ -286,7 +286,7 @@ valico = "4.0.0"
 vt100 = "0.18.1"
 vte = "0.15"
 walkdir = "2.5.1"
-which = "8.0.6"
+which = "8.0.7"
 winnow = "1.0.5"
 xml = "1.4.0"
 zerocopy = { version = "0.8.66", features = ["alloc", "derive", "simd", "std"] }
@@ -303,7 +303,7 @@ lock_api = { version = "0.4.14", default-features = false }
 num-traits = { version = "0.2.19", default-features = false }
 paste = "1.0.15"
 pin-init = { version = "0.3.0", default-features = false }
-rand = { version = "0.10.4", default-features = false }
+rand = { version = "0.10.5", default-features = false }
 zerocopy = { version = "0.8.66", features = ["derive"] }
 # keep-sorted end
 
@@ -356,7 +356,7 @@ zeroize = { version = "1.9.1", features = ["derive"] }
 [target.'cfg(not(target_os = "fuchsia"))'.dependencies]
 # keep-sorted start
 askama = "0.16.1"
-async-fs = "2.2.0"
+async-fs = "2.3.0"
 cargo_metadata = "0.23.1"
 crossterm = { version = "0.29.0", default-features = false, features = ["events"] }
 fuse3 = { version = "0.10.0", features = ["tokio-runtime", "unprivileged"] }
@@ -462,7 +462,7 @@ pkg-config = { path = "empty/pkg-config" }
 portable-atomic = { path = "empty/portable-atomic" }
 portable-atomic-util = { path = "empty/portable-atomic-util" }
 r-efi = { path = "empty/r-efi" }
-r-efi-6 = { package = "r-efi", path = "empty/r-efi-6" }
+r-efi-7 = { package = "r-efi", path = "empty/r-efi-7" }
 security-framework-3 = { package = "security-framework", path = "empty/security-framework-3" }
 vcpkg = { path = "empty/vcpkg" }
 wasi-0_11_0_preview1 = { path = "empty/wasi-0.11.0-wasi-snapshot-preview1", package = "wasi" }
@@ -577,10 +577,10 @@ license_files = ["LICENSE-APACHE"]
 [gn.package.aes."0.9.4"]
 license_files = ["LICENSE-APACHE"]
 
-[gn.package.ahash."0.8.15"]
+[gn.package.ahash."0.8.16"]
 rustflags = [ "--cfg=build_hasher_hash_one" ]
 
-[gn.package.ahash."0.8.15".platform."cfg(any(target_arch = \"x86_64\", target_arch = \"aarch64\", target_arch = \"mips64\", target_arch = \"powerpc64\", target_arch = \"riscv64\", target_arch = \"s390x\"))"]
+[gn.package.ahash."0.8.16".platform."cfg(any(target_arch = \"x86_64\", target_arch = \"aarch64\", target_arch = \"mips64\", target_arch = \"powerpc64\", target_arch = \"riscv64\", target_arch = \"s390x\"))"]
 rustflags = [ "--cfg=folded_multiply" ]
 
 [gn.package.alloca."0.4.0"]
@@ -746,8 +746,8 @@ rustflags = []
 env_vars = [ "CARGO_PKG_NAME=getrandom", "CARGO_PKG_VERSION=0.3.4", "CARGO_MANIFEST_DIR=${gn_source_root}/third_party/rust_crates/vendor/getrandom-0.3.4" ]
 rustflags = []
 
-[gn.package.getrandom."0.4.3"]
-env_vars = [ "CARGO_PKG_NAME=getrandom", "CARGO_PKG_VERSION=0.4.3", "CARGO_MANIFEST_DIR=${gn_source_root}/third_party/rust_crates/vendor/getrandom-0.4.3" ]
+[gn.package.getrandom."0.4.4"]
+env_vars = [ "CARGO_PKG_NAME=getrandom", "CARGO_PKG_VERSION=0.4.4", "CARGO_MANIFEST_DIR=${gn_source_root}/third_party/rust_crates/vendor/getrandom-0.4.4" ]
 rustflags = []
 
 [gn.package.handlebars."6.4.4"]
@@ -998,6 +998,9 @@ rustflags = ["--cfg=span_locations", "--cfg=wrap_proc_macro"]
 [gn.package.quote."1.0.47"]
 # Has build script but no config needed.
 
+[gn.package.rand."0.10.5"]
+license_files = ["LICENSE-APACHE"]
+
 [gn.package.rayon-core."1.13.0"]
 # Has build script but no config needed.
 
@@ -1196,34 +1199,37 @@ groups = [
 [gn.package.semver."1.0.28"]
 rustflags = []
 
-[gn.package.serde."1.0.229"]
+[gn.package.serde."1.0.230"]
 rustflags = []
 env_vars = [
   "CARGO_PKG_VERSION_MAJOR=1",
   "CARGO_PKG_VERSION_MINOR=0",
-  "CARGO_PKG_VERSION_PATCH=229",
+  "CARGO_PKG_VERSION_PATCH=230",
   "OUT_DIR=../../../compat/serde",
 ]
 
-[gn.package.serde_core."1.0.229"]
+[gn.package.serde_core."1.0.230"]
 rustflags = []
 env_vars = [
   "CARGO_PKG_VERSION_MAJOR=1",
   "CARGO_PKG_VERSION_MINOR=0",
-  "CARGO_PKG_VERSION_PATCH=229",
+  "CARGO_PKG_VERSION_PATCH=230",
   "OUT_DIR=../../../compat/serde_core",
 ]
 
-[gn.package.serde_derive."1.0.229"]
+[gn.package.serde_derive."1.0.230"]
 rustflags = []
 env_vars = [
   "CARGO_PKG_VERSION_MAJOR=1",
   "CARGO_PKG_VERSION_MINOR=0",
-  "CARGO_PKG_VERSION_PATCH=229",
+  "CARGO_PKG_VERSION_PATCH=230",
 ]
 
-[gn.package.serde_json."1.0.154"]
+[gn.package.serde_json."1.0.157"]
 rustflags = ["--cfg=fast_arithmetic=\\\"64\\\""]
+env_vars = [
+  "OUT_DIR=../../../compat/serde_json",
+]
 
 [gn.package.serial_test."4.0.1"]
 testonly = true
@@ -1348,10 +1354,10 @@ reviewed_features = [
 deps = [
   ":bytes-v1_12_2",
   ":libc-v0_2_191",
-  ":memchr-v2_8_3",
+  ":memchr-v2_8_4",
   ":mio-v1_2_5",
   ":num_cpus-v1_17_0",
-  ":signal-hook-registry-v1_4_8",
+  ":signal-hook-registry-v1_4_9",
   ":socket2-v0_6_5",
 ]
 rustflags = [
@@ -1403,7 +1409,7 @@ env_vars = [ "CARGO_PKG_VERSION=\\\"0.9.0\\\"", "CARGO_PKG_NAME=\\\"unic-ucd-blo
 [gn.package.unicode-normalization."0.1.26"]
 license_files = ["LICENSE-APACHE"]
 
-[gn.package.unicode-segmentation."1.13.3"]
+[gn.package.unicode-segmentation."1.14.0"]
 license_files = ["LICENSE-APACHE"]
 
 [gn.package.unicode-width."0.1.14"]

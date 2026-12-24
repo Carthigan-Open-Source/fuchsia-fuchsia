@@ -136,8 +136,8 @@ bool Layer::ResolveDraftImage(FenceCollection* fences, display::ConfigStamp stam
   //
   // This is because the same image can appear in multiple configs. If we only
   // set the stamp when the image moves from `draft_image_` to
-  // `waiting_images_`, then we would improperly compute the vsync config stamp
-  // sent in `CoordinatorListener.OnVsync`. Consequently, the client would
+  // `waiting_images_`, then we would improperly compute the config stamp sent
+  // in `CoordinatorListener.OnConfigLatched`. Consequently, the client would
   // improperly compute whether a particular image is free to reuse.
   waiting_images_.UpdateLatestClientConfigStamp(stamp);
   return true;

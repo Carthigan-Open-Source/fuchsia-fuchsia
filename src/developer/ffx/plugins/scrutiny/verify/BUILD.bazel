@@ -1,0 +1,71 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
+
+package(default_applicable_licenses = ["//:license"])
+
+ffx_plugin(
+    name = "ffx_scrutiny_verify",
+    srcs = [
+        "src/bootfs.rs",
+        "src/component_resolvers.rs",
+        "src/kernel_cmdline.rs",
+        "src/lib.rs",
+        "src/ota.rs",
+        "src/pre_signing.rs",
+        "src/route_sources.rs",
+        "src/routes.rs",
+        "src/static_pkgs.rs",
+        "src/structured_config.rs",
+    ],
+    args_crate_root = "args/lib.rs",
+    args_deps = [
+        "//src/developer/ffx/core:lib",
+        "//src/security/lib/scrutiny/frontend",
+        "//src/storage/lib/delivery_blob",
+        "//src/sys/lib/cm_rust",
+        "//third_party/rust_crates/vendor:argh",
+    ],
+    args_srcs = [
+        "args/bootfs.rs",
+        "args/component_resolvers.rs",
+        "args/kernel_cmdline.rs",
+        "args/lib.rs",
+        "args/ota.rs",
+        "args/pre_signing.rs",
+        "args/route_sources.rs",
+        "args/routes.rs",
+        "args/static_pkgs.rs",
+        "args/structured_config.rs",
+    ],
+    edition = "2024",
+    link_deps = ["//src/lib/chunked-compression"],
+    sdk_category = "not-yet-specified",
+    visibility = ["//src/developer/ffx/plugins/scrutiny:__pkg__"],
+    deps = [
+        "//src/developer/ffx/lib/errors:lib",
+        "//src/developer/ffx/lib/fho:lib",
+        "//src/developer/ffx/lib/writer:lib",
+        "//src/lib/fuchsia-async",
+        "//src/security/lib/scrutiny/collection",
+        "//src/security/lib/scrutiny/collector",
+        "//src/security/lib/scrutiny/frontend",
+        "//src/security/lib/scrutiny/utils",
+        "//src/sys/lib/cm_rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:serde_json5",
+    ],
+)
+
+host_rustc_test(
+    name = "ffx_scrutiny_verify_test",
+    crate = ":ffx_scrutiny_verify",
+    deps = [
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
+)

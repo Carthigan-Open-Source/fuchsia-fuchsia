@@ -8,7 +8,8 @@
 
 fdio::~fdio() = default;
 
-zx::result<fdio_ptr> fdio::open(std::string_view path, fuchsia_io::Flags flags) {
+zx::result<fdio_ptr> fdio::open(std::string_view path, fuchsia_io::Flags flags,
+                                zxio_open_options_t options) {
   return zx::error(ZX_ERR_NOT_SUPPORTED);
 }
 

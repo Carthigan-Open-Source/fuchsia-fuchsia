@@ -17,7 +17,6 @@ group("tests") {
   public_deps = [
     "flatland-rainbow:flatland-rainbow-tests",
     "simplest_sysmem:simplest_sysmem_tests_package",
-    "snake-flatland:tests",
   ]
 }
 

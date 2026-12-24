@@ -70,18 +70,4 @@ if (is_host) {
   group("bin") {
     public_deps = [ ":ffx_profile_tool_versioned" ]
   }
-
-  group("tests") {
-    testonly = true
-    deps = [
-      # Bazel-migrated plugins whose unit tests are no longer aggregated by
-      # :ffx_profile_tests.
-      "cpu/load:tests",
-      "gpu/usage:tests",
-      "memory:tests",
-      "network/activity:tests",
-      "power/logger:tests",
-      "temperature/logger:tests",
-    ]
-  }
 }

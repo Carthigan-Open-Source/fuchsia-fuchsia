@@ -114,12 +114,18 @@ pub(crate) fn unregister_verity_from_driver_pager(fs: &dyn Filesystem, mapper_ke
 }
 
 /// Loads and caches the fsverity verification options and root hash for `handle`.
-pub(crate) async fn get_or_load_verity_descriptor<O: LocalHandleOwner>(
+pub(crate) async fn get_or_load_verity_descriptor<O, T>(
     handle: &StoreObjectHandle<O>,
-    cache: &OnceLock<Box<(fio::VerificationOptions, Box<[u8]>)>>,
-) -> Result<Option<(fio::VerificationOptions, Vec<u8>)>, Error> {
+    cache: &OnceLock<T>,
+) -> Result<Option<(fio::VerificationOptions, Vec<u8>)>, Error>
+where
+    O: LocalHandleOwner,
+    T: std::borrow::Borrow<(fio::VerificationOptions, Box<[u8]>)>
+        + From<(fio::VerificationOptions, Box<[u8]>)>,
+{
     if let Some(cached) = cache.get() {
-        return Ok(Some((cached.0.clone(), cached.1.to_vec())));
+        let (options, root_hash) = cached.borrow();
+        return Ok(Some((options.clone(), root_hash.to_vec())));
     }
     let data_handle =
         ObjectStore::open_object(handle.owner(), handle.object_id(), HandleOptions::default())
@@ -127,7 +133,7 @@ pub(crate) async fn get_or_load_verity_descriptor<O: LocalHandleOwner>(
     let Some((options, root_hash)) = data_handle.get_descriptor().await? else {
         return Ok(None);
     };
-    let _ = cache.set(Box::new((options.clone(), root_hash.clone().into_boxed_slice())));
+    let _ = cache.set((options.clone(), root_hash.clone().into_boxed_slice()).into());
     Ok(Some((options, root_hash)))
 }
 

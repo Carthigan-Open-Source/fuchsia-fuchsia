@@ -6,7 +6,10 @@ use crate::Kernels;
 use anyhow::Error;
 use fidl::Peered;
 use fidl_fuchsia_starnix_runner as fstarnixrunner;
+use fuchsia_async::{self as fasync, TimeoutExt as _};
 use fuchsia_inspect::{self as inspect, UintExponentialHistogramProperty, UintProperty};
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use log::warn;
 use starnix_sync::{
     CondVar, LockDepMutex, SuspendHandlesLock, SuspendWorkerPoolStateLock,
@@ -22,23 +25,40 @@ pub const AWAKE_SIGNAL: zx::Signals = zx::Signals::USER_0;
 /// The signal that the kernel raises to indicate that it's suspended.
 pub const ASLEEP_SIGNAL: zx::Signals = zx::Signals::USER_1;
 
-pub struct WakeSource {
+/// How long a container stays suspended if nothing wakes it.
+const SUSPEND_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(9);
+
+/// The resume reason reported when a container is woken because `SUSPEND_TIMEOUT` passed.
+const TIMEOUT_WAKE_REASON: &str = "starnix-container-timeout";
+
+#[derive(Debug)]
+struct WakeSourceInner {
     handle: zx::NullableHandle,
     name: String,
     signals: zx::Signals,
 }
 
+/// A handle that can wake a suspended container, shared so that it can be waited on without
+/// holding the lock on the wake sources.
+#[derive(Clone, Debug)]
+pub struct WakeSource(Arc<WakeSourceInner>);
+
 impl WakeSource {
     pub fn from_counter(counter: zx::Counter, name: String) -> Self {
-        Self { handle: counter.into_handle(), name, signals: zx::Signals::COUNTER_POSITIVE }
+        Self::from_handle(counter.into_handle(), name, zx::Signals::COUNTER_POSITIVE)
     }
 
     pub fn from_handle(handle: zx::NullableHandle, name: String, signals: zx::Signals) -> Self {
-        Self { handle, name, signals }
+        Self(Arc::new(WakeSourceInner { handle, name, signals }))
     }
 
-    fn as_wait_item(&self) -> zx::WaitItem<'_> {
-        self.handle.wait_item(self.signals)
+    /// Whether the wake source is signaled right now.
+    fn is_signaled(&self) -> bool {
+        self.0
+            .handle
+            .wait_one(self.0.signals, zx::MonotonicInstant::INFINITE_PAST)
+            .to_result()
+            .is_ok()
     }
 }
 
@@ -59,6 +79,13 @@ pub struct SuspendContext {
     pub suspend_successes_count: UintProperty,
     /// The total number of times the container has failed to suspend.
     pub suspend_failures_count: UintProperty,
+}
+
+impl SuspendContext {
+    /// Returns the wake sources that are registered right now.
+    fn snapshot_wake_sources(&self) -> Vec<WakeSource> {
+        self.wake_sources.lock().values().cloned().collect()
+    }
 }
 
 impl Default for SuspendContext {
@@ -107,33 +134,41 @@ fn signal_wake_watchers(
     });
 }
 
-/// Suspends the container specified by the `payload`.
-pub async fn suspend_container(
-    payload: fstarnixrunner::ManagerSuspendContainerRequest,
+/// Restores wake watchers to `AWAKE_SIGNAL` when dropped.
+struct WakeWatchersAwakeGuard(Arc<SuspendContext>);
+
+impl Drop for WakeWatchersAwakeGuard {
+    fn drop(&mut self) {
+        log::info!("Notifying wake watchers of container wakeup.");
+        signal_wake_watchers(&self.0, ASLEEP_SIGNAL, AWAKE_SIGNAL);
+    }
+}
+
+/// A container whose processes are frozen and whose wake watchers were told `ASLEEP_SIGNAL`.
+///
+/// Dropping it thaws the processes and then tells wake watchers `AWAKE_SIGNAL`.
+#[must_use = "dropping FrozenContainer thaws the container"]
+struct FrozenContainer {
+    // The fields are dropped in declaration order, so the container processes are always thawed
+    // *before* wake watchers see `AWAKE_SIGNAL`.
+    _suspend_handles: SuspendedProcesses,
+    _wake_watchers_awake_guard: WakeWatchersAwakeGuard,
+}
+
+/// Freezes the processes of the container in `container_job` and tells wake watchers that the
+/// container is asleep.
+///
+/// Fails, leaving the container running and the wake watchers untouched, if a process could not
+/// be suspended or if `wake_locks` is signaled once every process is frozen, which means that a
+/// Linux wake lock was taken while the container was being frozen.
+fn freeze_container(
+    container_job: &Arc<zx::Job>,
+    wake_locks: Option<&zx::EventPair>,
     suspend_context: &Arc<SuspendContext>,
-    kernels: &Kernels,
-) -> Result<
-    Result<fstarnixrunner::ManagerSuspendContainerResponse, fstarnixrunner::SuspendError>,
-    Error,
-> {
-    fuchsia_trace::duration!("power", "starnix-runner:suspending-container");
-    let Some(container_job) = payload.container_job else {
-        warn!(
-            "error suspending container: could not find container job {:?}",
-            payload.container_job
-        );
-        return Ok(Err(fstarnixrunner::SuspendError::SuspendFailure));
-    };
-    let container_job = Arc::new(container_job);
-
-    // Declared before `suspend_handles` so Rust's reverse-declaration (LIFO) drop order always
-    // thaws container processes (`suspend_handles`) *before* signaling `AWAKE_SIGNAL` on wake
-    // watchers, including on early error returns or future cancellation during `drop_wake_lease`.
-    let wake_watchers_awake_guard;
-
+) -> Result<FrozenContainer, fstarnixrunner::SuspendError> {
     // These handles keep the container processes frozen until dropped.
     log::info!("Suspending all container processes.");
-    let suspend_handles = match suspend_job(&container_job) {
+    let suspend_handles = match suspend_job(container_job) {
         Ok(handles) => handles,
         Err(e) => {
             warn!("error suspending container {:?}", e);
@@ -142,13 +177,12 @@ pub async fn suspend_container(
                 "starnix-runner:suspend-failed-actual",
                 fuchsia_trace::Scope::Process
             );
-            return Ok(Err(fstarnixrunner::SuspendError::SuspendFailure));
+            return Err(fstarnixrunner::SuspendError::SuspendFailure);
         }
     };
     log::info!("Finished suspending all container processes.");
 
-    let suspend_start = zx::BootInstant::get();
-    if let Some(wake_locks) = payload.wake_locks {
+    if let Some(wake_locks) = wake_locks {
         match wake_locks
             .wait_one(zx::Signals::EVENT_SIGNALED, zx::MonotonicInstant::ZERO)
             .to_result()
@@ -162,7 +196,7 @@ pub async fn suspend_container(
                     "starnix-runner:suspend-failed-with-wake-locks",
                     fuchsia_trace::Scope::Process
                 );
-                return Ok(Err(fstarnixrunner::SuspendError::WakeLocksExist));
+                return Err(fstarnixrunner::SuspendError::WakeLocksExist);
             }
             Err(_) => {}
         };
@@ -170,64 +204,126 @@ pub async fn suspend_container(
 
     log::info!("Notifying wake watchers of container suspend.");
     signal_wake_watchers(suspend_context, AWAKE_SIGNAL, ASLEEP_SIGNAL);
-    // Restore wake watchers to `AWAKE_SIGNAL` once `start_acquire_wake_lease` has dispatched the
-    // wake-lease request and the container processes are thawed, or if an early error/cancellation
-    // exits `suspend_container` (after `suspend_handles` has already dropped).
-    wake_watchers_awake_guard = scopeguard::guard(suspend_context, |suspend_context| {
-        log::info!("Notifying wake watchers of container wakeup.");
-        signal_wake_watchers(suspend_context, ASLEEP_SIGNAL, AWAKE_SIGNAL);
-    });
+    Ok(FrozenContainer {
+        _suspend_handles: suspend_handles,
+        _wake_watchers_awake_guard: WakeWatchersAwakeGuard(suspend_context.clone()),
+    })
+}
+
+/// Waits until at least one of `wake_sources` is signaled, and returns the names of the source
+/// that fired together with any other wake sources signaled at that point. Returns `Err` if
+/// waiting on a wake source fails, and never returns if `wake_sources` is empty.
+///
+/// This does not block the executor thread while waiting.
+async fn wait_for_wake_sources(wake_sources: &[WakeSource]) -> Result<Vec<String>, zx::Status> {
+    if wake_sources.is_empty() {
+        return futures::future::pending().await;
+    }
+    let mut waits: FuturesUnordered<_> = wake_sources
+        .iter()
+        .enumerate()
+        .map(|(i, wake_source)| async move {
+            (i, fasync::OnSignals::new(&wake_source.0.handle, wake_source.0.signals).await)
+        })
+        .collect();
+    let fired_index = match waits.next().await {
+        Some((i, Ok(_))) => i,
+        Some((i, Err(e))) => {
+            warn!("error waiting for wake event '{}': {:?}", wake_sources[i].0.name, e);
+            return Err(e);
+        }
+        None => unreachable!("wake_sources is non-empty"),
+    };
+    Ok(wake_sources
+        .iter()
+        .enumerate()
+        .filter(|(i, wake_source)| *i == fired_index || wake_source.is_signaled())
+        .map(|(_, wake_source)| wake_source.0.name.clone())
+        .collect())
+}
+
+/// Waits until at least one of `wake_sources` is signaled or `timeout` has passed, and returns
+/// the reasons to wake the container: the names of the signaled wake sources, or
+/// `TIMEOUT_WAKE_REASON`. Returns `Err` if waiting on a wake source fails.
+async fn wait_for_wake(
+    wake_sources: &[WakeSource],
+    timeout: zx::MonotonicDuration,
+) -> Result<Vec<String>, zx::Status> {
+    // Expose the suspend timeout injected by Starnix.
+    let reasons = wait_for_wake_sources(wake_sources)
+        .on_timeout(timeout, || Ok(vec![TIMEOUT_WAKE_REASON.to_string()]))
+        .await?;
+    for reason in &reasons {
+        log::info!("Woke container from sleep for: {reason}");
+    }
+    Ok(reasons)
+}
+
+/// Joins `reasons` with commas, which is how `Manager.SuspendContainer` reports them, leaving out
+/// the ones at the end that do not fit.
+fn join_resume_reasons<'a>(reasons: impl IntoIterator<Item = &'a str>) -> String {
+    let mut joined = String::new();
+    for reason in reasons {
+        let separator = if joined.is_empty() { "" } else { "," };
+        if joined.len() + separator.len() + reason.len()
+            > fstarnixrunner::RESUME_REASON_LEN as usize
+        {
+            warn!("Leaving out resume reasons that do not fit, starting with {reason}");
+            break;
+        }
+        joined.push_str(separator);
+        joined.push_str(reason);
+    }
+    joined
+}
+
+type SuspendResult =
+    Result<fstarnixrunner::ManagerSuspendContainerResponse, fstarnixrunner::SuspendError>;
+
+/// Suspends the container specified by the `payload`, freezing it here and thawing it once a wake
+/// source is signaled or `SUSPEND_TIMEOUT` has passed.
+///
+/// The runner holds an Application Activity lease of its own while the container runs. Leases of
+/// other components neither keep the container running nor wake it.
+pub async fn suspend_container(
+    payload: fstarnixrunner::ManagerSuspendContainerRequest,
+    suspend_context: &Arc<SuspendContext>,
+    kernels: &Kernels,
+) -> Result<SuspendResult, Error> {
+    fuchsia_trace::duration!("power", "starnix-runner:suspending-container");
+    let fstarnixrunner::ManagerSuspendContainerRequest { container_job, wake_locks, .. } = payload;
+    let Some(container_job) = container_job else {
+        warn!("error suspending container: could not find container job");
+        return Ok(Err(fstarnixrunner::SuspendError::SuspendFailure));
+    };
+    let container_job = Arc::new(container_job);
+
+    // The container is thawed when this is dropped, on all the paths out of this function
+    // (including early returns and cancellation).
+    let frozen = match freeze_container(&container_job, wake_locks.as_ref(), suspend_context) {
+        Ok(frozen) => frozen,
+        Err(e) => return Ok(Err(e)),
+    };
+    drop(wake_locks);
+
+    let suspend_start = zx::BootInstant::get();
 
     log::info!("Pre-drop wake lease");
     kernels.drop_wake_lease(&container_job).await?;
     log::info!("Post-drop wake lease");
 
-    let resume_reason = {
-        // Hold `wake_sources` only while waiting and scanning `wait_items`, so the terminal
-        // `WakeSourcesLock` is released before dropping `suspend_handles` or awaiting.
-        let wake_sources = suspend_context.wake_sources.lock();
-        let mut wait_items: Vec<zx::WaitItem<'_>> =
-            wake_sources.values().map(|w| w.as_wait_item()).collect();
-
-        // TODO: We will likely have to handle a larger number of wake sources in the
-        // future, at which point we may want to consider a Port-based approach. This
-        // would also allow us to unblock this thread.
-        let wait_result = {
+    let wake_sources = suspend_context.snapshot_wake_sources();
+    let resume_reason = if wake_sources.is_empty() {
+        // Nothing can wake the container, so it is not left frozen.
+        None
+    } else {
+        let reasons = {
             fuchsia_trace::duration!("power", "starnix-runner:waiting-on-container-wake");
-            if !wait_items.is_empty() {
-                log::info!("Waiting on container to receive incoming message on wake proxies");
-                zx::object_wait_many(
-                    &mut wait_items,
-                    zx::MonotonicInstant::after(zx::Duration::from_seconds(9)),
-                )
-                .inspect_err(|e| {
-                    warn!("error waiting for wake event {:?}", e);
-                })
-                .map(|_| ())
-            } else {
-                Ok(())
-            }
+            log::info!("Waiting on container to receive incoming message on wake proxies");
+            wait_for_wake(&wake_sources, SUSPEND_TIMEOUT).await
         };
         log::info!("Finished waiting on container wake proxies.");
-
-        let mut resume_reasons: Vec<String> = Vec::new();
-        for (wake_source, wait_item) in wake_sources.values().zip(&wait_items) {
-            if (wait_item.pending() & wait_item.waiting_for()) != zx::Signals::NONE {
-                log::info!("Woke container from sleep for: {}", wake_source.name,);
-                resume_reasons.push(wake_source.name.clone());
-            }
-        }
-
-        if resume_reasons.is_empty() {
-            match wait_result {
-                // Expose the suspend timeout injected by Starnix.
-                Err(zx::Status::TIMED_OUT) => Some("starnix-container-timeout".into()),
-                // An error was already printed earlier. Ok(_) was always silent.
-                _ => None,
-            }
-        } else {
-            Some(resume_reasons.join(","))
-        }
+        reasons.ok().map(|reasons| join_resume_reasons(reasons.iter().map(String::as_str)))
     };
 
     // Synchronously write `TakeApplicationActivityLease` to SAG's channel before thawing the
@@ -239,11 +335,9 @@ pub async fn suspend_container(
     log::info!("Dispatched acquire wake lease");
 
     // Thaw the container processes on all exit paths (including if `start_acquire_wake_lease`
-    // returned an error) before signaling `AWAKE_SIGNAL` on wake watchers.
-    std::mem::drop(suspend_handles);
+    // returned an error), and signal `AWAKE_SIGNAL` on wake watchers once they run.
+    drop(frozen);
     acquire_result?;
-
-    std::mem::drop(wake_watchers_awake_guard);
 
     log::info!("Returning successfully from suspend container");
     Ok(Ok(fstarnixrunner::ManagerSuspendContainerResponse {
@@ -1214,8 +1308,7 @@ mod tests {
         let suspend_context = Arc::new(SuspendContext::default());
         let wake_counter = zx::Counter::create();
         let wake_koid = wake_counter.koid().unwrap();
-        // Pre-signal the wake source so `zx::object_wait_many` wakes immediately and attributes
-        // the wake reason without blocking the executor thread.
+        // Pre-signal the wake source so the container is woken as soon as it is asleep.
         wake_counter.add(1).unwrap();
         suspend_context
             .wake_sources
@@ -1382,6 +1475,306 @@ mod tests {
                 .to_result(),
             Err(zx::Status::TIMED_OUT)
         );
+    }
+
+    /// `suspend_container` waits for wake sources without blocking the thread: a task on the same
+    /// thread can signal the wake source once the container is asleep.
+    #[fuchsia::test]
+    async fn suspend_container_waits_for_wake_source_asynchronously() {
+        let job = TestJob::new();
+        let (_process, _threads, _thread_suspend_handles) =
+            create_named_process_with_suspended_threads(&job, b"starnix_kernel.cm", 1);
+
+        let (activity_governor, _sag_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fpower::ActivityGovernorMarker>();
+        let kernels =
+            Kernels::new_for_test(job.clone(), "test-container", activity_governor).unwrap();
+
+        let suspend_context = Arc::new(SuspendContext::default());
+        let wake_counter = zx::Counter::create();
+        let wake_koid = wake_counter.koid().unwrap();
+        suspend_context.wake_sources.lock().insert(
+            wake_koid,
+            WakeSource::from_counter(
+                wake_counter.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                "power-button".to_string(),
+            ),
+        );
+        let (watcher_runner, watcher_client) = zx::EventPair::create();
+        watcher_runner.signal_peer(zx::Signals::NONE, AWAKE_SIGNAL).unwrap();
+        suspend_context.wake_watchers.lock().push(watcher_runner);
+
+        let wake = async {
+            fasync::OnSignals::new(&watcher_client, ASLEEP_SIGNAL).await.unwrap();
+            let removed = suspend_context
+                .wake_sources
+                .try_lock()
+                .expect("wake_sources lock should be released while waiting")
+                .remove(&wake_koid);
+            assert!(removed.is_some());
+            wake_counter.add(1).unwrap();
+        };
+        let suspend = suspend_container(
+            fstarnixrunner::ManagerSuspendContainerRequest {
+                container_job: Some(job.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+                wake_locks: None,
+                ..Default::default()
+            },
+            &suspend_context,
+            &kernels,
+        );
+        let (response, ()) = futures::join!(suspend, wake);
+        let response = response.unwrap().unwrap();
+        assert_eq!(response.resume_reason.as_deref(), Some("power-button"));
+        assert!(
+            watcher_client.wait_one(AWAKE_SIGNAL, zx::MonotonicInstant::ZERO).to_result().is_ok()
+        );
+    }
+
+    #[fuchsia::test]
+    fn suspend_container_wakes_after_timeout() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let start = fasync::MonotonicInstant::from_nanos(0);
+        exec.set_fake_time(start);
+
+        let job = TestJob::new();
+        let (_process, _threads, _thread_suspend_handles) =
+            create_named_process_with_suspended_threads(&job, b"starnix_kernel.cm", 1);
+
+        let (activity_governor, _sag_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fpower::ActivityGovernorMarker>();
+        let kernels =
+            Kernels::new_for_test(job.clone(), "test-container", activity_governor).unwrap();
+
+        // A wake source that is never signaled.
+        let suspend_context = Arc::new(SuspendContext::default());
+        let wake_counter = zx::Counter::create();
+        suspend_context.wake_sources.lock().insert(
+            wake_counter.koid().unwrap(),
+            WakeSource::from_counter(
+                wake_counter.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                "power-button".to_string(),
+            ),
+        );
+
+        let mut suspend = std::pin::pin!(suspend_container(
+            fstarnixrunner::ManagerSuspendContainerRequest {
+                container_job: Some(job.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+                wake_locks: None,
+                ..Default::default()
+            },
+            &suspend_context,
+            &kernels,
+        ));
+
+        assert!(exec.run_until_stalled(&mut suspend).is_pending());
+
+        // Still suspended right before SUSPEND_TIMEOUT expires.
+        exec.set_fake_time(start + SUSPEND_TIMEOUT - zx::MonotonicDuration::from_millis(1));
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut suspend).is_pending());
+
+        // Wakes once SUSPEND_TIMEOUT elapses.
+        exec.set_fake_time(start + SUSPEND_TIMEOUT);
+        assert!(exec.wake_expired_timers());
+        let response = match exec.run_until_stalled(&mut suspend) {
+            std::task::Poll::Ready(res) => res.unwrap().unwrap(),
+            std::task::Poll::Pending => panic!("expected suspend_container to wake on timeout"),
+        };
+        assert_eq!(response.resume_reason.as_deref(), Some(TIMEOUT_WAKE_REASON));
+    }
+
+    #[fuchsia::test]
+    fn wait_for_wake_preserves_reason_when_signal_clears_before_rescan() {
+        let mut exec = fasync::TestExecutor::new();
+        let wake_counter = zx::Counter::create();
+        let wake_sources = [WakeSource::from_counter(
+            wake_counter.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            "ephemeral-source".to_string(),
+        )];
+
+        let mut wait = std::pin::pin!(wait_for_wake(&wake_sources, SUSPEND_TIMEOUT));
+        assert!(exec.run_until_stalled(&mut wait).is_pending());
+
+        // Signal the wake source so OnSignals queues a port packet, then clear it before polling
+        // again so is_signaled() returns false during the rescan.
+        wake_counter.add(1).unwrap();
+        wake_counter.add(-1).unwrap();
+
+        let reasons = match exec.run_until_stalled(&mut wait) {
+            std::task::Poll::Ready(reasons) => reasons,
+            std::task::Poll::Pending => panic!("expected wait_for_wake to complete"),
+        };
+        assert_eq!(reasons, Ok(vec!["ephemeral-source".to_string()]));
+    }
+
+    #[fuchsia::test]
+    async fn wait_for_wake_returns_error_on_unwaitable_handle() {
+        let valid_counter = zx::Counter::create();
+        let unwaitable = zx::Event::create().replace_handle(zx::Rights::NONE).unwrap();
+        let wake_sources = [
+            WakeSource::from_counter(valid_counter, "valid".to_string()),
+            WakeSource::from_handle(
+                unwaitable.into_handle(),
+                "unwaitable".to_string(),
+                zx::Signals::EVENT_SIGNALED,
+            ),
+        ];
+
+        assert_eq!(
+            wait_for_wake(&wake_sources, SUSPEND_TIMEOUT).await,
+            Err(zx::Status::ACCESS_DENIED)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn wait_for_wake_returns_all_simultaneously_signaled_sources() {
+        let signaled_a = zx::Counter::create();
+        let unsignaled = zx::Counter::create();
+        let signaled_b = zx::Counter::create();
+        signaled_a.add(1).unwrap();
+        signaled_b.add(1).unwrap();
+
+        let wake_sources = [
+            WakeSource::from_counter(signaled_a, "source-a".to_string()),
+            WakeSource::from_counter(unsignaled, "source-unsignaled".to_string()),
+            WakeSource::from_counter(signaled_b, "source-b".to_string()),
+        ];
+
+        assert_eq!(
+            wait_for_wake(&wake_sources, SUSPEND_TIMEOUT).await,
+            Ok(vec!["source-a".to_string(), "source-b".to_string()])
+        );
+    }
+
+    #[fuchsia::test]
+    fn wait_for_wake_times_out_on_empty_slice() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let start = fasync::MonotonicInstant::from_nanos(0);
+        exec.set_fake_time(start);
+
+        let mut wait = std::pin::pin!(wait_for_wake(&[], SUSPEND_TIMEOUT));
+        assert!(exec.run_until_stalled(&mut wait).is_pending());
+
+        exec.set_fake_time(start + SUSPEND_TIMEOUT - zx::MonotonicDuration::from_millis(1));
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut wait).is_pending());
+
+        exec.set_fake_time(start + SUSPEND_TIMEOUT);
+        assert!(exec.wake_expired_timers());
+        let reasons = match exec.run_until_stalled(&mut wait) {
+            std::task::Poll::Ready(reasons) => reasons,
+            std::task::Poll::Pending => panic!("expected wait_for_wake to time out"),
+        };
+        assert_eq!(reasons, Ok(vec![TIMEOUT_WAKE_REASON.to_string()]));
+    }
+
+    #[fuchsia::test]
+    fn dropping_suspend_container_while_waiting_thaws_container() {
+        let mut exec = fasync::TestExecutor::new();
+        let job = TestJob::new();
+        let (_process, threads, thread_suspend_handles) =
+            create_named_process_with_suspended_threads(&job, b"starnix_kernel.cm", 2);
+
+        let (activity_governor, _sag_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fpower::ActivityGovernorMarker>();
+        let kernels =
+            Kernels::new_for_test(job.clone(), "test-container", activity_governor).unwrap();
+
+        let suspend_context = Arc::new(SuspendContext::default());
+        let wake_counter = zx::Counter::create();
+        suspend_context.wake_sources.lock().insert(
+            wake_counter.koid().unwrap(),
+            WakeSource::from_counter(wake_counter, "power-button".to_string()),
+        );
+        let (watcher_runner, watcher_client) = zx::EventPair::create();
+        watcher_runner.signal_peer(zx::Signals::NONE, AWAKE_SIGNAL).unwrap();
+        suspend_context.wake_watchers.lock().push(watcher_runner);
+
+        let mut suspend = Box::pin(suspend_container(
+            fstarnixrunner::ManagerSuspendContainerRequest {
+                container_job: Some(job.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+                wake_locks: None,
+                ..Default::default()
+            },
+            &suspend_context,
+            &kernels,
+        ));
+        assert!(exec.run_until_stalled(&mut suspend).is_pending());
+
+        // Drop the test's initial suspend handles so only `FrozenContainer` keeps the container
+        // threads suspended while `suspend_container` is waiting for a wake source.
+        drop(thread_suspend_handles);
+        for thread in &threads {
+            assert!(is_suspended(thread));
+        }
+        assert!(
+            watcher_client.wait_one(ASLEEP_SIGNAL, zx::MonotonicInstant::ZERO).to_result().is_ok()
+        );
+        assert_eq!(
+            watcher_client.wait_one(AWAKE_SIGNAL, zx::MonotonicInstant::ZERO).to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+
+        // Cancelling `suspend_container` drops `FrozenContainer`, thawing the container threads and
+        // restoring wake watchers to `AWAKE_SIGNAL`.
+        drop(suspend);
+        for thread in &threads {
+            wait_until_blocked_on_exception(thread);
+        }
+        assert!(
+            watcher_client.wait_one(AWAKE_SIGNAL, zx::MonotonicInstant::ZERO).to_result().is_ok()
+        );
+        assert_eq!(
+            watcher_client.wait_one(ASLEEP_SIGNAL, zx::MonotonicInstant::ZERO).to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+    }
+
+    #[fuchsia::test]
+    fn freeze_container_with_signaled_wake_locks_thaws_threads_and_leaves_watchers_awake() {
+        let job = TestJob::new();
+        let (_process, threads, thread_suspend_handles) =
+            create_named_process_with_suspended_threads(&job, b"starnix_kernel.cm", 2);
+
+        let suspend_context = Arc::new(SuspendContext::default());
+        let (watcher_runner, watcher_client) = zx::EventPair::create();
+        watcher_runner.signal_peer(zx::Signals::NONE, AWAKE_SIGNAL).unwrap();
+        suspend_context.wake_watchers.lock().push(watcher_runner);
+
+        let (wake_locks, wake_locks_peer) = zx::EventPair::create();
+        wake_locks_peer.signal_peer(zx::Signals::NONE, zx::Signals::EVENT_SIGNALED).unwrap();
+
+        assert_eq!(
+            freeze_container(&job, Some(&wake_locks), &suspend_context).err(),
+            Some(fstarnixrunner::SuspendError::WakeLocksExist)
+        );
+
+        // Release the test's initial suspend handles; because `freeze_container` dropped its own
+        // suspend handles on error, the container threads thaw rather than remaining suspended.
+        drop(thread_suspend_handles);
+        for thread in &threads {
+            wait_until_blocked_on_exception(thread);
+        }
+        assert!(
+            watcher_client.wait_one(AWAKE_SIGNAL, zx::MonotonicInstant::ZERO).to_result().is_ok()
+        );
+        assert_eq!(
+            watcher_client.wait_one(ASLEEP_SIGNAL, zx::MonotonicInstant::ZERO).to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+    }
+
+    #[fuchsia::test]
+    fn join_resume_reasons_leaves_out_reasons_that_do_not_fit() {
+        let max_len = fstarnixrunner::RESUME_REASON_LEN as usize;
+        assert_eq!(join_resume_reasons([]), "");
+        assert_eq!(join_resume_reasons(["a"]), "a");
+        assert_eq!(join_resume_reasons(["a", "b"]), "a,b");
+        let long = "x".repeat(max_len - 2);
+        assert_eq!(join_resume_reasons(["a", &long, "b"]), format!("a,{long}"));
+        let too_long = "x".repeat(max_len - 1);
+        assert_eq!(join_resume_reasons(["a", &too_long, "b"]), "a");
     }
 
     #[fuchsia::test]

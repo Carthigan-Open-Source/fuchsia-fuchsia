@@ -12,6 +12,7 @@
     },
     capabilities: [
         { service: "fuchsia.hardware.usb.UsbService" },
+        { service: "fuchsia.hardware.usb.composite.Service" },
     ],
     use: [
         { service: "fuchsia.hardware.usb.UsbService" },
@@ -19,6 +20,10 @@
     expose: [
         {
             service: "fuchsia.hardware.usb.UsbService",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.usb.composite.Service",
             from: "self",
         },
     ],

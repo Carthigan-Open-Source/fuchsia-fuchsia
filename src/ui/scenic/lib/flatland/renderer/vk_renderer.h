@@ -7,13 +7,18 @@
 
 #include <fidl/fuchsia.images2/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/wire.h>
+#include <lib/async/cpp/wait.h>
+#include <lib/zx/event.h>
+#include <zircon/types.h>
 
+#include <cstddef>
+#include <list>
 #include <memory>
 #include <memory_resource>
 #include <optional>
-#include <set>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "src/ui/lib/escher/debug/debug_font.h"
@@ -131,6 +136,16 @@ class VkRenderer final : public Renderer {
   std::optional<vk::ImageLayout> last_acquire_old_layout_for_testing() const {
     return last_acquire_old_layout_for_testing_;
   }
+  std::optional<vk::ImageLayout> render_target_layout_for_testing(GlobalImageId image_id) const;
+
+  void set_keep_release_semaphores_alive_for_testing(bool enabled) {
+    keep_release_semaphores_alive_ = enabled;
+  }
+  void set_fail_unprotected_transition_submit_for_testing(bool enabled) {
+    fail_unprotected_transition_submit_for_testing_ = enabled;
+  }
+  size_t pending_semaphore_waits_for_testing() const { return pending_semaphore_waits_.size(); }
+  std::vector<zx_koid_t> pending_semaphore_wait_koids_for_testing() const;
 
  private:
   struct VkGpuCollection;
@@ -198,12 +213,13 @@ class VkRenderer final : public Renderer {
   // Escher is how we access Vulkan on the main thread.
   escher::EscherWeakPtr escher_;
 
-  // `vk_device_`, `is_virtual_gpu_`, and `vk_physical_device_memory_properties_`
+  // `vk_device_`, `vk_main_queue_`, `is_virtual_gpu_`, and `vk_physical_device_memory_properties_`
   // are captured by value and `vk_loader_` as a `const` reference into
   // `escher_->device()->dispatch_loader()` at construction on main so worker
   // threads never dereference the `escher_` `fxl::WeakPtr`
   // (image_import/DESIGN.md#renderer-contract).
   vk::Device vk_device_;
+  vk::Queue vk_main_queue_;
   const vk::detail::DispatchLoaderDynamic& vk_loader_;
   const bool is_virtual_gpu_;
   const vk::PhysicalDeviceMemoryProperties vk_physical_device_memory_properties_;
@@ -230,9 +246,20 @@ class VkRenderer final : public Renderer {
     bool last_apply_color_conversion = false;
   };
 
+  struct PendingSemaphoreWait {
+    PendingSemaphoreWait(zx::event fence_in, std::vector<escher::SemaphorePtr> semaphores_in)
+        : fence(std::move(fence_in)),
+          semaphores(std::move(semaphores_in)),
+          wait(fence.get(), ZX_EVENT_SIGNALED) {}
+
+    zx::event fence;
+    std::vector<escher::SemaphorePtr> semaphores;
+    // Declared last so `wait` is canceled before `semaphores` and `fence` are destroyed.
+    async::WaitOnce wait;
+  };
+
   std::pmr::unordered_map<GlobalImageId, RenderTarget> render_target_map_;
   std::pmr::unordered_map<GlobalImageId, escher::ImagePtr> readback_image_map_;
-  std::pmr::set<GlobalImageId> pending_render_targets_;
 
   // 1x1 white texture used on the main thread for solid-color layers and
   // protected-content replacement.
@@ -242,15 +269,23 @@ class VkRenderer final : public Renderer {
 
   uint32_t frame_number_ = 0;
   bool disable_lazy_pipeline_creation_ = false;
+  // Defaults to `is_virtual_gpu_`; kept separate and mutable (main-thread-only) so tests can
+  // exercise the keepalive path on non-virtual GPUs.
+  bool keep_release_semaphores_alive_;
 
   const async_dispatcher_t* const main_dispatcher_;
 
   uint32_t layout_transitions_for_testing_ = 0;
   std::optional<vk::ImageLayout> last_acquire_old_layout_for_testing_;
+  bool fail_unprotected_transition_submit_for_testing_ = false;
 
   // Main-thread-only revocation token for sysmem constraints oplocks (lazily initialized on first
   // `CreateGpuCollection()` opt-in; closed on `~VkRenderer()`).
   OplockParticipant oplock_participant_;
+
+  // `std::pmr::list` preserves stable addresses for registered `async::WaitOnce` instances and O(1)
+  // self-erasure on virtual GPUs.
+  std::pmr::list<PendingSemaphoreWait> pending_semaphore_waits_;
 };
 
 }  // namespace flatland

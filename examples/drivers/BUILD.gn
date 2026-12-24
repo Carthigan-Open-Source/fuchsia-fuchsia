@@ -24,7 +24,6 @@ group("hermetic_tests") {
   deps = [
     "driver_test_realm:hermetic_tests",
     "power:hermetic_tests",
-    "simple/rust:hermetic_tests",
     "transport:hermetic_tests",
   ]
 }

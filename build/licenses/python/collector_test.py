@@ -695,6 +695,37 @@ class CollectorTest(unittest.TestCase):
         )
         self.assertIn("@@//pkg:my_pkg", self.collector.errors[0].debug_hint)
 
+    def test_first_party_readme_default_license_and_resources(self) -> None:
+        self._add_files(["LICENSE"])
+        pkg = "//third_party/internal_pkg"
+        readme = self.temp_dir_path / "third_party/internal_pkg/README.fuchsia"
+        readme.parent.mkdir(parents=True, exist_ok=True)
+        readme.write_text("Name: Internal Pkg\nFirst Party: yes\n")
+        self._add_applicable_licenses_metadata(pkg, [])
+        self._collect_and_assert_licenses({})
+        self.assertFalse(
+            self.collector.scan_result_by_label[GnLabel.from_str(pkg)]
+        )
+        self.collector = dataclasses.replace(
+            self.collector,
+            default_license_file=GnLabel.from_str("//LICENSE"),
+            scan_result_by_label={},
+        )
+        self._collect_and_assert_licenses({"Fuchsia": ["//LICENSE"]})
+        self.collector.scan_result_by_label.clear()
+        ext = "//third_party/unlicensed_dep/foo.c"
+        self._add_applicable_licenses_metadata(
+            f"{pkg}:ext", [], third_party_resources=[ext]
+        )
+        self._collect_and_assert_errors_and_targets(
+            {CollectorErrorKind.THIRD_PARTY_RESOURCE_WITHOUT_LICENSE: ext}
+        )
+
+    def test_no_license_file_error_guidance(self) -> None:
+        msg = CollectorErrorKind.NO_LICENSE_FILE_IN_README.explanation()
+        self.assertIn("Generated Notice File", msg)
+        self.assertIn("//build/licenses:no_license", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "unittests",
+    srcs = [
+        "flatland_screenshot_unittest.cc",
+        "mock_image_compression.h",
+        "util_unittest.cc",
+    ],
+    gn_output_name = "screenshot_unittests",
+    visibility = ["//src/ui/scenic:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/scenic/lib/allocation",
+        "//src/ui/scenic/lib/flatland/engine",
+        "//src/ui/scenic/lib/screen_capture",
+        "//src/ui/scenic/lib/screenshot",
+        "//src/ui/scenic/lib/utils",
+        "@com_google_googletest//:gtest",
+    ],
+)

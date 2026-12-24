@@ -437,6 +437,7 @@ if (is_fuchsia) {
       "//sdk/lib/component/outgoing/cpp",
       "//sdk/lib/fdio",
       "//src/devices/bin/driver_manager/devfs",
+      "//src/lib/ddk",
       "//src/storage/lib/vfs/cpp",
       "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/sync:sync-cpp",

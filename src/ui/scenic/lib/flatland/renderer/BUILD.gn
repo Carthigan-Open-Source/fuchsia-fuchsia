@@ -53,6 +53,7 @@ if (is_fuchsia) {
     public_deps = [
       ":omitted_layer_tracker",
       "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+      "//sdk/lib/async:async-cpp",
       "//sdk/lib/fit",
       "//src/lib/fidl/contrib/fpromise",
       "//src/ui/lib/escher",
@@ -63,6 +64,7 @@ if (is_fuchsia) {
       "//src/ui/scenic/lib/flatland/image_import",
       "//src/ui/scenic/lib/flatland/image_import:oplock_participant",
       "//third_party/glm",
+      "//zircon/system/ulib/zx",
     ]
   }
 }

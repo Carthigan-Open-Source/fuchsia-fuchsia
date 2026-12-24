@@ -13,6 +13,7 @@ from pydap.client import DapError, StreamWriterProtocol
 from zxdb_dap import (
     AsyncBacktraceUpdate,
     ThreadEvent,
+    ZxdbAspaceArguments,
     ZxdbAsyncBacktraceArguments,
     ZxdbConsoleCommandArguments,
     ZxdbDapClient,
@@ -613,6 +614,182 @@ class TestZxdbDapMixin(unittest.IsolatedAsyncioTestCase):
         }
         with self.assertRaises(ValidationError):
             AsyncBacktraceUpdate.model_validate(event_dict)
+
+    async def test_zxdb_aspace(self) -> None:
+        """Tests sending zxdb.Aspace request and parsing response."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbAspaceArguments(process_id=1001)
+
+        send_task = asyncio.create_task(client.zxdb_aspace(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        self.assertEqual(req_val["command"], "zxdb.Aspace")
+        self.assertEqual(req_val["arguments"]["processId"], 1001)
+        self.assertNotIn("address", req_val["arguments"])
+
+        response = {
+            "seq": 13,
+            "type": "response",
+            "request_seq": seq,
+            "success": True,
+            "command": "zxdb.Aspace",
+            "body": {
+                "regions": [
+                    {
+                        "name": "root",
+                        "base": 0x1000000,
+                        "size": 0x100000,
+                        "depth": 0,
+                        "mmuFlags": "---",
+                        "vmoKoid": 0,
+                        "vmoOffset": 0,
+                        "committedPages": 0,
+                        "committedBytes": 0,
+                    },
+                    {
+                        "name": "blob-123",
+                        "base": 0x1001000,
+                        "size": 0x4000,
+                        "depth": 1,
+                        "mmuFlags": "r-x",
+                        "vmoKoid": 4242,
+                        "vmoOffset": 0x2000,
+                        "committedPages": 2,
+                        "committedBytes": 8192,
+                    },
+                ]
+            },
+        }
+
+        feed_dap_response(reader, response)
+
+        resp = await send_task
+        self.assertTrue(resp.success)
+        self.assertEqual(len(resp.body.regions), 2)
+        self.assertEqual(resp.body.regions[0].name, "root")
+        self.assertEqual(resp.body.regions[0].base, 0x1000000)
+        self.assertEqual(resp.body.regions[0].size, 0x100000)
+        self.assertEqual(resp.body.regions[0].depth, 0)
+        self.assertEqual(resp.body.regions[0].mmu_flags, "---")
+        self.assertEqual(resp.body.regions[0].vmo_koid, 0)
+        self.assertEqual(resp.body.regions[0].vmo_offset, 0)
+        self.assertEqual(resp.body.regions[0].committed_pages, 0)
+        self.assertEqual(resp.body.regions[0].committed_bytes, 0)
+        self.assertEqual(resp.body.regions[1].name, "blob-123")
+        self.assertEqual(resp.body.regions[1].base, 0x1001000)
+        self.assertEqual(resp.body.regions[1].size, 0x4000)
+        self.assertEqual(resp.body.regions[1].depth, 1)
+        self.assertEqual(resp.body.regions[1].mmu_flags, "r-x")
+        self.assertEqual(resp.body.regions[1].vmo_koid, 4242)
+        self.assertEqual(resp.body.regions[1].vmo_offset, 0x2000)
+        self.assertEqual(resp.body.regions[1].committed_pages, 2)
+        self.assertEqual(resp.body.regions[1].committed_bytes, 8192)
+
+    async def test_zxdb_aspace_with_address(self) -> None:
+        """Tests sending zxdb.Aspace request with an address filter."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbAspaceArguments(process_id=1001, address=0x1002000)
+
+        send_task = asyncio.create_task(client.zxdb_aspace(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        self.assertEqual(req_val["command"], "zxdb.Aspace")
+        self.assertEqual(req_val["arguments"]["processId"], 1001)
+        self.assertEqual(req_val["arguments"]["address"], 0x1002000)
+
+        response = {
+            "seq": 14,
+            "type": "response",
+            "request_seq": seq,
+            "success": True,
+            "command": "zxdb.Aspace",
+            "body": {"regions": list[dict[str, Any]]()},
+        }
+
+        feed_dap_response(reader, response)
+
+        resp = await send_task
+        self.assertTrue(resp.success)
+        self.assertEqual(resp.body.regions, [])
+
+    async def test_zxdb_aspace_with_zero_address(self) -> None:
+        """Tests that an explicit address of 0 is serialized on the wire."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbAspaceArguments(process_id=1001, address=0)
+
+        send_task = asyncio.create_task(client.zxdb_aspace(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        self.assertEqual(req_val["command"], "zxdb.Aspace")
+        self.assertEqual(req_val["arguments"]["processId"], 1001)
+        self.assertIn("address", req_val["arguments"])
+        self.assertEqual(req_val["arguments"]["address"], 0)
+
+        response = {
+            "seq": 15,
+            "type": "response",
+            "request_seq": seq,
+            "success": True,
+            "command": "zxdb.Aspace",
+            "body": {"regions": list[dict[str, Any]]()},
+        }
+
+        feed_dap_response(reader, response)
+
+        resp = await send_task
+        self.assertTrue(resp.success)
+        self.assertEqual(resp.body.regions, [])
+
+    async def test_zxdb_aspace_failure(self) -> None:
+        """Tests sending zxdb.Aspace request when server returns error."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbAspaceArguments(process_id=9999)
+
+        send_task = asyncio.create_task(client.zxdb_aspace(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        response = {
+            "seq": 16,
+            "type": "response",
+            "request_seq": seq,
+            "success": False,
+            "command": "zxdb.Aspace",
+            "message": "Process not found",
+        }
+
+        feed_dap_response(reader, response)
+
+        with self.assertRaises(DapError) as ctx:
+            await send_task
+        self.assertIn("Process not found", str(ctx.exception))
 
     async def test_zxdb_async_backtrace(self) -> None:
         """Tests sending zxdb.AsyncBacktrace request and parsing response."""

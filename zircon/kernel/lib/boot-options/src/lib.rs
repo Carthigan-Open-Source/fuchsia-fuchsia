@@ -28,6 +28,7 @@ use core::{fmt, mem};
 
 use boot_options_bindings as bindings;
 use boot_options_macro::{boot_options, check_cpp_layout};
+use debug::KernelConsoleWriter;
 
 /// The kernel's boot options. The doc comment of each field is the
 /// documentation of its option, from which `//docs/gen/boot-options.md` is
@@ -182,7 +183,7 @@ pub struct BootOptions {
     /// size.
     ///
     /// Valid values are between 1 and 100, inclusive.
-    #[option("kernel.compression.threshold", default = 70)]
+    #[option("kernel.compression.threshold", default = 80)]
     pub compression_threshold: u32,
 
     /// Determines whether HW RNG will be used as an entropy source (used for testing)
@@ -1399,6 +1400,13 @@ pub struct BootOptions {
     #[option("kernel.arm64.enable-asid", default = true)]
     pub arm64_enable_asid: bool,
 
+    /// Enables hardware Access Flag management (`FEAT_HAFDBS`, `TCR_EL1.HA`) for user address
+    /// spaces when supported by the CPU. When disabled or unsupported, the kernel falls back to
+    /// software Access Flag faults.
+    #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.enable-hw-af", default = true)]
+    pub arm64_enable_hw_af: bool,
+
     /// When enabled, each ARM cpu will enable an event stream generator, which per-cpu
     /// sets the hidden event flag at a particular rate. This has the effect of kicking
     /// cpus out of any WFE states they may be sitting in.
@@ -1695,20 +1703,11 @@ unsafe extern "C" fn rust_boot_options_set(
     cmdline: *mut core::ffi::c_char,
     len: usize,
 ) {
-    struct KprintWriter;
-
-    impl fmt::Write for KprintWriter {
-        fn write_str(&mut self, text: &str) -> fmt::Result {
-            kprint::kprint!("{text:s}");
-            Ok(())
-        }
-    }
-
     // SAFETY: Per the safety contract above, when `len > 0`, `cmdline` is
     // non-null and valid for reads and writes of `len` bytes.
     let bytes = unsafe { zr::slice_from_raw_parts_mut(cmdline.cast::<u8>(), len) };
     let cmdline = core::str::from_utf8_mut(bytes).expect("kernel command line is not valid UTF-8");
-    opts.set(cmdline, &mut KprintWriter);
+    opts.set(cmdline, &mut KernelConsoleWriter);
 }
 
 /// Calls `f` with the name and value of each whitespace-separated word of a

@@ -354,6 +354,7 @@ group("non_hermetic_deps") {
     "//src/lib/trace/rust:rust-trace-provider.build_id",
     "//src/memory/heapdump/instrumentation:instrumentation.build_id",
     "//third_party/boringssl:crypto-shared.build_id",
+    "//zircon/system/ulib/inspector:inspector.build_id",
     "//zircon/system/ulib/trace-engine:trace-engine.build_id",
   ]
 
@@ -405,7 +406,6 @@ group("non_hermetic_deps") {
     "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/*",
     "//src/devices/rtc/drivers/nxp/pcf8563:*",
     "//src/devices/spmi/lib/hwreg-spmi/*",
-    "//src/devices/usb/drivers/dwc3:*",
     "//src/starnix/kernel/device/gpu/gfxstream/*",
     "//tools/create/goldens:*",
   ]
@@ -597,7 +597,6 @@ group("deprecated_zx_wrapper_allowlist") {
     "//zircon/system/ulib/id_allocator:*",
     "//zircon/system/ulib/image-format:*",
     "//zircon/system/ulib/inspect:*",
-    "//zircon/system/ulib/inspector:*",
     "//zircon/system/ulib/io-scheduler:*",
     "//zircon/system/ulib/mbr:*",
     "//zircon/system/ulib/mini-process:*",

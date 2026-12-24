@@ -550,6 +550,7 @@ if (is_linux) {
     deps = [
       ":test_utils",
       "//sdk/lib/fit",
+      "//src/lib/files",
       "//src/lib/fxl/test:gtest_main",
       "//third_party/googletest:gmock",
       "//third_party/googletest:gtest",

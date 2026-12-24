@@ -4,9 +4,12 @@
 
 #include "src/devices/usb/drivers/usb-composite/usb-composite.h"
 
+#include <fidl/fuchsia.hardware.usb.composite/cpp/fidl.h>
+
 #include <string>
 #include <vector>
 
+#include <usb/composite.h>
 #include <usb/descriptors.h>
 #include <zxtest/zxtest.h>
 
@@ -327,6 +330,113 @@ TEST_F(NoAssociationCompositeTest, GetAdditionalDescriptorListTest) {
     EXPECT_OK(driver.GetAdditionalDescriptorList(1, desc_list, sizeof(desc_list), &actual));
     EXPECT_EQ(actual, sizeof(desc_list));
     EXPECT_BYTES_EQ(desc_list, &kTestInterface.interface3, actual);
+  });
+}
+
+TEST_F(NoAssociationCompositeTest, FidlUsbCompositeServiceTest) {
+  zx::result composite_client_end =
+      driver_test_.Connect<fuchsia_hardware_usb_composite::Service::Device>("ifc-000");
+  ASSERT_OK(composite_client_end);
+  fidl::SyncClient<fuchsia_hardware_usb_composite::Composite> composite_client(
+      std::move(*composite_client_end));
+
+  zx::result usb_client_end =
+      driver_test_.Connect<fuchsia_hardware_usb::UsbService::Device>("ifc-000");
+  ASSERT_OK(usb_client_end);
+  fidl::SyncClient<fuchsia_hardware_usb::Usb> usb_client(std::move(*usb_client_end));
+
+  constexpr size_t kInterface1Len =
+      offsetof(interface_config_t, interface2) - offsetof(interface_config_t, interface1);
+  constexpr size_t kInterface2Len =
+      offsetof(interface_config_t, interface3) - offsetof(interface_config_t, interface2);
+
+  // Claim interface 1 via usb::ClaimAdditionalInterfaces (stopping before interface 2).
+  driver_test_.RunInEnvironmentTypeContext([](Environment& env) {
+    constexpr uint8_t kConfigValue = 5;
+    const auto* raw = reinterpret_cast<const uint8_t*>(&kTestInterface);
+    env.usb().ExpectGetConfiguration(kConfigValue);
+    env.usb().ExpectGetConfigurationDescriptorLength(ZX_OK, kConfigValue, sizeof(kTestInterface));
+    env.usb().ExpectGetConfigurationDescriptor(
+        ZX_OK, kConfigValue, std::vector<uint8_t>(raw, raw + sizeof(kTestInterface)));
+  });
+  ASSERT_OK(usb::ClaimAdditionalInterfaces(
+      usb_client.client_end().borrow(), composite_client.client_end().borrow(),
+      [](const usb_interface_info_descriptor_t& intf) { return intf.b_interface_number == 1; }));
+  WaitForInterfaceRemoved("ifc-001");
+
+  // ~UsbInterface() must remove ifc-001's composite Service instance from outgoing_ so
+  // subsequent connections fail with ZX_ERR_PEER_CLOSED instead of dispatching into a freed object.
+  {
+    zx::result removed_end =
+        driver_test_.Connect<fuchsia_hardware_usb_composite::Service::Device>("ifc-001");
+    ASSERT_OK(removed_end);
+    fidl::SyncClient<fuchsia_hardware_usb_composite::Composite> removed_client(
+        std::move(*removed_end));
+    auto res = removed_client->ClaimInterface({2});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_framework_error());
+    EXPECT_EQ(res.error_value().framework_error().status(), ZX_ERR_PEER_CLOSED);
+  }
+
+  // ifc-000 now owns interface 1 and its descriptors (via FIDL Usb.GetDescriptors) include
+  // interface2.
+  {
+    auto desc_res = usb_client->GetDescriptors();
+    ASSERT_TRUE(desc_res.is_ok());
+    ASSERT_EQ(desc_res->descriptors().size(), kInterface1Len + kInterface2Len);
+    EXPECT_BYTES_EQ(desc_res->descriptors().data(), &kTestInterface.interface1,
+                    kInterface1Len + kInterface2Len);
+  }
+
+  // Re-claiming interface 1 returns ZX_ERR_ALREADY_BOUND; claiming unknown interface 9 returns
+  // ZX_ERR_INVALID_ARGS.
+  {
+    auto res = composite_client->ClaimInterface({1});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_ALREADY_BOUND);
+  }
+  {
+    auto res = composite_client->ClaimInterface({9});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // Another sibling (ifc-002) cannot claim ifc-000's primary or already-claimed interfaces.
+  zx::result sibling_end =
+      driver_test_.Connect<fuchsia_hardware_usb_composite::Service::Device>("ifc-002");
+  ASSERT_OK(sibling_end);
+  fidl::SyncClient<fuchsia_hardware_usb_composite::Composite> sibling_client(
+      std::move(*sibling_end));
+  for (uint8_t claimed_id : {uint8_t{0}, uint8_t{1}}) {
+    auto res = sibling_client->ClaimInterface({claimed_id});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_ALREADY_BOUND);
+  }
+}
+
+TEST_F(NoAssociationCompositeTest, FidlNonMonotonicClaimKeepsHighestInterfaceIdTest) {
+  zx::result composite_end =
+      driver_test_.Connect<fuchsia_hardware_usb_composite::Service::Device>("ifc-000");
+  ASSERT_OK(composite_end);
+  fidl::SyncClient<fuchsia_hardware_usb_composite::Composite> client(std::move(*composite_end));
+
+  // Claim interface 2 first (raising last_interface_id_ to 2), then claim interface 1.
+  // last_interface_id_ must stay at 2 so Banjo GetAdditionalDescriptorList remains empty.
+  ASSERT_TRUE(client->ClaimInterface({2}).is_ok());
+  WaitForInterfaceRemoved("ifc-002");
+  ASSERT_TRUE(client->ClaimInterface({1}).is_ok());
+  WaitForInterfaceRemoved("ifc-001");
+
+  driver_test_.RunInDriverContext([](UsbComposite& driver) {
+    UsbInterface* intf0 = GetInterface(driver, 0);
+    ASSERT_NOT_NULL(intf0);
+    EXPECT_TRUE(intf0->ContainsInterface(0));
+    EXPECT_TRUE(intf0->ContainsInterface(1));
+    EXPECT_TRUE(intf0->ContainsInterface(2));
+    EXPECT_EQ(intf0->UsbCompositeGetAdditionalDescriptorLength(), 0u);
   });
 }
 
@@ -740,6 +850,30 @@ TEST_F(AssociationCompositeTest, AccessControlAndIadClaimTest) {
     EXPECT_EQ(intf2->UsbCompositeClaimInterface(&kTestAssociation.interface2, kInterface2Len),
               ZX_ERR_ALREADY_BOUND);
   });
+
+  // Same isolation holds over FIDL composite Service: ifc-002 cannot claim IAD-owned interfaces
+  // 0 or 1, and asc-000 cannot re-claim its own IAD-owned interfaces.
+  zx::result ifc2_end =
+      driver_test_.Connect<fuchsia_hardware_usb_composite::Service::Device>("ifc-002");
+  ASSERT_OK(ifc2_end);
+  fidl::SyncClient<fuchsia_hardware_usb_composite::Composite> ifc2_client(std::move(*ifc2_end));
+  for (uint8_t iad_intf : {uint8_t{0}, uint8_t{1}}) {
+    auto res = ifc2_client->ClaimInterface({iad_intf});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_ALREADY_BOUND);
+  }
+
+  zx::result asc0_end =
+      driver_test_.Connect<fuchsia_hardware_usb_composite::Service::Device>("asc-000");
+  ASSERT_OK(asc0_end);
+  fidl::SyncClient<fuchsia_hardware_usb_composite::Composite> asc0_client(std::move(*asc0_end));
+  {
+    auto res = asc0_client->ClaimInterface({0});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_ALREADY_BOUND);
+  }
 }
 
 constexpr struct two_assoc_config_t {
@@ -1279,6 +1413,39 @@ TEST_F(MaxInterfaceIdCompositeTest, ClaimInterface255Test) {
     EXPECT_FALSE(intf255->ContainsInterface(UINT8_MAX));
   });
   WaitForInterfaceRemoved("ifc-255");
+}
+
+TEST_F(MaxInterfaceIdCompositeTest, FidlClaimInterface255Test) {
+  zx::result composite_end =
+      driver_test_.Connect<fuchsia_hardware_usb_composite::Service::Device>("ifc-000");
+  ASSERT_OK(composite_end);
+  fidl::SyncClient<fuchsia_hardware_usb_composite::Composite> client(std::move(*composite_end));
+
+  zx::result usb_end = driver_test_.Connect<fuchsia_hardware_usb::UsbService::Device>("ifc-000");
+  ASSERT_OK(usb_end);
+  fidl::SyncClient<fuchsia_hardware_usb::Usb> usb_client(std::move(*usb_end));
+
+  ASSERT_TRUE(client->ClaimInterface({UINT8_MAX}).is_ok());
+  WaitForInterfaceRemoved("ifc-255");
+
+  auto desc_res = usb_client->GetDescriptors();
+  ASSERT_TRUE(desc_res.is_ok());
+  constexpr size_t kExpectedLen =
+      sizeof(kTestMaxInterfaceId.interface0) + sizeof(kTestMaxInterfaceId.interface255);
+  ASSERT_EQ(desc_res->descriptors().size(), kExpectedLen);
+  EXPECT_BYTES_EQ(desc_res->descriptors().data(), &kTestMaxInterfaceId.interface0, kExpectedLen);
+
+  // Re-claiming UINT8_MAX fails with ZX_ERR_ALREADY_BOUND and Banjo additional descriptor length
+  // stays 0 without wraparound.
+  auto dup_res = client->ClaimInterface({UINT8_MAX});
+  ASSERT_TRUE(dup_res.is_error());
+  ASSERT_TRUE(dup_res.error_value().is_domain_error());
+  EXPECT_EQ(dup_res.error_value().domain_error(), ZX_ERR_ALREADY_BOUND);
+  driver_test_.RunInDriverContext([](UsbComposite& driver) {
+    UsbInterface* intf0 = GetInterface(driver, 0);
+    ASSERT_NOT_NULL(intf0);
+    EXPECT_EQ(intf0->UsbCompositeGetAdditionalDescriptorLength(), 0u);
+  });
 }
 
 }  // namespace usb_composite

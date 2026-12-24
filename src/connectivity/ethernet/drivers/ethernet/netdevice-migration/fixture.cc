@@ -188,6 +188,15 @@ void FakeNetworkDeviceIfc::RequestRxSpace(
   ADD_FAILURE() << "Unexpected NetworkDeviceIfc::RequestRxSpace call";
 }
 
+void FakeNetworkDeviceIfc::AttachInterfaceManagementConnector(
+    netdev::wire::NetworkDeviceIfcAttachInterfaceManagementConnectorRequest* request,
+    fdf::Arena& arena, AttachInterfaceManagementConnectorCompleter::Sync& completer) {
+  std::scoped_lock lock(lock_);
+  ++total_calls_;
+  ADD_FAILURE() << "Unexpected NetworkDeviceIfc::AttachInterfaceManagementConnector call";
+  completer.buffer(arena).ReplyError(ZX_ERR_NOT_SUPPORTED);
+}
+
 void FakeNetworkDeviceIfc::SetAddPortHandler(AddPortHandler handler) {
   std::scoped_lock lock(lock_);
   add_port_handler_ = std::move(handler);

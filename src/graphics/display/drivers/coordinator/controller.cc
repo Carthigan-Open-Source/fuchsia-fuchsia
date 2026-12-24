@@ -190,7 +190,11 @@ void Controller::AddDisplay(std::unique_ptr<AddedDisplayInfo> added_display_info
     fdf::warn("Display {} is already created; add display request ignored", display_id.value());
     return;
   }
+  DisplayInfo& inserted_display = *display_info;
   displays_.insert(std::move(display_info));
+
+  UpdateEngineVsyncEnabled(inserted_display);
+  UpdateVsyncMonitorExpectation();
 
   // TODO(https://fxbug.dev/317914671): Pass parsed display metadata to driver.
 
@@ -205,6 +209,9 @@ void Controller::RemoveDisplay(display::DisplayId removed_display_id) {
     fdf::warn("Display removal references unknown display ID: {}", removed_display_id.value());
     return;
   }
+
+  vsync_monitor_.OnDisplayRemoved(removed_display_id);
+  UpdateVsyncMonitorExpectation();
 
   // Release references to all images on the display.
   removed_display->images.clear();
@@ -287,10 +294,108 @@ void Controller::OnDisplayVsync(display::DisplayId display_id, zx::time_monotoni
   }
 }
 
+void Controller::OnDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp) {
+  ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+
+  // TODO(https://fxbug.dev/438325925): Remove the PostTask after this call
+  // is guaranteed not to block an engine driver thread.
+  zx::result<> post_task_result = display::PostTask<kDisplayTaskTargetSize>(
+      *driver_dispatcher()->async_dispatcher(),
+      [this, display_id, timestamp]() { ProcessDisplayVsync2(display_id, timestamp); });
+  if (post_task_result.is_error()) {
+    fdf::error("Failed to dispatch ProcessDisplayVsync2 task: {}", post_task_result);
+  }
+}
+
+void Controller::OnDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
+                                        display::DriverConfigStamp driver_config_stamp) {
+  ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+
+  // TODO(https://fxbug.dev/438325925): Remove the PostTask after this call
+  // is guaranteed not to block an engine driver thread.
+  zx::result<> post_task_result = display::PostTask<kDisplayTaskTargetSize>(
+      *driver_dispatcher()->async_dispatcher(),
+      [this, display_id, timestamp, driver_config_stamp]() {
+        ProcessDisplayConfigLatched(display_id, timestamp, driver_config_stamp);
+      });
+  if (post_task_result.is_error()) {
+    fdf::error("Failed to dispatch ProcessDisplayConfigLatched task: {}", post_task_result);
+  }
+}
+
+bool Controller::ComputeDesiredEngineVsyncEnabled(display::DisplayId display_id) const {
+  const Client* owner = clients_.GetClientOwningDisplays();
+  return owner != nullptr && owner->IsVsync2Enabled(display_id);
+}
+
+void Controller::UpdateEngineVsyncEnabled(DisplayInfo& display_info) {
+  ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+  if (unbinding_ || !engine_info_.has_value() || !engine_info_->is_split_vsync_supported()) {
+    return;
+  }
+
+  const bool desired = ComputeDesiredEngineVsyncEnabled(display_info.id());
+  if (desired != display_info.engine_vsync_enabled()) {
+    engine_driver_client_->SetVsyncEnabled(display_info.id(), desired);
+    display_info.SetEngineVsyncEnabled(desired);
+  }
+}
+
+void Controller::UpdateEngineVsyncEnabledForAllDisplays() {
+  ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+  if (unbinding_ || !engine_info_.has_value() || !engine_info_->is_split_vsync_supported()) {
+    return;
+  }
+
+  for (DisplayInfo& display_info : displays_) {
+    UpdateEngineVsyncEnabled(display_info);
+  }
+  UpdateVsyncMonitorExpectation();
+}
+
+void Controller::UpdateVsyncMonitorExpectation() {
+  ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+  if (displays_.is_empty() || !engine_info_.has_value()) {
+    vsync_monitor_.SetVsyncExpected(false);
+    return;
+  }
+
+  const bool expected = std::ranges::any_of(displays_, [this](const DisplayInfo& d) {
+    return !engine_info_->is_split_vsync_supported() || d.engine_vsync_enabled();
+  });
+  vsync_monitor_.SetVsyncExpected(expected);
+}
+
+void Controller::OnClientVsyncPreferencesChanged(const Client& client) {
+  ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+  if (&client == clients_.GetClientOwningDisplays()) {
+    UpdateEngineVsyncEnabledForAllDisplays();
+  }
+}
+
+void Controller::OnDisplayPowerModeChanged(display::DisplayId display_id,
+                                           display::PowerMode power_mode) {
+  ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+  if (engine_info_.has_value() && engine_info_->is_split_vsync_supported()) {
+    vsync_monitor_.OnDisplayPowerModeChanged(display_id, power_mode);
+  }
+}
+
 void Controller::ProcessDisplayVsync(display::DisplayId display_id,
                                      zx::time_monotonic timestamp_mono,
                                      display::DriverConfigStamp driver_config_stamp) {
   ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+
+  if (engine_info_->is_split_vsync_supported()) {
+    if (!warned_legacy_vsync_on_migrated_engine_) {
+      warned_legacy_vsync_on_migrated_engine_ = true;
+      fdf::warn(
+          "Ignoring legacy OnDisplayVsync from engine driver that reported "
+          "is_split_vsync_supported=true (display ID: {})",
+          display_id.value());
+    }
+    return;
+  }
 
   // TODO(b/475953032): Provide actual timestamp matching `timestamp` above.
   zx::time_boot timestamp_approximate_boot = zx::clock::get_boot();
@@ -320,6 +425,97 @@ void Controller::ProcessDisplayVsync(display::DisplayId display_id,
     RetireConfigsBefore(display_info, driver_config_stamp);
     clients_.DispatchOnDisplayConfigLatched(display_id, timestamp_mono, driver_config_stamp);
   }
+
+  clients_.DispatchOnDisplayVsync2(display_id, timestamp_mono);
+}
+
+void Controller::ProcessDisplayConfigLatched(display::DisplayId display_id,
+                                             zx::time_monotonic timestamp_mono,
+                                             display::DriverConfigStamp driver_config_stamp) {
+  ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+
+  if (!engine_info_->is_split_vsync_supported()) {
+    if (!warned_config_latched_on_legacy_engine_) {
+      warned_config_latched_on_legacy_engine_ = true;
+      fdf::warn(
+          "Ignoring OnDisplayConfigLatched from engine driver that reported "
+          "is_split_vsync_supported=false (display ID: {})",
+          display_id.value());
+    }
+    return;
+  }
+
+  TRACE_DURATION("gfx", "Display::Controller::OnDisplayConfigLatched", "display_id",
+                 display_id.value(), "config_stamp", driver_config_stamp.value());
+
+  auto displays_it = displays_.find(display_id);
+  if (!displays_it.IsValid()) {
+    fdf::error("Dropping OnDisplayConfigLatched for unknown display ID: {}", display_id.value());
+    return;
+  }
+  DisplayInfo& display_info = *displays_it;
+
+  if (driver_config_stamp <= display_info.latest_latched_driver_config_stamp()) {
+    fdf::warn(
+        "Ignoring non-advancing OnDisplayConfigLatched (display ID: {}, stamp: {}, latest: {})",
+        display_id.value(), driver_config_stamp.value(),
+        display_info.latest_latched_driver_config_stamp().value());
+    return;
+  }
+
+  display_info.SetLatestLatchedDriverConfigStamp(driver_config_stamp);
+  vsync_monitor_.OnConfigLatched(display_id, driver_config_stamp);
+  RetireConfigsBefore(display_info, driver_config_stamp);
+
+  if (!display_info.engine_vsync_enabled()) {
+    // When `engine_vsync_enabled()` is true, `ProcessDisplayVsync2()` emits the
+    // legacy VSYNC trace event instead so each hardware edge is traced once.
+    // TODO(https://fxbug.dev/589034720): Update VSYNC trace events once trace
+    // processors support split OnConfigLatched / OnVsync2 events.
+    EmitLegacyVsyncTraceEvents(display_id);
+  }
+
+  clients_.DispatchOnDisplayConfigLatched(display_id, timestamp_mono, driver_config_stamp);
+}
+
+void Controller::ProcessDisplayVsync2(display::DisplayId display_id,
+                                      zx::time_monotonic timestamp_mono) {
+  ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
+
+  if (!engine_info_->is_split_vsync_supported()) {
+    if (!warned_vsync2_on_legacy_engine_) {
+      warned_vsync2_on_legacy_engine_ = true;
+      fdf::warn(
+          "Ignoring OnDisplayVsync2 from engine driver that reported "
+          "is_split_vsync_supported=false (display ID: {})",
+          display_id.value());
+    }
+    return;
+  }
+
+  // TODO(b/475953032): Provide actual timestamp matching `timestamp_mono` above.
+  zx::time_boot timestamp_approximate_boot = zx::clock::get_boot();
+
+  TRACE_DURATION("gfx", "Display::Controller::OnDisplayVsync2", "display_id", display_id.value());
+
+  auto displays_it = displays_.find(display_id);
+  const display::DriverConfigStamp latest_latched =
+      displays_it.IsValid() ? displays_it->latest_latched_driver_config_stamp()
+                            : display::kInvalidDriverConfigStamp;
+  const std::optional<zx::duration> expected_vsync_interval =
+      displays_it.IsValid() ? displays_it->GetCommittedModeVsyncInterval() : std::nullopt;
+
+  vsync_monitor_.OnVsync(display_id, timestamp_mono, timestamp_approximate_boot, latest_latched,
+                         expected_vsync_interval);
+
+  if (!displays_it.IsValid()) {
+    fdf::error("Dropping OnDisplayVsync2 for unknown display ID: {}", display_id.value());
+    return;
+  }
+
+  // TODO(https://fxbug.dev/589034720): Update VSYNC trace events once trace
+  // processors support split OnConfigLatched / OnVsync2 events.
+  EmitLegacyVsyncTraceEvents(display_id);
 
   clients_.DispatchOnDisplayVsync2(display_id, timestamp_mono);
 }
@@ -433,6 +629,9 @@ void Controller::SubmitConfig(DisplayConfig& display_config,
 
   engine_driver_client_->SubmitConfiguration(driver_display_config, driver_layers,
                                              driver_config_stamp);
+  if (engine_info_->is_split_vsync_supported()) {
+    vsync_monitor_.OnConfigSubmitted(display_config.id(), driver_config_stamp);
+  }
 }
 
 void Controller::ImageWillBeDestroyed(display::DriverImageId driver_image_id) {
@@ -469,6 +668,7 @@ void Controller::OnClientDisconnected(Client* client) {
 
   // `ClientSet::OnClientDisconnected()` logs the client disconnection.
   clients_.OnClientDisconnected(client);
+  UpdateEngineVsyncEnabledForAllDisplays();
 }
 
 zx::result<std::span<const display::ModeAndId>> Controller::GetDisplayPreferredModes(
@@ -537,6 +737,7 @@ zx::result<> Controller::CreateClient(
     fdf::debug("Failed to connect client: {}", connect_result.status_string());
     return connect_result.take_error();
   }
+  UpdateEngineVsyncEnabledForAllDisplays();
   return zx::ok();
 }
 
@@ -706,6 +907,9 @@ zx::result<std::unique_ptr<Controller>> Controller::Create(
 zx::result<> Controller::Initialize() {
   ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
 
+  // No displays are attached yet, so start `VsyncMonitor` paused before
+  // `Initialize()` (and before `engine_info_` is populated below).
+  vsync_monitor_.SetVsyncExpected(false);
   zx::result<> vsync_monitor_init_result = vsync_monitor_.Initialize();
   if (vsync_monitor_init_result.is_error()) {
     // VsyncMonitor::Init() logged the error.
@@ -718,9 +922,13 @@ zx::result<> Controller::Initialize() {
 
   engine_info_ =
       engine_driver_client_->CompleteCoordinatorConnection(std::move(fidl_listener_client));
-  fdf::info("Engine capabilities - max layers: {}, max displays: {}, display capture: {}",
-            engine_info_->max_layer_count(), engine_info_->max_connected_display_count(),
-            engine_info_->is_capture_supported() ? "yes" : "no");
+  fdf::info(
+      "Engine capabilities - max layers: {}, max displays: {}, display capture: {}, split vsync: "
+      "{}",
+      engine_info_->max_layer_count(), engine_info_->max_connected_display_count(),
+      engine_info_->is_capture_supported() ? "yes" : "no",
+      engine_info_->is_split_vsync_supported() ? "yes" : "no");
+  root_.RecordBool("is_split_vsync_supported", engine_info_->is_split_vsync_supported());
 
   return zx::ok();
 }

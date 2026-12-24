@@ -96,6 +96,7 @@ constexpr display::EngineInfo kEngineInfo({
     .max_layer_count = 1,
     .max_connected_display_count = 1,
     .is_capture_supported = true,
+    .is_split_vsync_supported = false,
 });
 
 bool IsFormatSupported(display::PixelFormat format) {
@@ -222,6 +223,7 @@ display::EngineInfo DisplayEngine::CompleteCoordinatorConnection() {
       .max_layer_count = kEngineInfo.max_layer_count(),
       .max_connected_display_count = kEngineInfo.max_connected_display_count(),
       .is_capture_supported = structured_config_.enable_capture(),
+      .is_split_vsync_supported = kEngineInfo.is_split_vsync_supported(),
   });
 }
 

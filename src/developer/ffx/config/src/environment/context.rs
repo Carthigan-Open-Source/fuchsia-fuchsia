@@ -744,14 +744,6 @@ impl EnvironmentContext {
         }
     }
 
-    /// Returns whether we are configured to make a direct connection to the
-    /// target, rather than going through the daemon. Defaults to true. Can be
-    /// overridden by setting the config option `connectivity.direct` (e.g. with
-    /// `-c connectivity.direct=false` on the command line).
-    pub fn get_direct_connection_mode(&self) -> bool {
-        self.get(crate::keys::DIRECT_CONNECTIONS).unwrap_or(true)
-    }
-
     /// Set a specific target spec. Used in unusual circumstances (e.g. in `ffx
     /// doctor`) when we want to create an alternate context with a specific
     /// target specified. When this is None, the `target.default` option is
@@ -1192,33 +1184,6 @@ mod test {
         assert_eq!(context.get_home_dir().unwrap(), isolate_dir);
         assert_eq!(context.env_var("HOME").unwrap(), isolate_dir.to_string_lossy());
         assert!(context.is_isolated());
-    }
-
-    #[fuchsia::test]
-    fn direct_connection_mode() {
-        // Defaults to true
-        let ctx =
-            EnvironmentContext::no_context(ExecutableKind::Test, ConfigMap::new(), None, true)
-                .unwrap();
-        assert!(ctx.get_direct_connection_mode());
-
-        // True if connectivity.direct=true
-        let mut connectivity = ConfigMap::new();
-        connectivity.insert("direct".into(), true.into());
-        let mut runtime_args = ConfigMap::new();
-        runtime_args.insert("connectivity".into(), serde_json::Value::Object(connectivity));
-        let ctx =
-            EnvironmentContext::no_context(ExecutableKind::Test, runtime_args, None, true).unwrap();
-        assert!(ctx.get_direct_connection_mode());
-
-        // False if connectivity.direct=false
-        let mut connectivity = ConfigMap::new();
-        connectivity.insert("direct".into(), false.into());
-        let mut runtime_args = ConfigMap::new();
-        runtime_args.insert("connectivity".into(), serde_json::Value::Object(connectivity));
-        let ctx =
-            EnvironmentContext::no_context(ExecutableKind::Test, runtime_args, None, true).unwrap();
-        assert!(!ctx.get_direct_connection_mode());
     }
 
     #[fuchsia::test]

@@ -2340,28 +2340,6 @@ impl FsNode {
         self.check_sticky_bit(current_task, child, &parent_info)
     }
 
-    /// Runs the unlink/rmdir LSM hook, removes `child` named `name` from this directory via
-    /// [`FsNodeOps::unlink`], and updates `self`'s timestamps.
-    ///
-    /// Callers must hold a mount write guard from [`MountInfo::try_add_writer`], have passed
-    /// [`Self::check_unlink_access`], have validated the entry type against the requested
-    /// [`UnlinkKind`], and have verified that `child`'s directory entry is not a mountpoint.
-    pub(super) fn unlink_checked(
-        &self,
-        current_task: &CurrentTask,
-        name: &FsStr,
-        child: &FsNodeHandle,
-    ) -> Result<(), Errno> {
-        if child.is_dir() {
-            security::check_fs_node_rmdir_access(current_task, self, child, name)?;
-        } else {
-            security::check_fs_node_unlink_access(current_task, self, child, name)?;
-        }
-        self.ops().unlink(self, current_task, name, child)?;
-        self.update_ctime_mtime();
-        Ok(())
-    }
-
     /// Acquires a [`FileWriteGuardMode`] reservation on this node for the lifetime of the returned
     /// [`FileWriteGuardRef`].
     ///

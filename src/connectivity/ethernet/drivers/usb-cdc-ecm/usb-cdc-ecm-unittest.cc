@@ -3031,12 +3031,9 @@ TEST_F(UsbCdcEcmDriverTest, WriteCompleteDrainsPendingTxOnRecoverableStatuses) {
     EXPECT_EQ(QueuedCount(kTestTxEpAddr), 0u);
   };
 
-  // Healthy ZX_OK and transient non-reset errors drain pending_tx_queue_ without resetting the TX
-  // endpoint or incrementing tx_endpoint_delay_.
-  for (zx_status_t tx_status : {ZX_OK, ZX_ERR_IO, ZX_ERR_TIMED_OUT, ZX_ERR_NO_MEMORY}) {
-    ASSERT_NO_FATAL_FAILURE(
-        verify_drains(tx_status, /*expected_resets=*/0u, /*expected_delay=*/0u));
-  }
+  // Healthy ZX_OK drains pending_tx_queue_ without resetting the TX endpoint
+  // or incrementing tx_endpoint_delay_.
+  ASSERT_NO_FATAL_FAILURE(verify_drains(ZX_OK, /*expected_resets=*/0u, /*expected_delay=*/0u));
 
   // ZX_ERR_INVALID_ARGS from ResetEndpoint (non-stalled endpoint on xHCI) is treated as OK and
   // allows pending TX frames to continue draining on both IO_REFUSED and IO_INVALID.
@@ -3045,6 +3042,240 @@ TEST_F(UsbCdcEcmDriverTest, WriteCompleteDrainsPendingTxOnRecoverableStatuses) {
       verify_drains(ZX_ERR_IO_REFUSED, /*expected_resets=*/1u, /*expected_delay=*/0u));
   ASSERT_NO_FATAL_FAILURE(
       verify_drains(ZX_ERR_IO_INVALID, /*expected_resets=*/2u, /*expected_delay=*/10u));
+}
+
+TEST_F(UsbCdcEcmDriverTest, WriteCompleteAbortsPendingTxOnTransientErrors) {
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test().driver();
+  ethernet_info_t info = {};
+  ASSERT_NO_FATAL_FAILURE(StartNoOpEthernet(drv, &info));
+
+  const uint8_t payload[64] = {1, 2, 3, 4};
+  TestTxFrame frame1, frame2, frame2b, frame_empty, frame3;
+  auto stop_eth = fit::defer([&] { drv->EthernetImplStop(); });
+
+  // Unrecovered transient TX errors abort the entire queued backlog with
+  // ZX_ERR_UNAVAILABLE without latching tx_aborted_, so later QueueTx() calls
+  // still submit cleanly.
+  for (zx_status_t transient_err :
+       {ZX_ERR_IO, ZX_ERR_NO_MEMORY, ZX_ERR_TIMED_OUT, ZX_ERR_IO_MISSED_DEADLINE}) {
+    SCOPED_TRACE(zx_status_get_string(transient_err));
+    ASSERT_NO_FATAL_FAILURE(
+        QueueTestTxFrame(drv, info.netbuf_size, &frame1, payload, sizeof(payload)));
+    ASSERT_NO_FATAL_FAILURE(
+        QueueTestTxFrame(drv, info.netbuf_size, &frame2, payload, sizeof(payload)));
+    ASSERT_NO_FATAL_FAILURE(
+        QueueTestTxFrame(drv, info.netbuf_size, &frame2b, payload, sizeof(payload)));
+    ASSERT_TRUE(frame1.status.has_value());
+    EXPECT_OK(frame1.status.value());
+    EXPECT_FALSE(frame2.status.has_value());
+    EXPECT_FALSE(frame2b.status.has_value());
+    RunUntilEvent(driver_test(), [&] { return QueuedCount(kTestTxEpAddr) == 1u; });
+
+    ASSERT_TRUE(CompleteNext(kTestTxEpAddr, transient_err));
+    RunUntilEvent(driver_test(),
+                  [&] { return frame2.status.has_value() && frame2b.status.has_value(); });
+    FlushDriverAndEnv(driver_test());
+
+    EXPECT_EQ(ResetEndpointCount(kTestTxEpAddr), 0u);
+    EXPECT_EQ(drv->tx_endpoint_delay_for_testing(), 0u);
+    ASSERT_TRUE(frame2.status.has_value());
+    EXPECT_STATUS(frame2.status.value(), ZX_ERR_UNAVAILABLE);
+    ASSERT_TRUE(frame2b.status.has_value());
+    EXPECT_STATUS(frame2b.status.value(), ZX_ERR_UNAVAILABLE);
+    EXPECT_EQ(QueuedCount(kTestTxEpAddr), 0u);
+
+    // A transient error with an empty pending queue leaves tx_aborted_ clear.
+    ASSERT_NO_FATAL_FAILURE(
+        QueueTestTxFrame(drv, info.netbuf_size, &frame_empty, payload, sizeof(payload)));
+    ASSERT_TRUE(frame_empty.status.has_value());
+    EXPECT_OK(frame_empty.status.value());
+    RunUntilEvent(driver_test(), [&] { return QueuedCount(kTestTxEpAddr) == 1u; });
+    ASSERT_TRUE(CompleteNext(kTestTxEpAddr, transient_err));
+    FlushDriverAndEnv(driver_test());
+    EXPECT_EQ(ResetEndpointCount(kTestTxEpAddr), 0u);
+    EXPECT_EQ(drv->tx_endpoint_delay_for_testing(), 0u);
+    EXPECT_EQ(QueuedCount(kTestTxEpAddr), 0u);
+
+    // Subsequent EthernetImplQueueTx() calls still succeed.
+    ASSERT_NO_FATAL_FAILURE(
+        QueueTestTxFrame(drv, info.netbuf_size, &frame3, payload, sizeof(payload)));
+    ASSERT_TRUE(frame3.status.has_value());
+    EXPECT_OK(frame3.status.value());
+    RunUntilEvent(driver_test(), [&] { return QueuedCount(kTestTxEpAddr) == 1u; });
+    ASSERT_TRUE(CompleteNext(kTestTxEpAddr, ZX_OK, sizeof(payload)));
+    FlushDriverAndEnv(driver_test());
+    EXPECT_EQ(QueuedCount(kTestTxEpAddr), 0u);
+  }
+}
+
+TEST_F(UsbCdcEcmDriverTest, WriteCompleteTransientAbortAllowsReentrantQueueTx) {
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test().driver();
+  ethernet_info_t info = {};
+  ASSERT_NO_FATAL_FAILURE(StartNoOpEthernet(drv, &info));
+
+  const uint8_t payload[64] = {5, 6, 7, 8};
+  TestTxFrame frame1, frame2, frame2b, frame_reentrant;
+  struct ReentrantCtx {
+    usb_cdc_ecm::UsbCdcEcm* drv;
+    size_t netbuf_size;
+    const uint8_t* payload;
+    size_t payload_len;
+    TestTxFrame* frame2;
+    TestTxFrame* frame_reentrant;
+  } ctx = {
+      .drv = drv,
+      .netbuf_size = info.netbuf_size,
+      .payload = payload,
+      .payload_len = sizeof(payload),
+      .frame2 = &frame2,
+      .frame_reentrant = &frame_reentrant,
+  };
+  auto stop_eth = fit::defer([&] { drv->EthernetImplStop(); });
+  auto reentrant_cb = [](void* cookie, zx_status_t status, ethernet_netbuf_t*) {
+    auto* c = static_cast<ReentrantCtx*>(cookie);
+    c->frame2->status = status;
+    QueueTestTxFrame(c->drv, c->netbuf_size, c->frame_reentrant, c->payload, c->payload_len);
+  };
+
+  ASSERT_NO_FATAL_FAILURE(
+      QueueTestTxFrame(drv, info.netbuf_size, &frame1, payload, sizeof(payload)));
+  ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(drv, info.netbuf_size, &frame2, payload, sizeof(payload),
+                                           reentrant_cb, &ctx));
+  ASSERT_NO_FATAL_FAILURE(
+      QueueTestTxFrame(drv, info.netbuf_size, &frame2b, payload, sizeof(payload)));
+  ASSERT_TRUE(frame1.status.has_value());
+  EXPECT_OK(frame1.status.value());
+  EXPECT_FALSE(frame2.status.has_value());
+  EXPECT_FALSE(frame2b.status.has_value());
+  RunUntilEvent(driver_test(), [&] { return QueuedCount(kTestTxEpAddr) == 1u; });
+
+  ASSERT_TRUE(CompleteNext(kTestTxEpAddr, ZX_ERR_IO));
+  RunUntilEvent(driver_test(), [&] {
+    return frame2.status.has_value() && frame2b.status.has_value() &&
+           frame_reentrant.status.has_value() && QueuedCount(kTestTxEpAddr) == 1u;
+  });
+
+  EXPECT_EQ(ResetEndpointCount(kTestTxEpAddr), 0u);
+  EXPECT_EQ(drv->tx_endpoint_delay_for_testing(), 0u);
+  ASSERT_TRUE(frame2.status.has_value());
+  EXPECT_STATUS(frame2.status.value(), ZX_ERR_UNAVAILABLE);
+  ASSERT_TRUE(frame2b.status.has_value());
+  EXPECT_STATUS(frame2b.status.value(), ZX_ERR_UNAVAILABLE);
+  ASSERT_TRUE(frame_reentrant.status.has_value());
+  EXPECT_OK(frame_reentrant.status.value());
+  ASSERT_TRUE(CompleteNext(kTestTxEpAddr, ZX_OK, sizeof(payload)));
+  FlushDriverAndEnv(driver_test());
+  EXPECT_EQ(QueuedCount(kTestTxEpAddr), 0u);
+}
+
+TEST_F(UsbCdcEcmDriverTest, WriteCompleteTransientAbortBlocksEthernetImplStop) {
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test().driver();
+  ethernet_info_t info = {};
+  ASSERT_NO_FATAL_FAILURE(StartNoOpEthernet(drv, &info));
+
+  const uint8_t payload[64] = {9, 10, 11, 12};
+  TestTxFrame frame1, frame2, frame2b, probe;
+  struct StopWaitCtx {
+    usb_cdc_ecm::UsbCdcEcm* drv;
+    size_t netbuf_size;
+    const uint8_t* payload;
+    size_t payload_len;
+    TestTxFrame* frame2;
+    TestTxFrame* probe;
+    bool armed{false};
+    bool stop_entered{false};
+    bool stop_done_in_cb{true};
+    zx_status_t start_status{ZX_ERR_INTERNAL};
+    std::atomic<bool> stop_done{false};
+    sync_completion_t stop_finished;
+    std::thread stop_thread;
+  } ctx = {
+      .drv = drv,
+      .netbuf_size = info.netbuf_size,
+      .payload = payload,
+      .payload_len = sizeof(payload),
+      .frame2 = &frame2,
+      .probe = &probe,
+  };
+  // Declare join_stop_thread before stop_eth so it unwinds after stop_eth.
+  auto join_stop_thread = fit::defer([&] {
+    if (ctx.stop_thread.joinable()) {
+      ctx.stop_thread.join();
+    }
+  });
+  auto stop_eth = fit::defer([&] {
+    ctx.armed = false;
+    drv->EthernetImplStop();
+  });
+
+  auto blocking_abort_cb = [](void* cookie, zx_status_t status, ethernet_netbuf_t*) {
+    auto* c = static_cast<StopWaitCtx*>(cookie);
+    c->frame2->status = status;
+    if (!c->armed) {
+      return;
+    }
+    c->stop_thread = std::thread([c] {
+      c->drv->EthernetImplStop();
+      c->stop_done.store(true, std::memory_order_release);
+      sync_completion_signal(&c->stop_finished);
+    });
+
+    // Wait until EthernetImplStop() clears ethernet_ifc_.ops (using
+    // EthernetImplStart(), which only takes ethernet_mutex_, to avoid queuing
+    // traffic while tx_aborted_ is false), then submit one probe frame to
+    // acquire/release mutex_ after Stop enters Wait(&mutex_).
+    ethernet_ifc_protocol_t ifc = NoOpEthernetIfc();
+    zx_status_t start_status = ZX_ERR_ALREADY_BOUND;
+    while ((start_status = c->drv->EthernetImplStart(&ifc)) == ZX_ERR_ALREADY_BOUND) {
+      std::this_thread::yield();
+    }
+    c->start_status = start_status;
+    if (start_status != ZX_OK) {
+      return;
+    }
+    QueueTestTxFrame(c->drv, c->netbuf_size, c->probe, c->payload, c->payload_len);
+    for (int i = 0; i < 64 && !c->stop_done.load(std::memory_order_acquire); ++i) {
+      std::this_thread::yield();
+    }
+    c->stop_entered = true;
+    c->stop_done_in_cb = c->stop_done.load(std::memory_order_acquire);
+  };
+
+  ASSERT_NO_FATAL_FAILURE(
+      QueueTestTxFrame(drv, info.netbuf_size, &frame1, payload, sizeof(payload)));
+  ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(drv, info.netbuf_size, &frame2, payload, sizeof(payload),
+                                           blocking_abort_cb, &ctx));
+  ASSERT_NO_FATAL_FAILURE(
+      QueueTestTxFrame(drv, info.netbuf_size, &frame2b, payload, sizeof(payload)));
+  ASSERT_TRUE(frame1.status.has_value());
+  EXPECT_OK(frame1.status.value());
+  EXPECT_FALSE(frame2.status.has_value());
+  EXPECT_FALSE(frame2b.status.has_value());
+  RunUntilEvent(driver_test(), [&] { return QueuedCount(kTestTxEpAddr) == 1u; });
+
+  ctx.armed = true;
+  ASSERT_TRUE(CompleteNext(kTestTxEpAddr, ZX_ERR_IO));
+  RunUntilEvent(driver_test(),
+                [&] { return frame2.status.has_value() && frame2b.status.has_value(); });
+
+  ASSERT_TRUE(ctx.stop_thread.joinable());
+  ASSERT_OK(sync_completion_wait(&ctx.stop_finished, ZX_TIME_INFINITE));
+  ctx.stop_thread.join();
+
+  EXPECT_OK(ctx.start_status);
+  EXPECT_TRUE(ctx.stop_entered);
+  EXPECT_FALSE(ctx.stop_done_in_cb);
+  EXPECT_TRUE(ctx.stop_done.load(std::memory_order_acquire));
+  ASSERT_TRUE(frame2.status.has_value());
+  EXPECT_STATUS(frame2.status.value(), ZX_ERR_UNAVAILABLE);
+  ASSERT_TRUE(frame2b.status.has_value());
+  EXPECT_STATUS(frame2b.status.value(), ZX_ERR_UNAVAILABLE);
+  ASSERT_TRUE(probe.status.has_value());
+  ASSERT_OK(probe.status.value());
+  RunUntilEvent(driver_test(), [&] { return QueuedCount(kTestTxEpAddr) == 1u; });
+  ASSERT_TRUE(CompleteNext(kTestTxEpAddr, ZX_OK, sizeof(payload)));
+  FlushDriverAndEnv(driver_test());
+  EXPECT_EQ(QueuedCount(kTestTxEpAddr), 0u);
 }
 
 // Compact RAII harness for isolated TX lifecycle tests using ForegroundDriverTest; tears down
@@ -3309,6 +3540,278 @@ TEST(UsbCdcEcmStartTest, WriteCompleteBatchCoalescesResetsAndHonorsTerminalError
                                              payload, sizeof(payload)));
     ASSERT_TRUE(frame_after.status.has_value());
     EXPECT_STATUS(frame_after.status.value(), ZX_ERR_UNAVAILABLE);
+
+    ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
+  }
+}
+
+// kMaxTxBufferSize (32768) / 1500 == 21 requests.
+constexpr size_t kMtu1500TxPoolSize = 32768 / 1500;
+
+// Fills the 21-slot TX pool at mtu == 1500 and queues each entry in
+// |pending_frames| into pending_tx_queue_. Callers must wrap in
+// ASSERT_NO_FATAL_FAILURE.
+void FillTxPoolAndQueuePending(TxTestHarness& harness, const uint8_t* payload, size_t payload_len,
+                               std::vector<TestTxFrame>* in_flight_frames,
+                               std::initializer_list<TestTxFrame*> pending_frames) {
+  ASSERT_EQ(harness.info.mtu, 1500u);
+  in_flight_frames->resize(kMtu1500TxPoolSize);
+  for (TestTxFrame& frame : *in_flight_frames) {
+    ASSERT_NO_FATAL_FAILURE(
+        QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame, payload, payload_len));
+    ASSERT_TRUE(frame.status.has_value());
+    EXPECT_OK(frame.status.value());
+  }
+  for (TestTxFrame* pending : pending_frames) {
+    ASSERT_NO_FATAL_FAILURE(
+        QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, pending, payload, payload_len));
+    EXPECT_FALSE(pending->status.has_value());
+  }
+  RunUntilEvent(harness.driver_test, [&] { return harness.QueuedTx() == kMtu1500TxPoolSize; });
+}
+
+TEST(UsbCdcEcmStartTest, WriteCompleteBatchTransientWithOkAbortsPendingTx) {
+  const uint8_t payload[64] = {1, 2, 3, 4};
+  for (const auto& [first, second] : {
+           std::pair{ZX_ERR_IO, ZX_OK},
+           std::pair{ZX_OK, ZX_ERR_NO_MEMORY},
+       }) {
+    SCOPED_TRACE(std::string(zx_status_get_string(first)) + ", " + zx_status_get_string(second));
+    std::vector<TestTxFrame> in_flight_frames;
+    TestTxFrame frame_pending, frame_pending2, frame_after;
+
+    TxTestHarness harness(/*mtu=*/1500);
+    ASSERT_NO_FATAL_FAILURE(harness.Start());
+    ASSERT_NO_FATAL_FAILURE(FillTxPoolAndQueuePending(
+        harness, payload, sizeof(payload), &in_flight_frames, {&frame_pending, &frame_pending2}));
+
+    ASSERT_TRUE(harness.CompleteTxBatch({
+        CompletionSpec::Status(first),
+        CompletionSpec::Status(second),
+    }));
+    RunUntilEvent(harness.driver_test, [&] {
+      return frame_pending.status.has_value() && frame_pending2.status.has_value();
+    });
+    FlushDriverAndEnv(harness.driver_test);
+
+    EXPECT_EQ(harness.ResetTxCount(), 0u);
+    EXPECT_EQ(harness.drv()->tx_endpoint_delay_for_testing(), 0u);
+    ASSERT_TRUE(frame_pending.status.has_value());
+    EXPECT_STATUS(frame_pending.status.value(), ZX_ERR_UNAVAILABLE);
+    ASSERT_TRUE(frame_pending2.status.has_value());
+    EXPECT_STATUS(frame_pending2.status.value(), ZX_ERR_UNAVAILABLE);
+    EXPECT_EQ(harness.QueuedTx(), kMtu1500TxPoolSize - 2u);
+
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_after,
+                                             payload, sizeof(payload)));
+    ASSERT_TRUE(frame_after.status.has_value());
+    EXPECT_OK(frame_after.status.value());
+    RunUntilEvent(harness.driver_test,
+                  [&] { return harness.QueuedTx() == kMtu1500TxPoolSize - 1u; });
+
+    ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
+  }
+}
+
+TEST(UsbCdcEcmStartTest, WriteCompleteBatchTransientWithResetAbortsPriorPendingTx) {
+  struct MixedResetCase {
+    zx_status_t reset_err;
+    zx_status_t transient_err;
+    zx_status_t reset_status;
+    uint64_t expected_delay;
+    bool expect_recovered;
+  };
+  const uint8_t payload[64] = {1, 2, 3, 4};
+  for (const MixedResetCase& tc : {
+           MixedResetCase{
+               .reset_err = ZX_ERR_IO_REFUSED,
+               .transient_err = ZX_ERR_IO,
+               .reset_status = ZX_OK,
+               .expected_delay = 0u,
+               .expect_recovered = true,
+           },
+           MixedResetCase{
+               .reset_err = ZX_ERR_IO_REFUSED,
+               .transient_err = ZX_ERR_IO,
+               .reset_status = ZX_ERR_INVALID_ARGS,
+               .expected_delay = 0u,
+               .expect_recovered = true,
+           },
+           MixedResetCase{
+               .reset_err = ZX_ERR_IO_INVALID,
+               .transient_err = ZX_ERR_NO_MEMORY,
+               .reset_status = ZX_OK,
+               .expected_delay = 10u,
+               .expect_recovered = true,
+           },
+           MixedResetCase{
+               .reset_err = ZX_ERR_IO_INVALID,
+               .transient_err = ZX_ERR_NO_MEMORY,
+               .reset_status = ZX_ERR_INVALID_ARGS,
+               .expected_delay = 10u,
+               .expect_recovered = true,
+           },
+           MixedResetCase{
+               .reset_err = ZX_ERR_IO_REFUSED,
+               .transient_err = ZX_ERR_IO,
+               .reset_status = ZX_ERR_IO,
+               .expected_delay = 0u,
+               .expect_recovered = false,
+           },
+           MixedResetCase{
+               .reset_err = ZX_ERR_IO_INVALID,
+               .transient_err = ZX_ERR_NO_MEMORY,
+               .reset_status = ZX_ERR_IO,
+               .expected_delay = 10u,
+               .expect_recovered = false,
+           },
+       }) {
+    for (bool transient_first : {false, true}) {
+      const zx_status_t first = transient_first ? tc.transient_err : tc.reset_err;
+      const zx_status_t second = transient_first ? tc.reset_err : tc.transient_err;
+      SCOPED_TRACE(std::string(zx_status_get_string(first)) + " + " + zx_status_get_string(second) +
+                   " / reset " + zx_status_get_string(tc.reset_status));
+      std::vector<TestTxFrame> in_flight_frames;
+      TestTxFrame frame_before, frame_before2, frame_reentrant, frame_during, frame_after;
+      bool reentrant_held_during_abort = false;
+      bool prior_aborted_before_reset = false;
+      bool queued_while_resetting = false;
+      struct ReentrantCtx {
+        usb_cdc_ecm::UsbCdcEcm* drv;
+        size_t netbuf_size;
+        const uint8_t* payload;
+        size_t payload_len;
+        TestTxFrame* frame_before;
+        TestTxFrame* frame_reentrant;
+        bool* reentrant_held_during_abort;
+      } ctx = {
+          .drv = nullptr,
+          .netbuf_size = 0,
+          .payload = payload,
+          .payload_len = sizeof(payload),
+          .frame_before = &frame_before,
+          .frame_reentrant = &frame_reentrant,
+          .reentrant_held_during_abort = &reentrant_held_during_abort,
+      };
+
+      TxTestHarness harness(/*mtu=*/1500);
+      ASSERT_NO_FATAL_FAILURE(harness.Start());
+      ctx.drv = harness.drv();
+      ctx.netbuf_size = harness.info.netbuf_size;
+      harness.SetResetEndpointStatus(tc.reset_status);
+
+      ASSERT_NO_FATAL_FAILURE(
+          FillTxPoolAndQueuePending(harness, payload, sizeof(payload), &in_flight_frames, {}));
+      auto reentrant_cb = [](void* cookie, zx_status_t status, ethernet_netbuf_t*) {
+        auto* c = static_cast<ReentrantCtx*>(cookie);
+        c->frame_before->status = status;
+        QueueTestTxFrame(c->drv, c->netbuf_size, c->frame_reentrant, c->payload, c->payload_len);
+        *c->reentrant_held_during_abort = !c->frame_reentrant->status.has_value();
+      };
+      ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size,
+                                               &frame_before, payload, sizeof(payload),
+                                               reentrant_cb, &ctx));
+      ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size,
+                                               &frame_before2, payload, sizeof(payload)));
+      EXPECT_FALSE(frame_before.status.has_value());
+      EXPECT_FALSE(frame_before2.status.has_value());
+
+      harness.SetOnResetEndpoint([&](uint8_t ep_addr) {
+        if (ep_addr != kTestTxEpAddr) {
+          return;
+        }
+        prior_aborted_before_reset = frame_before.status.has_value() &&
+                                     frame_before.status.value() == ZX_ERR_UNAVAILABLE &&
+                                     frame_before2.status.has_value() &&
+                                     frame_before2.status.value() == ZX_ERR_UNAVAILABLE &&
+                                     !frame_reentrant.status.has_value();
+        QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_during, payload,
+                         sizeof(payload));
+        queued_while_resetting = !frame_during.status.has_value();
+      });
+
+      ASSERT_TRUE(harness.CompleteTxBatch({
+          CompletionSpec::Status(first),
+          CompletionSpec::Status(second),
+      }));
+      RunUntilEvent(harness.driver_test, [&] {
+        return frame_reentrant.status.has_value() && frame_during.status.has_value();
+      });
+      FlushDriverAndEnv(harness.driver_test);
+      harness.ClearResetHook();
+
+      EXPECT_TRUE(reentrant_held_during_abort);
+      EXPECT_TRUE(prior_aborted_before_reset);
+      EXPECT_TRUE(queued_while_resetting);
+      EXPECT_EQ(harness.ResetTxCount(), 1u);
+      EXPECT_EQ(harness.drv()->tx_endpoint_delay_for_testing(), tc.expected_delay);
+
+      ASSERT_TRUE(frame_reentrant.status.has_value());
+      ASSERT_TRUE(frame_during.status.has_value());
+      if (tc.expect_recovered) {
+        ASSERT_OK(frame_reentrant.status.value());
+        ASSERT_OK(frame_during.status.value());
+        RunUntilEvent(harness.driver_test,
+                      [&] { return harness.QueuedTx() == kMtu1500TxPoolSize; });
+        ASSERT_TRUE(harness.CompleteNextTx(ZX_OK, sizeof(payload)));
+        FlushDriverAndEnv(harness.driver_test);
+        ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size,
+                                                 &frame_after, payload, sizeof(payload)));
+        ASSERT_TRUE(frame_after.status.has_value());
+        EXPECT_OK(frame_after.status.value());
+        RunUntilEvent(harness.driver_test,
+                      [&] { return harness.QueuedTx() == kMtu1500TxPoolSize; });
+      } else {
+        EXPECT_STATUS(frame_reentrant.status.value(), ZX_ERR_UNAVAILABLE);
+        EXPECT_STATUS(frame_during.status.value(), ZX_ERR_UNAVAILABLE);
+        EXPECT_EQ(harness.QueuedTx(), kMtu1500TxPoolSize - 2u);
+        ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size,
+                                                 &frame_after, payload, sizeof(payload)));
+        ASSERT_TRUE(frame_after.status.has_value());
+        EXPECT_STATUS(frame_after.status.value(), ZX_ERR_UNAVAILABLE);
+        EXPECT_EQ(harness.QueuedTx(), kMtu1500TxPoolSize - 2u);
+      }
+
+      ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
+    }
+  }
+}
+
+TEST(UsbCdcEcmStartTest, WriteCompleteBatchTransientWithTerminalLatchesAbort) {
+  const uint8_t payload[64] = {1, 2, 3, 4};
+  for (const auto& [first, second] : {
+           std::pair{ZX_ERR_IO, ZX_ERR_IO_NOT_PRESENT},
+           std::pair{ZX_ERR_IO_NOT_PRESENT, ZX_ERR_IO},
+           std::pair{ZX_ERR_NO_MEMORY, ZX_ERR_INVALID_ARGS},
+           std::pair{ZX_ERR_INVALID_ARGS, ZX_ERR_NO_MEMORY},
+       }) {
+    SCOPED_TRACE(std::string(zx_status_get_string(first)) + ", " + zx_status_get_string(second));
+    std::vector<TestTxFrame> in_flight_frames;
+    TestTxFrame frame_pending, frame_after;
+
+    TxTestHarness harness(/*mtu=*/1500);
+    ASSERT_NO_FATAL_FAILURE(harness.Start());
+    ASSERT_NO_FATAL_FAILURE(FillTxPoolAndQueuePending(harness, payload, sizeof(payload),
+                                                      &in_flight_frames, {&frame_pending}));
+
+    ASSERT_TRUE(harness.CompleteTxBatch({
+        CompletionSpec::Status(first),
+        CompletionSpec::Status(second),
+    }));
+    RunUntilEvent(harness.driver_test, [&] { return frame_pending.status.has_value(); });
+    FlushDriverAndEnv(harness.driver_test);
+
+    EXPECT_EQ(harness.ResetTxCount(), 0u);
+    EXPECT_EQ(harness.drv()->tx_endpoint_delay_for_testing(), 0u);
+    ASSERT_TRUE(frame_pending.status.has_value());
+    EXPECT_STATUS(frame_pending.status.value(), ZX_ERR_UNAVAILABLE);
+    EXPECT_EQ(harness.QueuedTx(), kMtu1500TxPoolSize - 2u);
+
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_after,
+                                             payload, sizeof(payload)));
+    ASSERT_TRUE(frame_after.status.has_value());
+    EXPECT_STATUS(frame_after.status.value(), ZX_ERR_UNAVAILABLE);
+    EXPECT_EQ(harness.QueuedTx(), kMtu1500TxPoolSize - 2u);
 
     ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
   }

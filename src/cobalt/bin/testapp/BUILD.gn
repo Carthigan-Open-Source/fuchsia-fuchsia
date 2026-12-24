@@ -24,6 +24,7 @@ cc_test_executable("cobalt_key_rotation_test") {
   ]
 
   deps = [
+    ":internal_metrics_registry_cc",
     ":testapp_metrics_registry_cc",
     "//sdk/fidl/fuchsia.cobalt:fuchsia.cobalt_hlcpp",
     "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_hlcpp",
@@ -97,6 +98,7 @@ metrics_registry("prober_metrics_registry") {
 
 metrics_registry("internal_metrics_registry") {
   customer_id = 2147483647
+  features = [ "testing" ]
   generate_cc = true
   namespace = "cobalt_internal_registry"
   project_id = 205836624

@@ -493,3 +493,87 @@ func TestBuilder_Assemble_PlaceholderBugs(t *testing.T) {
 		}
 	})
 }
+
+func TestBuilder_Assemble_StrictJSONAndConfigsScoping(t *testing.T) {
+	scaffold := func(t *testing.T, relPath, content string) error {
+		t.Helper()
+		fuchsiaDir := t.TempDir()
+		seedConfig := filepath.Join(fuchsiaDir, "tools", "check-licenses", "config.json")
+		if err := os.MkdirAll(filepath.Dir(seedConfig), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(seedConfig, []byte(`{"includes": ["tools/check-licenses/assets"]}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		fullPath := filepath.Join(fuchsiaDir, relPath)
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fullPath, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return NewBuilder(fuchsiaDir).Assemble()
+	}
+
+	rejectedCases := []struct {
+		name    string
+		relPath string
+		content string
+		wantErr string
+	}{
+		{
+			name:    "unknown top-level key",
+			relPath: "tools/check-licenses/assets/configs/skips/default.json",
+			content: `{"paths": ["out"]}`,
+			wantErr: `unknown field "paths"`,
+		},
+		{
+			name:    "unknown nested skip entry key",
+			relPath: "tools/check-licenses/assets/configs/skips/default.json",
+			content: `{"skips": [{"paths": ["out"], "skip_anywhere": true}]}`,
+			wantErr: `unknown field "skip_anywhere"`,
+		},
+		{
+			name:    "unknown nested allowlist entry key",
+			relPath: "tools/check-licenses/assets/configs/allowed_licenses/Restricted/GPL-2.0/foo.json",
+			content: `{"allowed_licenses": {"GPL-2.0": [{"bug": "123", "paths": ["third_party/foo"], "extra": true}]}}`,
+			wantErr: `unknown field "extra"`,
+		},
+		{
+			name:    "trailing JSON object",
+			relPath: "tools/check-licenses/assets/configs/skips/default.json",
+			content: `{"skips": [{"paths": ["out"]}]} {"skips": []}`,
+			wantErr: "trailing JSON data",
+		},
+		{
+			name:    "trailing invalid token",
+			relPath: "tools/check-licenses/assets/configs/skips/default.json",
+			content: `{"skips": [{"paths": ["out"]}]} trailing`,
+			wantErr: "failed to parse config file",
+		},
+	}
+
+	for _, tc := range rejectedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := scaffold(t, tc.relPath, tc.content)
+			if err == nil {
+				t.Fatalf("Assemble() expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Assemble() error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("non-configs JSON under assets ignored", func(t *testing.T) {
+		for _, relPath := range []string{
+			"tools/check-licenses/assets/shac/allowlist.json",
+			"tools/check-licenses/assets/metadata.json",
+		} {
+			err := scaffold(t, relPath, `{"ignored_prefixes": ["foo"], "not_a_config_field": 123}`)
+			if err != nil {
+				t.Errorf("Assemble() unexpectedly parsed non-configs JSON %q: %v", relPath, err)
+			}
+		}
+	})
+}

@@ -33,7 +33,7 @@ rustc_binary(
         "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
         "//sdk/rust/zx",
         "//src/lib/diagnostics/inspect/runtime/rust",
-        "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",  # @bazel2gn:path_overwrite://src/lib/diagnostics/inspect/rust
+        "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
@@ -84,8 +84,6 @@ fx_package(
 rustc_test(
     name = "bin_test",
     crate = ":bin",
-    crate_name = "fake_hrtimer_rust_bin_test",
-    edition = "2024",
 )
 
 fx_unittest_package(

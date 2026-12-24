@@ -2,10 +2,14 @@
 # proto-message: Metadata
 # https://fuchsia.dev/fuchsia-src/development/source_code/metadata
 
+name: "check-licenses"
+description: "Repository-wide open-source license discovery, classification, compliance validation, and notice/SPDX generation tool."
+url: "https://fuchsia.googlesource.com/fuchsia/+/HEAD/tools/check-licenses/README.md"
+
 last_reviewed_date: {
-  year: 2023
-  month: 4
-  day: 17
+  year: 2026
+  month: 12
+  day: 22
 }
 
 trackers: {

@@ -91,6 +91,13 @@ class FakeNetDevice : public fdf::WireServer<fuchsia_hardware_network_driver::Ne
       fdf::Arena& arena, RequestRxSpaceCompleter::Sync& completer) override {
     FAIL() << "Not supported by the FakeNetDevice";
   }
+  void AttachInterfaceManagementConnector(
+      fuchsia_hardware_network_driver::wire::
+          NetworkDeviceIfcAttachInterfaceManagementConnectorRequest* request,
+      fdf::Arena& arena, AttachInterfaceManagementConnectorCompleter::Sync& completer) override {
+    ADD_FAILURE() << "Not supported by the FakeNetDevice";
+    completer.buffer(arena).Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
 
   std::vector<std::vector<fuchsia_hardware_network_driver::wire::TxResult>> tx_batches_;
   std::vector<std::vector<fuchsia_hardware_network_driver::wire::RxBufferPart>> rx_batches_;

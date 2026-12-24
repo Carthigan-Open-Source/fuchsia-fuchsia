@@ -16,6 +16,7 @@ _BOOTFS_TESTS = [
     "//src/devices/board/lib/smbios:smbios-bootfs-test",
     "//src/devices/tests/devcoordinator-namespace:devcoordinator-namespace-bootfs-test",
     "//src/devices/usb/tests/usb:usb-bootfs-test",
+    "//src/lib/elf-search/test:elf-search-bootfs-test",
     "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v1",
     "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v2",
     "//src/zircon/tests/entropy:entropy-bootfs-test",
@@ -31,6 +32,7 @@ _BOOTFS_TESTS = [
     "//zircon/system/ulib/trace-reader/test:trace-reader-test-bootfs-test",
     "//zircon/system/ulib/zx/test:zx-bootfs-test",
     "//zircon/system/ulib/zxtest/test:zxtest-bootfs-test",
+    "//zircon/system/utest/channel-fatal:channel-fatal-bootfs-test",
     "//zircon/system/utest/debugger:debugger-bootfs-test",
     "//zircon/system/utest/device-enumeration:device-enumeration-bootfs-test",
     "//zircon/system/utest/namespace:namespace-bootfs-test",
@@ -47,13 +49,17 @@ _X64_BOOTFS_TESTS = [
     "//src/devices/lib/iommu:iommu-bootfs-test",
 ]
 
+_BOOTFS_RESOURCES = [
+    "//src/lib/elf-search/test:elf-search-test-helper_packaged",
+]
+
 # The BootFS files of the migrated tests. Merged with the GN-built
 # `//products/bringup:bootfs_test_files_package` into the ZBI of the bringup
 # `*_with_tests` products (see //products/bringup/BUILD.bazel).
 fx_bootfs_files_package(
     name = "bootfs_tests_package",
     testonly = True,
-    resources = _BOOTFS_TESTS + select({
+    resources = _BOOTFS_TESTS + _BOOTFS_RESOURCES + select({
         "@platforms//cpu:x86_64": _X64_BOOTFS_TESTS,
         "//conditions:default": [],
     }),

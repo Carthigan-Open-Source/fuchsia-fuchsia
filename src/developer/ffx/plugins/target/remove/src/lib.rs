@@ -199,11 +199,8 @@ mod test {
     }
 
     #[fuchsia::test]
-    async fn test_remove_in_direct_mode() {
-        let env = ffx_config::test_env()
-            .runtime_config(ffx_config::keys::DIRECT_CONNECTIONS, true)
-            .build()
-            .expect("test_env build");
+    async fn test_remove_updates_manual_targets() {
+        let env = ffx_config::test_env().build().expect("test_env build");
         let mt = Config::new_from_context(&env.context);
         mt.storage_set(json!({"127.0.0.1:8022": 0, "127.0.0.1:8023": 12345})).await.unwrap();
 
@@ -223,11 +220,8 @@ mod test {
     }
 
     #[fuchsia::test]
-    async fn test_remove_all_in_direct_mode() {
-        let env = ffx_config::test_env()
-            .runtime_config(ffx_config::keys::DIRECT_CONNECTIONS, true)
-            .build()
-            .expect("test_env build");
+    async fn test_remove_all_clears_manual_targets() {
+        let env = ffx_config::test_env().build().expect("test_env build");
         let mt = Config::new_from_context(&env.context);
         mt.storage_set(json!({"127.0.0.1:8022": 0, "127.0.0.1:8023": 12345})).await.unwrap();
 

@@ -45,10 +45,11 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/driver/logging/cpp",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/devices/usb/lib/usb:interface-list",
     ],
     visibility = ["//src/devices/serial/drivers/ftdi/test:__pkg__"],
     deps = [
-        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
         "//sdk/fidl/fuchsia.hardware.ftdi:fuchsia.hardware.ftdi_cpp",
         "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
         "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
@@ -57,7 +58,6 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
         "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
         "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
-        "//sdk/lib/driver/compat/cpp",
         # Required in Bazel because usb-fidl-dfv2-compat-logging headers
         # include <lib/driver/compat/cpp/logging.h> without depending on :logging.
         "//sdk/lib/driver/compat/cpp:logging",
@@ -68,7 +68,6 @@ fx_cc_library(
         "//sdk/lib/fit",
         "//sdk/lib/stdcompat",
         "//src/devices/lib/driver:driver_runtime",
-        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
         "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
         "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
         "//zircon/system/ulib/fbl",

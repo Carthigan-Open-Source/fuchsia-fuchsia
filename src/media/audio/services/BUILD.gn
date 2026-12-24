@@ -8,8 +8,5 @@ group("services") {
 
 group("tests") {
   testonly = true
-  deps = [
-    "device_registry:tests",
-    "mixer:tests",
-  ]
+  deps = [ "device_registry:tests" ]
 }

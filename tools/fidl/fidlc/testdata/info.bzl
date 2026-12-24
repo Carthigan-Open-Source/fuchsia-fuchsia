@@ -9,7 +9,6 @@ visibility([
     "//tools/fidl/...",
 ])
 
-# LINT.IfChange
 # List of information about FIDL test libraries. Each item has:
 #
 #   name
@@ -580,4 +579,3 @@ def _compute_fidl_testdata_info():
     return result
 
 fidl_testdata_info = _compute_fidl_testdata_info()
-# LINT.ThenChange(info.gni)

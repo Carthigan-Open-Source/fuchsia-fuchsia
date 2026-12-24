@@ -25,6 +25,7 @@ use fxfs::object_store::{
 };
 use fxfs_crypto::{Crypt, EncryptionKey, MAX_SYMLINK_LEN};
 use std::collections::HashSet;
+use std::num::NonZero;
 use std::ops::Range;
 use std::sync::Arc;
 use storage_device::DeviceHolder;
@@ -292,6 +293,9 @@ pub async fn migrate(
         F2FS_BLOCK_SIZE as u64, FXFS_BLOCK_SIZE,
         "We currently assume block sizes are the same."
     );
+    let root_ino = ino;
+    let root_dir_object_id = dir.object_id();
+    let graveyard_object_id = dir.store().graveyard_directory_object_id();
     let mut existing_inodes = HashSet::new();
 
     // Migrate xattrs on the root directory itself (child directories are handled when visited
@@ -346,6 +350,25 @@ pub async fn migrate(
                 continue;
             }
             let object_id = entry.ino as u64;
+            ensure!(
+                entry.ino != root_ino && object_id != root_dir_object_id,
+                "Directory entry {} collides with root directory (ino {}, root object ID {})",
+                entry.filename,
+                entry.ino,
+                root_dir_object_id
+            );
+            ensure!(
+                object_id != dir.object_id(),
+                "Directory entry {} references its parent directory (ino {})",
+                entry.filename,
+                entry.ino
+            );
+            ensure!(
+                object_id != graveyard_object_id,
+                "Directory entry {} collides with graveyard object ID {}",
+                entry.filename,
+                graveyard_object_id
+            );
             let inode = f2fs.read_inode(entry.ino).await?;
 
             let (fscrypt_info, key_id, keys) = keys_from_context(
@@ -1474,14 +1497,31 @@ pub async fn migrate_device(
 
         fxfs.journal().set_filesystem_uuid(&f2fs.superblock().uuid).expect("set uuid");
 
-        // Create a "userdata" volume in fxfs.
+        let root_ino = f2fs.root_ino();
+        let root_directory_object_id =
+            NonZero::new(root_ino as u64).ok_or_else(|| anyhow!("Invalid f2fs root inode 0"))?;
+        let graveyard_ino = f2fs.max_ino().checked_add(1).ok_or_else(|| {
+            anyhow!("f2fs max_ino {} overflows u32 for graveyard object ID", f2fs.max_ino())
+        })?;
+        ensure!(
+            graveyard_ino != root_ino,
+            "f2fs graveyard object ID {graveyard_ino} collides with root inode {root_ino}"
+        );
+        let graveyard_directory_object_id =
+            NonZero::new(graveyard_ino as u64).expect("graveyard_ino is non-zero after add(1)");
+
+        // Create a "userdata" volume in fxfs with the same root directory object ID as f2fs,
+        // low 32-bit object IDs (matching fresh Starnix volumes), and an explicit graveyard ID
+        // above `f2fs.max_ino()` so it cannot collide with migrated f2fs inodes.
         let root_volume = root_volume(fxfs.clone()).await.expect("Opening root volume");
         let vol = root_volume
             .new_volume(
                 "userdata",
                 NewChildStoreOptions {
                     options: StoreOptions { crypt: Some(crypt), ..StoreOptions::default() },
-                    reserve_32bit_object_ids: true,
+                    low_32_bit_object_ids: true,
+                    root_directory_object_id: Some(root_directory_object_id),
+                    graveyard_directory_object_id: Some(graveyard_directory_object_id),
                     ..NewChildStoreOptions::default()
                 },
             )
@@ -1498,7 +1538,7 @@ pub async fn migrate_device(
             offset,
             &f2fs,
             &mut fxfs,
-            f2fs.root_ino(),
+            root_ino,
             root_dir,
             &mut files_to_copy,
             &mut xattrs_to_copy,

@@ -56,8 +56,9 @@ use netstack3_base::testutil::{
     set_logger_for_test,
 };
 use netstack3_base::{
-    InstantContext as _, IpDeviceAddr, LocalFrameDestination, Mark, MarkMatcher, MarkMatchers,
-    Marks, NetworkParsingContext, NetworkSerializationContext, PacketType,
+    CounterContext, GsoInfo, InstantContext as _, IpDeviceAddr, Ipv4IdMode, LocalFrameDestination,
+    Mark, MarkMatcher, MarkMatchers, Marks, NetworkParsingContext, NetworkSerializationContext,
+    PacketType, ResourceCounterContext,
 };
 use netstack3_core::device::{
     DeviceId, EthernetCreationProperties, EthernetLinkDevice, MaxEthernetFrameSize,
@@ -92,7 +93,7 @@ use netstack3_ip::testutil::IpCounterExpectations;
 use netstack3_ip::{
     self as ip, AddableEntryEither, AddableMetric, AddressStatus, Destination, DropReason,
     FragmentTimerId, FragmentationCounters, GsoCounters, GsoSourceCounters, InternalForwarding,
-    IpDeviceIngressStateContext, IpLayerTimerId, Ipv4PresentAddressStatus,
+    IpCounters, IpDeviceIngressStateContext, IpLayerTimerId, Ipv4PresentAddressStatus,
     Ipv6PresentAddressStatus, NextHop, PmtuDstAddr, PmtuSrcAddr, RawMetric, ReceivePacketAction,
     ResolveRouteError, ResolvedRoute, RoutableIpAddr,
 };
@@ -1292,7 +1293,7 @@ fn forward_coalesced_gso<I: TestIpExt + IpExt>(proto: GsoForwardingProtocol) {
     // Construct a coalesced packet carrying `NUM_SEGMENTS` segments, the last
     // of which is shorter than the rest.
     let payload_len = usize::from((NUM_SEGMENTS - 1) * GSO_SIZE + LAST_SEGMENT_LEN);
-    let payload: Vec<u8> = (0u8..251).cycle().take(payload_len).collect();
+    let payload = netstack3_base::testutil::test_payload(payload_len);
     let frame = build_coalesced_gso_frame::<I>(
         proto,
         *remote_mac,
@@ -2865,6 +2866,7 @@ fn receive_ip_packet_action_with_src_addr<I: IpExt + TestIpExt>(
     let Ctx { core_ctx, bindings_ctx } = ctx;
     const FRAME_DST: Option<LocalFrameDestination> = None;
     const MAX_FRAGMENT_LEN: Option<usize> = None;
+    const GSO_INFO: Option<GsoInfo> = None;
     let buf = new_ip_packet_buf::<I>(src_addr, dst_addr);
     let mut buf_ref = buf.as_ref();
     let packet = buf_ref.parse::<I::Packet<_>>().expect("parse should succeed");
@@ -2884,6 +2886,7 @@ fn receive_ip_packet_action_with_src_addr<I: IpExt + TestIpExt>(
                 FRAME_DST,
                 &Default::default(),
                 MAX_FRAGMENT_LEN,
+                GSO_INFO,
             ))
         },
         |(packet, IpInvariant((core_ctx, bindings_ctx, dev)))| {
@@ -2895,6 +2898,7 @@ fn receive_ip_packet_action_with_src_addr<I: IpExt + TestIpExt>(
                 FRAME_DST,
                 &Default::default(),
                 MAX_FRAGMENT_LEN,
+                GSO_INFO,
             ))
         },
     );
@@ -3454,6 +3458,209 @@ fn test_multicast_forwarding_preserves_metadata<I: IpExt + TestIpExt>(
         );
     } else {
         assert!(ctx.bindings_ctx.take_udp_received(&receiver)[..].is_empty());
+    }
+}
+
+struct MulticastGsoTestCase {
+    num_targets: usize,
+    local_delivery: bool,
+    queue_packets: bool,
+}
+
+// Tests that multicast forwarding preserves GSO metadata across single and
+// multiple forwarded targets, local delivery, and packets stashed in the
+// pending queue awaiting a route.
+#[netstack3_core::context_ip_bounds(I, FakeBindingsCtx)]
+#[ip_test(I)]
+#[test_case(MulticastGsoTestCase {
+    num_targets: 1,
+    local_delivery: false,
+    queue_packets: false,
+}; "fast_path_single_target")]
+#[test_case(MulticastGsoTestCase {
+    num_targets: 2,
+    local_delivery: false,
+    queue_packets: false,
+}; "fast_path_multiple_targets")]
+#[test_case(MulticastGsoTestCase {
+    num_targets: 2,
+    local_delivery: true,
+    queue_packets: false,
+}; "fast_path_with_local_delivery")]
+#[test_case(MulticastGsoTestCase {
+    num_targets: 2,
+    local_delivery: false,
+    queue_packets: true,
+}; "queued_multiple_targets")]
+#[test_case(MulticastGsoTestCase {
+    num_targets: 2,
+    local_delivery: true,
+    queue_packets: true,
+}; "queued_with_local_delivery")]
+fn test_multicast_forwarding_preserves_gso_info<I: IpExt + TestIpExt>(
+    test_case: MulticastGsoTestCase,
+) {
+    let MulticastGsoTestCase { num_targets, local_delivery, queue_packets } = test_case;
+    const GSO_SIZE: u16 = 1000;
+    const LAST_SEGMENT_LEN: u16 = GSO_SIZE / 2;
+    const NUM_SEGMENTS: u16 = 3;
+    const EXPECTED_FORWARDED_TTL: u8 = 63;
+    const LOCAL_PORT: NonZeroU16 = NonZeroU16::new(12345).unwrap();
+    const REMOTE_PORT: NonZeroU16 = NonZeroU16::new(54321).unwrap();
+
+    let TestAddrs { subnet, local_ip, local_mac, remote_ip, remote_mac } = I::TEST_ADDRS;
+    let mut builder = FakeCtxBuilder::default();
+    for _ in 0..=num_targets {
+        let _: usize = builder.add_device_with_ip(local_mac, local_ip.get(), subnet);
+    }
+    let (mut ctx, device_ids) = builder.build();
+    let mut device_ids = device_ids.into_iter();
+    let dev_eth = device_ids.next().expect("input device should exist");
+    let output_devs: Vec<_> = device_ids.collect();
+    assert_eq!(output_devs.len(), num_targets);
+    let dev: DeviceId<_> = dev_eth.clone().into();
+
+    let mcast_addr: MulticastAddr<I::Addr> =
+        MulticastAddr::new(I::map_ip((), |()| net_ip_v4!("224.0.1.1"), |()| net_ip_v6!("ff0e::1")))
+            .unwrap();
+    let mcast_mac = Mac::from(&mcast_addr);
+
+    assert!(ctx.core_api().multicast_forwarding::<I>().enable());
+    ctx.test_api().set_multicast_forwarding_enabled::<I>(&dev, true);
+
+    let key = MulticastRouteKey::<I>::new(remote_ip.get(), mcast_addr.get()).unwrap();
+    let targets: MulticastRouteTargets<_> = output_devs
+        .iter()
+        .map(|output_dev| MulticastRouteTarget {
+            output_interface: output_dev.clone().into(),
+            min_ttl: NonZeroU8::new(1).unwrap(),
+        })
+        .collect();
+    let route = MulticastRoute::new_forward(dev.clone(), targets).unwrap();
+    if !queue_packets {
+        assert_eq!(
+            ctx.core_api()
+                .multicast_forwarding::<I>()
+                .add_multicast_route(key.clone(), route.clone()),
+            Ok(None)
+        );
+    }
+
+    if local_delivery {
+        let Ctx { core_ctx, bindings_ctx } = &mut ctx;
+        ip::device::join_ip_multicast::<I, _, _>(
+            &mut core_ctx.context(),
+            bindings_ctx,
+            &dev,
+            mcast_addr,
+        );
+    }
+
+    let mut udp_api = ctx.core_api().udp::<I>();
+    let receiver = udp_api.create();
+    udp_api.listen(&receiver, None, Some(LOCAL_PORT)).unwrap();
+
+    let _: Vec<_> = ctx.bindings_ctx.take_ethernet_frames();
+
+    let payload_len = usize::from((NUM_SEGMENTS - 1) * GSO_SIZE + LAST_SEGMENT_LEN);
+    let payload = netstack3_base::testutil::test_payload(payload_len);
+    let expected_chunks: Vec<Vec<u8>> =
+        payload.chunks(usize::from(GSO_SIZE)).map(<[u8]>::to_vec).collect();
+    assert_eq!(expected_chunks.len(), usize::from(NUM_SEGMENTS));
+
+    let frame = build_coalesced_gso_frame::<I>(
+        GsoForwardingProtocol::Udp,
+        *remote_mac,
+        mcast_mac,
+        *remote_ip,
+        *mcast_addr,
+        REMOTE_PORT,
+        LOCAL_PORT,
+        payload,
+    );
+
+    ctx.core_api().device::<EthernetLinkDevice>().receive_frame(
+        RecvEthernetFrameMeta {
+            device_id: dev_eth,
+            parsing_context: NetworkParsingContext::default(),
+            gso_info: Some(GsoInfo {
+                gso_size: NonZeroU16::new(GSO_SIZE).unwrap(),
+                gso_segs: NonZeroU16::new(NUM_SEGMENTS).unwrap(),
+                ipv4_id_mode: match I::VERSION {
+                    IpVersion::V4 => Some(Ipv4IdMode::Incrementing),
+                    IpVersion::V6 => None,
+                },
+            }),
+        },
+        frame,
+    );
+
+    // Local delivery happens immediately on receipt, even when forwarding is
+    // deferred waiting for a multicast route.
+    if local_delivery {
+        assert_eq!(ctx.bindings_ctx.take_udp_received(&receiver), expected_chunks);
+    } else {
+        assert_matches!(&ctx.bindings_ctx.take_udp_received(&receiver)[..], []);
+    }
+
+    if queue_packets {
+        assert_matches!(&ctx.bindings_ctx.take_ethernet_frames()[..], []);
+
+        assert_eq!(
+            ctx.core_api().multicast_forwarding::<I>().add_multicast_route(key, route),
+            Ok(None)
+        );
+        assert_matches!(&ctx.bindings_ctx.take_udp_received(&receiver)[..], []);
+    }
+
+    let frames = ctx.bindings_ctx.take_ethernet_frames();
+    assert_eq!(frames.len(), num_targets * usize::from(NUM_SEGMENTS));
+    for (target_dev, target_frames) in
+        output_devs.iter().zip(frames.chunks(usize::from(NUM_SEGMENTS)))
+    {
+        for (index, (frame_dev, frame)) in target_frames.iter().enumerate() {
+            assert_eq!(frame_dev, &target_dev.downgrade());
+            let mut buf = Buf::new(frame.as_slice(), ..);
+            let eth = buf
+                .parse_with::<_, EthernetFrame<_>>(EthernetFrameLengthCheck::NoCheck)
+                .expect("parse ethernet frame");
+            assert_eq!(eth.dst_mac(), mcast_mac);
+            let ip_packet = buf
+                .parse::<<I as packet_formats::ip::IpExt>::Packet<_>>()
+                .expect("parse IP packet");
+            assert_eq!(ip_packet.src_ip(), *remote_ip);
+            assert_eq!(ip_packet.dst_ip(), *mcast_addr);
+            assert_eq!(ip_packet.ttl(), EXPECTED_FORWARDED_TTL);
+            drop(ip_packet);
+            // Parsing verifies each datagram's length and checksum.
+            let udp = buf
+                .parse_with::<_, packet_formats::udp::UdpPacket<_>>(
+                    packet_formats::udp::UdpParseArgs::new(*remote_ip, *mcast_addr),
+                )
+                .expect("parse UDP packet");
+            assert_eq!(udp.src_port(), Some(REMOTE_PORT));
+            assert_eq!(udp.dst_port(), LOCAL_PORT);
+            assert_eq!(udp.body(), expected_chunks[index].as_slice());
+        }
+    }
+
+    let core_ctx = ctx.core_ctx();
+    let expected_targets = u64::try_from(num_targets).unwrap();
+    let stack_counters = CounterContext::<IpCounters<I>>::counters(&core_ctx);
+    assert_eq!(stack_counters.gso.forwarded.segmentation_required.get(), expected_targets);
+    assert_eq!(
+        stack_counters.gso.forwarded.segments.get(),
+        expected_targets * u64::from(NUM_SEGMENTS)
+    );
+    assert_eq!(stack_counters.fragmentation.fragmentation_required.get(), 0);
+    for target_dev in output_devs {
+        let target_dev: DeviceId<_> = target_dev.into();
+        let dev_counters = ResourceCounterContext::<_, IpCounters<I>>::per_resource_counters(
+            &core_ctx,
+            &target_dev,
+        );
+        assert_eq!(dev_counters.gso.forwarded.segmentation_required.get(), 1);
+        assert_eq!(dev_counters.gso.forwarded.segments.get(), u64::from(NUM_SEGMENTS));
     }
 }
 

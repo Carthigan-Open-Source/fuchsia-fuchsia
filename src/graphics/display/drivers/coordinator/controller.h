@@ -52,6 +52,7 @@
 #include "src/graphics/display/lib/api-types/cpp/image-id.h"
 #include "src/graphics/display/lib/api-types/cpp/image-metadata.h"
 #include "src/graphics/display/lib/api-types/cpp/pixel-format.h"
+#include "src/graphics/display/lib/api-types/cpp/power-mode.h"
 
 namespace display_coordinator {
 
@@ -112,11 +113,20 @@ class Controller : public fidl::WireServer<fuchsia_hardware_display::Provider>,
   void OnCaptureComplete() override;
   void OnDisplayVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
                       display::DriverConfigStamp driver_config_stamp) override;
+  void OnDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp) override;
+  void OnDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
+                              display::DriverConfigStamp driver_config_stamp) override;
 
   // `client` must not be null.
   //
   // `client` is removed from the client set and destroyed during this call.
   void OnClientDisconnected(Client* client);
+
+  // Called when `client` changes its per-display VSync delivery preference.
+  void OnClientVsyncPreferencesChanged(const Client& client);
+
+  // Called when the owning client successfully changes a display's power mode.
+  void OnDisplayPowerModeChanged(display::DisplayId display_id, display::PowerMode power_mode);
 
   void SubmitConfig(DisplayConfig& display_config, display::ConfigStamp client_config_stamp,
                     ClientId client_id);
@@ -211,6 +221,7 @@ class Controller : public fidl::WireServer<fuchsia_hardware_display::Provider>,
                        OpenCoordinatorCompleter::Sync& completer) override;
 
   const ClientSet& ClientsForTesting() const { return clients_; }
+  const VsyncMonitor& VsyncMonitorForTesting() const { return vsync_monitor_; }
 
  private:
   // Tracks the outstanding `ImportImage()` calls that use a buffer collection.
@@ -250,6 +261,22 @@ class Controller : public fidl::WireServer<fuchsia_hardware_display::Provider>,
                              display::DriverBufferCollectionId driver_buffer_collection_id,
                              zx::result<display::DriverImageId> result);
 
+  // Processes a split VSync tick from a migrated engine driver.
+  //
+  // Must be called on the driver dispatcher.
+  void ProcessDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp);
+
+  // Processes a configuration latch notification from a migrated engine driver.
+  //
+  // Must be called on the driver dispatcher.
+  void ProcessDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
+                                   display::DriverConfigStamp driver_config_stamp);
+
+  bool ComputeDesiredEngineVsyncEnabled(display::DisplayId display_id) const;
+  void UpdateEngineVsyncEnabled(DisplayInfo& display_info);
+  void UpdateEngineVsyncEnabledForAllDisplays();
+  void UpdateVsyncMonitorExpectation();
+
   inspect::Inspector inspector_;
   // Currently located at bootstrap/driver_manager:root/display.
   inspect::Node root_;
@@ -261,6 +288,9 @@ class Controller : public fidl::WireServer<fuchsia_hardware_display::Provider>,
   VsyncMonitor vsync_monitor_;
 
   bool unbinding_ = false;
+  bool warned_legacy_vsync_on_migrated_engine_ = false;
+  bool warned_config_latched_on_legacy_engine_ = false;
+  bool warned_vsync2_on_legacy_engine_ = false;
 
   // The engine driver client used for hardware operations.
   //

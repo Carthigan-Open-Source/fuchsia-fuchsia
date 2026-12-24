@@ -5,6 +5,7 @@
 
 """Unit tests for planter_check_lib (and rdeps_lib)."""
 
+import ast
 import io
 import json
 import os
@@ -7852,6 +7853,664 @@ class BazelTestPatternTest(unittest.TestCase):
             "            or _is_disputable_review_diff_finding(f, workdir)",
             src,
         )
+
+    def test_bazel_test_kind_and_test_kinds_selection(self):
+        def parse_expr(src):
+            return ast.parse(src, mode="eval").body
+
+        self.assertEqual(pcl.bazel_test_kind("fx_bootfs_test"), "bootfs")
+        self.assertEqual(pcl.bazel_test_kind("fx_test"), "device")
+        self.assertEqual(pcl.bazel_test_kind("fx_unittest_package"), "device")
+        self.assertEqual(pcl.bazel_test_kind("fuzzer_package"), "device")
+        self.assertEqual(pcl.bazel_test_kind("python_mobly_test"), "e2e")
+        self.assertEqual(pcl.bazel_test_kind("emulator_go_test"), "e2e")
+        self.assertEqual(pcl.bazel_test_kind("ffx_e2e_test"), "e2e")
+        self.assertEqual(pcl.bazel_test_kind("host_test"), "host")
+        self.assertEqual(pcl.bazel_test_kind("host_rustc_test"), "host")
+        self.assertEqual(
+            pcl.bazel_test_kind(
+                "host_test", tags_node=parse_expr('["fuchsia:e2e"]')
+            ),
+            "e2e",
+        )
+        self.assertEqual(
+            pcl.bazel_test_kind(
+                "host_go_test", tags_node=parse_expr('["manual"] + [E2E_TAG]')
+            ),
+            "e2e",
+        )
+        self.assertEqual(
+            pcl.bazel_test_kind(
+                "host_test",
+                tags_node=parse_expr(
+                    'select({"//conditions:default": [E2E_TAG]})'
+                ),
+            ),
+            "e2e",
+        )
+        self.assertTrue(
+            pcl.bazel_ast_has_device_environments(
+                parse_expr('["//build/testing/environments:aemu_env"]')
+            )
+        )
+        self.assertTrue(
+            pcl.bazel_ast_has_device_environments(
+                parse_expr(
+                    'select({"//conditions:default": [emu_env]}) + [linux_env]'
+                )
+            )
+        )
+        self.assertFalse(
+            pcl.bazel_ast_has_device_environments(
+                parse_expr('["//build/testing/environments:linux_env"]')
+            )
+        )
+        self.assertFalse(
+            pcl.bazel_ast_has_device_environments(
+                parse_expr('[":custom_service_account_env"]')
+            )
+        )
+        self.assertTrue(
+            pcl.bazel_ast_has_tag(
+                parse_expr('["manual"] + [E2E_TAG]'), "manual"
+            )
+        )
+
+        gn = textwrap.dedent(
+            """\
+            bazel_test_suite("default_suite") {
+              tests = [ "//src/..." ]
+            }
+
+            bazel_test_suite("e2e_suite") {
+              tests = [ "//src/e2e/..." ]
+              test_kinds = [ "e2e" ]
+            }
+
+            bazel_test_suite("no_bootfs_suite") {
+              tests = [ "//src/bringup/..." ]
+              test_kinds = [ "device", "host" ]
+            }
+
+            bazel_test_suite("bootfs_suite") {
+              tests = [ "//src/bringup/bin/foo:my_bootfs_test" ]
+              test_kinds = [ "bootfs" ]
+            }
+
+            bazel_test_suite("minus_suite") {
+              tests = [ "//src/minus/..." ]
+              test_kinds = [ "bootfs", "device", "host" ]
+              test_kinds -= [ "bootfs" ]
+              if (is_asan) {
+                test_kinds -= [ "device" ]
+              }
+            }
+
+            bazel_test_suite("cond_only_suite") {
+              tests = [ "//src/cond/..." ]
+              if (enable_e2e) {
+                test_kinds += [ "e2e" ]
+              }
+            }
+
+            bazel_test_suite("quoted_braces_suite") {
+              tests = [ "//src/quoted/..." ]
+              metadata = [ "{ test_kinds = [ \"e2e\" ] }" ]
+              test_kinds = [ "device" ]
+            }
+            """
+        )
+        groups = pcl.parse_bazel_test_pattern_groups(gn, "src/BUILD.gn")
+        by_name = {g.name: g for g in groups}
+        self.assertEqual(
+            by_name["default_suite"].test_kinds, ("bootfs", "device", "host")
+        )
+        self.assertEqual(by_name["e2e_suite"].test_kinds, ("e2e",))
+        self.assertEqual(
+            by_name["no_bootfs_suite"].test_kinds, ("device", "host")
+        )
+        self.assertEqual(by_name["bootfs_suite"].test_kinds, ("bootfs",))
+        self.assertEqual(by_name["minus_suite"].test_kinds, ("device", "host"))
+        self.assertEqual(
+            by_name["cond_only_suite"].test_kinds,
+            ("bootfs", "device", "host", "e2e"),
+        )
+        self.assertEqual(by_name["quoted_braces_suite"].test_kinds, ("device",))
+
+        # Default suite skips E2E tests even with no exclude_tests.
+        self.assertEqual(
+            pcl.bazel_test_selection(
+                [by_name["default_suite"]],
+                "//src/foo:mobly_test",
+                test_kind="e2e",
+            ),
+            ([], []),
+        )
+        self.assertEqual(
+            pcl.bazel_test_selection(
+                [by_name["default_suite"], by_name["e2e_suite"]],
+                "//src/e2e/foo:mobly_test",
+                test_kind="e2e",
+            ),
+            ([by_name["e2e_suite"]], []),
+        )
+        self.assertEqual(
+            pcl.bazel_test_selection(
+                [by_name["e2e_suite"]],
+                "//src/e2e/foo:unit_test",
+                test_kind="host",
+            ),
+            ([], []),
+        )
+        # Area suite with test_kinds = ["device", "host"] skips bootfs tests.
+        self.assertEqual(
+            pcl.bazel_test_selection(
+                [by_name["no_bootfs_suite"]],
+                "//src/bringup/bin/foo:my_bootfs_test",
+                test_kind="bootfs",
+            ),
+            ([], []),
+        )
+        self.assertEqual(
+            pcl.bazel_test_selection(
+                [by_name["no_bootfs_suite"], by_name["bootfs_suite"]],
+                "//src/bringup/bin/foo:my_bootfs_test",
+                test_kind="bootfs",
+            ),
+            ([by_name["bootfs_suite"]], []),
+        )
+
+        # nearest_bazel_test_suite_for_package respects test_kind.
+        scoped_groups = (
+            pcl.parse_bazel_test_pattern_groups(
+                'bazel_test_suite("area") { tests = [ "//src/testing/..." ] }',
+                "src/testing/BUILD.gn",
+            )
+            + pcl.parse_bazel_test_pattern_groups(
+                'bazel_test_suite("e2e") {\n'
+                '  tests = [ "//src/testing/e2e/sub/..." ]\n'
+                '  test_kinds = [ "e2e" ]\n'
+                "}\n",
+                "src/testing/e2e/BUILD.gn",
+            )
+            + pcl.parse_bazel_test_pattern_groups(
+                'bazel_test_suite("bazel_tests") {\n'
+                '  tests = [ "//src/bringup/..." ]\n'
+                '  test_kinds = [ "device", "host" ]\n'
+                "}\n"
+                'bazel_test_suite("bazel_bootfs_tests") {\n'
+                '  tests = [ "//src/bringup/bin/a:t" ]\n'
+                '  test_kinds = [ "bootfs" ]\n'
+                "}\n",
+                "src/bringup/BUILD.gn",
+            )
+        )
+        self.assertEqual(
+            pcl.nearest_bazel_test_suite_for_package(
+                scoped_groups, "src/testing/e2e/sub/pkg", test_kind="e2e"
+            ).name,
+            "e2e",
+        )
+        self.assertIsNone(
+            pcl.nearest_bazel_test_suite_for_package(
+                scoped_groups, "src/testing/other/pkg", test_kind="e2e"
+            )
+        )
+        self.assertEqual(
+            pcl.nearest_bazel_test_suite_for_package(
+                scoped_groups, "src/bringup/bin/b", test_kind="bootfs"
+            ).name,
+            "bazel_bootfs_tests",
+        )
+        # Non-covering product/specific E2E ancestor suites must not match
+        # unrelated sibling E2E packages.
+        non_covering_e2e = pcl.parse_bazel_test_pattern_groups(
+            'bazel_test_suite("bazel_tests") { tests = [ "//src/tests/..." ] }\n'
+            'bazel_test_suite("bazel_e2e_tests") {\n'
+            '  tests = [ "//src/tests/disable_shell/..." ]\n'
+            '  test_kinds = [ "e2e" ]\n'
+            "}\n",
+            "src/tests/BUILD.gn",
+        ) + pcl.parse_bazel_test_pattern_groups(
+            'bazel_test_suite("ffx_log_e2e_tests") {\n'
+            '  tests = [ "//src/developer/ffx/plugins/log/tests/e2e:ffx_log_e2e_test" ]\n'
+            '  test_kinds = [ "e2e" ]\n'
+            "}\n",
+            "src/developer/BUILD.gn",
+        )
+        self.assertIsNone(
+            pcl.nearest_bazel_test_suite_for_package(
+                non_covering_e2e,
+                "src/tests/end_to_end/snapshot",
+                test_kind="e2e",
+            )
+        )
+        self.assertIsNone(
+            pcl.nearest_bazel_test_suite_for_package(
+                non_covering_e2e,
+                "src/developer/ffx/tests/e2e",
+                test_kind="e2e",
+            )
+        )
+
+    def test_cq_reachability_test_kinds_e2e_and_bootfs(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        cq_sh = os.path.join(checks_dir, "cq_reachability.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def write(rel, content):
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(textwrap.dedent(content))
+
+            def run_cq(target_dir):
+                env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.startswith("PLANTER_")
+                } | {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": target_dir,
+                    "PLANTER_TARGET_DIRS": target_dir,
+                    "PLANTER_CHANGE_BASE": base_sha,
+                    "PLANTER_SKIP_BUILD": "1",
+                }
+                proc = subprocess.run(
+                    ["bash", cq_sh],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return json.loads(proc.stdout)
+
+            subprocess.run(["git", "init", "-q", tmpdir], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "t@example.com"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+            write(
+                "build/bazel/rules/testing/fx_test.bzl",
+                "def fx_test(**kwargs): pass\n",
+            )
+            write(
+                "src/testing/BUILD.gn",
+                """
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                bazel_test_suite("bazel_tests") {
+                  tests = [ "//src/testing/..." ]
+                }
+                """,
+            )
+            write(
+                "src/testing/end_to_end/foo/BUILD.gn",
+                """
+                python_mobly_test("foo_e2e_test") {
+                  main_source = "foo.py"
+                }
+                """,
+            )
+            write(
+                "src/bringup/BUILD.gn",
+                """
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                bazel_test_suite("bazel_tests") {
+                  tests = [ "//src/bringup/..." ]
+                  test_kinds = [ "device", "host" ]
+                }
+                """,
+            )
+            write(
+                "src/bringup/bin/bar/BUILD.gn",
+                """
+                bootfs_test("bar_bootfs_test") {}
+                """,
+            )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "base"], check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "-C", tmpdir, "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            # 1. E2E test under default-test_kinds area suite (no exclude_tests)
+            # must be flagged as unexported and recommend test_kinds = ["e2e"]
+            # instead of adding it to exclude_tests.
+            os.remove(
+                os.path.join(tmpdir, "src/testing/end_to_end/foo/BUILD.gn")
+            )
+            write(
+                "src/testing/end_to_end/foo/BUILD.bazel",
+                """
+                load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+
+                python_mobly_test(
+                    name = "foo_e2e_test",
+                    environments = ["//build/testing/environments:aemu_env"],
+                    main = "foo.py",
+                )
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"] == "orphaned_test_target"
+                ],
+                [],
+                findings,
+            )
+            unexp = [
+                f for f in findings if f["category"] == "unexported_bazel_test"
+            ]
+            self.assertEqual(len(unexp), 1, findings)
+            self.assertIn('test_kinds = [ "e2e" ]', unexp[0]["remediation"])
+            self.assertIn("do not add", unexp[0]["remediation"].lower())
+
+            # 2. A wired per-package E2E suite when no ancestor E2E suite exists
+            # exports the test cleanly and does not emit per_package_bazel_test_suite.
+            write(
+                "src/testing/end_to_end/foo/BUILD.gn",
+                """
+                import("//build/bazel/bazel_test_suite.gni")
+
+                group("e2e_tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+
+                bazel_test_suite("bazel_tests") {
+                  tests = [ "//src/testing/end_to_end/foo/..." ]
+                  test_kinds = [ "e2e" ]
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"] == "unexported_bazel_test"
+                ],
+                [],
+                findings,
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"] == "per_package_bazel_test_suite"
+                ],
+                [],
+                findings,
+            )
+
+            # 3a. A non-covering sibling E2E ancestor suite does not reject a
+            # wired per-package E2E suite.
+            write(
+                "src/testing/end_to_end/BUILD.gn",
+                """
+                group("e2e_tests") {
+                  testonly = true
+                  deps = [ ":bazel_e2e_tests" ]
+                }
+                bazel_test_suite("bazel_e2e_tests") {
+                  tests = [ "//src/testing/end_to_end/other/..." ]
+                  test_kinds = [ "e2e" ]
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"] == "per_package_bazel_test_suite"
+                ],
+                [],
+                findings,
+            )
+
+            # 3b. Once a covering ancestor E2E suite exists, a redundant
+            # per-package E2E suite triggers per_package_bazel_test_suite.
+            write(
+                "src/testing/end_to_end/BUILD.gn",
+                """
+                group("e2e_tests") {
+                  testonly = true
+                  deps = [ ":bazel_e2e_tests" ]
+                }
+                bazel_test_suite("bazel_e2e_tests") {
+                  tests = [ "//src/testing/end_to_end/..." ]
+                  test_kinds = [ "e2e" ]
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            per_pkg = [
+                f
+                for f in findings
+                if f["category"] == "per_package_bazel_test_suite"
+            ]
+            self.assertEqual(len(per_pkg), 1, findings)
+            self.assertIn("bazel_e2e_tests", per_pkg[0]["remediation"])
+            self.assertIn('test_kinds = [ "e2e" ]', per_pkg[0]["remediation"])
+
+            # Removing the per-package suite and wiring into the ancestor E2E suite
+            # passes with zero unexported_bazel_test or per_package_bazel_test_suite.
+            os.remove(
+                os.path.join(tmpdir, "src/testing/end_to_end/foo/BUILD.gn")
+            )
+            write(
+                "src/testing/end_to_end/BUILD.gn",
+                """
+                group("e2e_tests") {
+                  testonly = true
+                  deps = [ ":bazel_e2e_tests" ]
+                }
+                bazel_test_suite("bazel_e2e_tests") {
+                  tests = [
+                    "//src/testing/end_to_end/foo/...",
+                    "//src/testing/end_to_end/other/...",
+                  ]
+                  test_kinds = [ "e2e" ]
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"]
+                    in ("unexported_bazel_test", "per_package_bazel_test_suite")
+                ],
+                [],
+                findings,
+            )
+
+            # 4. BootFS test under test_kinds = ["device", "host"] area suite
+            # (no exclude_tests) is unexported until added to a bootfs suite.
+            os.remove(os.path.join(tmpdir, "src/bringup/bin/bar/BUILD.gn"))
+            write(
+                "src/bringup/bin/bar/BUILD.bazel",
+                """
+                load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
+                fx_bootfs_test(
+                    name = "bar_bootfs_test",
+                    binary = ":bar_bin",
+                )
+                """,
+            )
+            findings = run_cq("src/bringup/bin/bar")
+            unexp = [
+                f for f in findings if f["category"] == "unexported_bazel_test"
+            ]
+            self.assertEqual(len(unexp), 1, findings)
+            self.assertIn('test_kinds = [ "bootfs" ]', unexp[0]["remediation"])
+
+            write(
+                "src/bringup/BUILD.gn",
+                """
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                bazel_test_suite("bazel_tests") {
+                  tests = [ "//src/bringup/..." ]
+                  test_kinds = [ "device", "host" ]
+                }
+                group("bootfs_tests") {
+                  testonly = true
+                  deps = [ ":bazel_bootfs_tests" ]
+                }
+                bazel_test_suite("bazel_bootfs_tests") {
+                  tests = [ "//src/bringup/bin/bar:bar_bootfs_test" ]
+                  test_kinds = [ "bootfs" ]
+                }
+                """,
+            )
+            write(
+                "src/bringup/tests/BUILD.gn",
+                """
+                group("tests") {
+                  testonly = true
+                  deps = [ "//src/bringup:bootfs_tests" ]
+                }
+                """,
+            )
+            findings = run_cq("src/bringup/bin/bar")
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"] == "unexported_bazel_test"
+                ],
+                [],
+                findings,
+            )
+
+            # 5. Deleting BUILD.gn for an E2E test with an external GN caller
+            # suggests a forwarding bazel_test_suite with test_kinds = ["e2e"].
+            write(
+                "src/testing/end_to_end/caller/BUILD.gn",
+                """
+                group("caller") {
+                  testonly = true
+                  deps = [ "//src/testing/end_to_end/foo:foo_e2e_test($host_toolchain)" ]
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            del_findings = [
+                f
+                for f in findings
+                if f["category"] == "deleted_gn_build_file_with_callers"
+            ]
+            self.assertEqual(len(del_findings), 1, findings)
+            self.assertIn(
+                'test_kinds = [ "e2e" ]', del_findings[0]["remediation"]
+            )
+
+            # 5b. Mixed E2E + non-E2E callers still emit test_kinds = ["e2e"]
+            # when the sampled first target is E2E.
+            write(
+                "src/testing/end_to_end/foo/BUILD.bazel",
+                """
+                load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+                load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+                load("//build/bazel/rules/host_tests:test_tags.bzl", "E2E_TAG")
+
+                python_mobly_test(
+                    name = "foo_e2e_test",
+                    environments = ["//build/testing/environments:aemu_env"],
+                    main = "foo.py",
+                )
+                host_test(
+                    name = "foo_unit_test",
+                )
+                host_test(
+                    name = "foo_manual_e2e_test",
+                    tags = ["manual"] + [E2E_TAG],
+                )
+                """,
+            )
+            write(
+                "src/testing/end_to_end/caller/BUILD.gn",
+                """
+                group("caller") {
+                  testonly = true
+                  deps = [
+                    "//src/testing/end_to_end/foo:foo_e2e_test($host_toolchain)",
+                    "//src/testing/end_to_end/foo:foo_unit_test($host_toolchain)",
+                  ]
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            del_findings = [
+                f
+                for f in findings
+                if f["category"] == "deleted_gn_build_file_with_callers"
+            ]
+            self.assertEqual(len(del_findings), 1, findings)
+            self.assertIn(
+                'test_kinds = [ "e2e" ]', del_findings[0]["remediation"]
+            )
+            # Compound `tags = ["manual"] + [E2E_TAG]` is recognized as manual
+            # and does not emit unexported_bazel_test or orphaned_test_target.
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"]
+                    in ("unexported_bazel_test", "orphaned_test_target")
+                    and "foo_manual_e2e_test" in f["message"]
+                ],
+                [],
+                findings,
+            )
+            # Dual-build sentinel BUILD.gn with unwired E2E test must not emit
+            # orphaned_test_target for discoverable HOST_TEST_RULES.
+            write(
+                "src/testing/end_to_end/foo/BUILD.gn",
+                """
+                ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                """,
+            )
+            write(
+                "src/testing/end_to_end/BUILD.gn",
+                """
+                group("e2e_tests") {
+                  testonly = true
+                  deps = []
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"] == "orphaned_test_target"
+                ],
+                [],
+                findings,
+            )
 
 
 if __name__ == "__main__":

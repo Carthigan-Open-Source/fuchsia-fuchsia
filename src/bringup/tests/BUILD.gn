@@ -21,6 +21,15 @@ bazel_test_suite("bazel_bootfs_tests") {
   tests = [ "//src/bringup/tests/bootfs_test:running-on-bootfs-test" ]
 }
 
+# GN inputs for the Bazel BootFS tests, shared by direct test builds and
+# bringup products that install the tests.
+group("bazel_bootfs_test_inputs") {
+  testonly = true
+  deps = [
+    "//zircon/kernel/lib/userabi:vdso-code.h.bazel_input($default_toolchain)",
+  ]
+}
+
 group("bootfs-tests") {
   testonly = true
 
@@ -31,13 +40,12 @@ group("bootfs-tests") {
     "//src/bringup:bazel_bootfs_tests",
     "//src/bringup/bin/critical-services/crashsvc:crashsvc-test-bootfs-test",
     "//src/devices:bazel_bootfs_tests",
-    "//src/lib/elf-search/test:elf-search-bootfs-test",
+    "//src/lib:bazel_bootfs_tests",
     "//src/sysmem:bazel_bootfs_tests",
     "//src/zircon:bazel_bootfs_tests",
     "//src/zircon/tests/job-policy:policy-bootfs-test",
     "//zircon/system/ulib:bazel_bootfs_tests",
     "//zircon/system/utest:bazel_bootfs_tests",
-    "//zircon/system/utest/channel-fatal:channel-fatal-bootfs-test",
     "//zircon/system/utest/core:bootfs-tests",
     "//zircon/system/utest/runtests-utils:runtests-utils-bootfs-test",
     "//zircon/system/utest/trace:trace-bootfs-test",

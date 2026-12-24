@@ -61,7 +61,7 @@ class CompilationMode(enum.StrEnum):
     SANITIZER = "sanitizer"
 
 
-_COMPILATION_MODE_MAP: Mapping[
+COMPILATION_MODE_MAP: Mapping[
     static_pb2.Static.CompilationMode, CompilationMode
 ] = {
     static_pb2.Static.COMPILATION_MODE_DEBUG: CompilationMode.DEBUG,
@@ -71,6 +71,7 @@ _COMPILATION_MODE_MAP: Mapping[
 }
 # LINT.ThenChange(
 #   //build/config/compilation_modes.gni:compilation_mode_predicates,
+#   //tools/devshell/fx_cli/set_args.py:compilation_mode,
 #   //tools/integration/fint/proto/static.proto,
 # )
 
@@ -328,7 +329,7 @@ def gen_args(
         == static_pb2.Static.COMPILATION_MODE_UNSPECIFIED
     ):
         raise ValueError("compilation_mode is unspecified or invalid")
-    compilation_mode = _COMPILATION_MODE_MAP.get(static_spec.compilation_mode)
+    compilation_mode = COMPILATION_MODE_MAP.get(static_spec.compilation_mode)
     if compilation_mode is None:
         raw_name = common.enum_name_or_number(
             static_pb2.Static.CompilationMode, static_spec.compilation_mode

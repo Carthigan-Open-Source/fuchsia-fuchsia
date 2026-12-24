@@ -4,10 +4,9 @@
 
 #include "src/ui/a11y/lib/util/boot_info_manager.h"
 
-#include <fuchsia/feedback/cpp/fidl.h>
-#include <fuchsia/feedback/cpp/fidl_test_base.h>
-#include <lib/fidl/cpp/binding_set.h>
+#include <fidl/fuchsia.feedback/cpp/fidl.h>
 #include <lib/sys/cpp/testing/component_context_provider.h>
+#include <lib/vfs/cpp/service.h>
 
 #include <future>
 
@@ -17,32 +16,25 @@
 
 namespace accessibility_test {
 
-class FakeLastRebootInfoProvider : fuchsia::feedback::testing::LastRebootInfoProvider_TestBase {
+class FakeLastRebootInfoProvider : public fidl::Server<fuchsia_feedback::LastRebootInfoProvider> {
  public:
   FakeLastRebootInfoProvider() = default;
   ~FakeLastRebootInfoProvider() override = default;
 
-  void SetLastReboot(fuchsia::feedback::LastReboot last_reboot) {
+  void SetLastReboot(fuchsia_feedback::LastReboot last_reboot) {
     last_reboot_ = std::move(last_reboot);
   }
 
-  fidl::InterfaceRequestHandler<fuchsia::feedback::LastRebootInfoProvider> GetHandler(
-      async_dispatcher_t* dispatcher = nullptr) {
-    return [this,
-            dispatcher](fidl::InterfaceRequest<fuchsia::feedback::LastRebootInfoProvider> request) {
-      bindings_.AddBinding(this, std::move(request), dispatcher);
-    };
+  fidl::ProtocolHandler<fuchsia_feedback::LastRebootInfoProvider> GetHandler(
+      async_dispatcher_t* dispatcher) {
+    return bindings_.CreateHandler(this, dispatcher, fidl::kIgnoreBindingClosure);
   }
 
-  void Get(GetCallback callback) override { callback(std::move(last_reboot_)); }
-
-  void NotImplemented_(const std::string& name) override {
-    ADD_FAILURE() << "Unimplemented function called: " << name;
-  }
+  void Get(GetCompleter::Sync& completer) override { completer.Reply(last_reboot_); }
 
  private:
-  fidl::BindingSet<fuchsia::feedback::LastRebootInfoProvider> bindings_;
-  fuchsia::feedback::LastReboot last_reboot_;
+  fidl::ServerBindingGroup<fuchsia_feedback::LastRebootInfoProvider> bindings_;
+  fuchsia_feedback::LastReboot last_reboot_;
 };
 
 class BootInfoManagerTest : public gtest::TestLoopFixture {
@@ -56,7 +48,8 @@ class BootInfoManagerTest : public gtest::TestLoopFixture {
     fake_last_reboot_info_provider_ = std::make_unique<FakeLastRebootInfoProvider>();
 
     context_provider_.service_directory_provider()->AddService(
-        fake_last_reboot_info_provider_->GetHandler(dispatcher()));
+        std::make_unique<vfs::Service>(fake_last_reboot_info_provider_->GetHandler(dispatcher())),
+        fidl::DiscoverableProtocolName<fuchsia_feedback::LastRebootInfoProvider>);
     RunLoopUntilIdle();
 
     boot_info_manager_ = std::make_unique<a11y::BootInfoManager>(context_provider_.context());
@@ -85,15 +78,15 @@ class BootInfoManagerTest : public gtest::TestLoopFixture {
 };
 
 TEST_F(BootInfoManagerTest, BootInfoManagerUserInitiated) {
-  fuchsia::feedback::LastReboot last_reboot;
-  last_reboot.set_reason(fuchsia::feedback::RebootReason::USER_REQUEST);
+  fuchsia_feedback::LastReboot last_reboot;
+  last_reboot.reason(fuchsia_feedback::RebootReason::kUserRequest);
   fake_last_reboot_info_provider_->SetLastReboot(std::move(last_reboot));
   EXPECT_TRUE(CallLastRebootWasUserInitiatedAndGetResult());
 }
 
 TEST_F(BootInfoManagerTest, BootInfoManagerSystemInitiated) {
-  fuchsia::feedback::LastReboot last_reboot;
-  last_reboot.set_reason(fuchsia::feedback::RebootReason::SYSTEM_UPDATE);
+  fuchsia_feedback::LastReboot last_reboot;
+  last_reboot.reason(fuchsia_feedback::RebootReason::kSystemUpdate);
   fake_last_reboot_info_provider_->SetLastReboot(std::move(last_reboot));
   EXPECT_FALSE(CallLastRebootWasUserInitiatedAndGetResult());
 }

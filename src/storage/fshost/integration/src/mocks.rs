@@ -25,6 +25,7 @@ use fidl_fuchsia_fshost_fxfsprovisioner as ffxfsprovisioner;
 use fidl_fuchsia_hardware_block_volume as fvolume;
 use fidl_fuchsia_hardware_tee as fhardware_tee;
 use fidl_fuchsia_io as fio;
+use fidl_fuchsia_power_battery as fpower;
 use fidl_fuchsia_security_keymint as fkeymint;
 use fidl_fuchsia_storage_partitions as fpartitions;
 use fidl_fuchsia_tee as ftee;
@@ -86,6 +87,7 @@ impl FakeTee {
 pub fn new_mocks(
     vmo: Option<zx::Vmo>,
     crash_reports_sink: mpsc::Sender<ffeedback::CrashReport>,
+    power_source_requests_sink: mpsc::Sender<fpower::PowerSourceWaiterWaitForPowerSourceRequest>,
     force_fxfs_provisioner_failure: bool,
     keymint: Arc<FakeKeymint>,
     tee: Arc<FakeTee>,
@@ -102,6 +104,7 @@ pub fn new_mocks(
             handles,
             vmo_clone,
             crash_reports_sink.clone(),
+            power_source_requests_sink.clone(),
             force_fxfs_provisioner_failure,
             keymint_clone,
             tee_clone,
@@ -117,6 +120,7 @@ async fn run_mocks(
     handles: LocalComponentHandles,
     vmo: Option<Arc<zx::Vmo>>,
     crash_reports_sink: mpsc::Sender<ffeedback::CrashReport>,
+    power_source_requests_sink: mpsc::Sender<fpower::PowerSourceWaiterWaitForPowerSourceRequest>,
     force_fxfs_provisioner_failure: bool,
     keymint_instance: Arc<FakeKeymint>,
     tee_instance: Arc<FakeTee>,
@@ -144,6 +148,9 @@ async fn run_mocks(
         }),
         ffeedback::CrashReporterMarker::PROTOCOL_NAME => vfs::service::host(move |stream| {
             run_crash_reporter(stream, crash_reports_sink.clone())
+        }),
+        fpower::PowerSourceWaiterMarker::PROTOCOL_NAME => vfs::service::host(move |stream| {
+            run_power_source_waiter(stream, power_source_requests_sink.clone())
         }),
         ffxfsprovisioner::FxfsProvisionerMarker::PROTOCOL_NAME => vfs::service::host(
             move |stream| {
@@ -238,6 +245,27 @@ async fn run_crash_reporter(
             ffeedback::CrashReporterRequest::FileReport { report, responder } => {
                 crash_reports_sink.send(report).await.unwrap();
                 responder.send(Ok(&FileReportResults::default())).unwrap();
+            }
+        }
+    }
+}
+
+async fn run_power_source_waiter(
+    mut stream: fpower::PowerSourceWaiterRequestStream,
+    mut power_source_requests_sink: mpsc::Sender<
+        fpower::PowerSourceWaiterWaitForPowerSourceRequest,
+    >,
+) {
+    while let Some(request) = stream.next().await {
+        match request.unwrap() {
+            fpower::PowerSourceWaiterRequest::WaitForPowerSource { payload, responder } => {
+                // Leave the hanging get pending until teardown without shutting down the channel
+                // (`stream` keeps `Arc<ServeInner>` alive).
+                responder.drop_without_shutdown();
+                let _ = power_source_requests_sink.send(payload).await;
+            }
+            fpower::PowerSourceWaiterRequest::_UnknownMethod { ordinal, .. } => {
+                panic!("unexpected unknown PowerSourceWaiter method: {ordinal}");
             }
         }
     }

@@ -15,7 +15,6 @@ fx_cc_library(
     hdrs = ["listnode.h"],
     visibility = [
         "//src/camera/drivers/usb_video:__pkg__",
-        "//src/connectivity/bluetooth/hci/transport/usb:__pkg__",
         "//src/connectivity/ethernet/drivers/third_party/igc:__pkg__",
         "//src/devices/block/drivers/virtio:__pkg__",
         "//src/sys/bin/psutils:__pkg__",

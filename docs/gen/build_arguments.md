@@ -1972,6 +1972,20 @@ migrated in-place to the specified format when fshost mounts it.
 
 From //src/storage/fshost/generated_fshost_config.gni:12
 
+### debian_guest_earlycon
+
+**Current value (from the default):** `false`
+
+From //src/virtualization/packages/debian_guest/BUILD.gn:14
+
+### debian_guest_qcow
+
+Package the rootfs as a QCOW image (as opposed to a flat file).
+
+**Current value (from the default):** `true`
+
+From //src/virtualization/packages/debian_guest/BUILD.gn:13
+
 ### debuginfo
 
 * `none` means no debugging information
@@ -8552,12 +8566,11 @@ you'll also build SDK host tools for linux arm64.
 
 **Current value (from the default):** `false`
 
-From //sdk/config.gni:16
+From //sdk/config.gni:14
 
 ### sdk_id
 
 Identifier for the Core SDK.
-LINT.IfChange
 
 **Current value (from the default):** `"34.99991231.0.1"`
 

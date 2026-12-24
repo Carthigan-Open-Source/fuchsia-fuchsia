@@ -78,8 +78,6 @@ success("PresentNullableVectorOfHandles") {
 }
 
 decode_failure("AbsentNonnullableVectorOfHandlesError") {
-    // TODO(https://fxbug.dev/42136336): Close handles on encode/decode failure.
-    bindings_denylist = [dart],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -102,8 +100,6 @@ decode_failure("AbsentNonnullableVectorOfHandlesError") {
 }
 
 decode_failure("InvalidAbsentNonnullableVectorOfHandlesError") {
-    // TODO(https://fxbug.dev/42136336): Close handles on encode/decode failure.
-    bindings_denylist = [dart],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -197,8 +193,6 @@ success("PresentNullableBoundedVectorOfHandles") {
 }
 
 decode_failure("AbsentNonnullableBoundedVectorOfHandlesError") {
-    // TODO(https://fxbug.dev/42136336): Close handles on encode/decode failure.
-    bindings_denylist = [dart],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -221,8 +215,6 @@ decode_failure("AbsentNonnullableBoundedVectorOfHandlesError") {
 }
 
 decode_failure("InvalidAbsentNonnullableBoundedVectorOfHandlesError") {
-    // TODO(https://fxbug.dev/42136336): Close handles on encode/decode failure.
-    bindings_denylist = [dart],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -260,8 +252,6 @@ success("AbsentNullableBoundedVectorOfHandles") {
 }
 
 decode_failure("PresentNonnullableBoundedVectorOfHandlesShortError") {
-    // TODO(https://fxbug.dev/42136336): Close handles on encode/decode failure.
-    bindings_denylist = [dart],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -300,8 +290,6 @@ decode_failure("PresentNonnullableBoundedVectorOfHandlesShortError") {
 }
 
 decode_failure("PresentNullableBoundedVectorOfHandlesShortError") {
-    // TODO(https://fxbug.dev/42136336): Close handles on encode/decode failure.
-    bindings_denylist = [dart],
     handle_defs = {
         #0 = event(),
         #1 = event(),

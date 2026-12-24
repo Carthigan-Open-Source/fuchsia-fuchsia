@@ -1149,6 +1149,7 @@ void Client::SetDisplayPowerMode(SetDisplayPowerModeRequestView request,
     completer.ReplyError(result.error_value());
     return;
   }
+  controller_.OnDisplayPowerModeChanged(display_id, power_mode);
   completer.ReplySuccess();
 }
 
@@ -1183,7 +1184,10 @@ void Client::SetVsyncEnabled(SetVsyncEnabledRequestView request,
     return;
   }
 
-  display_configs_it->vsync_enabled_ = request->enabled;
+  if (display_configs_it->vsync_enabled_ != request->enabled) {
+    display_configs_it->vsync_enabled_ = request->enabled;
+    controller_.OnClientVsyncPreferencesChanged(*this);
+  }
 }
 
 bool Client::IsVsync2Enabled(display::DisplayId display_id) const {
@@ -1364,8 +1368,8 @@ void Client::SubmitConfig() {
 
       // This is subtle. Compute the config stamp for this config as the *earliest* stamp of any
       // `Image` that appears on a `Layer` in this config. The goal is to satisfy the contract of
-      // the `displayed_config_stamp` field of `CoordinatorListener.OnVsync()`, which returns the
-      // config stamp of the latest *fully applied* config. For example, a config is not fully
+      // the `latched_config_stamp` field of `CoordinatorListener.OnConfigLatched()`, which returns
+      // the config stamp of the latest *fully applied* config. For example, a config is not fully
       // applied if one of the images in the config is still waiting on a fence, even if the other
       // images in the config have appeared on-screen.
       //

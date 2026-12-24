@@ -4,7 +4,6 @@
 
 #include <lib/abr/abr.h>
 #include <lib/abr/data.h>
-#include <lib/zircon_boot/zircon_boot.h>
 #include <zircon/hw/gpt.h>
 
 #include <cstdarg>
@@ -15,57 +14,12 @@
 #include <gbl/uefi/protocols/gbl_efi_boot_control_protocol.h>
 #include <gtest/gtest.h>
 
+#include "abr_ops.h"
 #include "gpt.h"
 #include "mock_boot_service.h"
 #include "utils.h"
-#include "zircon_boot_ops.h"
 
 namespace gigaboot {
-namespace {
-
-bool TestReadFromPartition(ZirconBootOps* ops, const char* part, size_t offset, size_t size,
-                           void* dst, size_t* read_size) {
-  auto gpt_device = FindEfiGptDevice();
-  if (gpt_device.is_error()) {
-    return false;
-  }
-
-  auto load_res = gpt_device.value().Load();
-  if (load_res.is_error()) {
-    return false;
-  }
-
-  *read_size = size;
-  part = MaybeMapPartitionName(gpt_device.value(), part).data();
-  return gpt_device.value().ReadPartition(part, offset, size, dst).is_ok();
-}
-
-bool TestWriteToPartition(ZirconBootOps* ops, const char* part, size_t offset, size_t size,
-                          const void* src, size_t* write_size) {
-  auto gpt_device = FindEfiGptDevice();
-  if (gpt_device.is_error()) {
-    return false;
-  }
-
-  auto load_res = gpt_device.value().Load();
-  if (load_res.is_error()) {
-    return false;
-  }
-
-  *write_size = size;
-  part = MaybeMapPartitionName(gpt_device.value(), part).data();
-  return gpt_device.value().WritePartition(part, src, offset, size).is_ok();
-}
-
-}  // namespace
-
-ZirconBootOps GetZirconBootOps() {
-  ZirconBootOps zircon_boot_ops = {};
-  zircon_boot_ops.read_from_partition = TestReadFromPartition;
-  zircon_boot_ops.write_to_partition = TestWriteToPartition;
-  return zircon_boot_ops;
-}
-
 namespace {
 
 class GblEfiBootControlProtocolTest : public ::testing::Test {
@@ -125,8 +79,7 @@ class GblEfiBootControlProtocolTest : public ::testing::Test {
     SetGptEntryName(GPT_DURABLE_BOOT_NAME, entry);
     block_device_.AddGptPartition(entry);
 
-    ZirconBootOps zb_ops = GetZirconBootOps();
-    AbrOps abr_ops = GetAbrOpsFromZirconBootOps(&zb_ops);
+    AbrOps abr_ops = GetAbrOps();
     EXPECT_EQ(AbrMarkSlotActive(&abr_ops, kAbrSlotIndexA), kAbrResultOk);
 
     EXPECT_EQ(InstallGblEfiBootControlProtocol(), EFI_SUCCESS);
@@ -196,8 +149,7 @@ TEST_F(GblEfiBootControlProtocolTest, GetSlotInfoValidAndInvalid) {
 TEST_F(GblEfiBootControlProtocolTest, GetSlotInfoUnbootableAndSuccessful) {
   auto cleanup = SetupEfiStateWithGpt();
 
-  ZirconBootOps zb_ops = GetZirconBootOps();
-  AbrOps abr_ops = GetAbrOpsFromZirconBootOps(&zb_ops);
+  AbrOps abr_ops = GetAbrOps();
   ASSERT_EQ(AbrMarkSlotSuccessful(&abr_ops, kAbrSlotIndexA, false), kAbrResultOk);
   ASSERT_EQ(AbrMarkSlotUnbootable(&abr_ops, kAbrSlotIndexB, kAbrUnbootableReasonOsRequested),
             kAbrResultOk);

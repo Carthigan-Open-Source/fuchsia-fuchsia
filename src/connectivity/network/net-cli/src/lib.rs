@@ -262,6 +262,7 @@ fn write_tabulated_interfaces_info<
             });
             let assignment_state: Option<std::borrow::Cow<'_, _>> = match assignment_state {
                 AddressAssignmentState::Assigned => None,
+                AddressAssignmentState::Optimistic => Some("OPTIMISTIC".into()),
                 AddressAssignmentState::Tentative => Some("TENTATIVE".into()),
                 AddressAssignmentState::Unavailable => Some("UNAVAILABLE".into()),
             };
@@ -705,6 +706,7 @@ async fn do_if<C: NetCliDepsConnector>(
                         futures::future::ok(match state {
                             finterfaces::AddressAssignmentState::Tentative => None,
                             finterfaces::AddressAssignmentState::Assigned => Some(()),
+                            finterfaces::AddressAssignmentState::Optimistic => Some(()),
                             finterfaces::AddressAssignmentState::Unavailable => Some(()),
                         })
                     })
@@ -714,7 +716,7 @@ async fn do_if<C: NetCliDepsConnector>(
                     .ok_or_else(|| {
                         anyhow!(
                             "Address assignment state stream unexpectedly ended \
-                                 before reaching Assigned or Unavailable state. \
+                                 before reaching Assigned, Optimistic, or Unavailable state. \
                                  This is probably a bug."
                         )
                     })?;
@@ -2629,12 +2631,13 @@ mod tests {
         }
     }
 
-    #[test_case(true, false ; "when interface is up, and adding subnet route")]
-    #[test_case(true, true ; "when interface is up, and not adding subnet route")]
-    #[test_case(false, false ; "when interface is down, and adding subnet route")]
-    #[test_case(false, true ; "when interface is down, and not adding subnet route")]
+    #[test_case(finterfaces::AddressAssignmentState::Assigned, false ; "when interface is up, and adding subnet route")]
+    #[test_case(finterfaces::AddressAssignmentState::Assigned, true ; "when interface is up, and not adding subnet route")]
+    #[test_case(finterfaces::AddressAssignmentState::Optimistic, false ; "when address is optimistic, and adding subnet route")]
+    #[test_case(finterfaces::AddressAssignmentState::Unavailable, false ; "when interface is down, and adding subnet route")]
+    #[test_case(finterfaces::AddressAssignmentState::Unavailable, true ; "when interface is down, and not adding subnet route")]
     #[fuchsia::test]
-    async fn if_addr_add(interface_is_up: bool, no_subnet_route: bool) {
+    async fn if_addr_add(final_state: finterfaces::AddressAssignmentState, no_subnet_route: bool) {
         let client = flex_local::local_client_empty();
 
         const TEST_PREFIX_LENGTH: u8 = 64;
@@ -2724,11 +2727,7 @@ mod tests {
                 .await
                 .into_watch_address_assignment_state()
                 .expect("watch address assignment state request")
-                .send(if interface_is_up {
-                    finterfaces::AddressAssignmentState::Assigned
-                } else {
-                    finterfaces::AddressAssignmentState::Unavailable
-                })
+                .send(final_state)
                 .expect("send address assignment state succeeds");
         };
 
@@ -3056,12 +3055,20 @@ mod tests {
             {
                 "addresses": {
                     "ipv4": [],
-                    "ipv6": [{
-                        "addr": "2001:db8::1",
-                        "assignment_state": "Unavailable",
-                        "prefix_len": 64,
-                        "valid_until": null,
-                    }],
+                    "ipv6": [
+                        {
+                            "addr": "2001:db8::1",
+                            "assignment_state": "Unavailable",
+                            "prefix_len": 64,
+                            "valid_until": null,
+                        },
+                        {
+                            "addr": "2001:db8::2",
+                            "assignment_state": "Optimistic",
+                            "prefix_len": 64,
+                            "valid_until": null,
+                        },
+                    ],
                 },
                 "device_class": "Ethernet",
                 "mac": null,
@@ -3118,6 +3125,7 @@ device class          ethernet
 online                true
 default routes        IPv4,IPv6
 addr                  2001:db8::1/64       UNAVAILABLE
+addr                  2001:db8::2/64       OPTIMISTIC
 mac                   -
 port_identity_koid    -
 "#,
@@ -3207,13 +3215,22 @@ port_identity_koid    -
                     name: "eth003".to_string(),
                     port_class: finterfaces_ext::PortClass::Ethernet,
                     online: true,
-                    addresses: vec![finterfaces_ext::Address {
-                        addr: fidl_subnet!("2001:db8::1/64"),
-                        valid_until: finterfaces_ext::PositiveMonotonicInstant::INFINITE_FUTURE,
-                        assignment_state: finterfaces::AddressAssignmentState::Unavailable,
-                        preferred_lifetime_info:
-                            finterfaces_ext::PreferredLifetimeInfo::preferred_forever(),
-                    }],
+                    addresses: vec![
+                        finterfaces_ext::Address {
+                            addr: fidl_subnet!("2001:db8::1/64"),
+                            valid_until: finterfaces_ext::PositiveMonotonicInstant::INFINITE_FUTURE,
+                            assignment_state: finterfaces::AddressAssignmentState::Unavailable,
+                            preferred_lifetime_info:
+                                finterfaces_ext::PreferredLifetimeInfo::preferred_forever(),
+                        },
+                        finterfaces_ext::Address {
+                            addr: fidl_subnet!("2001:db8::2/64"),
+                            valid_until: finterfaces_ext::PositiveMonotonicInstant::INFINITE_FUTURE,
+                            assignment_state: finterfaces::AddressAssignmentState::Optimistic,
+                            preferred_lifetime_info:
+                                finterfaces_ext::PreferredLifetimeInfo::preferred_forever(),
+                        },
+                    ],
                     has_default_ipv4_route: true,
                     has_default_ipv6_route: true,
                     port_identity_koid: None,

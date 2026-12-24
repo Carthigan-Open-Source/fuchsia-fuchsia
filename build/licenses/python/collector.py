@@ -94,7 +94,10 @@ The `License File: ...` specified in the README.fuchsia file does not exist.
 """
             + _readme_fallback_note,
             CollectorErrorKind.NO_LICENSE_FILE_IN_README: """
-The README.fuchsia file of the target is missing a `License File: ...` value.
+The README.fuchsia file of the target is missing a `License File: ...` (or
+`Generated Notice File: ...`) value. If the target intentionally has no
+license, set `applicable_licenses = ["//build/licenses:no_license"]` in GN,
+or mark first-party projects with `First Party: yes`.
 """
             + _readme_fallback_note,
             CollectorErrorKind.NO_PACKAGE_NAME_IN_README: """
@@ -303,10 +306,10 @@ class Collector:
         label: GnLabel,
         resource_of: GnLabel | None,
         is_empty_readme_ok: bool,
-    ) -> bool:
+    ) -> tuple[bool, bool]:
         readme = self.readmes_db.find_readme_for_label(label)
         if not readme:
-            return False
+            return False, False
 
         due_to = str(label)
         if resource_of:
@@ -321,9 +324,11 @@ class Collector:
                         debug_hint=f"In {readme.readme_label}, needed for {due_to}",
                     )
                 )
-            return False
+            return False, False
 
         if not readme.license_files:
+            if readme.first_party:
+                return False, True
             if not is_empty_readme_ok:
                 self._add_error(
                     CollectorError(
@@ -332,7 +337,7 @@ class Collector:
                         debug_hint=f"In {readme.readme_label}, needed for {due_to}",
                     )
                 )
-            return False
+            return False, False
 
         # Ensure files actually exist:
         for lic_file in readme.license_files:
@@ -344,7 +349,7 @@ class Collector:
                         debug_hint=f"Looking for {lic_file} specified in {readme.readme_label}, needed for {due_to}",
                     )
                 )
-                return False
+                return False, False
 
         self.stats.licenses_from_readmes += len(readme.license_files)
         self._add_license(
@@ -352,7 +357,7 @@ class Collector:
             license_files=tuple(readme.license_files),
             collection_hint=f"For {due_to} via {readme.readme_label}",
         )
-        return True
+        return True, False
 
     def _add_licenses_for_golib(
         self, label: GnLabel, original_label: GnLabel | None = None
@@ -451,6 +456,7 @@ class Collector:
             return False
 
         license_found = False
+        is_first_party_readme = False
         is_group_target = False
         resources = None
 
@@ -496,7 +502,10 @@ class Collector:
                 label,
                 is_empty_readme_ok,
             )
-            license_found = self._add_license_from_readme(
+            (
+                license_found,
+                is_first_party_readme,
+            ) = self._add_license_from_readme(
                 label=label,
                 resource_of=resource_of,
                 is_empty_readme_ok=is_empty_readme_ok,
@@ -516,7 +525,9 @@ class Collector:
                     resources_have_licenses = False
 
         if not license_found:
-            if not self._label_requires_licenses(label):
+            if is_first_party_readme or not self._label_requires_licenses(
+                label
+            ):
                 license_found = self._add_default_license(label)
             elif resource_of:
                 # 3p resources require licenses too, unless the target that references them

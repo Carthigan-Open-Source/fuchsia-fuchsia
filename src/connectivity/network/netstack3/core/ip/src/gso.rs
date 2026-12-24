@@ -865,12 +865,6 @@ mod tests {
         }
     }
 
-    fn test_payload(len: usize) -> Vec<u8> {
-        // Cycle bytes until 251, the largest prime that fits in a u8, so that
-        // misaligned segmentation is unlikely to go unnoticed.
-        (0u8..251).cycle().take(len).collect()
-    }
-
     /// The transport-layer serializer for the TCP packets under test.
     type TcpTransportSerializer<P, I> = Nested<
         InnerSerializer<P, EmptyBuf>,
@@ -1080,8 +1074,9 @@ mod tests {
         fin: bool,
         psh: bool,
     ) {
-        let payload =
-            test_payload((NUM_SEGMENTS - 1) * usize::from(GSO_SIZE.get()) + last_segment_len);
+        let payload = netstack3_base::testutil::test_payload(
+            (NUM_SEGMENTS - 1) * usize::from(GSO_SIZE.get()) + last_segment_len,
+        );
         let mut segments =
             create_and_segment_tcp_packet::<I>(source, &payload, fin, psh, gso_info::<I>(id_mode));
         let num_segments = segments.len();
@@ -1171,8 +1166,9 @@ mod tests {
         id_mode: Ipv4IdMode,
         last_segment_len: usize,
     ) {
-        let payload =
-            test_payload((NUM_SEGMENTS - 1) * usize::from(GSO_SIZE.get()) + last_segment_len);
+        let payload = netstack3_base::testutil::test_payload(
+            (NUM_SEGMENTS - 1) * usize::from(GSO_SIZE.get()) + last_segment_len,
+        );
         let mut segments =
             create_and_segment_udp_packet::<I>(source, &payload, gso_info::<I>(id_mode));
         let num_segments = segments.len();
@@ -1195,7 +1191,7 @@ mod tests {
     fn segments_unchecksummed_ipv4_udp_packet() {
         let src_ip = Ipv4::TEST_ADDRS.local_ip.get();
         let dst_ip = Ipv4::TEST_ADDRS.remote_ip.get();
-        let payload = test_payload(PAYLOAD_LEN);
+        let payload = netstack3_base::testutil::test_payload(PAYLOAD_LEN);
         let ip_builder = Ipv4PacketBuilder::new(src_ip, dst_ip, TTL, IpProto::Udp.into());
         let udp_builder =
             UdpPacketBuilder::new_unchecksummed(src_ip, dst_ip, Some(SRC_PORT), DST_PORT);
@@ -1234,7 +1230,7 @@ mod tests {
     fn rejects_non_tcp_or_udp_serializer<I: TestIpExt + GsoIpExt + FilterIpExt>(
         dyn_serializer: bool,
     ) {
-        let payload = test_payload(PAYLOAD_LEN);
+        let payload = netstack3_base::testutil::test_payload(PAYLOAD_LEN);
         let src_ip = I::TEST_ADDRS.local_ip.get();
         let dst_ip = I::TEST_ADDRS.remote_ip.get();
         let mut transport = Buf::new(payload, ..).wrap_in(IcmpPacketBuilder::<I, _>::new(
@@ -1263,7 +1259,7 @@ mod tests {
     fn segments_advance_sequence_numbers<I: TestIpExt + GsoIpExt + FilterIpExt>(
         source: PacketSource,
     ) {
-        let payload = test_payload(PAYLOAD_LEN);
+        let payload = netstack3_base::testutil::test_payload(PAYLOAD_LEN);
         let fin = false;
         let psh = true;
         let seq_nums: Vec<u32> = create_and_segment_tcp_packet::<I>(
@@ -1295,7 +1291,7 @@ mod tests {
     fn rejects_non_tcp_or_udp<I: TestIpExt + GsoIpExt + IcmpIpExt>() {
         let src_ip = I::TEST_ADDRS.local_ip.get();
         let dst_ip = I::TEST_ADDRS.remote_ip.get();
-        let packet = Buf::new(test_payload(PAYLOAD_LEN), ..)
+        let packet = Buf::new(netstack3_base::testutil::test_payload(PAYLOAD_LEN), ..)
             .wrap_in(IcmpPacketBuilder::<I, _>::new(
                 src_ip,
                 dst_ip,
@@ -1332,7 +1328,7 @@ mod tests {
     fn rejects_ipv4_packet_with_options() {
         let src_ip = TEST_ADDRS_V4.local_ip.get();
         let dst_ip = TEST_ADDRS_V4.remote_ip.get();
-        let packet = Buf::new(test_payload(PAYLOAD_LEN), ..)
+        let packet = Buf::new(netstack3_base::testutil::test_payload(PAYLOAD_LEN), ..)
             .wrap_in(TcpSegmentBuilder::new(
                 src_ip,
                 dst_ip,
@@ -1372,7 +1368,7 @@ mod tests {
     {
         let src_ip = TEST_ADDRS_V6.local_ip.get();
         let dst_ip = TEST_ADDRS_V6.remote_ip.get();
-        Buf::new(test_payload(PAYLOAD_LEN), ..)
+        Buf::new(netstack3_base::testutil::test_payload(PAYLOAD_LEN), ..)
             .wrap_in(TcpSegmentBuilder::new(
                 src_ip,
                 dst_ip,
@@ -1427,7 +1423,7 @@ mod tests {
                 .expect("parse TCP segment");
             collected.extend_from_slice(tcp.body());
         }
-        assert_eq!(collected, test_payload(PAYLOAD_LEN));
+        assert_eq!(collected, netstack3_base::testutil::test_payload(PAYLOAD_LEN));
     }
 
     #[test]
@@ -1469,7 +1465,7 @@ mod tests {
             PacketBuilder::<NetworkSerializationContext>::context_state(&dyn_segment)
         );
 
-        let payload = test_payload(10);
+        let payload = netstack3_base::testutil::test_payload(10);
         let concrete = Buf::new(payload.clone(), ..)
             .wrap_in(concrete_segment)
             .serialize_vec_outer(&mut NetworkSerializationContext::default())

@@ -5,6 +5,7 @@
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "fx_script_host_tool")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -15,12 +16,14 @@ _FX_BUILTINS_SRCS = [
     "fx_builtins/help.py",
     "fx_builtins/host_tool.py",
     "fx_builtins/metrics_cmd.py",
+    "fx_builtins/set_cmd.py",
     "fx_builtins/use.py",
     "fx_builtins/vendor.py",
     "fx_builtins/workspace.py",
 ]
 
 _SET_HELPER_SRCS = [
+    "set_args.py",
     "set_prewarm.py",
     "set_rbe.py",
 ]
@@ -48,6 +51,12 @@ filegroup(
     ],
 )
 # LINT.ThenChange(//tools/devshell/tests/lib/fuchsia-mock.sh:fx_cli_runtime_files)
+
+_SET_FINT_DEPS = [
+    "//tools/integration/fint:common",
+    "//tools/integration/fint:set_lib",
+    "//tools/integration/fint/proto",
+]
 
 fx_script_host_tool(
     name = "registry",
@@ -123,7 +132,7 @@ host_py_test(
         "metrics.py",
         "registry.py",
         "test_utils.py",
-    ] + _FX_BUILTINS_SRCS,
+    ] + _SET_HELPER_SRCS + _FX_BUILTINS_SRCS,
     data = [
         "//tools/devshell/lib:agent_session_ids.txt",
         "//tools/devshell/lib:agents.txt",
@@ -131,7 +140,7 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    deps = ["//build/scripts:lock_utils"],
+    deps = ["//build/scripts:lock_utils"] + _SET_FINT_DEPS,
 )
 
 host_py_test(
@@ -161,7 +170,7 @@ host_py_test(
         "registry.py",
         "suggestions.py",
         "suggestions_test.py",
-    ] + _FX_BUILTINS_SRCS,
+    ] + _SET_HELPER_SRCS + _FX_BUILTINS_SRCS,
     data = [
         "//tools/devshell/lib:agent_session_ids.txt",
         "//tools/devshell/lib:agents.txt",
@@ -169,7 +178,7 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    deps = ["//build/scripts:lock_utils"],
+    deps = ["//build/scripts:lock_utils"] + _SET_FINT_DEPS,
 )
 
 host_py_test(
@@ -185,7 +194,7 @@ host_py_test(
         "registry.py",
         "suggestions.py",
         "test_utils.py",
-    ] + _FX_BUILTINS_SRCS,
+    ] + _SET_HELPER_SRCS + _FX_BUILTINS_SRCS,
     data = [
         "//scripts:fx",
         "//tools/devshell/lib:agent_session_ids.txt",
@@ -194,7 +203,7 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    deps = ["//build/scripts:lock_utils"],
+    deps = ["//build/scripts:lock_utils"] + _SET_FINT_DEPS,
 )
 
 host_py_test(
@@ -219,4 +228,87 @@ host_py_test(
     imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = ["//tools/integration/fint/proto"],
+)
+
+host_py_test(
+    name = "set_args_test",
+    srcs = [
+        "locator.py",
+        "metadata.py",
+        "metrics.py",
+        "registry.py",
+        "set_args.py",
+        "set_args_test.py",
+        "set_prewarm.py",
+        "set_rbe.py",
+    ],
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+        "//tools/devshell/lib:platform.sh",
+    ],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = _SET_FINT_DEPS,
+)
+
+host_py_test(
+    name = "set_cmd_test",
+    srcs = [
+        "__init__.py",
+        "builder.py",
+        "locator.py",
+        "metadata.py",
+        "metrics.py",
+        "registry.py",
+        "set_cmd_test.py",
+    ] + _SET_HELPER_SRCS + _FX_BUILTINS_SRCS,
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+        "//tools/devshell/lib:platform.sh",
+    ],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//build/scripts:lock_utils"] + _SET_FINT_DEPS,
+)
+
+# TODO(https://fxbug.dev/597018763): Delete this test data target and
+# set_cmd_compat_test once Go fx-set is retired.
+host_test_data_files(
+    name = "fx_set_go_binary_test_data",
+    testonly = True,
+    srcs = ["//tools/build/fx-set"],
+    dest_dir = "test_data/tools/devshell/fx_cli",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# TODO(https://fxbug.dev/597018763): Delete this Go parity test once Go fx-set
+# is retired.
+host_py_test(
+    name = "set_cmd_compat_test",
+    srcs = [
+        "__init__.py",
+        "builder.py",
+        "locator.py",
+        "main.py",
+        "metadata.py",
+        "metrics.py",
+        "registry.py",
+        "set_cmd_compat_test.py",
+        "suggestions.py",
+        "test_utils.py",
+    ] + _SET_HELPER_SRCS + _FX_BUILTINS_SRCS,
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+        "//tools/devshell/lib:platform.sh",
+    ],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_data = [":fx_set_go_binary_test_data"],
+    deps = ["//build/scripts:lock_utils"] + _SET_FINT_DEPS,
 )

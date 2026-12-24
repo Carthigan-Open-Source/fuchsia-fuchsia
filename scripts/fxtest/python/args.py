@@ -856,7 +856,12 @@ def parse_args(
         "--min-severity-logs",
         nargs="*",
         metavar="LEVEL",
-        help="Minimum log severity (<selector>#<level> or <level>: FATAL|ERROR|WARN|INFO|DEBUG|TRACE).",
+        help=(
+            "Minimum log severity (<selector>#<level>, e.g. foo/bar#ERROR, "
+            "or <level>: FATAL|ERROR|WARN|INFO|DEBUG|TRACE). Selectors are "
+            "relative to the test, which is <root> itself. The first entry "
+            "that matches a component applies, so put a plain <level> last."
+        ),
         default=[],
     )
     execution.add_argument(

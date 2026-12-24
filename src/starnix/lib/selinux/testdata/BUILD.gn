@@ -50,6 +50,10 @@ unittest_policy("conditional_policy") {
   sources = [ "policies/conditional_policy.conf" ]
 }
 
+unittest_policy("devpts_bad_ptmx_policy") {
+  sources = [ "policies/devpts_bad_ptmx_policy.conf" ]
+}
+
 unittest_policy("genfscon_policy") {
   sources = [ "policies/genfscon_policy.conf" ]
 }
@@ -167,6 +171,7 @@ group("test_policies") {
     ":bounded_transition_policy",
     ":class_defaults_policy",
     ":conditional_policy",
+    ":devpts_bad_ptmx_policy",
     ":genfscon_policy",
     ":genfscon_wildcard_policy",
     ":handle_unknown_policy-allow",
@@ -193,6 +198,7 @@ rustc_embed_files("selinux_test_policies") {
     "//src/starnix/kernel/dma_heap:*",
     "//src/starnix/lib/selinux:*",
     "//src/starnix/modules/binderfs:*",
+    "//src/starnix/modules/devpts:*",
   ]
 
   _policy_out_dir =
@@ -221,6 +227,11 @@ rustc_embed_files("selinux_test_policies") {
       constant_name = "CONDITIONAL_POLICY"
       source = "${_policy_out_dir}/conditional_policy"
       deps = [ ":conditional_policy($default_toolchain)" ]
+    },
+    {
+      constant_name = "DEVPTS_BAD_PTMX_POLICY"
+      source = "${_policy_out_dir}/devpts_bad_ptmx_policy"
+      deps = [ ":devpts_bad_ptmx_policy($default_toolchain)" ]
     },
     {
       constant_name = "GENFSCON_POLICY"

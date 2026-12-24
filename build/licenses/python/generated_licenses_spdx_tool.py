@@ -71,7 +71,7 @@ def main() -> int:
         "--ignore-collection-errors",
         action="store_true",
         default=False,
-        help="Tool will fail when encountering license collection errors",
+        help="Log warnings instead of failing when encountering license collection errors",
     )
     parser.add_argument(
         "--include-host-tools",
@@ -137,7 +137,7 @@ def main() -> int:
         if args.ignore_collection_errors:
             collector.log_errors(log_level=logging.WARN, is_full_report=False)
             logging.warning(
-                "Errors are ignored because --ignore_collection_errors is True. "
+                "Errors are ignored because --ignore-collection-errors is set."
             )
         else:
             collector.log_errors(log_level=logging.ERROR, is_full_report=True)

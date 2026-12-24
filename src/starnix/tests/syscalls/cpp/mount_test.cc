@@ -1582,6 +1582,95 @@ TEST_F(MountTest, DevPtsReplicaBindMountPreservedUntilDetach) {
   ASSERT_NO_FATAL_FAILURE(expect_mountinfo_replica(false));
 }
 
+// Verifies that after the main ptmx descriptor closes, reopening a single-file
+// bind mount or O_PATH handle of /dev/pts/<id> fails with EIO (while an
+// existing replica descriptor keeps the terminal alive, after it closes, and
+// after a new ptmx reuses the same PTY index), and TIOCSCTTY on an existing
+// replica descriptor fails with EIO.
+TEST_F(MountTest, DevPtsBindMountedReplicaRejectsOpenAndTiocscttyAfterPtmxClose) {
+  ASSERT_SUCCESS(MakeDir("dev"));
+  const std::string dev_dir = TestPath("dev");
+  ASSERT_THAT(mount("tmpfs", dev_dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_dev = fit::defer([&] { umount2(dev_dir.c_str(), MNT_DETACH); });
+
+  ASSERT_SUCCESS(MakeDir("dev/pts"));
+  const std::string pts_dir = TestPath("dev/pts");
+  ASSERT_THAT(mount("devpts", pts_dir.c_str(), "devpts", 0, "newinstance,ptmxmode=0666"),
+              SyscallSucceeds());
+  auto cleanup_pts = fit::defer([&] { umount2(pts_dir.c_str(), MNT_DETACH); });
+
+  const std::string bound_path = TestPath("dev/bound_replica");
+  {
+    fbl::unique_fd target_fd = MakeFile("dev/bound_replica");
+    ASSERT_THAT(target_fd.get(), SyscallSucceeds());
+  }
+
+  fbl::unique_fd ptmx(open((pts_dir + "/ptmx").c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(ptmx.get(), SyscallSucceeds());
+  int unlock = 0;
+  ASSERT_THAT(ioctl(ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+  int pty_id = -1;
+  ASSERT_THAT(ioctl(ptmx.get(), TIOCGPTN, &pty_id), SyscallSucceeds());
+  const std::string replica_path = pts_dir + "/" + std::to_string(pty_id);
+
+  ASSERT_THAT(mount(replica_path.c_str(), bound_path.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  auto cleanup_bind = fit::defer([&] { umount2(bound_path.c_str(), MNT_DETACH); });
+
+  fbl::unique_fd replica_fd(open(replica_path.c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(replica_fd.get(), SyscallSucceeds());
+  fbl::unique_fd replica_path_fd(open(replica_path.c_str(), O_PATH | O_NOCTTY));
+  ASSERT_THAT(replica_path_fd.get(), SyscallSucceeds());
+  const std::string reopen_opath = "/proc/self/fd/" + std::to_string(replica_path_fd.get());
+  {
+    fbl::unique_fd bound_open(open(bound_path.c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(bound_open.get(), SyscallSucceeds());
+    fbl::unique_fd opath_open(open(reopen_opath.c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(opath_open.get(), SyscallSucceeds());
+  }
+
+  ptmx.reset();
+
+  {
+    fbl::unique_fd post_close_fd(open(bound_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(post_close_fd.get(), SyscallFailsWithErrno(EIO));
+  }
+  // Both session leaders and non-leaders must fail with EIO when attaching a
+  // closed terminal via TIOCSCTTY.
+  for (bool become_session_leader : {true, false}) {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      if (become_session_leader) {
+        ASSERT_THAT(setsid(), SyscallSucceeds());
+      }
+      EXPECT_THAT(ioctl(replica_fd.get(), TIOCSCTTY, 0), SyscallFailsWithErrno(EIO));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  replica_fd.reset();
+  {
+    fbl::unique_fd post_close_fd(open(bound_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(post_close_fd.get(), SyscallFailsWithErrno(EIO));
+  }
+
+  {
+    fbl::unique_fd reused_ptmx(open((pts_dir + "/ptmx").c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(reused_ptmx.get(), SyscallSucceeds());
+    ASSERT_THAT(ioctl(reused_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+    int reused_id = -1;
+    ASSERT_THAT(ioctl(reused_ptmx.get(), TIOCGPTN, &reused_id), SyscallSucceeds());
+    ASSERT_EQ(reused_id, pty_id);
+
+    fbl::unique_fd stale_bound_fd(open(bound_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(stale_bound_fd.get(), SyscallFailsWithErrno(EIO));
+    fbl::unique_fd stale_opath_fd(open(reopen_opath.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(stale_opath_fd.get(), SyscallFailsWithErrno(EIO));
+    fbl::unique_fd fresh_replica_fd(open(replica_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(fresh_replica_fd.get(), SyscallSucceeds());
+  }
+}
+
 TEST_F(MountTest, DevPtsUnmountWithOpenPtmx) {
   ASSERT_SUCCESS(MakeDir("dev"));
   auto dev_dir = TestPath("dev");

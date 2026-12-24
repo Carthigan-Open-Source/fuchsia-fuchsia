@@ -381,4 +381,41 @@ TEST(DuplicateIadCompositeTest, RejectsFailingIadFollowedByStandaloneInterface) 
   driver_test.RunInEnvironmentTypeContext([](Environment& env) { env.usb().VerifyAndClear(); });
 }
 
+TEST_F(AssociationErrorCompositeTest, AddCompositeServiceFailureRollsBackUsbServiceTest) {
+  driver_test_.RunInDriverContext([](UsbComposite& driver) {
+    constexpr std::string_view kInstanceName = "ifc-rollback-test";
+    const std::shared_ptr<fdf::OutgoingDirectory>& outgoing = Outgoing(driver);
+    // Pre-register a colliding composite Service instance so AddChild() succeeds on
+    // AddService<UsbService> and then fails on AddService<Service>.
+    ASSERT_OK(outgoing->AddService<fuchsia_hardware_usb_composite::Service>(
+        fuchsia_hardware_usb_composite::Service::InstanceHandler({
+            .device = [](fidl::ServerEnd<fuchsia_hardware_usb_composite::Composite>) {},
+        }),
+        kInstanceName));
+
+    auto parent_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb::Usb>();
+    ASSERT_OK(parent_endpoints);
+    zx::result intf = UsbInterface::Create(
+        &driver, ddk::UsbProtocolClient(), std::move(parent_endpoints->client),
+        &kTestIadError.interface1, sizeof(kTestIadError.interface1), driver.dispatcher());
+    ASSERT_OK(intf);
+
+    auto node_endpoints = fidl::CreateEndpoints<fuchsia_driver_framework::Node>();
+    ASSERT_OK(node_endpoints);
+    zx::result controller =
+        (*intf)->AddChild(node_endpoints->client.borrow(), outgoing, kInstanceName, {});
+    EXPECT_STATUS(controller.status_value(), ZX_ERR_ALREADY_EXISTS);
+
+    // If AddChild() rolled back UsbService cleanly, adding UsbService with the same instance name
+    // must succeed instead of returning ZX_ERR_ALREADY_EXISTS.
+    EXPECT_OK(outgoing->AddService<fuchsia_hardware_usb::UsbService>(
+        fuchsia_hardware_usb::UsbService::InstanceHandler({
+            .device = [](fidl::ServerEnd<fuchsia_hardware_usb::Usb>) {},
+        }),
+        kInstanceName));
+    EXPECT_OK(outgoing->RemoveService<fuchsia_hardware_usb::UsbService>(kInstanceName));
+    EXPECT_OK(outgoing->RemoveService<fuchsia_hardware_usb_composite::Service>(kInstanceName));
+  });
+}
+
 }  // namespace usb_composite

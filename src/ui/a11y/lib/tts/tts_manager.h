@@ -5,43 +5,53 @@
 #ifndef SRC_UI_A11Y_LIB_TTS_TTS_MANAGER_H_
 #define SRC_UI_A11Y_LIB_TTS_TTS_MANAGER_H_
 
-#include <fuchsia/accessibility/tts/cpp/fidl.h>
-#include <lib/fidl/cpp/binding_set.h>
+#include <fidl/fuchsia.accessibility.tts/cpp/fidl.h>
+#include <lib/async/dispatcher.h>
 #include <lib/fit/function.h>
+#include <lib/fit/result.h>
 #include <lib/sys/cpp/component_context.h>
+
+#include <optional>
 
 namespace a11y {
 
 // A class to intermediate interaction between speakers and Tts Engines.
 //
 // The Tts manager implements |fuchsia.accessibility.tts.TtsManager| and
-// |fuchsia.accessibility.tts.EngineRegistry| interfaces. It it registers a
+// |fuchsia.accessibility.tts.EngineRegistry| interfaces. It registers a
 // speaker (assistive technology wanting to produce speech output), as well as a
 // Tts engine which is capable of producing the speech output.
 // The speaker, after registration, calls methods defined by |fuchsia.accessibility.tts.Engine|,
 // which are then forwarded to the registered Tts Engine.
-class TtsManager : public fuchsia::accessibility::tts::TtsManager,
-                   public fuchsia::accessibility::tts::EngineRegistry,
-                   public fuchsia::accessibility::tts::Engine {
+//
+// This class must be constructed and used on a single thread with an active default async
+// dispatcher. `TtsManager::TtsManager()` enforces an active default dispatcher with `FX_CHECK`,
+// and the FIDL bindings check single-dispatcher access at runtime in debug builds.
+class TtsManager : public fidl::Server<fuchsia_accessibility_tts::TtsManager>,
+                   public fidl::Server<fuchsia_accessibility_tts::EngineRegistry>,
+                   public fidl::Server<fuchsia_accessibility_tts::Engine>,
+                   public fidl::AsyncEventHandler<fuchsia_accessibility_tts::Engine> {
  public:
   using TTSEngineReadyCallback = fit::function<void()>;
 
   // On initialization, this class exposes the services defined in
-  // |fuchsia.accessibility.tts.(TtsManager|EngineRegistry|Engine)|
+  // |fuchsia.accessibility.tts.(TtsManager|EngineRegistry)|
   explicit TtsManager(sys::ComponentContext* startup_context);
   ~TtsManager() override;
 
-  // |fuchsia.accessibility.tts.TtsManager|
-  void OpenEngine(fidl::InterfaceRequest<fuchsia::accessibility::tts::Engine> engine_request,
-                  OpenEngineCallback callback) override;
+  // Opens the TTS engine for a speaker. `engine_request` must satisfy `is_valid()` (`FX_CHECK`ed).
+  // Returns `Error::kBusy` if already in use.
+  virtual fit::result<fuchsia_accessibility_tts::Error> OpenEngine(
+      fidl::ServerEnd<fuchsia_accessibility_tts::Engine> engine_request);
 
-  // Unbinds |engine_binding_| if it's bound. Once this call returns, it's safe to call
-  // OpenEngine() to open a new engine.
+  // Unbinds `engine_binding_` if it's bound. Once this call returns, it's safe to call
+  // `OpenEngine()` to open a new engine.
   void CloseEngine();
 
-  // |fuchsia.accessibility.tts.EngineRegistry|
-  void RegisterEngine(fidl::InterfaceHandle<fuchsia::accessibility::tts::Engine> engine,
-                      RegisterEngineCallback callback) override;
+  // Registers a TTS engine for testing. `engine` must satisfy `is_valid()` (`FX_CHECK`ed).
+  // Returns `Error::kBusy` if another engine is already registered.
+  fit::result<fuchsia_accessibility_tts::Error> RegisterEngineForTesting(
+      fidl::ClientEnd<fuchsia_accessibility_tts::Engine> engine);
 
   // Registers a callback that will be invoked once the TTS engine is ready to receive speak
   // requests.
@@ -51,30 +61,44 @@ class TtsManager : public fuchsia::accessibility::tts::TtsManager,
   virtual void UnregisterTTSEngineReadyCallback();
 
  private:
-  // |fuchsia.accessibility.tts.Engine|
-  void Enqueue(fuchsia::accessibility::tts::Utterance utterance, EnqueueCallback callback) override;
+  // |fuchsia_accessibility_tts::TtsManager|
+  void OpenEngine(OpenEngineRequest& request, OpenEngineCompleter::Sync& completer) override;
 
-  // |fuchsia.accessibility.tts.Engine|
-  void Speak(SpeakCallback callback) override;
+  // |fuchsia_accessibility_tts::EngineRegistry|
+  void RegisterEngine(RegisterEngineRequest& request,
+                      RegisterEngineCompleter::Sync& completer) override;
 
-  // |fuchsia.accessibility.tts.Engine|
-  void Cancel(CancelCallback callback) override;
+  // |fuchsia_accessibility_tts::Engine|
+  void Enqueue(EnqueueRequest& request, EnqueueCompleter::Sync& completer) override;
+
+  // |fuchsia_accessibility_tts::Engine|
+  void Speak(SpeakCompleter::Sync& completer) override;
+
+  // |fuchsia_accessibility_tts::Engine|
+  void Cancel(CancelCompleter::Sync& completer) override;
+
+  // |fidl::AsyncEventHandler<fuchsia_accessibility_tts::Engine>|
+  void on_fidl_error(fidl::UnbindInfo error) override;
 
   // Executes TTS engine ready callback(s) if both engine and speaker are
   // connected.
   void CheckIfTtsEngineIsReadyAndRunCallback();
 
-  // Bindings to services implemented by this class.
-  fidl::BindingSet<fuchsia::accessibility::tts::TtsManager> manager_bindings_;
-  fidl::BindingSet<fuchsia::accessibility::tts::EngineRegistry> registry_bindings_;
-  fidl::Binding<fuchsia::accessibility::tts::Engine> engine_binding_;
+  // Unowned default async dispatcher captured at construction; must outlive `TtsManager`.
+  async_dispatcher_t* dispatcher_ = nullptr;
 
   // Registered engine with this Tts manager. For now, only one engine is
   // allowed to be registered at a time.
-  fuchsia::accessibility::tts::EnginePtr engine_;
+  fidl::Client<fuchsia_accessibility_tts::Engine> engine_;
 
   // Callback that will be invoked once the TTS engine is ready to receive speak requests.
   TTSEngineReadyCallback tts_engine_ready_callback_;
+
+  // Bindings to services implemented by this class. Declare last so bindings unbind before
+  // sibling members are destroyed.
+  fidl::ServerBindingGroup<fuchsia_accessibility_tts::TtsManager> manager_bindings_;
+  fidl::ServerBindingGroup<fuchsia_accessibility_tts::EngineRegistry> registry_bindings_;
+  std::optional<fidl::ServerBinding<fuchsia_accessibility_tts::Engine>> engine_binding_;
 };
 
 }  // namespace a11y

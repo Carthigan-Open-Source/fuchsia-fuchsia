@@ -24,6 +24,7 @@ use fidl_fuchsia_posix_socket_packet as fposix_socket_packet;
 use fidl_fuchsia_posix_socket_raw as fposix_socket_raw;
 use linux_uapi::{IP_MULTICAST_ALL, IP_PASSSEC};
 use starnix_logging::{log_error, log_warn, track_stub};
+use starnix_sync::{LockDepMutex, ZxioSocketBindToDeviceLock};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_uapi::auth::{CAP_NET_ADMIN, CAP_NET_BIND_SERVICE, CAP_NET_RAW};
 use starnix_uapi::errors::{ENOTSUP, Errno, ErrnoCode};
@@ -120,6 +121,10 @@ pub struct ZxioBackedSocket {
 
     // Token resolver for this socket.
     token_resolver: Arc<SocketTokenResolver>,
+
+    // Serializes `SO_BINDTODEVICE` / `SO_BINDTOIFINDEX` lazy bound-device queries, capability
+    // checks, and Netstack updates (for Linux 5.7+ `CAP_NET_RAW` checks).
+    bind_to_device_lock: LockDepMutex<(), ZxioSocketBindToDeviceLock>,
 }
 
 impl ZxioBackedSocket {
@@ -195,7 +200,67 @@ impl ZxioBackedSocket {
             .kernel()
             .socket_tokens_store
             .get_token_resolver(current_task.kernel(), uid);
-        ZxioBackedSocket { zxio, cookie: Default::default(), token_resolver }
+        ZxioBackedSocket {
+            zxio,
+            cookie: Default::default(),
+            token_resolver,
+            bind_to_device_lock: LockDepMutex::new(()),
+        }
+    }
+
+    fn query_zxio_bound_to_device(&self) -> Result<bool, Errno> {
+        match self.zxio.getsockopt(SOL_SOCKET, SO_BINDTODEVICE, uapi::IFNAMSIZ) {
+            Ok(Ok(name)) => Ok(!name.is_empty() && name[0] != 0),
+            Ok(Err(out_code)) => {
+                let err = errno_from_zxio_code!(out_code);
+                if err == errno!(EOPNOTSUPP) || err == errno!(ENOTSOCK) {
+                    Err(err)
+                } else {
+                    // Fail closed on other errors (for example `ENODEV` for a removed device or
+                    // `EINVAL` if the name does not fit) so an unprivileged caller cannot bypass
+                    // `CAP_NET_RAW` to clear or rebind a potentially bound socket.
+                    Ok(true)
+                }
+            }
+            // Fail closed on transport errors.
+            Err(_) => Ok(true),
+        }
+    }
+
+    fn set_bind_to_device(
+        &self,
+        current_task: &CurrentTask,
+        optname: u32,
+        optval: SockOptValue,
+    ) -> Result<(), Errno> {
+        let optval_bytes = match optname {
+            SO_BINDTODEVICE => optval.read_bytes(current_task, (uapi::IFNAMSIZ - 1) as usize)?,
+            SO_BINDTOIFINDEX => {
+                let ifindex: i32 = optval.read(current_task)?;
+                ifindex.as_bytes().to_vec()
+            }
+            _ => unreachable!("unexpected optname for set_bind_to_device: {optname}"),
+        };
+
+        let _guard = self.bind_to_device_lock.lock();
+
+        // Starting from Linux 5.7, binding an unbound socket to a device (or clearing an already
+        // unbound socket) does not require `CAP_NET_RAW`, while changing or clearing an existing
+        // device binding does.
+        if self.query_zxio_bound_to_device()? {
+            security::check_task_capable(current_task, CAP_NET_RAW).inspect_err(|_| {
+                log_warn!(
+                    "setsockopt(SO_BINDTODEVICE/SO_BINDTOIFINDEX) on bound socket \
+                     called without CAP_NET_RAW: {:?}",
+                    current_task.thread_group(),
+                )
+            })?;
+        }
+
+        self.zxio
+            .setsockopt(SOL_SOCKET as i32, optname as i32, &optval_bytes, None)
+            .map_err(|status| from_status_like_fdio!(status))?
+            .map_err(|out_code| errno_from_zxio_code!(out_code))
     }
 
     fn sendmsg(
@@ -843,17 +908,7 @@ impl SocketOps for ZxioBackedSocket {
                     .map_err(|out_code| errno_from_zxio_code!(out_code));
             }
             (SOL_SOCKET, SO_BINDTODEVICE | SO_BINDTOIFINDEX) => {
-                // Require `CAP_NET_RAW` to bind the socket to a device. This
-                // is consistent with Linux prior to 5.7. Starting from 5.7
-                // Linux allows requires this capability only if the socket
-                // is already bound to a device.
-                security::check_task_capable(current_task, CAP_NET_RAW).inspect_err(|_| {
-                    log_warn!(
-                        "setsockopt(SO_BINDTODEVICE) is called by a \
-                         process without CAP_NET_RAW: {:?}",
-                        current_task.thread_group(),
-                    )
-                })?;
+                return self.set_bind_to_device(current_task, optname, optval);
             }
             (SOL_IP, IP_TRANSPARENT) => {
                 // Either `CAP_NET_RAW` or `CAP_NET_ADMIN` is required to set
@@ -1349,6 +1404,30 @@ mod tokens_store {
                 assert!(!store.map.lock().contains_key(&UID));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bind_to_device_tests {
+    use super::*;
+    use crate::testing::spawn_kernel_with_selinux_and_run;
+
+    #[::fuchsia::test]
+    async fn test_bind_to_device_lock_ordering_with_selinux() {
+        spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
+            let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
+            security_server.set_enforcing(true);
+            security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
+
+            let bind_lock = LockDepMutex::<(), ZxioSocketBindToDeviceLock>::new(());
+            let _guard = bind_lock.lock();
+            // Exercise SELinux AVC lookup and denial auditing while holding
+            // `ZxioSocketBindToDeviceLock` to verify LockDep ordering.
+            assert_eq!(security::check_task_capable(current_task, CAP_NET_RAW), error!(EPERM));
+            security_server.set_enforcing(false);
+            assert_eq!(security::check_task_capable(current_task, CAP_NET_RAW), Ok(()));
+        })
+        .await;
     }
 }
 

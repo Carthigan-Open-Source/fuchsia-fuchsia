@@ -10,6 +10,7 @@
 #include <zircon/types.h>
 
 #include <memory>
+#include <vector>
 
 namespace generictask {
 
@@ -64,14 +65,13 @@ zx_status_t GenericTask::InitBuffers(
   cur_output_image_format_index_ = output_image_format_index;
 
   // Initialize the VMOPool and pin the output buffers
-  zx::unowned_vmo output_vmos[output_buffer_collection->buffer_count];
+  std::vector<zx::unowned_vmo> output_vmos(output_buffer_collection->buffer_count);
   for (uint32_t i = 0; i < output_buffer_collection->buffer_count; ++i) {
     output_vmos[i] = zx::unowned_vmo(output_buffer_collection->buffers[i].vmo);
   }
 
   if (zx_status_t status =
-          output_buffers_.Init(cpp20::span(output_vmos, output_buffer_collection->buffer_count),
-                               std::move(output_buffers_name));
+          output_buffers_.Init(cpp20::span(output_vmos), std::move(output_buffers_name));
       status != ZX_OK) {
     zxlogf(ERROR, "Unable to Init VmoPool");
     return status;

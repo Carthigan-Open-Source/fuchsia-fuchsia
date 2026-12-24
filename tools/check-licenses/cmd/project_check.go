@@ -142,16 +142,15 @@ func (c *ProjectCheckCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ..
 
 	for _, inputPath := range inputPaths {
 		absInput := inputPath
-		if strings.HasPrefix(absInput, "//") {
-			absInput = filepath.Join(inputCtx.FuchsiaDir, strings.TrimPrefix(absInput, "//"))
-		} else if !filepath.IsAbs(absInput) {
-			absInput = filepath.Join(inputCtx.FuchsiaDir, absInput)
-		}
-		if inputCtx.Config.IsSkipped(absInput) {
+		normalizedTarget, skipped, err := inputCtx.NormalizeTargetPath(absInput, true)
+		if skipped {
 			continue
 		}
 
-		projectRoot, err := inputCtx.ResolveProjectRoot(absInput)
+		var projectRoot string
+		if err == nil {
+			projectRoot, err = inputCtx.ResolveProjectRoot(normalizedTarget)
+		}
 		if err != nil {
 			if c.format != "json" {
 				fmt.Fprintf(os.Stderr, "❌ Error: %v\n", err)
@@ -169,7 +168,13 @@ func (c *ProjectCheckCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ..
 			hasErrors = true
 			continue
 		}
-		projectTargets[projectRoot] = append(projectTargets[projectRoot], absInput)
+		if logicalDir, isVirtual := boundary.ResolveVirtualReadmeTarget(inputCtx.FuchsiaDir, absInput); isVirtual && logicalDir == inputCtx.FuchsiaDir {
+			if scoped := scopeRootTargets(inputCtx.FuchsiaDir, inputCtx.Config.IsSkipped); len(scoped) > 0 {
+				projectTargets[projectRoot] = append(projectTargets[projectRoot], scoped...)
+			}
+			continue
+		}
+		projectTargets[projectRoot] = append(projectTargets[projectRoot], normalizedTarget)
 	}
 
 	// Sort project roots to ensure deterministic execution ordering.
@@ -339,6 +344,21 @@ func (c *ProjectCheckCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ..
 		return subcommands.ExitFailure
 	}
 	return subcommands.ExitSuccess
+}
+
+func scopeRootTargets(fuchsiaDir string, isSkipped func(string) bool) []string {
+	licensePath := filepath.Join(fuchsiaDir, "LICENSE")
+	if info, err := os.Stat(licensePath); err == nil && !info.IsDir() {
+		return []string{licensePath}
+	}
+	entries, _ := os.ReadDir(fuchsiaDir)
+	var targets []string
+	for _, e := range entries {
+		if p := filepath.Join(fuchsiaDir, e.Name()); !e.IsDir() && !strings.HasPrefix(e.Name(), ".") && (isSkipped == nil || !isSkipped(p)) {
+			targets = append(targets, p)
+		}
+	}
+	return targets
 }
 
 func findingMatchesProject(findingPath, relProjectRoot string) bool {

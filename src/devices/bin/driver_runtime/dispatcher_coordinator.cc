@@ -8,10 +8,30 @@
 #include <lib/fit/defer.h>
 #include <lib/trace/event.h>
 
+#include <utility>
+
 #include "dispatcher_internals.h"
 #include "src/devices/lib/log/log.h"
 
 namespace driver_runtime {
+
+namespace {
+struct ActiveSuspendResumeGuard {
+  const void* driver;
+  ActiveSuspendResumeGuard* prev;
+  static inline thread_local ActiveSuspendResumeGuard* current = nullptr;
+  explicit ActiveSuspendResumeGuard(const void* driver) : driver(driver), prev(current) {
+    ZX_ASSERT_MSG(!Dispatcher::IsInResumeRequesterForDriver(driver),
+                  "Cannot call driver suspend/resume reentrantly from resume requester");
+    for (auto* p = current; p != nullptr; p = p->prev) {
+      ZX_ASSERT_MSG(p->driver != driver,
+                    "Cannot call driver suspend/resume reentrantly for the same driver");
+    }
+    current = this;
+  }
+  ~ActiveSuspendResumeGuard() { current = prev; }
+};
+}  // namespace
 
 DispatcherCoordinator& GetDispatcherCoordinator() {
   static DispatcherCoordinator shared_loop;
@@ -132,6 +152,7 @@ zx_status_t DispatcherCoordinator::ShutdownDispatchersAsync(
     auto driver_state_ref = fbl::RefPtr<DriverState>(&(*driver_state_iter));
     shutdown_callback = [driver, observer, driver_state_ref = std::move(driver_state_ref)]() {
       observer->handler(driver, observer);
+      fbl::AutoLock lock(&GetDispatcherCoordinator().lock_);
       driver_state_ref->SetDriverShutdownComplete();
     };
     // Set the driver state so that attempts to create new dispatchers on the driver
@@ -167,6 +188,7 @@ zx_status_t DispatcherCoordinator::SuspendDispatchersAsync(const void* driver,
   if (!driver || !completer || !completer->handler) {
     return ZX_ERR_INVALID_ARGS;
   }
+  ActiveSuspendResumeGuard reentrancy_guard(driver);
 
   std::vector<fbl::RefPtr<Dispatcher>> dispatchers;
   {
@@ -175,6 +197,7 @@ zx_status_t DispatcherCoordinator::SuspendDispatchersAsync(const void* driver,
     if (!driver_state_iter.IsValid()) {
       return ZX_ERR_INVALID_ARGS;
     }
+    driver_state_iter->SetSuspended(true);
     driver_state_iter->GetDispatchers(dispatchers);
   }
 
@@ -209,6 +232,7 @@ void DispatcherCoordinator::ResumeDispatchers(const void* driver) {
   if (!driver) {
     return;
   }
+  ActiveSuspendResumeGuard reentrancy_guard(driver);
 
   std::vector<fbl::RefPtr<Dispatcher>> dispatchers;
   {
@@ -217,6 +241,7 @@ void DispatcherCoordinator::ResumeDispatchers(const void* driver) {
     if (!driver_state_iter.IsValid()) {
       return;
     }
+    driver_state_iter->SetSuspended(false);
     driver_state_iter->GetDispatchers(dispatchers);
   }
 
@@ -228,19 +253,50 @@ void DispatcherCoordinator::ResumeDispatchers(const void* driver) {
 // static
 void DispatcherCoordinator::RegisterResumeRequester(const void* driver,
                                                     fdf_env_resume_requester_t* requester) {
-  std::vector<fbl::RefPtr<Dispatcher>> dispatchers;
-  {
-    fbl::AutoLock lock(&(GetDispatcherCoordinator().lock_));
-    auto driver_state_iter = GetDispatcherCoordinator().drivers_.find(driver);
-    if (!driver_state_iter.IsValid()) {
-      return;
-    }
-    driver_state_iter->GetDispatchers(dispatchers);
-    driver_state_iter->SetResumeRequester(requester);
-  }
+  ZX_ASSERT_MSG(!Dispatcher::IsInResumeRequesterForDriver(driver),
+                "Cannot modify resume requester reentrantly for the same driver from inside its "
+                "callback");
 
-  for (auto& dispatcher : dispatchers) {
-    dispatcher->SetResumeRequester(requester);
+  while (true) {
+    fbl::RefPtr<DriverState> driver_state;
+    {
+      fbl::AutoLock lock(&GetDispatcherCoordinator().lock_);
+      auto driver_state_iter = GetDispatcherCoordinator().drivers_.find(driver);
+      if (!driver_state_iter.IsValid()) {
+        return;
+      }
+      driver_state = fbl::RefPtr<DriverState>(&(*driver_state_iter));
+    }
+
+    std::vector<std::pair<fbl::RefPtr<Dispatcher>, fdf_env_resume_requester_t*>> pending_wakes;
+    {
+      fbl::AutoLock requester_lock(&driver_state->resume_requester_lock());
+      std::vector<fbl::RefPtr<Dispatcher>> dispatchers;
+      {
+        fbl::AutoLock lock(&GetDispatcherCoordinator().lock_);
+        auto driver_state_iter = GetDispatcherCoordinator().drivers_.find(driver);
+        if (!driver_state_iter.IsValid()) {
+          return;
+        }
+        if (&(*driver_state_iter) != driver_state.get()) {
+          continue;
+        }
+        driver_state->GetDispatchers(dispatchers);
+        driver_state->GetShutdownDispatchers(dispatchers);
+        driver_state->SetResumeRequester(requester);
+      }
+
+      for (auto& dispatcher : dispatchers) {
+        if (auto* wake = dispatcher->SetResumeRequester(requester)) {
+          pending_wakes.emplace_back(std::move(dispatcher), wake);
+        }
+      }
+    }
+
+    for (auto& [dispatcher, wake] : pending_wakes) {
+      dispatcher->InvokeResumeRequester(wake);
+    }
+    return;
   }
 }
 
@@ -381,7 +437,10 @@ zx_status_t DispatcherCoordinator::RegisterDispatcherLocked(
   }
 
   dispatcher->SetThreadPool(thread_pool, thread_pool->loop()->dispatcher());
-  dispatcher->SetResumeRequester(driver_state->GetResumeRequester());
+  ZX_ASSERT(dispatcher->SetResumeRequester(driver_state->GetResumeRequester()) == nullptr);
+  if (driver_state->IsSuspended()) {
+    dispatcher->SetInitialSuspendedState();
+  }
   driver_state->AddDispatcher(std::move(dispatcher));
 
   return ZX_OK;

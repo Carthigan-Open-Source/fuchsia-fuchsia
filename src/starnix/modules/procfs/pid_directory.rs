@@ -32,7 +32,10 @@ use starnix_core::vfs::{
     fs_node_impl_symlink,
 };
 use starnix_logging::{bug_ref, track_stub};
-use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard, LockDepWriteGuard, WriteProofToken};
+use starnix_sync::{
+    DynamicLockDepRwLock, LockDepMutex, LockDepReadGuard, LockDepWriteGuard, PollerWalkBudgetLock,
+    WriteProofToken,
+};
 
 use starnix_task_command::TaskCommand;
 use starnix_types::time::duration_to_scheduler_clock;
@@ -51,6 +54,8 @@ use starnix_uapi::{
 };
 use std::borrow::Cow;
 use std::ops::{Deref, Range};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
 
 /// Base link count for a directory (`.` and `..`).
@@ -1894,15 +1899,38 @@ impl FileOps for MemFile {
 
 const STUBBED_MEM_BYTES: usize = 4096;
 
-// Workaround for b/525059309: Zircon VMAR walks (`ZX_INFO_VMAR_MAPS`) are extremely
-// slow and cause Perfetto's `traced` / `traced_probes` watchdog timeouts and `lmkd`
-// `cmd_procs_prio` VMAR lock contention when sweeping thread status files. We bypass them
-// when the reader is `traced`, `traced_probes`, or `lmkd`.
-fn should_skip_memory_stats(current_task: &CurrentTask) -> bool {
-    let comm = current_task.persistent_info.command_guard();
-    let name = comm.comm_name();
-    name == b"traced" || name == b"traced_probes" || name == b"lmkd"
+/// Which per-process memory statistics a reader of `/proc/<pid>/status` gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryStatsReader {
+    /// Any other reader: stats from `MemoryManager::get_stats`.
+    Default,
+    /// Perfetto's `traced_probes`, which polls `/proc/<pid>/status` for every process.
+    Poller,
+    /// Perfetto's `traced` and `lmkd`, which still get a 1 page stub (see `stub_memory_stats`).
+    Stubbed,
 }
+
+// Workaround for https://fxbug.dev/525059309: Zircon VMAR walks (`ZX_INFO_VMAR_MAPS`) are slow
+// (~10 ms per process on a phone) and caused Perfetto's `traced` / `traced_probes` watchdog
+// timeouts and `lmkd` `cmd_procs_prio` VMAR lock contention when sweeping thread status files.
+// Reads match the thread-level `comm` name (where `traced_probes` runs `ProcessStatsDataSource`).
+// `traced` and `lmkd` still get a 1 page stub; `traced_probes` gets real stats in `StatusFile`
+// with a bounded walk rate (see `poller_memory_stats`). `StatFile` and `StatmFile` stay walk-free
+// (`StatmFile` stays stubbed for `traced_probes` too so its Watchdog's 30 s `/proc/self/statm`
+// check neither walks idly nor miscounts file-backed pages as anon RSS).
+fn memory_stats_reader(current_task: &CurrentTask) -> MemoryStatsReader {
+    let comm = current_task.persistent_info.command_guard();
+    match comm.comm_name() {
+        b"traced_probes" => MemoryStatsReader::Poller,
+        b"traced" | b"lmkd" => MemoryStatsReader::Stubbed,
+        _ => MemoryStatsReader::Default,
+    }
+}
+
+fn should_skip_memory_stats(current_task: &CurrentTask) -> bool {
+    memory_stats_reader(current_task) != MemoryStatsReader::Default
+}
+
 fn stub_memory_stats() -> MemoryStats {
     MemoryStats {
         vm_size: STUBBED_MEM_BYTES,
@@ -1917,6 +1945,224 @@ fn stub_memory_stats() -> MemoryStats {
         vm_swap: 0,
         vm_lck: 0,
         rss_locked: 0,
+    }
+}
+
+/// Per-kernel rate limit state for VMAR walks: at most one walk per `interval`, with bursts of
+/// up to `burst` walks after an idle period.
+#[derive(Debug)]
+struct WalkBudgetCore {
+    /// The theoretical arrival time, in nanoseconds, of the next walk.
+    next_ns: i128,
+    interval: zx::MonotonicDuration,
+    burst: i64,
+}
+
+impl WalkBudgetCore {
+    fn new(interval: zx::MonotonicDuration, burst: i64) -> Self {
+        Self { next_ns: i128::MIN, interval, burst }
+    }
+
+    fn try_acquire(&mut self, now: zx::MonotonicInstant) -> bool {
+        self.try_acquire_with_reserve(now, 0)
+    }
+
+    /// Like [`Self::try_acquire`], but leaves at least `reserve` burst permits unconsumed so
+    /// periodic cache refreshes cannot starve uncached processes.
+    fn try_acquire_with_reserve(&mut self, now: zx::MonotonicInstant, reserve: i64) -> bool {
+        let effective_burst = self.burst.saturating_sub(reserve.max(0));
+        if effective_burst <= 0 {
+            return false;
+        }
+        // Generic cell rate algorithm in `i128` so extreme timestamps (`INFINITE` / `INFINITE_PAST`)
+        // still advance `next_ns` without saturating and strictly enforce `burst`.
+        let now_ns = i128::from(now.into_nanos());
+        let interval_ns = i128::from(self.interval.into_nanos());
+        let tolerance_ns =
+            i128::from(effective_burst.saturating_sub(1)).saturating_mul(interval_ns);
+        let arrival = self.next_ns.max(now_ns);
+        if arrival.saturating_sub(now_ns) > tolerance_ns {
+            return false;
+        }
+        self.next_ns = arrival.saturating_add(interval_ns);
+        true
+    }
+}
+
+const POLLER_WALK_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(100);
+const POLLER_WALK_BURST: i64 = 20;
+const POLLER_UNCACHED_RESERVE: i64 = 5;
+
+#[derive(Debug)]
+struct PollerWalkBudget {
+    budget: LockDepMutex<WalkBudgetCore, PollerWalkBudgetLock>,
+    refresh_reserve: i64,
+    #[cfg(test)]
+    use_fake_clock: AtomicBool,
+    #[cfg(test)]
+    fake_now_ns: AtomicI64,
+}
+
+impl PollerWalkBudget {
+    fn new(interval: zx::MonotonicDuration, burst: i64, refresh_reserve: i64) -> Self {
+        Self {
+            budget: LockDepMutex::new(WalkBudgetCore::new(interval, burst)),
+            refresh_reserve,
+            #[cfg(test)]
+            use_fake_clock: AtomicBool::new(false),
+            #[cfg(test)]
+            fake_now_ns: AtomicI64::new(0),
+        }
+    }
+
+    fn now(&self) -> zx::MonotonicInstant {
+        #[cfg(test)]
+        if self.use_fake_clock.load(Ordering::Acquire) {
+            return zx::MonotonicInstant::from_nanos(self.fake_now_ns.load(Ordering::Relaxed));
+        }
+        zx::MonotonicInstant::get()
+    }
+
+    #[cfg(test)]
+    fn set_fake_clock(&self, fake_now: Option<zx::MonotonicInstant>) {
+        match fake_now {
+            Some(ts) => {
+                self.fake_now_ns.store(ts.into_nanos(), Ordering::Relaxed);
+                self.use_fake_clock.store(true, Ordering::Release);
+            }
+            None => {
+                self.use_fake_clock.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn try_acquire_uncached(&self, now: zx::MonotonicInstant) -> bool {
+        self.budget.lock().try_acquire(now)
+    }
+
+    fn try_acquire_refresh(&self, now: zx::MonotonicInstant) -> bool {
+        let reserve = self.refresh_reserve;
+        self.budget.lock().try_acquire_with_reserve(now, reserve)
+    }
+}
+
+impl Default for PollerWalkBudget {
+    fn default() -> Self {
+        // At most 10 walks per second (~100 ms of CPU per second at ~10 ms per walk) for pollers,
+        // reserving `POLLER_UNCACHED_RESERVE` burst permits for never-cached processes so expired
+        // cache refreshes cannot starve new processes.
+        Self::new(POLLER_WALK_INTERVAL, POLLER_WALK_BURST, POLLER_UNCACHED_RESERVE)
+    }
+}
+
+/// How old cached stats may be before a poller read tries to refresh them.
+const POLLER_MAX_AGE: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(30);
+
+/// Clamps cached `MemoryStats` to current O(1) VMAR bounds (`total_usage`, `stack_usage`,
+/// `locked_usage`) when the walk budget is exhausted, preserving
+/// `rss_anonymous + rss_file + rss_shared <= vm_rss`, `vm_rss + vm_swap <= vm_size`,
+/// `vm_lck == locked_usage`, and `rss_locked <= vm_rss.min(vm_lck)`.
+fn clamp_cached_stats(
+    mut stats: MemoryStats,
+    total_usage: usize,
+    stack_usage: usize,
+    locked_usage: usize,
+) -> MemoryStats {
+    stats.vm_size = total_usage;
+    stats.vm_stack = stack_usage;
+    stats.vm_lck = locked_usage;
+    // Keep peak RSS (`vm_rss_hwm`) unclamped: Linux `VmHWM` tracks historical peak RSS and can
+    // exceed current `VmSize` after `munmap`.
+    stats.vm_rss = stats.vm_rss.min(total_usage);
+    stats.rss_anonymous = stats.rss_anonymous.min(stats.vm_rss);
+    stats.rss_file = stats.rss_file.min(stats.vm_rss.saturating_sub(stats.rss_anonymous));
+    stats.rss_shared = stats
+        .rss_shared
+        .min(stats.vm_rss.saturating_sub(stats.rss_anonymous).saturating_sub(stats.rss_file));
+    stats.rss_locked = stats.rss_locked.min(stats.vm_rss).min(locked_usage);
+    stats.vm_data = stats.vm_data.min(total_usage);
+    stats.vm_exe = stats.vm_exe.min(total_usage);
+    stats.vm_swap = stats.vm_swap.min(total_usage.saturating_sub(stats.vm_rss));
+    stats
+}
+
+/// Returns walk-free `MemoryStats` when a process has no cached walk yet and the walk budget is
+/// exhausted: exact `vm_size`/`vm_stack`/`vm_lck` and a 1-page RSS fallback (matching
+/// `MemoryManager::get_stat_vsize_and_rss`), waiting for a later poll cycle to acquire budget.
+fn uncached_fallback_stats(
+    total_usage: usize,
+    stack_usage: usize,
+    locked_usage: usize,
+) -> MemoryStats {
+    let fallback_rss = (*PAGE_SIZE as usize).min(total_usage);
+    MemoryStats {
+        vm_size: total_usage,
+        vm_rss: fallback_rss,
+        vm_rss_hwm: fallback_rss,
+        rss_anonymous: fallback_rss,
+        vm_stack: stack_usage,
+        vm_lck: locked_usage,
+        ..Default::default()
+    }
+}
+
+fn poller_memory_stats_impl(
+    current_task: &CurrentTask,
+    mm: &MemoryManager,
+    budget: &PollerWalkBudget,
+    fixed_now: Option<zx::MonotonicInstant>,
+) -> MemoryStats {
+    let mm_state = mm.state.read();
+    let total_usage = mm_state.total_usage();
+    let stack_usage = mm_state.stack_usage();
+    let locked_usage = mm_state.locked_usage();
+    // Sample `budget.now()` while holding `mm.cached_stats.lock()` so a poller waiting behind a
+    // writer or racing with `get_stats` does not observe a freshly cached `timestamp > now`.
+    let (cached, now) = {
+        let guard = mm.cached_stats.lock();
+        (*guard, fixed_now.unwrap_or_else(|| budget.now()))
+    };
+    if let Some((timestamp, stats)) = cached {
+        // Refresh cached entries once they reach `POLLER_MAX_AGE` (or were invalidated) or after
+        // an `munmap`/`munlock` shrunk bounds below cached RSS, only within the refresh budget.
+        let fresh = timestamp != zx::MonotonicInstant::INFINITE_PAST
+            && now >= timestamp
+            && now - timestamp < POLLER_MAX_AGE
+            && stats.vm_rss <= total_usage
+            && stats.rss_locked <= locked_usage;
+        if fresh || !budget.try_acquire_refresh(now) {
+            return clamp_cached_stats(stats, total_usage, stack_usage, locked_usage);
+        }
+    } else if !budget.try_acquire_uncached(now) {
+        return uncached_fallback_stats(total_usage, stack_usage, locked_usage);
+    }
+    mm.get_stats_locked_at(current_task, mm_state, StatsCacheMode::AllowStaleForOthers, now)
+}
+
+#[cfg(test)]
+fn poller_memory_stats_at(
+    current_task: &CurrentTask,
+    mm: &MemoryManager,
+    budget: &PollerWalkBudget,
+    now: zx::MonotonicInstant,
+) -> MemoryStats {
+    poller_memory_stats_impl(current_task, mm, budget, Some(now))
+}
+
+/// Memory stats for periodic pollers (`traced_probes`).
+fn poller_memory_stats(current_task: &CurrentTask, mm: &MemoryManager) -> MemoryStats {
+    let budget = current_task.kernel().expando.get::<PollerWalkBudget>();
+    poller_memory_stats_impl(current_task, mm, &budget, None)
+}
+
+/// Returns the memory stats of `mm` as seen by `/proc/<pid>/status` for `current_task`.
+fn status_memory_stats_for(current_task: &CurrentTask, mm: &MemoryManager) -> MemoryStats {
+    match memory_stats_reader(current_task) {
+        MemoryStatsReader::Default => {
+            mm.get_stats(current_task, StatsCacheMode::AllowStaleForOthers)
+        }
+        MemoryStatsReader::Poller => poller_memory_stats(current_task, mm),
+        MemoryStatsReader::Stubbed => stub_memory_stats(),
     }
 }
 
@@ -2058,6 +2304,8 @@ impl DynamicFileSource for StatFile {
                     env_end = mm_state.environ_end.ptr();
                 }
                 let (vm_size, vm_rss) = if should_skip_memory_stats(current_task) {
+                    // No walk: exact `vsize` and the cached `vm_rss`, which for `traced_probes` is
+                    // kept fresh by its `/proc/<pid>/status` reads (see `poller_memory_stats`).
                     mm.get_stat_vsize_and_rss(&mm_state)
                 } else {
                     // Releases `mm_state` before walking the Zircon mappings.
@@ -2099,14 +2347,14 @@ impl DynamicFileSource for StatmFile {
     fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
         // /proc/<pid>/statm reports zeroes for kthreads.
         let task = self.target.get_task()?;
-        // TODO(b/525059309): Bypassed for traced_probes due to VMAR walk slowness. Re-enable when optimized.
-        let mem_stats = if should_skip_memory_stats(current_task) {
-            stub_memory_stats()
-        } else {
-            match task.mm() {
-                Ok(mm) => mm.get_stats(current_task, StatsCacheMode::BypassForSelf),
-                Err(_) => Default::default(),
-            }
+        let mem_stats = match task.mm() {
+            // TODO(https://fxbug.dev/525059309): Bypassed for `traced`, `traced_probes`, and `lmkd`.
+            // `traced_probes` Watchdog reads `/proc/self/statm` every 30 s, and `shared` omits
+            // file RSS in Starnix, so keeping `statm` stubbed avoids spurious watchdog aborts and
+            // idle walks.
+            Ok(_) if should_skip_memory_stats(current_task) => stub_memory_stats(),
+            Ok(mm) => mm.get_stats(current_task, StatsCacheMode::BypassForSelf),
+            Err(_) => Default::default(),
         };
         let page_size = *PAGE_SIZE as usize;
 
@@ -2242,12 +2490,7 @@ impl DynamicFileSource for StatusFile {
         }
 
         if let Ok(mm) = snapshot.mm() {
-            // TODO(b/525059309): Bypassed for traced_probes due to VMAR walk slowness. Re-enable when optimized.
-            let mem_stats = if should_skip_memory_stats(current_task) {
-                stub_memory_stats()
-            } else {
-                mm.get_stats(current_task, StatsCacheMode::AllowStaleForOthers)
-            };
+            let mem_stats = status_memory_stats_for(current_task, &mm);
             writeln!(sink, "VmSize:\t{} kB", mem_stats.vm_size / 1024)?;
             writeln!(sink, "VmLck:\t{} kB", mem_stats.vm_lck / 1024)?;
             writeln!(sink, "VmRSS:\t{} kB", mem_stats.vm_rss / 1024)?;
@@ -2559,8 +2802,11 @@ mod tests {
     };
     use assert_matches::assert_matches;
     use fs_args::MountParams;
-    use starnix_core::device::terminal::{TerminalSide, TtyState};
-    use starnix_core::mm::{DesiredAddress, DumpPolicy, MappingOptions, ProtectionFlags};
+    use starnix_core::device::terminal::TtyState;
+    use starnix_core::mm::memory::MemoryObject;
+    use starnix_core::mm::{
+        DesiredAddress, DumpPolicy, MappingName, MappingOptions, ProtectionFlags,
+    };
     use starnix_core::signals::WaitingOptions;
     use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use starnix_core::task::{
@@ -4100,7 +4346,7 @@ mod tests {
             let leader = create_task(current_task.kernel(), "leader");
             leader
                 .thread_group()
-                .set_controlling_terminal(&leader, &terminal, TerminalSide::Replica, false, true)
+                .set_controlling_terminal(&leader, &terminal, false, true)
                 .expect("set_controlling_terminal");
 
             let child = leader.clone_task_for_test(0, Some(SIGCHLD));
@@ -5517,6 +5763,782 @@ mod tests {
             assert_eq!(other_comm_denied.bytes_read(), MAX_COMM_WRITE_BYTES);
             assert_eq!(other_comm_denied.available(), page_size);
         })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_walk_budget_rate_and_burst() {
+        let mut budget = WalkBudgetCore::new(zx::MonotonicDuration::from_millis(100), 3);
+        let t0 = zx::MonotonicInstant::from_nanos(1_000_000_000);
+
+        // Initial burst of 3 permits succeeds; 4th is rejected.
+        assert!(budget.try_acquire(t0));
+        assert!(budget.try_acquire(t0));
+        assert!(budget.try_acquire(t0));
+        assert!(!budget.try_acquire(t0));
+
+        // Less than one interval later, still exhausted; after 100 ms, 1 permit refills.
+        assert!(!budget.try_acquire(t0 + zx::MonotonicDuration::from_millis(50)));
+        assert!(budget.try_acquire(t0 + zx::MonotonicDuration::from_millis(100)));
+        assert!(!budget.try_acquire(t0 + zx::MonotonicDuration::from_millis(100)));
+
+        // After an idle gap >= burst * interval, the full burst of 3 is available again.
+        let t_idle = t0 + zx::MonotonicDuration::from_seconds(10);
+        assert!(budget.try_acquire(t_idle));
+        assert!(budget.try_acquire(t_idle));
+        assert!(budget.try_acquire(t_idle));
+        assert!(!budget.try_acquire(t_idle));
+
+        // With reserve=1 out of burst=4, refreshes take 3 and leave 1 reserved for uncached.
+        let mut reserved = WalkBudgetCore::new(zx::MonotonicDuration::from_millis(100), 4);
+        assert!(reserved.try_acquire_with_reserve(t0, 1));
+        assert!(reserved.try_acquire_with_reserve(t0, 1));
+        assert!(reserved.try_acquire_with_reserve(t0, 1));
+        assert!(!reserved.try_acquire_with_reserve(t0, 1));
+        assert!(reserved.try_acquire(t0));
+        assert!(!reserved.try_acquire(t0));
+        // After 100 ms, the refilled permit goes to uncached while refreshes stay below reserve.
+        let t_100 = t0 + zx::MonotonicDuration::from_millis(100);
+        assert!(!reserved.try_acquire_with_reserve(t_100, 1));
+        assert!(reserved.try_acquire(t_100));
+
+        // Large timestamps at `INFINITE` must still advance `next_ns` and strictly enforce `burst`.
+        let mut inf_budget = WalkBudgetCore::new(zx::MonotonicDuration::from_millis(100), 2);
+        assert!(inf_budget.try_acquire(zx::MonotonicInstant::INFINITE));
+        assert!(inf_budget.try_acquire(zx::MonotonicInstant::INFINITE));
+        assert!(!inf_budget.try_acquire(zx::MonotonicInstant::INFINITE));
+    }
+
+    #[::fuchsia::test]
+    fn test_clamp_cached_stats_preserves_rss_sum() {
+        let full = MemoryStats {
+            vm_size: 100_000,
+            vm_rss: 80_000,
+            vm_rss_hwm: 90_000,
+            rss_anonymous: 50_000,
+            rss_file: 20_000,
+            rss_shared: 10_000,
+            vm_data: 70_000,
+            vm_stack: 16_384,
+            vm_exe: 50_000,
+            vm_swap: 12_000,
+            vm_lck: 60_000,
+            rss_locked: 30_000,
+        };
+        let clamped_small = clamp_cached_stats(full, 32_768, 8_192, 16_384);
+        assert_eq!(clamped_small.vm_size, 32_768);
+        assert_eq!(clamped_small.vm_stack, 8_192);
+        assert_eq!(clamped_small.vm_rss, 32_768);
+        assert_eq!(clamped_small.vm_rss_hwm, 90_000);
+        assert_eq!(clamped_small.rss_anonymous, 32_768);
+        assert_eq!(clamped_small.rss_file, 0);
+        assert_eq!(clamped_small.rss_shared, 0);
+        assert_eq!(clamped_small.vm_lck, 16_384);
+        assert_eq!(clamped_small.rss_locked, 16_384);
+        assert_eq!(clamped_small.vm_data, 32_768);
+        assert_eq!(clamped_small.vm_exe, 32_768);
+        assert_eq!(clamped_small.vm_swap, 0);
+
+        // Even when `vm_rss <= total_usage`, `rss_anonymous + rss_file + rss_shared <= vm_rss`
+        // must still be enforced (lockless walks clamp each component individually).
+        let unshrunk_skewed = MemoryStats {
+            vm_size: 100_000,
+            vm_rss: 100_000,
+            rss_anonymous: 70_000,
+            rss_file: 50_000,
+            rss_shared: 10_000,
+            ..Default::default()
+        };
+        let clamped_skewed = clamp_cached_stats(unshrunk_skewed, 120_000, 4_096, 0);
+        assert_eq!(clamped_skewed.vm_rss, 100_000);
+        assert_eq!(clamped_skewed.rss_anonymous, 70_000);
+        assert_eq!(clamped_skewed.rss_file, 30_000);
+        assert_eq!(clamped_skewed.rss_shared, 0);
+        assert!(
+            clamped_skewed.rss_anonymous + clamped_skewed.rss_file + clamped_skewed.rss_shared
+                <= clamped_skewed.vm_rss
+        );
+
+        // When vm_rss <= total_usage, vm_swap is still clamped to total_usage - vm_rss, and
+        // MLOCK_ONFAULT allows vm_lck == locked_usage > vm_rss while clamping rss_locked.
+        let onfault = MemoryStats {
+            vm_size: 100_000,
+            vm_rss: 20_000,
+            vm_swap: 40_000,
+            vm_lck: 4_096,
+            rss_locked: 16_384,
+            ..Default::default()
+        };
+        let clamped_onfault = clamp_cached_stats(onfault, 45_000, 4_096, 32_768);
+        assert_eq!(clamped_onfault.vm_rss, 20_000);
+        assert_eq!(clamped_onfault.vm_swap, 25_000);
+        assert_eq!(clamped_onfault.vm_lck, 32_768);
+        assert_eq!(clamped_onfault.rss_locked, 16_384);
+
+        // After munmap/munlock drops locked_usage to 0, both vm_lck and rss_locked clamp to 0.
+        let clamped_unlocked = clamp_cached_stats(onfault, 45_000, 4_096, 0);
+        assert_eq!(clamped_unlocked.vm_lck, 0);
+        assert_eq!(clamped_unlocked.rss_locked, 0);
+
+        // After munmap shrinks vm_rss below locked_usage and rss_locked, rss_locked must clamp to
+        // vm_rss even while vm_lck == locked_usage (MLOCK_ONFAULT).
+        let shrunk_with_locked = MemoryStats {
+            vm_size: 100_000,
+            vm_rss: 80_000,
+            vm_lck: 60_000,
+            rss_locked: 50_000,
+            ..Default::default()
+        };
+        let clamped_locked = clamp_cached_stats(shrunk_with_locked, 20_000, 4_096, 60_000);
+        assert_eq!(clamped_locked.vm_rss, 20_000);
+        assert_eq!(clamped_locked.vm_lck, 60_000);
+        assert_eq!(clamped_locked.rss_locked, 20_000);
+
+        let mixed = MemoryStats {
+            vm_size: 100_000,
+            vm_rss: 80_000,
+            rss_anonymous: 30_000,
+            rss_file: 25_000,
+            rss_shared: 25_000,
+            ..Default::default()
+        };
+        let clamped_mid = clamp_cached_stats(mixed, 60_000, 4_096, 0);
+        assert_eq!(clamped_mid.vm_rss, 60_000);
+        assert_eq!(clamped_mid.rss_anonymous, 30_000);
+        assert_eq!(clamped_mid.rss_file, 25_000);
+        assert_eq!(clamped_mid.rss_shared, 5_000);
+        assert_eq!(
+            clamped_mid.rss_anonymous + clamped_mid.rss_file + clamped_mid.rss_shared,
+            clamped_mid.vm_rss
+        );
+    }
+
+    fn touch_pages(task: &CurrentTask, addr: UserAddress, pages: usize, byte: u8) {
+        let page_size = *PAGE_SIZE as usize;
+        let mm = task.mm().expect("task mm");
+        for page in 0..pages {
+            let ptr = (addr + (page * page_size)).expect("page addr");
+            mm.syscall_write_memory(ptr, &[byte]).expect("touch page");
+        }
+    }
+
+    fn map_and_touch_pages(task: &CurrentTask, pages: usize, byte: u8) -> UserAddress {
+        let addr = map_memory_anywhere(task, (pages * *PAGE_SIZE as usize) as u64);
+        touch_pages(task, addr, pages, byte);
+        addr
+    }
+
+    fn read_status_kb(reader: &CurrentTask, status_file: &FileHandle, field: &str) -> usize {
+        let mut buf = VecOutputBuffer::new(4096);
+        let n = status_file.read_at(reader, 0, &mut buf).expect("read status");
+        let text = std::str::from_utf8(&buf.data()[..n]).unwrap();
+        text.lines()
+            .find_map(|line| {
+                line.strip_prefix(field)
+                    .and_then(|rest| rest.trim().strip_suffix(" kB"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or_else(|| panic!("missing {field} in:\n{text}"))
+    }
+
+    fn read_stat_rss_pages(reader: &CurrentTask, stat_file: &FileHandle) -> usize {
+        let mut stat_buf = VecOutputBuffer::new(2048);
+        let stat_n = stat_file.read_at(reader, 0, &mut stat_buf).expect("read stat");
+        let stat_text = std::str::from_utf8(&stat_buf.data()[..stat_n]).unwrap();
+        let rparen = stat_text.rfind(')').expect("stat comm rparen");
+        let after_comm: Vec<&str> = stat_text[rparen + 2..].split_whitespace().collect();
+        after_comm[21].parse().expect("stat rss")
+    }
+
+    #[::fuchsia::test]
+    async fn test_status_file_memory_stats_by_reader_comm() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let map_pages = 32;
+                let map_size = map_pages * page_size;
+                let addr = map_and_touch_pages(current_task, map_pages, 1);
+                let expected_kb = map_size / 1024;
+
+                let status_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatusFile {
+                        target: TaskContainer::from_task(&current_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+                let stat_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatFile {
+                        target: TaskContainer::from_task(&current_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+
+                // Add a 4-page file-backed private mapping (`RssFile`) and a 4-page `MLOCK_ONFAULT`
+                // mapping (`VmLck`) so reader filtering tests check all real memory fields.
+                let mm = current_task.mm().unwrap();
+                let file_pages = 4;
+                let file_size = file_pages * page_size;
+                let file_vmo = zx::Vmo::create(file_size as u64).expect("create VMO");
+                let file_addr = mm
+                    .map_memory(
+                        DesiredAddress::Any,
+                        Arc::new(MemoryObject::from(file_vmo)),
+                        0,
+                        file_size,
+                        ProtectionFlags::READ | ProtectionFlags::WRITE,
+                        MappingOptions::empty(),
+                        MappingName::File(status_file.to_mapping(None).expect("to_mapping")),
+                    )
+                    .expect("map file");
+                touch_pages(current_task, file_addr, file_pages, 2);
+                let lock_pages = 4;
+                let lock_size = lock_pages * page_size;
+                let lock_addr = map_memory_anywhere(current_task, lock_size as u64);
+                mm.mlock(current_task, lock_addr, lock_size, true).expect("mlock onfault");
+
+                // `traced_probes` reading `StatFile` before `StatusFile` must stay walk-free
+                // (leaving `cached_stats` as `None` and reporting the 1-page fallback).
+                *mm.cached_stats.lock() = None;
+                current_task.set_command_name(TaskCommand::new(b"traced_probes"));
+                assert_eq!(read_stat_rss_pages(current_task, &stat_file), 1);
+                assert!(mm.cached_stats.lock().is_none());
+
+                // Even with an expired `cached_stats` entry, `StatFile` as `traced_probes` must
+                // reuse the cached value without walking the VMAR or updating the timestamp, and
+                // clamp `vm_rss <= vsize` when cached `vm_rss` exceeds `total_usage`.
+                *mm.cached_stats.lock() = Some((
+                    zx::MonotonicInstant::INFINITE_PAST,
+                    MemoryStats { vm_rss: 7 * page_size, ..Default::default() },
+                ));
+                assert_eq!(read_stat_rss_pages(current_task, &stat_file), 7);
+                assert_eq!(
+                    mm.cached_stats.lock().map(|(ts, _)| ts),
+                    Some(zx::MonotonicInstant::INFINITE_PAST)
+                );
+
+                let total_pages = mm.get_total_usage() / page_size;
+                *mm.cached_stats.lock() = Some((
+                    zx::MonotonicInstant::INFINITE_PAST,
+                    MemoryStats { vm_rss: (total_pages + 10) * page_size, ..Default::default() },
+                ));
+                assert_eq!(read_stat_rss_pages(current_task, &stat_file), total_pages);
+                assert_eq!(
+                    mm.cached_stats.lock().map(|(ts, _)| ts),
+                    Some(zx::MonotonicInstant::INFINITE_PAST)
+                );
+
+                // `traced_probes` reads real stats via `StatusFile`, populating `cached_stats`
+                // that `StatFile` reuses across all walk-free readers without doing a VMAR walk.
+                *mm.cached_stats.lock() = None;
+                assert!(
+                    read_status_kb(current_task, &status_file, "VmSize:")
+                        >= expected_kb + (file_size / 1024)
+                );
+                assert!(
+                    read_status_kb(current_task, &status_file, "VmRSS:")
+                        >= expected_kb + (file_size / 1024)
+                );
+                assert!(read_status_kb(current_task, &status_file, "RssAnon:") >= expected_kb);
+                assert!(read_status_kb(current_task, &status_file, "RssFile:") >= file_size / 1024);
+                assert_eq!(read_status_kb(current_task, &status_file, "VmLck:"), lock_size / 1024);
+                assert!(read_stat_rss_pages(current_task, &stat_file) >= map_pages + file_pages);
+
+                // `traced` and `lmkd` continue to get the 4 kB stub from `StatusFile`, while
+                // `StatFile` reflects the populated `cached_stats` rather than reverting to 1 page.
+                for stubbed in [b"traced".as_slice(), b"lmkd".as_slice()] {
+                    current_task.set_command_name(TaskCommand::new(stubbed));
+                    assert_eq!(
+                        read_status_kb(current_task, &status_file, "VmSize:"),
+                        STUBBED_MEM_BYTES / 1024
+                    );
+                    assert_eq!(
+                        read_status_kb(current_task, &status_file, "VmRSS:"),
+                        STUBBED_MEM_BYTES / 1024
+                    );
+                    assert!(
+                        read_stat_rss_pages(current_task, &stat_file) >= map_pages + file_pages
+                    );
+                }
+
+                // Other readers still get real stats.
+                current_task.set_command_name(TaskCommand::new(b"other_reader"));
+                assert!(
+                    read_status_kb(current_task, &status_file, "VmRSS:")
+                        >= expected_kb + (file_size / 1024)
+                );
+
+                mm.munlock(current_task, lock_addr, lock_size).expect("munlock");
+                mm.unmap(lock_addr, lock_size).expect("unmap lock");
+                mm.unmap(file_addr, file_size).expect("unmap file");
+                mm.unmap(addr, map_size).expect("unmap");
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_poller_status_respects_default_walk_budget() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let map_pages = 16;
+                let map_size = map_pages * page_size;
+                let expected_kb = map_size / 1024;
+                let fallback_kb = page_size / 1024;
+
+                let mut targets = Vec::new();
+                for i in 0..30 {
+                    let target = create_task(current_task.kernel(), &format!("pollee_{i}"));
+                    map_and_touch_pages(&target, map_pages, 1);
+                    *target.mm().unwrap().cached_stats.lock() = None;
+                    targets.push(target);
+                }
+
+                let read_target_rss_kb = |target: &CurrentTask| -> usize {
+                    let status_file = anon_test_file(
+                        current_task,
+                        Box::new(DynamicFile::new(StatusFile {
+                            target: TaskContainer::from_task(&target.task),
+                        })),
+                        OpenFlags::RDONLY,
+                    );
+                    read_status_kb(current_task, &status_file, "VmRSS:")
+                };
+
+                // Pin the kernel's `PollerWalkBudget` clock so the end-to-end `/proc/<pid>/status`
+                // path exercises `PollerWalkBudget::default()` (`POLLER_WALK_BURST == 20`,
+                // `POLLER_WALK_INTERVAL == 100 ms`) deterministically without CQ scheduling sensitivity.
+                let kernel_budget = current_task.kernel().expando.get::<PollerWalkBudget>();
+                let t0 = zx::MonotonicInstant::from_nanos(-1_000_000_000_000);
+                kernel_budget.set_fake_clock(Some(t0));
+
+                current_task.set_command_name(TaskCommand::new(b"traced_probes"));
+                let mut uncached_fallback_count = 0usize;
+                for (idx, target) in targets.iter().enumerate() {
+                    let rss_kb = read_target_rss_kb(target);
+                    if idx < 20 {
+                        assert!(rss_kb >= expected_kb, "idx={idx} rss_kb={rss_kb}");
+                    } else {
+                        assert_eq!(rss_kb, fallback_kb, "idx={idx} rss_kb={rss_kb}");
+                        uncached_fallback_count += 1;
+                    }
+                }
+                assert_eq!(uncached_fallback_count, 10);
+
+                // Before `POLLER_WALK_INTERVAL` (`100 ms`) elapses, no permit has refilled; at
+                // `t0 + 100 ms`, exactly 1 permit refills; after another `300 ms`, 3 permits refill.
+                kernel_budget.set_fake_clock(Some(t0 + zx::MonotonicDuration::from_millis(99)));
+                assert_eq!(read_target_rss_kb(&targets[20]), fallback_kb);
+
+                kernel_budget.set_fake_clock(Some(t0 + zx::MonotonicDuration::from_millis(100)));
+                assert!(read_target_rss_kb(&targets[20]) >= expected_kb);
+                assert_eq!(read_target_rss_kb(&targets[21]), fallback_kb);
+
+                kernel_budget.set_fake_clock(Some(t0 + zx::MonotonicDuration::from_millis(400)));
+                assert!(read_target_rss_kb(&targets[21]) >= expected_kb);
+                assert!(read_target_rss_kb(&targets[22]) >= expected_kb);
+                assert!(read_target_rss_kb(&targets[23]) >= expected_kb);
+                assert_eq!(read_target_rss_kb(&targets[24]), fallback_kb);
+
+                kernel_budget.set_fake_clock(None);
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_poller_memory_stats_ttl_budget_and_munmap_clamp() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let map_pages = 64;
+                let map_size = map_pages * page_size;
+                let addr = map_and_touch_pages(current_task, map_pages, 2);
+                // Map 4 unpopulated locked pages (MLOCK_ONFAULT) so VmLck tracks locked span.
+                let onfault_size = 4 * page_size;
+                let onfault_addr = map_memory_anywhere(current_task, onfault_size as u64);
+                let mm = current_task.mm().unwrap();
+                mm.mlock(current_task, onfault_addr, onfault_size, true).expect("mlock onfault");
+                *mm.cached_stats.lock() = None;
+
+                let budget = PollerWalkBudget::new(zx::MonotonicDuration::from_seconds(10), 1, 0);
+                // Keep all injected timestamps strictly negative so they stay <= MonotonicInstant::get()
+                // even on freshly booted VMs whose monotonic uptime is smaller than 72 s.
+                let t0 = zx::MonotonicInstant::from_nanos(-1_000_000_000_000);
+                assert!(budget.try_acquire_uncached(t0));
+
+                // Uncached + empty budget returns exact `vm_size` and `vm_lck` with 1-page fallback
+                // RSS without populating `cached_stats`.
+                let expected_total = mm.get_total_usage();
+                let fallback = poller_memory_stats_at(current_task, &mm, &budget, t0);
+                assert_eq!(fallback.vm_size, expected_total);
+                assert_eq!(fallback.vm_rss, page_size.min(expected_total));
+                assert_eq!(fallback.vm_lck, onfault_size);
+                assert!(mm.cached_stats.lock().is_none());
+
+                // Once budget refills at t1, poller walks VMAR and stamps `cached_stats` with `t1`.
+                let t1 = t0 + zx::MonotonicDuration::from_seconds(10);
+                let walked = poller_memory_stats_at(current_task, &mm, &budget, t1);
+                assert!(walked.vm_rss >= map_size);
+                assert_eq!(walked.vm_lck, onfault_size);
+                assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), Some(t1));
+                assert!(!budget.try_acquire_uncached(t1));
+
+                // Within POLLER_MAX_AGE (at t2 = t1 + 25 s), mapping an unpopulated page changes
+                // `total_usage` without invalidating cache; reading reuses cache (without spending
+                // the refilled permit) and still runs `clamp_cached_stats`.
+                let unpop_addr = map_memory_anywhere(current_task, page_size as u64);
+                let t2 = t1 + zx::MonotonicDuration::from_seconds(25);
+                let cached_hit = poller_memory_stats_at(current_task, &mm, &budget, t2);
+                assert_eq!(cached_hit.vm_size, walked.vm_size + page_size);
+                assert!(cached_hit.vm_rss >= map_size);
+                assert_eq!(cached_hit.vm_lck, onfault_size);
+                assert!(budget.try_acquire_uncached(t2));
+                mm.unmap(unpop_addr, page_size).expect("unmap unpop");
+
+                // Past POLLER_MAX_AGE (at t3 = t1 + 31 s, 6 s after draining at t2), budget is
+                // still empty so poller clamps cached stats rather than falling back to 1 page.
+                let t3 = t1 + zx::MonotonicDuration::from_seconds(31);
+                let stale_clamped = poller_memory_stats_at(current_task, &mm, &budget, t3);
+                assert!(stale_clamped.vm_rss >= map_size);
+                assert_eq!(stale_clamped.vm_lck, onfault_size);
+                assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), Some(t1));
+
+                // Touch an extra page; once budget refills at t4 (still past POLLER_MAX_AGE),
+                // poller MUST refresh via walk, updating the timestamp to t4 and consuming budget.
+                let extra_addr = map_memory_anywhere(current_task, page_size as u64);
+                current_task.write_memory(extra_addr, &[4]).expect("touch extra page");
+                let t4 = t3 + zx::MonotonicDuration::from_seconds(10);
+                let refreshed_ttl = poller_memory_stats_at(current_task, &mm, &budget, t4);
+                assert_eq!(refreshed_ttl.vm_rss, walked.vm_rss + page_size);
+                assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), Some(t4));
+                assert!(!budget.try_acquire_uncached(t4));
+
+                // Invalidating cached stats (e.g. munlock) while budget is empty keeps clamping
+                // previous RSS instead of dropping to the 1-page fallback, while updating `vm_lck`.
+                mm.munlock(current_task, onfault_addr, onfault_size).expect("munlock");
+                assert_eq!(
+                    mm.cached_stats.lock().map(|(ts, _)| ts),
+                    Some(zx::MonotonicInstant::INFINITE_PAST)
+                );
+                let post_unlock_clamped = poller_memory_stats_at(current_task, &mm, &budget, t4);
+                assert_eq!(post_unlock_clamped.vm_lck, 0);
+                assert!(post_unlock_clamped.vm_rss >= map_size);
+
+                // Even if `now == INFINITE_PAST`, an `INFINITE_PAST`-stamped cache entry must be
+                // treated as invalidated (not `fresh`) and walk when budget is available.
+                let inf_past_budget =
+                    PollerWalkBudget::new(zx::MonotonicDuration::from_seconds(10), 1, 0);
+                let refreshed_inf_past = poller_memory_stats_at(
+                    current_task,
+                    &mm,
+                    &inf_past_budget,
+                    zx::MonotonicInstant::INFINITE_PAST,
+                );
+                assert_eq!(refreshed_inf_past.vm_lck, 0);
+                assert!(!inf_past_budget.try_acquire_uncached(zx::MonotonicInstant::INFINITE_PAST));
+
+                // Callers passing a future `now` to `get_stats_locked_at` must not pin a future timestamp,
+                // and a subsequent `poller_memory_stats_at` at `t5 < stamped` must NOT false-hit via
+                // negative saturating duration subtraction.
+                let future_now =
+                    zx::MonotonicInstant::get() + zx::MonotonicDuration::from_seconds(3600);
+                mm.get_stats_locked_at(
+                    current_task,
+                    mm.state.read(),
+                    StatsCacheMode::AllowCached,
+                    future_now,
+                );
+                let stamped = mm.cached_stats.lock().map(|(ts, _)| ts).unwrap();
+                assert!(stamped <= zx::MonotonicInstant::get());
+
+                let t5 = t4 + zx::MonotonicDuration::from_seconds(10);
+                assert!(t5 < stamped);
+                let pre_unmap = poller_memory_stats_at(current_task, &mm, &budget, t5);
+                assert_eq!(pre_unmap.vm_lck, 0);
+                // `get_stats_locked_at` must not overwrite the strictly newer `stamped` cache entry
+                // with the older `t5` timestamp.
+                assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), Some(stamped));
+                assert!(!budget.try_acquire_uncached(t5));
+                // Re-seed with `t5` for the subsequent `t5` -> `t6` unmap/refresh check.
+                *mm.cached_stats.lock() = Some((t5, pre_unmap));
+
+                // After unmapping shrinks `total_usage` below cached RSS, an empty-budget read at t5
+                // clamps `vm_rss <= total_usage` without updating timestamp; once budget refills at
+                // t6 (still within POLLER_MAX_AGE), poller MUST do a real walk dropping RSS below the
+                // unpopulated `onfault_size` VMA bytes.
+                mm.unmap(addr, map_size).expect("unmap");
+                let post_unmap_total = mm.get_total_usage();
+                assert!(post_unmap_total < map_size);
+                let unmap_clamped = poller_memory_stats_at(current_task, &mm, &budget, t5);
+                assert_eq!(unmap_clamped.vm_size, post_unmap_total);
+                assert_eq!(unmap_clamped.vm_rss, post_unmap_total);
+                assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), Some(t5));
+
+                let t6 = t5 + zx::MonotonicDuration::from_seconds(10);
+                let refreshed = poller_memory_stats_at(current_task, &mm, &budget, t6);
+                assert_eq!(refreshed.vm_size, post_unmap_total);
+                assert!(refreshed.vm_rss <= post_unmap_total - onfault_size);
+                assert!(refreshed.vm_rss < unmap_clamped.vm_rss);
+                assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), Some(t6));
+                assert!(!budget.try_acquire_uncached(t6));
+
+                // Re-lock unpopulated `onfault_addr` (`4` pages) when RSS is only `1` page:
+                // `vm_lck == onfault_size` even though `vm_rss < onfault_size`.
+                mm.mlock(current_task, onfault_addr, onfault_size, true).expect("relock onfault");
+                let t7 = t6 + zx::MonotonicDuration::from_seconds(10);
+                let onfault_gt_rss = poller_memory_stats_at(current_task, &mm, &budget, t7);
+                assert_eq!(onfault_gt_rss.vm_lck, onfault_size);
+                assert!(onfault_gt_rss.vm_rss < onfault_size);
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_poller_uncached_not_starved_by_expired_refreshes() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let map_pages = 16;
+                let map_size = map_pages * page_size;
+                let t0 = zx::MonotonicInstant::from_nanos(-1_000_000_000_000);
+
+                // Create 20 low-PID cached processes whose entries will all be expired at t1, plus
+                // `POLLER_UNCACHED_RESERVE + 1` (6) high-PID never-cached processes (`cached_stats == None`).
+                let mut low_pid_tasks = Vec::new();
+                for i in 0..POLLER_WALK_BURST {
+                    let target = create_task(current_task.kernel(), &format!("cached_low_{i}"));
+                    map_and_touch_pages(&target, map_pages, 5);
+                    let mm = target.mm().unwrap();
+                    let stats = mm.get_stats_locked_at(
+                        current_task,
+                        mm.state.read(),
+                        StatsCacheMode::AllowCached,
+                        t0,
+                    );
+                    assert!(stats.vm_rss >= map_size);
+                    low_pid_tasks.push(target);
+                }
+
+                let mut uncached_high_tasks = Vec::new();
+                for i in 0..(POLLER_UNCACHED_RESERVE + 1) {
+                    let uncached_high =
+                        create_task(current_task.kernel(), &format!("uncached_high_{i}"));
+                    map_and_touch_pages(&uncached_high, map_pages, 6);
+                    *uncached_high.mm().unwrap().cached_stats.lock() = None;
+                    uncached_high_tasks.push(uncached_high);
+                }
+
+                // Simulate a 30 s poll cycle: low-PID refreshes consume 15 permits and leave the
+                // 5 reserved permits for uncached processes, so the first 5 walk and the 6th falls back.
+                let budget = PollerWalkBudget::default();
+                let t1 = t0 + POLLER_MAX_AGE;
+                let mut refreshed_low = 0;
+                for target in &low_pid_tasks {
+                    let mm = target.mm().unwrap();
+                    let stats = poller_memory_stats_at(current_task, &mm, &budget, t1);
+                    assert!(stats.vm_rss >= map_size);
+                    if mm.cached_stats.lock().map(|(ts, _)| ts) == Some(t1) {
+                        refreshed_low += 1;
+                    }
+                }
+                assert_eq!(refreshed_low, 15);
+
+                for (idx, target) in uncached_high_tasks.iter().enumerate() {
+                    let high_mm = target.mm().unwrap();
+                    let high_stats = poller_memory_stats_at(current_task, &high_mm, &budget, t1);
+                    if idx < 5 {
+                        assert!(high_stats.vm_rss >= map_size, "idx={idx}");
+                        assert_eq!(high_mm.cached_stats.lock().map(|(ts, _)| ts), Some(t1));
+                    } else {
+                        assert_eq!(high_stats.vm_rss, page_size, "6th uncached should fall back");
+                        assert!(high_mm.cached_stats.lock().is_none());
+                    }
+                }
+
+                // Re-reading a freshly cached process 20 times in 200 ms (simulating `/proc/<pid>/task/*/status`)
+                // hits the fresh cache and spends only 1 permit, leaving 14 refresh permits for expired processes.
+                let mixed_budget = PollerWalkBudget::default();
+                let t_mix = t1 + zx::MonotonicDuration::from_seconds(60);
+                for target in &low_pid_tasks {
+                    let mm = target.mm().unwrap();
+                    let _ = mm.get_stats_locked_at(
+                        current_task,
+                        mm.state.read(),
+                        StatsCacheMode::AllowCached,
+                        t_mix - POLLER_MAX_AGE,
+                    );
+                }
+                let newly_cached = &uncached_high_tasks[0];
+                let newly_mm = newly_cached.mm().unwrap();
+                *newly_mm.cached_stats.lock() = None;
+                let mut t_mt = t_mix;
+                for _thread in 0..20 {
+                    let mt_stats =
+                        poller_memory_stats_at(current_task, &newly_mm, &mixed_budget, t_mt);
+                    assert!(mt_stats.vm_rss >= map_size);
+                    t_mt += zx::MonotonicDuration::from_millis(2);
+                }
+                let mut expired_refreshed = 0usize;
+                for target in &low_pid_tasks {
+                    let mm = target.mm().unwrap();
+                    let _ = poller_memory_stats_at(current_task, &mm, &mixed_budget, t_mt);
+                    if mm.cached_stats.lock().map(|(ts, _)| ts) == Some(t_mt) {
+                        expired_refreshed += 1;
+                    }
+                }
+                assert_eq!(expired_refreshed, 14);
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mrelease_drops_stat_and_poller_rss_immediately() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let map_pages = 64;
+                let map_size = map_pages * page_size;
+                let addr = map_and_touch_pages(current_task, map_pages, 9);
+
+                let mm = current_task.mm().unwrap();
+                let t0 = zx::MonotonicInstant::from_nanos(-1_000_000_000_000);
+                let populated = mm.get_stats_locked_at(
+                    current_task,
+                    mm.state.read(),
+                    StatsCacheMode::AllowCached,
+                    t0,
+                );
+                assert!(populated.vm_rss >= map_size);
+
+                let stat_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatFile {
+                        target: TaskContainer::from_task(&current_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+
+                // Empty poller budget (`0` permits available after exhausting the 1-permit burst).
+                let empty_budget =
+                    PollerWalkBudget::new(zx::MonotonicDuration::from_seconds(10), 1, 0);
+                assert!(empty_budget.try_acquire_uncached(t0));
+
+                // Non-reclaiming `madvise(MADV_NORMAL)` preserves `cached_stats`.
+                mm.madvise(current_task, addr, map_size / 2, uapi::MADV_NORMAL)
+                    .expect("madvise normal");
+                assert!(mm.cached_stats.lock().is_some());
+
+                // `madvise(MADV_DONTNEED)` preserves `cached_stats` (does not drop pollers to
+                // 4 KiB or force a walk).
+                mm.madvise(current_task, addr, map_size / 2, uapi::MADV_DONTNEED)
+                    .expect("madvise dontneed");
+                assert_eq!(mm.cached_stats.lock().as_ref().map(|c| c.0), Some(t0));
+                assert!(
+                    poller_memory_stats_at(current_task, &mm, &empty_budget, t0).vm_rss >= map_size
+                );
+
+                // Re-populate before testing `process_mrelease(2)`.
+                touch_pages(current_task, addr, map_pages, 9);
+                let repopulated = mm.get_stats_locked_at(
+                    current_task,
+                    mm.state.read(),
+                    StatsCacheMode::BypassForSelf,
+                    t0,
+                );
+                assert!(repopulated.vm_rss >= map_size);
+
+                for reader in
+                    [b"traced_probes".as_slice(), b"traced".as_slice(), b"lmkd".as_slice()]
+                {
+                    current_task.set_command_name(TaskCommand::new(reader));
+                    assert!(read_stat_rss_pages(current_task, &stat_file) >= map_pages);
+                }
+                assert!(
+                    poller_memory_stats_at(current_task, &mm, &empty_budget, t0).vm_rss >= map_size
+                );
+
+                // `process_mrelease(2)` zeroes private anonymous memory and must drop cached RSS
+                // immediately for `/proc/<pid>/stat` (all walk-free readers) and budget-exhausted pollers.
+                mm.mrelease().expect("mrelease");
+                assert!(mm.cached_stats.lock().is_none());
+                for reader in
+                    [b"traced_probes".as_slice(), b"traced".as_slice(), b"lmkd".as_slice()]
+                {
+                    current_task.set_command_name(TaskCommand::new(reader));
+                    assert_eq!(read_stat_rss_pages(current_task, &stat_file), 1);
+                }
+                let post_mrelease = poller_memory_stats_at(current_task, &mm, &empty_budget, t0);
+                assert_eq!(post_mrelease.vm_rss, page_size);
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_statm_file_kthread_and_stubbed_readers() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let map_pages = 32;
+                let map_size = map_pages * page_size;
+                let addr = map_and_touch_pages(current_task, map_pages, 3);
+
+                let user_statm = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatmFile {
+                        target: TaskContainer::from_task(&current_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+                let kthread_pid =
+                    current_task.kernel().kthreads.system_thread_group().leader.clone();
+                let kthread_statm = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatmFile {
+                        target: TaskContainer::from_pid(kthread_pid),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+
+                let read_statm_fields = |file: &FileHandle| -> Vec<usize> {
+                    let mut buf = VecOutputBuffer::new(256);
+                    let n = file.read_at(current_task, 0, &mut buf).expect("read statm");
+                    std::str::from_utf8(&buf.data()[..n])
+                        .unwrap()
+                        .split_whitespace()
+                        .map(|s| s.parse::<usize>().expect("statm number"))
+                        .collect()
+                };
+
+                current_task.set_command_name(TaskCommand::new(b"default_reader"));
+                let real_fields = read_statm_fields(&user_statm);
+                assert!(real_fields[0] >= map_pages);
+                assert!(real_fields[1] >= map_pages);
+                assert_eq!(read_statm_fields(&kthread_statm), vec![0; 7]);
+
+                // Watchdog in `traced_probes` as well as `traced` / `lmkd` keeps the 1-page stub.
+                for reader in
+                    [b"traced_probes".as_slice(), b"traced".as_slice(), b"lmkd".as_slice()]
+                {
+                    current_task.set_command_name(TaskCommand::new(reader));
+                    assert_eq!(read_statm_fields(&user_statm), vec![1, 1, 0, 1, 0, 1, 0]);
+                    assert_eq!(read_statm_fields(&kthread_statm), vec![0; 7]);
+                }
+
+                current_task.mm().unwrap().unmap(addr, map_size).expect("unmap");
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
         .await;
     }
 }

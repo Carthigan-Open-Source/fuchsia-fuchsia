@@ -69,7 +69,6 @@ success("SingleOptionalHandleAbsent") {
 }
 
 decode_failure("SingleHandleMissingAndInvalidPresenceIndicator") {
-    bindings_denylist = [dart],
     bytes = {
         v2 = [
             repeat(0xab):4, padding:4,
@@ -80,7 +79,6 @@ decode_failure("SingleHandleMissingAndInvalidPresenceIndicator") {
 }
 
 decode_failure("SingleHandleInvalidPresenceIndicator") {
-    bindings_denylist = [dart],
     handle_defs = {
         #0 = event(),
     },
@@ -268,7 +266,7 @@ success("StructOfOptionalUnionOfHandleAbsent") {
 // do not exit early upon failure.
 encode_failure("HandlesBeforeAndAfterFailureAreClosed") {
     // TODO(96626): Should close handles in some constraint violation cases.
-    bindings_denylist = [hlcpp, dart],
+    bindings_denylist = [hlcpp],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -289,8 +287,6 @@ encode_failure("HandlesBeforeAndAfterFailureAreClosed") {
 // in the test to ensure that there are no double-closes in encoders that
 // do not exit early upon failure.
 decode_failure("HandlesBeforeAndAfterFailureAreClosed") {
-    // TODO(https://fxbug.dev/42051715) In dart, this is failing for an unknown reason.
-    bindings_denylist = [dart],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -323,7 +319,7 @@ decode_failure("HandlesBeforeAndAfterFailureAreClosed") {
 // has a constraint error.
 encode_failure("TooManyHandlesInVector") {
     // TODO(96626): Should close handles in some constraint violation cases.
-    bindings_denylist = [cpp_wire, hlcpp, dart],
+    bindings_denylist = [cpp_wire, hlcpp],
     handle_defs = {
         #0 = event(),
         #1 = event(),
@@ -339,7 +335,7 @@ encode_failure("TooManyHandlesInVector") {
 // has a constraint error.
 encode_failure("UnrelatedConstraintErrorBeforeHandle") {
     // TODO(96626): Should close handles in some constraint violation cases.
-    bindings_denylist = [hlcpp, dart],
+    bindings_denylist = [hlcpp],
     handle_defs = {
         #0 = event(),
     },

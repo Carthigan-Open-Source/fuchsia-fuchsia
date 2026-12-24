@@ -137,6 +137,10 @@ class TransformGraph {
       TransformHandle start, uint64_t max_iterations,
       std::pmr::memory_resource* resource = std::pmr::get_default_resource());
 
+  // Returns how many times `ComputeAndCleanup()` has executed the full traversal slow path
+  // (monotonic across `ResetGraph()`), for verifying topology caching in tests.
+  uint64_t slow_path_count_for_test() const { return slow_path_count_for_test_; }
+
  private:
   // Structure holding children for a single transform.
   struct NodeChildren {
@@ -187,6 +191,20 @@ class TransformGraph {
   // this class will be in an invalid state, and most functions should not be called until the graph
   // is reset.
   bool is_valid_ = true;
+
+  // True when the graph has been mutated since the last clean ComputeAndCleanup() call, or when
+  // the last traversal was invalid or contained cycles.
+  bool dirty_ = true;
+
+  // Cached result of the most recent clean, valid ComputeAndCleanup() call, reused on subsequent
+  // calls with the same `start` and `max_iterations > cached_iterations_` when `!dirty_`.
+  TransformHandle cached_start_;
+  uint64_t cached_iterations_ = 0;
+  std::vector<TopologyEntry> cached_sorted_transforms_;
+
+  // Monotonic count of `ComputeAndCleanup()` calls that executed the full traversal slow path
+  // instead of returning the cached topology.
+  uint64_t slow_path_count_for_test_ = 0;
 };
 
 }  // namespace flatland

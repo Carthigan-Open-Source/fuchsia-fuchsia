@@ -82,7 +82,7 @@ rust_library(
     deps = [
         ":build_script_build",
         "//third_party/rust_crates/forks/libc-0.2.191:libc",
-        "//third_party/rust_crates/vendor/signal-hook-registry-1.4.8:signal_hook_registry",
+        "//third_party/rust_crates/vendor/signal-hook-registry-1.4.9:signal_hook_registry",
     ],
 )
 

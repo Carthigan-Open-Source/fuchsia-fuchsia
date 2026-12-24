@@ -43,10 +43,6 @@ driver_bind_bytecode(
     disable_autobind = True,
 )
 
-# Includes headers from visibility-restricted
-# //sdk/lib/driver/component/cpp:node transitively.
-# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
-# @bazel2gn:raw_attribute:check_includes_strict = false
 cc_driver(
     name = "root_driver",
     testonly = True,
@@ -82,10 +78,6 @@ driver_bind_bytecode(
     ],
 )
 
-# Includes headers from visibility-restricted
-# //sdk/lib/driver/component/cpp:node transitively.
-# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
-# @bazel2gn:raw_attribute:check_includes_strict = false
 cc_driver(
     name = "driver_composite_a",
     testonly = True,
@@ -120,10 +112,6 @@ driver_bind_bytecode(
     ],
 )
 
-# Includes headers from visibility-restricted
-# //sdk/lib/driver/component/cpp:node transitively.
-# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
-# @bazel2gn:raw_attribute:check_includes_strict = false
 cc_driver(
     name = "driver_composite_b",
     testonly = True,
@@ -158,10 +146,6 @@ driver_bind_bytecode(
     ],
 )
 
-# Includes headers from visibility-restricted
-# //sdk/lib/driver/component/cpp:node transitively.
-# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
-# @bazel2gn:raw_attribute:check_includes_strict = false
 cc_driver(
     name = "driver_top_b",
     testonly = True,

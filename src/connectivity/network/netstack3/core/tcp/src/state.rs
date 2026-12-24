@@ -432,6 +432,7 @@ impl Listen {
                 TimestampOptionNegotiationState::new(now, timestamp_offset),
                 options.timestamp().map(RxTimestampOption::from),
                 initial_ack_sent,
+                now,
             );
             let mut rtt_sampler = MeasuredSampler::default();
             rtt_sampler.on_will_send_segment(now, iss..iss + 1, iss);
@@ -635,6 +636,7 @@ impl<I: Instant + 'static, ActiveOpen> SynSent<I, ActiveOpen> {
                                 ts_opt.clone(),
                                 rx_timestamp_opt.clone(),
                                 initial_ack_sent,
+                                now,
                             );
                             let smss = EffectiveMss::from_mss(
                                 smss,
@@ -732,6 +734,7 @@ impl<I: Instant + 'static, ActiveOpen> SynSent<I, ActiveOpen> {
                                 ts_opt.clone(),
                                 options.timestamp().map(RxTimestampOption::from),
                                 initial_ack_sent,
+                                now,
                             );
                             let smss = EffectiveMss::from_mss(
                                 smss,
@@ -3227,14 +3230,6 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                 data,
             ) = segment.into_parts();
 
-            // Per RFC 7323, section 5.3, updating the cached "recent" timestamp
-            // from our peer should only occur after we've validated that the
-            // segment is within the receive window.
-            rcv.ts_opt_mut().update_recent_timestamp(
-                seg_seq,
-                seg_options.timestamp().map(RxTimestampOption::from),
-            );
-
             // Per RFC 793 (https://tools.ietf.org/html/rfc793#page-70):
             //   second check the RST bit
             //   If the RST bit is set then, any outstanding RECEIVEs and SEND
@@ -3251,6 +3246,15 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                     ),
                 );
             }
+
+            // Per RFC 7323 Sections 5.2 and 5.3, updating the cached "recent"
+            // timestamp from our peer should only occur after we've validated
+            // that the segment is within the receive window and is not a RST.
+            rcv.ts_opt_mut().update_recent_timestamp(
+                now,
+                seg_seq,
+                seg_options.timestamp().map(RxTimestampOption::from),
+            );
             // Per RFC 793 (https://tools.ietf.org/html/rfc793#page-70):
             //   fourth, check the SYN bit
             //   If the SYN is in the window it is an error, send a reset, any
@@ -4547,7 +4551,9 @@ mod test {
     use crate::internal::counters::testutil::CounterExpectations;
     use crate::internal::rtt::{MeasuredSampler, TimestampSampler};
     use crate::internal::state::info::SendInfo;
-    use crate::internal::timestamp::{TS_ECHO_REPLY_FOR_NON_ACKS, TimestampValueState};
+    use crate::internal::timestamp::{
+        RecentTimestamp, TS_ECHO_REPLY_FOR_NON_ACKS, TimestampValueState,
+    };
 
     const TEST_IRS: SeqNum = SeqNum::new(100);
     const TEST_ISS: SeqNum = SeqNum::new(300);
@@ -4606,18 +4612,25 @@ mod test {
     const ACK_TS_OPT_AFTER_RTT: TimestampOption =
         TimestampOption::new(RTT_TIMESTAMP, DEFAULT_TIMESTAMP);
 
-    const fn default_ts_opt_state(last_ack: SeqNum) -> TimestampOptionState<FakeInstant> {
+    const fn default_ts_opt_state_at(
+        last_ack: SeqNum,
+        updated_at: FakeInstant,
+    ) -> TimestampOptionState<FakeInstant> {
         TimestampOptionState::Enabled {
             // Most tests negotiate the Timestamp Option with ourself.
             // As such the most recent timestamp value we've received from the
             // peer is our own timestamp.
-            ts_recent: DEFAULT_TIMESTAMP,
+            ts_recent: RecentTimestamp { value: DEFAULT_TIMESTAMP, updated_at },
             last_ack_sent: last_ack,
             ts_val: TimestampValueState {
                 offset: TIMESTAMP_OFFSET,
                 initialized_at: FakeInstant { offset: Duration::ZERO },
             },
         }
+    }
+
+    const fn default_ts_opt_state(last_ack: SeqNum) -> TimestampOptionState<FakeInstant> {
+        default_ts_opt_state_at(last_ack, FakeInstant { offset: Duration::ZERO })
     }
 
     const fn default_ts_opt_negotiation_state() -> TimestampOptionNegotiationState<FakeInstant> {
@@ -4864,7 +4877,7 @@ mod test {
                     ack: TEST_IRS + 1,
                     wnd: WindowSize::DEFAULT,
                     wnd_scale: WindowScale::default(),
-                    ts_opt: default_ts_opt_state(TEST_IRS + 1),
+                    ts_opt: default_ts_opt_state_at(TEST_IRS + 1, instant),
                     last_ack_recv: None,
                 },
             })
@@ -5044,7 +5057,7 @@ mod test {
                 ack: TEST_ISS + 1,
                 wnd: WindowSize::DEFAULT,
                 wnd_scale: WindowScale::default(),
-                ts_opt: default_ts_opt_state(TEST_ISS + 1),
+                ts_opt: default_ts_opt_state_at(TEST_ISS + 1, FakeInstant::from(RTT)),
                 last_ack_recv: None,
             }
         }
@@ -5229,6 +5242,7 @@ mod test {
                         capacity: WindowSize::DEFAULT.into(),
                         len: 0,
                     }, DEVICE_EFFECTIVE_MSS),
+                    ts_opt: default_ts_opt_state_at(TEST_IRS + 1, FakeInstant::from(RTT)),
                     ..Recv::default_for_test(RingBuffer::default())
                 }.into(),
             }
@@ -5284,7 +5298,7 @@ mod test {
                 ack: TEST_IRS + 2,
                 wnd: WindowSize::from_u32(u32::from(u16::MAX - 1)).unwrap(),
                 wnd_scale: WindowScale::ZERO,
-                ts_opt: default_ts_opt_state(TEST_IRS + 2),
+                ts_opt: default_ts_opt_state_at(TEST_IRS + 2, FakeInstant::from(RTT)),
                 last_ack_recv: Some(FakeInstant::from(RTT)),
             },
         }))
@@ -5774,7 +5788,10 @@ mod test {
                 wnd: WindowSize::DEFAULT,
                 wnd_scale: WindowScale::default(),
                 ts_opt: TimestampOptionState::Enabled {
-                    ts_recent: DEFAULT_TIMESTAMP,
+                    ts_recent: RecentTimestamp {
+                        value: DEFAULT_TIMESTAMP,
+                        updated_at: initialized_at,
+                    },
                     last_ack_sent: active_iss + 1,
                     ts_val: TimestampValueState {
                         offset: TIMESTAMP_OFFSET,
@@ -5835,6 +5852,7 @@ mod test {
                 rcv: Recv {
                     remaining_quickacks: default_quickack_counter(),
                     sack_permitted,
+                    ts_opt: default_ts_opt_state_at(passive_iss + 1, clock.now()),
                     ..Recv::default_for_test_at(passive_iss + 1, RingBuffer::default())
                 }
                 .into()
@@ -5870,7 +5888,7 @@ mod test {
                     remaining_quickacks: default_quickack_counter(),
                     sack_permitted,
                     ts_opt: TimestampOptionState::Enabled {
-                        ts_recent: ts_val,
+                        ts_recent: RecentTimestamp { value: ts_val, updated_at: clock.now() },
                         last_ack_sent: active_iss + 1,
                         ts_val: TimestampValueState { offset: TIMESTAMP_OFFSET, initialized_at },
                     },
@@ -6013,7 +6031,7 @@ mod test {
                 ack: ISS_2 + 1,
                 wnd: WindowSize::DEFAULT,
                 wnd_scale: WindowScale::default(),
-                ts_opt: default_ts_opt_state(ISS_2 + 1),
+                ts_opt: default_ts_opt_state_at(ISS_2 + 1, clock.now()),
                 last_ack_recv: None,
             },
         });
@@ -6040,7 +6058,7 @@ mod test {
                 ack: ISS_1 + 1,
                 wnd: WindowSize::DEFAULT,
                 wnd_scale: WindowScale::default(),
-                ts_opt: default_ts_opt_state(ISS_1 + 1),
+                ts_opt: default_ts_opt_state_at(ISS_1 + 1, clock.now()),
                 last_ack_recv: None,
             },
         });
@@ -6110,7 +6128,7 @@ mod test {
                     remaining_quickacks: default_quickack_counter() - 1,
                     last_segment_at: Some(clock.now()),
                     ts_opt: TimestampOptionState::Enabled {
-                        ts_recent: timestamp2,
+                        ts_recent: RecentTimestamp { value: timestamp2, updated_at: clock.now() },
                         last_ack_sent: ISS_2 + 1,
                         ts_val: TimestampValueState {
                             offset: TIMESTAMP_OFFSET,
@@ -6151,7 +6169,7 @@ mod test {
                     remaining_quickacks: default_quickack_counter() - 1,
                     last_segment_at: Some(clock.now()),
                     ts_opt: TimestampOptionState::Enabled {
-                        ts_recent: timestamp2,
+                        ts_recent: RecentTimestamp { value: timestamp2, updated_at: clock.now() },
                         last_ack_sent: ISS_1 + 1,
                         ts_val: TimestampValueState {
                             offset: TIMESTAMP_OFFSET,

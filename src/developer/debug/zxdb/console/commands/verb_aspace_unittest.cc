@@ -6,6 +6,7 @@
 
 #include "src/developer/debug/ipc/protocol.h"
 #include "src/developer/debug/shared/string_util.h"
+#include "src/developer/debug/zxdb/client/arch_info.h"
 #include "src/developer/debug/zxdb/client/mock_remote_api.h"
 #include "src/developer/debug/zxdb/client/process.h"
 #include "src/developer/debug/zxdb/console/console_test.h"
@@ -209,6 +210,28 @@ TEST_F(VerbAspace, AspaceOfflineCommandContext) {
 
   EXPECT_TRUE(debug::StringContains(captured_output, "Start"));
   EXPECT_TRUE(debug::StringContains(captured_output, "blob-1234"));
+}
+
+TEST_F(VerbAspace, RegionFormattingHelpers) {
+  debug_ipc::AddressRegion region;
+  EXPECT_EQ("---", FormatRegionMmuFlags(region, false));
+  EXPECT_EQ("---p", FormatRegionMmuFlags(region, true));
+
+  region.read = true;
+  region.execute = true;
+  region.shared = true;
+  EXPECT_EQ("r-x", FormatRegionMmuFlags(region, false));
+  EXPECT_EQ("r-xs", FormatRegionMmuFlags(region, true));
+
+  region.write = true;
+  region.execute = false;
+  region.shared = false;
+  EXPECT_EQ("rw-", FormatRegionMmuFlags(region, false));
+  EXPECT_EQ("rw-p", FormatRegionMmuFlags(region, true));
+
+  region.committed_bytes = 12288;
+  EXPECT_EQ(3u, GetRegionCommittedPages(region, 4096));
+  EXPECT_EQ(0u, GetRegionCommittedPages(region, 0));
 }
 
 }  // namespace

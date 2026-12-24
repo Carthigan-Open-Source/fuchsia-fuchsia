@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::{BinderProcessFixture, mmap_shared_memory, register_binder_object};
+use super::{BinderProcessFixture, clone_sibling_task, mmap_shared_memory, register_binder_object};
 use crate::binder::{BinderConnection, BinderDevice, OperationContext};
 use crate::objects::{
     BinderObjectFlags, Handle, LocalBinderObject, RefCountActions, TransactionData,
@@ -13,10 +13,14 @@ use crate::thread::{Command, QueuedCommand, RegistrationState, TransactionError,
 use assert_matches::assert_matches;
 use starnix_core::device::DeviceOps;
 use starnix_core::execution::execute_task;
-use starnix_core::mm::{MemoryAccessorExt, PAGE_SIZE};
-use starnix_core::task::{CurrentTask, EventHandler, ExitStatus, Waiter};
+use starnix_core::mm::{
+    DesiredAddress, MappingName, MappingOptions, MemoryAccessorExt, PAGE_SIZE, ProtectionFlags,
+};
+use starnix_core::task::{CurrentTask, EventHandler, ExitStatus, ReadyItem, ReadyItemKey, Waiter};
 use starnix_core::testing::*;
 use starnix_core::vfs::{Anon, FileHandle, FileObject, anon_fs};
+use starnix_sync::{EventHandlerReadyQueueLock, LockDepMutex};
+use starnix_syscalls::SUCCESS;
 use starnix_types::ownership::{Releasable, WeakRef};
 use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::device_id::DeviceId;
@@ -24,11 +28,15 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
-    binder_freeze_info, binder_frozen_state_info, binder_frozen_status_info,
+    BINDER_CURRENT_PROTOCOL_VERSION, binder_extended_error, binder_freeze_info,
+    binder_frozen_state_info, binder_frozen_status_info, binder_node_info_for_ref,
     binder_transaction_data, binder_transaction_data__bindgen_ty_1, binder_transaction_data_sg,
-    binder_uintptr_t, errno, transaction_flags_TF_ONE_WAY, uapi,
+    binder_uintptr_t, binder_version, binder_write_read, errno, flat_binder_object,
+    transaction_flags_TF_ONE_WAY, uapi,
 };
+use std::collections::VecDeque;
 use std::ops::Deref;
+use std::sync::Arc;
 
 /// Opens the binder device, creating an instance associated with `current_task`'s process.
 fn open_binder_fd(current_task: &CurrentTask, binder_driver: &BinderDevice) -> FileHandle {
@@ -593,7 +601,7 @@ async fn thread_exit_clears_unread_pending_transaction() {
 
         // Register a worker thread on `receiver.proc` and make it available so the incoming
         // synchronous transaction is queued directly on the worker thread's `command_queue`.
-        let worker_task = create_task(kernel, "worker");
+        let worker_task = clone_sibling_task(receiver.task());
         let worker_thread = receiver
             .proc
             .find_or_register_thread(&worker_task.task)
@@ -1919,6 +1927,322 @@ async fn binder_connection_close_invalidates_cached_proc() {
         assert!(kept_proc.lock().closed);
 
         kept_proc.release(current_task.kernel());
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn find_or_register_thread_rejects_mismatched_pid() {
+    spawn_kernel_and_run(async |current_task| {
+        let kernel = current_task.kernel();
+        let device = BinderDevice::default();
+        let binder_fd = open_binder_fd(&current_task, &device);
+        let binder_connection =
+            binder_fd.downcast_file::<BinderConnection>().expect("must be a BinderConnection");
+        let binder_proc = binder_connection.proc().expect("proc");
+
+        assert!(binder_proc.thread_pool.lock().is_empty());
+
+        let foreign_task = create_task(kernel, "foreign");
+        assert_eq!(
+            binder_proc.find_or_register_thread(&foreign_task.task).unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert!(binder_proc.thread_pool.lock().is_empty());
+
+        let sibling_task = clone_sibling_task(current_task);
+        let sibling_thread = binder_proc
+            .find_or_register_thread(&sibling_task.task)
+            .expect("sibling thread in owning process must register");
+        assert!(binder_proc.thread_pool.lock().contains_key(&sibling_task.tid));
+        assert!(!binder_proc.thread_pool.lock().contains_key(&foreign_task.tid));
+
+        sibling_thread.release(kernel);
+        binder_proc.unregister_thread(kernel, &sibling_task.tid);
+        binder_proc.release(kernel);
+        sibling_task.write().set_exiting(ExitStatus::Exit(0));
+        foreign_task.write().set_exiting(ExitStatus::Exit(0));
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn cross_process_thread_bound_ioctls_fail_with_einval() {
+    spawn_kernel_and_run(async |current_task| {
+        let kernel = current_task.kernel();
+        let device = BinderDevice::default();
+        let owner_task = create_task(kernel, "owner");
+        let binder_fd = open_binder_fd(&owner_task, &device);
+        let binder_connection =
+            binder_fd.downcast_file::<BinderConnection>().expect("must be a BinderConnection");
+        let binder_proc = binder_connection.proc().expect("proc");
+
+        // `current_task` belongs to a different process than `owner_task`.
+        let write_read_addr = map_object_anywhere(current_task, &binder_write_read::default());
+        let extended_error_addr =
+            map_object_anywhere(current_task, &binder_extended_error::default());
+        let ctx_mgr_ext_addr = map_memory(
+            current_task,
+            UserAddress::default(),
+            std::mem::size_of::<flat_binder_object>() as u64,
+        );
+        let max_threads_addr = map_object_anywhere(current_task, &4u32);
+
+        for (request, arg) in [
+            (uapi::BINDER_WRITE_READ, write_read_addr.into()),
+            (uapi::BINDER_GET_EXTENDED_ERROR, extended_error_addr.into()),
+            (uapi::BINDER_SET_CONTEXT_MGR, UserAddress::NULL.into()),
+            (uapi::BINDER_SET_CONTEXT_MGR_EXT, ctx_mgr_ext_addr.into()),
+            (uapi::BINDER_SET_MAX_THREADS, max_threads_addr.into()),
+            (uapi::BINDER_ENABLE_ONEWAY_SPAM_DETECTION, UserAddress::NULL.into()),
+            (uapi::BINDER_THREAD_EXIT, UserAddress::NULL.into()),
+        ] {
+            assert_eq!(
+                binder_fd.ioctl(current_task, request, arg),
+                Err(errno!(EINVAL)),
+                "expected EINVAL for cross-process thread-bound ioctl 0x{request:08x}"
+            );
+            assert!(
+                binder_proc.thread_pool.lock().is_empty(),
+                "cross-process ioctl 0x{request:08x} must not register a foreign thread"
+            );
+        }
+
+        // Verify no side effects occurred from the rejected ioctls.
+        assert_eq!(binder_proc.lock().max_thread_count, 0);
+        assert!(device.get_context_manager(current_task).is_err());
+
+        // Sibling threads in the owning process remain permitted to issue thread-bound ioctls.
+        let own_binder_fd = open_binder_fd(current_task, &device);
+        let own_binder_connection =
+            own_binder_fd.downcast_file::<BinderConnection>().expect("must be a BinderConnection");
+        let own_binder_proc = own_binder_connection.proc().expect("own proc");
+        let sibling_task = clone_sibling_task(current_task);
+        assert_eq!(
+            own_binder_fd.ioctl(
+                &sibling_task,
+                uapi::BINDER_SET_MAX_THREADS,
+                max_threads_addr.into()
+            ),
+            Ok(SUCCESS)
+        );
+        assert_eq!(own_binder_proc.lock().max_thread_count, 4);
+        assert_eq!(
+            own_binder_fd.ioctl(
+                &sibling_task,
+                uapi::BINDER_GET_EXTENDED_ERROR,
+                extended_error_addr.into()
+            ),
+            Ok(SUCCESS)
+        );
+        assert_eq!(
+            own_binder_fd.ioctl(
+                &sibling_task,
+                uapi::BINDER_ENABLE_ONEWAY_SPAM_DETECTION,
+                UserAddress::NULL.into()
+            ),
+            Ok(SUCCESS)
+        );
+        assert!(own_binder_proc.thread_pool.lock().contains_key(&sibling_task.tid));
+        assert_eq!(
+            own_binder_fd.ioctl(&sibling_task, uapi::BINDER_THREAD_EXIT, UserAddress::NULL.into()),
+            Ok(SUCCESS)
+        );
+        assert!(!own_binder_proc.thread_pool.lock().contains_key(&sibling_task.tid));
+
+        own_binder_proc.release(kernel);
+        binder_proc.release(kernel);
+        sibling_task.write().set_exiting(ExitStatus::Exit(0));
+        owner_task.write().set_exiting(ExitStatus::Exit(0));
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn cross_process_non_thread_ioctls_succeed_without_registering_thread() {
+    spawn_kernel_and_run(async |current_task| {
+        let kernel = current_task.kernel();
+        let device = BinderDevice::default();
+        let owner_task = create_task(kernel, "owner");
+        let binder_fd = open_binder_fd(&owner_task, &device);
+        let binder_connection =
+            binder_fd.downcast_file::<BinderConnection>().expect("must be a BinderConnection");
+        let binder_proc = binder_connection.proc().expect("proc");
+        let owner_pid = binder_proc.key.id as u32;
+
+        // `current_task` belongs to a different process than `owner_task`.
+        // BINDER_VERSION succeeds cross-process without registering a foreign thread.
+        let version_addr = map_object_anywhere(current_task, &binder_version::default());
+        assert_eq!(
+            binder_fd.ioctl(current_task, uapi::BINDER_VERSION, version_addr.into()),
+            Ok(SUCCESS)
+        );
+        let version: binder_version =
+            current_task.read_object(UserRef::new(version_addr)).expect("read binder_version");
+        assert_eq!(version.protocol_version, BINDER_CURRENT_PROTOCOL_VERSION as i32);
+        assert!(binder_proc.thread_pool.lock().is_empty());
+
+        // BINDER_FREEZE (freeze + thaw) and BINDER_GET_FROZEN_INFO succeed cross-process without
+        // registering a foreign thread.
+        let freeze_addr = map_object_anywhere(
+            current_task,
+            &binder_freeze_info { pid: owner_pid, enable: 1, timeout_ms: 0 },
+        );
+        assert_eq!(
+            binder_fd.ioctl(current_task, uapi::BINDER_FREEZE, freeze_addr.into()),
+            Ok(SUCCESS)
+        );
+        assert!(binder_proc.freeze_state.lock().freeze_status.frozen);
+        assert!(binder_proc.thread_pool.lock().is_empty());
+
+        let frozen_info_addr = map_object_anywhere(
+            current_task,
+            &binder_frozen_status_info { pid: owner_pid, sync_recv: 0, async_recv: 0 },
+        );
+        assert_eq!(
+            binder_fd.ioctl(current_task, uapi::BINDER_GET_FROZEN_INFO, frozen_info_addr.into()),
+            Ok(SUCCESS)
+        );
+        assert!(binder_proc.thread_pool.lock().is_empty());
+
+        let thaw_addr = map_object_anywhere(
+            current_task,
+            &binder_freeze_info { pid: owner_pid, enable: 0, timeout_ms: 0 },
+        );
+        assert_eq!(
+            binder_fd.ioctl(current_task, uapi::BINDER_FREEZE, thaw_addr.into()),
+            Ok(SUCCESS)
+        );
+        assert!(!binder_proc.freeze_state.lock().freeze_status.frozen);
+        assert!(binder_proc.thread_pool.lock().is_empty());
+
+        // BINDER_GET_NODE_DEBUG_INFO runs before thread lookup and returns EOPNOTSUPP (not EINVAL)
+        // without registering a foreign thread.
+        assert_eq!(
+            binder_fd.ioctl(
+                current_task,
+                uapi::BINDER_GET_NODE_DEBUG_INFO,
+                UserAddress::NULL.into()
+            ),
+            Err(errno!(EOPNOTSUPP))
+        );
+        assert!(binder_proc.thread_pool.lock().is_empty());
+
+        // BINDER_GET_NODE_INFO_FOR_REF runs before thread lookup: returns EPERM when the binder
+        // process is not the context manager, and succeeds once it is registered as context
+        // manager, without registering a foreign thread.
+        let object_owner = BinderProcessFixture::new(current_task, &device);
+        let (_, guard) = register_binder_object(
+            &object_owner.proc,
+            UserAddress::const_from(0x10),
+            UserAddress::const_from(0x11),
+        );
+        let handle = binder_proc
+            .lock()
+            .handles
+            .insert_for_transaction(guard, &mut RefCountActions::default_released());
+        let node_info_addr = map_object_anywhere(
+            current_task,
+            &binder_node_info_for_ref { handle: u32::from(handle), ..Default::default() },
+        );
+        assert_eq!(
+            binder_fd.ioctl(
+                current_task,
+                uapi::BINDER_GET_NODE_INFO_FOR_REF,
+                node_info_addr.into()
+            ),
+            Err(errno!(EPERM))
+        );
+        assert!(binder_proc.thread_pool.lock().is_empty());
+
+        // Register the owning process as context manager, then re-query from `current_task`.
+        assert_eq!(
+            binder_fd.ioctl(&owner_task, uapi::BINDER_SET_CONTEXT_MGR, UserAddress::NULL.into()),
+            Ok(SUCCESS)
+        );
+        assert_eq!(
+            binder_fd.ioctl(
+                current_task,
+                uapi::BINDER_GET_NODE_INFO_FOR_REF,
+                node_info_addr.into()
+            ),
+            Ok(SUCCESS)
+        );
+        let node_info: binder_node_info_for_ref = current_task
+            .read_object(UserRef::new(node_info_addr))
+            .expect("read binder_node_info_for_ref");
+        assert_eq!(node_info.strong_count, 1);
+        assert!(!binder_proc.thread_pool.lock().contains_key(&current_task.tid));
+
+        binder_proc.release(kernel);
+        owner_task.write().set_exiting(ExitStatus::Exit(0));
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn cross_process_poll_and_wait_async_report_pollerr_without_registering_thread() {
+    spawn_kernel_and_run(async |current_task| {
+        let kernel = current_task.kernel();
+        let device = BinderDevice::default();
+        let binder_fd = open_binder_fd(&current_task, &device);
+        let binder_connection =
+            binder_fd.downcast_file::<BinderConnection>().expect("must be a BinderConnection");
+        let binder_proc = binder_connection.proc().expect("proc");
+
+        let foreign_task = create_task(kernel, "foreign");
+        assert!(binder_proc.thread_pool.lock().is_empty());
+
+        // query_events reports Ok(FdEvents::POLLERR) without registering the foreign thread.
+        assert_eq!(binder_fd.query_events(&foreign_task), Ok(FdEvents::POLLERR));
+        assert!(binder_proc.thread_pool.lock().is_empty());
+
+        // wait_async returns a fake wait without firing synchronously (wait_async is
+        // edge-triggered; callers follow it with query_events) and without registering the
+        // foreign thread.
+        let waiter = Waiter::new();
+        let queue: Arc<LockDepMutex<VecDeque<ReadyItem>, EventHandlerReadyQueueLock>> =
+            Default::default();
+        let handler = EventHandler::Enqueue {
+            key: ReadyItemKey::Usize(1),
+            queue: queue.clone(),
+            sought_events: FdEvents::all(),
+        };
+        let canceler = binder_fd.wait_async(
+            &foreign_task,
+            &waiter,
+            FdEvents::POLLIN | FdEvents::POLLERR,
+            handler,
+        );
+        assert!(canceler.is_some());
+        assert!(queue.lock().is_empty());
+        assert!(binder_proc.thread_pool.lock().is_empty());
+
+        // Cross-process mmap still fails with EINVAL without registering the foreign thread.
+        assert_eq!(
+            device.mmap(
+                &foreign_task,
+                &binder_proc,
+                DesiredAddress::Any,
+                *PAGE_SIZE as usize,
+                ProtectionFlags::READ,
+                MappingOptions::empty(),
+                MappingName::None,
+            ),
+            Err(errno!(EINVAL))
+        );
+        assert!(binder_proc.thread_pool.lock().is_empty());
+
+        // The owning process still gets normal poll events and registers its thread.
+        assert_eq!(
+            binder_fd.query_events(current_task),
+            Ok(FdEvents::POLLOUT | FdEvents::POLLWRNORM)
+        );
+        assert!(binder_proc.thread_pool.lock().contains_key(&current_task.tid));
+        assert!(!binder_proc.thread_pool.lock().contains_key(&foreign_task.tid));
+
+        binder_proc.release(kernel);
+        foreign_task.write().set_exiting(ExitStatus::Exit(0));
     })
     .await;
 }

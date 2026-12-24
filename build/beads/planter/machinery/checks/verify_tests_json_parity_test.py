@@ -10,6 +10,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -4421,6 +4422,127 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
         )
         kept = vtp._partial_migration_kept_test_packages(wrapped_gn)
         self.assertEqual(kept, {"kept-pkg", "kept-custom"})
+
+    def test_33_python_mobly_test_discovered_as_host_gn_test(self) -> None:
+        gn_txt = (
+            'python_mobly_test("foo_e2e_test") {\n'
+            '  main_source = "foo.py"\n'
+            "}\n"
+        )
+        targets = vtp.extract_gn_test_targets(
+            gn_txt, "src/testing/end_to_end/foo"
+        )
+        self.assertEqual(
+            targets,
+            [
+                {
+                    "label": "//src/testing/end_to_end/foo:foo_e2e_test",
+                    "name": "foo_e2e_test",
+                    "template": "python_mobly_test",
+                    "is_host": True,
+                }
+            ],
+        )
+        self.assertIn("python_mobly_test", vtp.GN_DIRECT_TEST_TEMPLATES)
+        self.assertIn("python_mobly_test", vtp.GN_HOST_ONLY_TEST_TEMPLATES)
+
+    def test_34_tests_json_parity_ancestor_wiring_allows_test_kinds(
+        self,
+    ) -> None:
+        sh_txt = (_CHECKS_DIR / "tests_json_parity.sh").read_text(
+            encoding="utf-8"
+        )
+        m = re.search(
+            r"def _is_ancestor_test_wiring_dir\(.*?\n(?=\n\n# Check whether)",
+            sh_txt,
+            re.S,
+        )
+        assert m is not None
+
+        diff_by_file: dict[str, str] = {}
+        seen_calls: list[list[str]] = []
+
+        def mock_git(args: list[str]) -> str:
+            seen_calls.append(args)
+            if (
+                len(args) == 5
+                and args[:4] == ["diff", "-U0", "BASE", "--"]
+                and args[4] in diff_by_file
+            ):
+                return diff_by_file[args[4]]
+            raise AssertionError(f"unexpected git args: {args!r}")
+
+        ns: dict[str, Any] = {
+            "os": os,
+            "re": re,
+            "subprocess": subprocess,
+            "paths": [
+                "src/area/BUILD.gn",
+                "src/area/sub/BUILD.bazel",
+            ],
+            "target_dirs": ["src/area/sub"],
+            "change_base": "BASE",
+            "git": mock_git,
+        }
+        exec(m.group(0), ns)
+        is_ancestor_wiring = ns["_is_ancestor_test_wiring_dir"]
+        paths_set = {"src/area/BUILD.gn", "src/area/sub/BUILD.bazel"}
+
+        diff_by_file["src/area/BUILD.gn"] = (
+            "--- a/src/area/BUILD.gn\n"
+            "+++ b/src/area/BUILD.gn\n"
+            "@@ -1,3 +1,13 @@\n"
+            '+import("//build/bazel/bazel_test_suite.gni")\n'
+            ' group("tests") {\n'
+            "   testonly = true\n"
+            "-  deps = []\n"
+            '+  deps = [ ":e2e_tests" ]\n'
+            " }\n"
+            '+bazel_test_suite("e2e_tests") {\n'
+            "+  testonly = true\n"
+            '+  tests = [ "//src/area/sub:my_e2e_test" ]\n'
+            "+  test_kinds = [\n"
+            '+    "e2e",\n'
+            "+  ]\n"
+            "+  exclude_tests = [\n"
+            '-    "//src/area/sub:old_test",\n'
+            "+  ]\n"
+            "+}\n"
+        )
+        self.assertTrue(is_ancestor_wiring("src/area", paths_set))
+        self.assertEqual(
+            seen_calls,
+            [["diff", "-U0", "BASE", "--", "src/area/BUILD.gn"]],
+        )
+
+        diff_by_file["src/area/BUILD.gn"] = (
+            "--- a/src/area/BUILD.gn\n"
+            "+++ b/src/area/BUILD.gn\n"
+            "@@ -1,2 +1,10 @@\n"
+            '+group("e2e_tests") {\n'
+            "+  testonly = true\n"
+            "+  deps = [\n"
+            '+    ":bazel_e2e_tests",\n'
+            "+  ]\n"
+            "+}\n"
+            '+group("bootfs-tests") {\n'
+            "+  testonly = true\n"
+            "+  deps = [\n"
+            '+    ":bazel_bootfs_tests",\n'
+            "+  ]\n"
+            "+}\n"
+        )
+        self.assertTrue(is_ancestor_wiring("src/area", paths_set))
+
+        diff_by_file["src/area/BUILD.gn"] = (
+            "--- a/src/area/BUILD.gn\n"
+            "+++ b/src/area/BUILD.gn\n"
+            "@@ -1,3 +1,6 @@\n"
+            '+executable("helper_bin") {\n'
+            '+  sources = [ "helper.cc" ]\n'
+            "+}\n"
+        )
+        self.assertFalse(is_ancestor_wiring("src/area", paths_set))
 
 
 def main() -> None:

@@ -45,6 +45,7 @@ constexpr display::EngineInfo kEngineInfo({
     .max_layer_count = 1,
     .max_connected_display_count = 1,
     .is_capture_supported = false,
+    .is_split_vsync_supported = false,
 });
 
 constexpr display::DisplayId kDisplayId(1);

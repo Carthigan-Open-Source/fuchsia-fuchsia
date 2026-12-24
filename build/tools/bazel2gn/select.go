@@ -224,8 +224,13 @@ func handle_sdk_headers_for_internal_use(ret []string, rhs []string, indentLevel
 	return ret
 }
 
-// Converts list concatenation with select calls in them to GN.
-func listConcatWithSelectToGN(attrName string, expr syntax.Expr, transformers []transformer) ([]string, error) {
+// listConcatWithSelectToGN converts list concatenation containing `select()` or
+// conditional expressions to GN statements using `op` (converting `"="` to
+// `"+="` because callers emit `attrName = []` before the returned statements).
+func listConcatWithSelectToGN(attrName string, op string, expr syntax.Expr, transformers []transformer) ([]string, error) {
+	if op == "=" {
+		op = "+="
+	}
 	for _, ts := range transformers {
 		var err error
 		expr, err = ts(expr)
@@ -238,16 +243,16 @@ func listConcatWithSelectToGN(attrName string, expr syntax.Expr, transformers []
 
 	switch v := expr.(type) {
 	case *syntax.CallExpr:
-		return selectToGN(attrName, "+=", v, transformers)
+		return selectToGN(attrName, op, v, transformers)
 	case *syntax.CondExpr:
-		return condExprToGN(attrName, "+=", v, transformers)
+		return condExprToGN(attrName, op, v, transformers)
 	case *syntax.ListExpr:
 		l, err := listExprToGN(v, transformers)
 		if err != nil {
 			return nil, fmt.Errorf("converting list expression: %v", err)
 		}
 		ret := append(
-			[]string{fmt.Sprintf("%s += %s", attrName, l[0])},
+			[]string{fmt.Sprintf("%s %s %s", attrName, op, l[0])},
 			l[1:]...,
 		)
 
@@ -262,11 +267,11 @@ func listConcatWithSelectToGN(attrName string, expr syntax.Expr, transformers []
 		}
 		// Traversal order is important here. Left-first to ensure the order of list
 		// items, which is important in attributes like copts.
-		lhs, err := listConcatWithSelectToGN(attrName, v.X, transformers)
+		lhs, err := listConcatWithSelectToGN(attrName, op, v.X, transformers)
 		if err != nil {
 			return nil, fmt.Errorf("converting lhs of concatenation: %v", err)
 		}
-		rhs, err := listConcatWithSelectToGN(attrName, v.Y, transformers)
+		rhs, err := listConcatWithSelectToGN(attrName, op, v.Y, transformers)
 		if err != nil {
 			return nil, fmt.Errorf("converting rhs of concatenation: %v", err)
 		}
@@ -276,7 +281,7 @@ func listConcatWithSelectToGN(attrName string, expr syntax.Expr, transformers []
 		if err != nil {
 			return nil, fmt.Errorf("converting identifier: %v", err)
 		}
-		ret := []string{fmt.Sprintf("%s += %s", attrName, l[0])}
+		ret := []string{fmt.Sprintf("%s %s %s", attrName, op, l[0])}
 
 		if attrName == "sdk_headers_for_internal_use" {
 			ret = handle_sdk_headers_for_internal_use(ret, l, 0)
@@ -431,7 +436,7 @@ func condExprToGN(attrName string, op string, expr *syntax.CondExpr, transformer
 
 	var trueInGN []string
 	if hasBranching(expr.True) {
-		lines, err := listConcatWithSelectToGN(attrName, expr.True, transformers)
+		lines, err := listConcatWithSelectToGN(attrName, op, expr.True, transformers)
 		if err != nil {
 			return nil, fmt.Errorf("converting true branch in conditional to GN: %v", err)
 		}
@@ -453,7 +458,7 @@ func condExprToGN(attrName string, op string, expr *syntax.CondExpr, transformer
 
 	var falseInGN []string
 	if hasBranching(expr.False) {
-		lines, err := listConcatWithSelectToGN(attrName, expr.False, transformers)
+		lines, err := listConcatWithSelectToGN(attrName, op, expr.False, transformers)
 		if err != nil {
 			return nil, fmt.Errorf("converting false branch in conditional to GN: %v", err)
 		}

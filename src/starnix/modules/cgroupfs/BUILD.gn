@@ -42,6 +42,7 @@ rustc_library("cgroupfs") {
     "fs.rs",
     "kill.rs",
     "lib.rs",
+    "memory.rs",
     "procs.rs",
   ]
   crate_name = "starnix_modules_cgroupfs"
@@ -72,6 +73,7 @@ rustc_test("starnix_modules_cgroupfs_lib_test") {
     "fs.rs",
     "kill.rs",
     "lib.rs",
+    "memory.rs",
     "procs.rs",
   ]
   source_root = "lib.rs"

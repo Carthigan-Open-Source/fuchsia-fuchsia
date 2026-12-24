@@ -32,13 +32,15 @@ use fxfs::future_with_guard::FutureWithGuard;
 use fxfs::log::{error, info, warn};
 use fxfs::object_handle::INVALID_OBJECT_ID;
 use fxfs::object_store::allocator::Reservation;
+use fxfs::object_store::journal::ExtraJournalSpaceGuard;
 use fxfs::object_store::object_manager::reserved_space_from_journal_usage;
 use fxfs::object_store::object_record::{
-    AttributeId, AttributeKey, ObjectKey, ObjectKeyData, ObjectKind, ObjectValue, ProjectProperty,
+    AttributeId, AttributeKey, ExtendedAttributeValue, ObjectItem, ObjectKey, ObjectKeyData,
+    ObjectKind, ObjectValue, ProjectProperty,
 };
 use fxfs::object_store::transaction::{
     LockKey, LockKeys, Mutation, ObjectStoreMutation, Operation, Options, ReservationOptions,
-    lock_keys,
+    TRANSACTION_MAX_JOURNAL_USAGE, lock_keys,
 };
 use fxfs::object_store::{
     FSCRYPT_KEY_ID, HandleOptions, HandleOwner, MAX_XATTR_VALUE_SIZE, ObjectStore,
@@ -47,7 +49,7 @@ use fxfs::object_store::{
 use fxfs::serialized_types::{ALLOCATED_SIZE_SPLIT_VERSION, Version};
 use fxfs_trace::{TraceFutureExt, trace_future_args};
 use mapping::fsverity::MAX_FSVERITY_METADATA_SIZE;
-use node_cache::{NodeGetResult, RemoteNodeCache, RemoteVmo};
+use node_cache::{NodeGetResult, PurgingTarget, RemoteNodeCache, RemoteNodePlaceholder, RemoteVmo};
 use refaults_vmo::PageFaultCounter;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt;
@@ -65,6 +67,11 @@ mod flush;
 mod node_cache;
 #[cfg(test)]
 pub(crate) mod tests;
+
+enum ReservedNode<'a> {
+    Vmo(OpenedNode<RemoteVmo>),
+    Placeholder(RemoteNodePlaceholder<'a>),
+}
 
 pub type UnmountFn = Box<dyn FnOnce() -> BoxFuture<'static, Result<(), Error>> + Send>;
 
@@ -97,7 +104,6 @@ const DEFAULT_INITIAL_METADATA_CREDITS: u64 =
 /// `AllocatedSize` and `GraveyardTrimEntry` keys from client-owned metadata mutations).
 pub(crate) const REMOTE_VOLUME_SUPPORT_MINIMUM_VERSION: Version = ALLOCATED_SIZE_SPLIT_VERSION;
 const MAX_PINNED_SUPERSEDED_LAYERS: usize = 32;
-const JOURNAL_FRAMING_OVERHEAD_PER_SLOT: usize = 64;
 static_assertions::const_assert!(FIFO_SLOT_SIZE <= fxfs::filesystem::MIN_BLOCK_SIZE.get() as usize);
 
 macro_rules! integrity_err {
@@ -129,13 +135,62 @@ impl DrainReservations {
 enum DrainMode {
     /// Background FIFO consumer loop; stops cleanly once `closing` is set or the FIFO is closed.
     Consumer,
-    /// Synchronous RPC barrier (`drain_all_pending`); drains all currently pending entries in a
-    /// single batch and returns `Err(zx::Status::BAD_STATE)` if the FIFO is closed.
+    /// Synchronous RPC barrier (`drain_all_pending`); drains all currently pending entries and
+    /// returns `Err(zx::Status::BAD_STATE)` if the FIFO is closed.
     Barrier,
+    /// Per-object RPC barrier (`drain_for_object`); drains currently pending entries if at least
+    /// one queued command touches the target object, failing with `Err(zx::Status::BAD_STATE)` if
+    /// the FIFO is closed.
+    ForObject(u64),
     /// Teardown drain (`stop_consumer_and_drain_inner`); drains all currently pending entries in
     /// a single batch and closes the FIFO, failing with `Err(zx::Status::BAD_STATE)` if the peer
     /// enqueued new entries concurrently during close.
     Close,
+}
+
+/// Returns any secondary `object_id` referenced by `item` (e.g. a directory child target or
+/// graveyard target object ID).
+pub(super) fn item_referenced_object_id(item: &ObjectItem) -> Option<u64> {
+    match &item.key.data {
+        ObjectKeyData::Child { .. }
+        | ObjectKeyData::CasefoldChild { .. }
+        | ObjectKeyData::LegacyCasefoldChild(_)
+        | ObjectKeyData::EncryptedChild(_)
+        | ObjectKeyData::EncryptedCasefoldChild(_) => match &item.value {
+            ObjectValue::Child(child) => Some(child.object_id),
+            _ => None,
+        },
+        ObjectKeyData::GraveyardEntry { object_id }
+        | ObjectKeyData::GraveyardAttributeEntry { object_id, .. }
+        | ObjectKeyData::GraveyardTrimEntry { object_id } => Some(*object_id),
+        ObjectKeyData::Object
+        | ObjectKeyData::Keys
+        | ObjectKeyData::Attribute(..)
+        | ObjectKeyData::Project { .. }
+        | ObjectKeyData::ExtendedAttribute { .. }
+        | ObjectKeyData::PosixOwner { .. }
+        | ObjectKeyData::AllocatedSize => None,
+    }
+}
+
+/// Returns `true` if `cmd` directly mutates, links, or purges `object_id`.
+fn command_touches_object(cmd: &WireCommand, object_id: u64) -> bool {
+    match cmd {
+        WireCommand::Purge { object_id: oid, .. } => *oid == object_id,
+        WireCommand::Transaction(tx) => tx.mutations.iter().any(|mutation| match mutation {
+            Mutation::ObjectStore(ObjectStoreMutation { item, .. }) => {
+                item.key.object_id == object_id
+                    || item_referenced_object_id(item) == Some(object_id)
+            }
+            _ => false,
+        }),
+    }
+}
+
+enum SyncTarget {
+    CachedFile(OpenedNode<RemoteVmo>),
+    Directory,
+    Other,
 }
 
 /// Server/client `EventPair` pair tracking client leases on an active persistent layer.
@@ -207,11 +262,13 @@ pub struct FxRemoteVolume {
     consumer_wake: DropEvent,
     drain_task: Mutex<Option<Shared<fasync::Task<Result<(), zx::Status>>>>>,
     drain_state: futures::lock::Mutex<DrainReservations>,
+    needs_credit_replenishment: AtomicBool,
     state: Mutex<FifoState>,
     node_cache: RemoteNodeCache,
     closing: AtomicBool,
     object_id_leases: Mutex<ObjectIdLeaseState>,
     verity_transition_event: Event,
+    extra_journal_space: Mutex<Option<ExtraJournalSpaceGuard>>,
 }
 
 impl fmt::Debug for FxRemoteVolume {
@@ -278,24 +335,32 @@ impl FxRemoteVolume {
         let vmo = zx::Vmo::create(vmo_size)?;
         let reader = FifoReader::<WireCommand>::new(vmo, capacity_slots)?;
         ensure!(store.store_info().is_some(), FxfsError::Unavailable);
+        let read_only = store.filesystem().options().read_only;
         ensure!(
-            store.filesystem().options().read_only
+            read_only
                 || store.tree().get_earliest_version() >= REMOTE_VOLUME_SUPPORT_MINIMUM_VERSION,
             FxfsError::Unavailable
         );
 
-        let (target_borrow_reservation, target_credits) = if store.filesystem().options().read_only
-        {
-            (0, 0)
+        let (target_borrow_reservation, target_credits, extra_journal_space) = if read_only {
+            (0, 0, None)
         } else {
-            let per_slot_journal_bytes =
-                (FIFO_SLOT_SIZE + JOURNAL_FRAMING_OVERHEAD_PER_SLOT) as u64;
             // Target enough headroom across `C` nominal `BORROW_METADATA` slots plus one
             // `TRANSACTION_METADATA_MAX_AMOUNT` hold (`apply_wire_transaction` falls back to
             // `ReservationOptions::Borrowed` if many small mutations exceed nominal overhead).
             let prior_slots_space = (capacity_slots.saturating_sub(1) as u64)
-                * reserved_space_from_journal_usage(per_slot_journal_bytes);
-            (prior_slots_space + TRANSACTION_METADATA_MAX_AMOUNT, initial_metadata_credits)
+                * reserved_space_from_journal_usage(TRANSACTION_MAX_JOURNAL_USAGE);
+            // TODO(https://fxbug.dev/599438011): Support mounting writable remote volumes when
+            // extra journal space is short (for full-disk recovery).
+            let extra_journal_space =
+                store.filesystem().ensure_local().journal().reserve_extra_journal_space(
+                    (capacity_slots as u64) * TRANSACTION_MAX_JOURNAL_USAGE,
+                )?;
+            (
+                prior_slots_space + TRANSACTION_METADATA_MAX_AMOUNT,
+                initial_metadata_credits,
+                Some(extra_journal_space),
+            )
         };
 
         let allocator = store.filesystem().ensure_local().allocator();
@@ -333,6 +398,7 @@ impl FxRemoteVolume {
                 credit_reservation,
                 target_credits,
             }),
+            needs_credit_replenishment: AtomicBool::new(false),
             state: Mutex::new(FifoState {
                 reader,
                 pending_layer_set: None,
@@ -344,6 +410,7 @@ impl FxRemoteVolume {
             closing: AtomicBool::new(false),
             object_id_leases: Mutex::new(ObjectIdLeaseState::default()),
             verity_transition_event: Event::new(),
+            extra_journal_space: Mutex::new(extra_journal_space),
         });
 
         {
@@ -434,11 +501,29 @@ impl FxRemoteVolume {
 
     async fn wait_for_verity_transition(&self, vmo: Arc<RemoteVmo>) {
         let listener = self.verity_transition_event.listen();
-        let still_transitioning =
-            vmo.is_verity_transition() && self.node_cache.is_cached(vmo.as_ref());
+        let still_transitioning = !self.node_cache.is_purging(vmo.object_id())
+            && vmo.is_verity_transition()
+            && self.node_cache.is_cached(vmo.as_ref());
         drop(vmo);
         if still_transitioning {
             listener.await;
+        }
+    }
+
+    async fn reserve_node_waiting_for_verity(
+        &self,
+        object_id: u64,
+    ) -> Result<ReservedNode<'_>, zx::Status> {
+        loop {
+            match self.node_cache.get_or_reserve(object_id).await? {
+                NodeGetResult::Vmo(vmo) => return Ok(ReservedNode::Vmo(vmo)),
+                NodeGetResult::Placeholder(placeholder) => {
+                    return Ok(ReservedNode::Placeholder(placeholder));
+                }
+                NodeGetResult::VerityTransition(vmo) => {
+                    self.wait_for_verity_transition(vmo).await;
+                }
+            }
         }
     }
 
@@ -617,6 +702,8 @@ impl FxRemoteVolume {
             .await;
         drop(_flush_guard);
         self.layer_reap_scope.on_no_tasks().await;
+        let extra_journal_space = self.extra_journal_space.lock().take();
+        drop(extra_journal_space);
         self.store.filesystem().ensure_local().graveyard().flush().await;
         if self.store.crypt().is_some() {
             if let Err(e) = self.store.lock().await {
@@ -690,6 +777,7 @@ impl FxRemoteVolume {
                 res.give_back(amount);
             }
         }
+        self.needs_credit_replenishment.store(false, Ordering::Release);
         if let Some(layer_watcher) = layer_watcher {
             let _ = layer_watcher.send(Err(zx::Status::BAD_STATE.into_raw()));
         }
@@ -791,6 +879,12 @@ impl FxRemoteVolume {
         }
         let allocator = fs.ensure_local().allocator();
 
+        // Publish `true` before attempting allocator reservation so a concurrent
+        // `did_tombstone_object` freeing space after a failed reserve cannot miss it.
+        if drain.needs_replenishment() {
+            self.needs_credit_replenishment.store(true, Ordering::SeqCst);
+        }
+
         // Funded commits transfer consumed metadata space out of `credit_reservation` into
         // `ObjectManager::metadata_reservation`; refill it before `borrow_reservation` so funded
         // FIFO writes unblock as soon as space is available.
@@ -814,6 +908,7 @@ impl FxRemoteVolume {
                 drain.borrow_reservation.add(res.forget());
             }
         }
+        self.needs_credit_replenishment.store(drain.needs_replenishment(), Ordering::Release);
         Ok(())
     }
 
@@ -824,9 +919,13 @@ impl FxRemoteVolume {
     /// No-ops if the volume is closing/closed or reservations are already at target; closes the
     /// FIFO if updating shared-memory credits fails (e.g. peer tampering).
     async fn try_replenish_credits(&self) {
+        if !self.needs_credit_replenishment.load(Ordering::SeqCst) {
+            return;
+        }
         let mut drain = self.drain_state.lock().await;
         if self.closing.load(Ordering::Acquire) || self.is_closed() || !drain.needs_replenishment()
         {
+            self.needs_credit_replenishment.store(false, Ordering::Release);
             return;
         }
         if let Err(e) = self.replenish_credits_locked(&mut drain) {
@@ -866,6 +965,65 @@ impl FxRemoteVolume {
                 integrity_err!(seq, "mutation rejected by accept_from_remote_volume")
             );
         }
+        if let Some(target) = self.node_cache.first_purging_mutation(
+            tx.mutations.iter().flat_map(|m| {
+                let Mutation::ObjectStore(ObjectStoreMutation { item, .. }) = m else {
+                    unreachable!("accept_from_remote_volume guarantees Mutation::ObjectStore");
+                };
+                let referenced_oid = match (&item.key.data, &item.value) {
+                    (
+                        ObjectKeyData::Child { .. }
+                        | ObjectKeyData::CasefoldChild { .. }
+                        | ObjectKeyData::LegacyCasefoldChild(_)
+                        | ObjectKeyData::EncryptedChild(_)
+                        | ObjectKeyData::EncryptedCasefoldChild(_),
+                        ObjectValue::Child(child),
+                    ) => Some(child.object_id),
+                    (
+                        ObjectKeyData::GraveyardEntry { object_id }
+                        | ObjectKeyData::GraveyardAttributeEntry { object_id, .. },
+                        _,
+                    ) => Some(*object_id),
+                    _ => None,
+                };
+                [Some(item.key.object_id), referenced_oid].into_iter().flatten()
+            }),
+            tx.mutations.iter().filter_map(|m| {
+                let Mutation::ObjectStore(ObjectStoreMutation { item, .. }) = m else {
+                    unreachable!("accept_from_remote_volume guarantees Mutation::ObjectStore");
+                };
+                match (&item.key.data, &item.value) {
+                    (ObjectKeyData::Attribute(attr_id, _), _) => {
+                        Some((item.key.object_id, *attr_id))
+                    }
+                    (ObjectKeyData::GraveyardAttributeEntry { object_id, attribute_id }, _) => {
+                        Some((*object_id, *attribute_id))
+                    }
+                    (
+                        ObjectKeyData::ExtendedAttribute { .. },
+                        ObjectValue::ExtendedAttribute(ExtendedAttributeValue::AttributeId(
+                            attr_id,
+                        )),
+                    ) => Some((item.key.object_id, *attr_id)),
+                    _ => None,
+                }
+            }),
+        ) {
+            match target {
+                PurgingTarget::Object(purging_oid) => {
+                    bail!(integrity_err!(
+                        seq,
+                        "cannot mutate or reference purging object {purging_oid}"
+                    ));
+                }
+                PurgingTarget::Attribute(purging_oid, purging_attr) => {
+                    bail!(integrity_err!(
+                        seq,
+                        "cannot mutate or reference purging attribute ({purging_oid}, {purging_attr:?})"
+                    ));
+                }
+            }
+        }
 
         let store_id = self.store.store_object_id();
         let before_res = drain.credit_reservation.amount();
@@ -880,14 +1038,11 @@ impl FxRemoteVolume {
             ReservationOptions::Hold(&drain.credit_reservation)
         };
         // `drain_fifo()` awaits `journal.check_journal_space()` before acquiring
-        // `self.drain_state`, and skipping journal checks while holding `self.drain_state`
-        // prevents compactions from deadlocking behind FIFO draining. Funded commits (and
-        // `BORROW_METADATA` paid from `borrow_reservation`) transfer `4 * journal_usage` into
-        // `ObjectManager::metadata_reservation`, covering journal extent growth.
-        // TODO(https://fxbug.dev/581829884): Pre-reserve the full FIFO journal capacity in
-        // Journal/ObjectManager (and preallocate lookahead in Journal::pre_commit) so
-        // `skip_journal_checks` is also bounded when `BORROW_METADATA` falls back to
-        // `ReservationOptions::Borrowed` on a full disk or during full-FIFO compaction drains.
+        // `self.drain_state`, bounding normal chunk sizes by `journal.available_journal_space()`.
+        // Skipping journal checks while holding `self.drain_state` avoids deadlocking compactions
+        // behind FIFO draining; full-FIFO drains in `begin_flush` and `Close`, as well as
+        // `BORROW_METADATA` fallback to `ReservationOptions::Borrowed` on a full disk, are
+        // covered by `extra_journal_space` across both compaction windows.
         // The client serializes FIFO mutations and holds its own metadata locks, so server-side
         // object locks are skipped via `skip_lock_checks: true`.
         let options = Options {
@@ -960,6 +1115,74 @@ impl FxRemoteVolume {
         Ok(())
     }
 
+    #[trace("oid" => object_id)]
+    async fn handle_wire_purge(
+        &self,
+        seq: u16,
+        object_id: u64,
+        attribute_id: Option<AttributeId>,
+    ) -> Result<(), Error> {
+        ensure!(
+            self.validate_remote_object_id(object_id).is_ok(),
+            integrity_err!(seq, "Purge for invalid or reserved object {object_id}")
+        );
+        ensure!(
+            !self.node_cache.is_purging(object_id),
+            integrity_err!(seq, "Purge for already-purging object {object_id}")
+        );
+        ensure!(
+            self.store.tree().exists(&ObjectKey::object(object_id)).await?,
+            integrity_err!(seq, "Purge for missing or tombstoned object {object_id}")
+        );
+
+        let Some(attr_id) = attribute_id else {
+            ensure!(
+                object_id != self.store.root_directory_object_id(),
+                integrity_err!(seq, "Purge for root directory object {object_id}")
+            );
+            let graveyard_key =
+                ObjectKey::graveyard_entry(self.store.graveyard_directory_object_id(), object_id);
+            ensure!(
+                self.store.tree().find_value(&graveyard_key).await? == Some(ObjectValue::Some),
+                integrity_err!(seq, "Purge for object {object_id} not in graveyard")
+            );
+            self.node_cache.mark_purging(object_id);
+            // Wake any callers parked on a concurrent verity transition so they observe the purge.
+            self.notify_verity_transition();
+            return Ok(());
+        };
+
+        ensure!(
+            attr_id.is_xattr(),
+            integrity_err!(seq, "Purge for non-xattr attribute ({object_id}, {attr_id:?})")
+        );
+        let attr_key = ObjectKey::attribute(object_id, attr_id, AttributeKey::Attribute);
+        ensure!(
+            matches!(
+                self.store.tree().find_value(&attr_key).await?,
+                Some(ObjectValue::Attribute { .. })
+            ),
+            integrity_err!(
+                seq,
+                "Purge for missing or invalid attribute ({object_id}, {attr_id:?})"
+            )
+        );
+        let graveyard_key = ObjectKey::graveyard_attribute_entry(
+            self.store.graveyard_directory_object_id(),
+            object_id,
+            attr_id,
+        );
+        ensure!(
+            self.store.tree().find_value(&graveyard_key).await? == Some(ObjectValue::Some),
+            integrity_err!(seq, "Purge for attribute ({object_id}, {attr_id:?}) not in graveyard")
+        );
+        ensure!(
+            self.node_cache.mark_attribute_purging(object_id, attr_id),
+            integrity_err!(seq, "duplicate Purge for attribute ({object_id}, {attr_id:?})")
+        );
+        Ok(())
+    }
+
     async fn handle_wire_command(
         &self,
         drain: &mut DrainReservations,
@@ -975,11 +1198,8 @@ impl FxRemoteVolume {
         }
         match cmd {
             WireCommand::Transaction(tx) => self.apply_wire_transaction(drain, seq, tx).await,
-            WireCommand::Purge { .. } => {
-                bail!(
-                    anyhow!(FxfsError::NotSupported)
-                        .context(format!("seq {seq}: Purge is not supported"))
-                );
+            WireCommand::Purge { object_id, attribute_id } => {
+                self.handle_wire_purge(seq, object_id, attribute_id).await
             }
         }
     }
@@ -1004,94 +1224,139 @@ impl FxRemoteVolume {
         let fs = self.store.filesystem();
         let read_only = fs.options().read_only;
         let journal = fs.ensure_local().journal();
+        let mut remaining_barrier = None;
 
-        let mut drain = loop {
-            if self.is_closed() {
-                return if is_consumer { Ok(()) } else { Err(zx::Status::BAD_STATE) };
-            }
-            if is_consumer && self.closing.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if journal.is_terminated() {
-                self.close_fifo().await;
-                return Err(zx::Status::BAD_STATE);
-            }
-            let checked_journal_space =
-                !read_only && self.state.lock().reader.pending_transactions_count() > 0;
-            if checked_journal_space && let Err(e) = journal.check_journal_space().await {
-                error!(
-                    e:?,
-                    store_id = self.store.store_object_id();
-                    "Journal space check failed while draining remote volume FIFO; closing FIFO"
-                );
-                self.close_fifo().await;
-                return Err(map_to_status(e));
-            }
+        loop {
+            let mut drain = loop {
+                if self.is_closed() {
+                    return if is_consumer { Ok(()) } else { Err(zx::Status::BAD_STATE) };
+                }
+                if is_consumer && self.closing.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if journal.is_terminated() {
+                    self.close_fifo().await;
+                    return Err(zx::Status::BAD_STATE);
+                }
+                let checked_journal_space =
+                    !read_only && self.state.lock().reader.pending_transactions_count() > 0;
+                if checked_journal_space && let Err(e) = journal.check_journal_space().await {
+                    error!(
+                        e:?,
+                        store_id = self.store.store_object_id();
+                        "Journal space check failed while draining remote volume FIFO; closing FIFO"
+                    );
+                    self.close_fifo().await;
+                    return Err(map_to_status(e));
+                }
 
-            let mut drain = self.drain_state.lock().await;
-            if self.is_closed() {
-                return if is_consumer { Ok(()) } else { Err(zx::Status::BAD_STATE) };
-            }
-            if is_consumer && self.closing.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if journal.is_terminated() {
-                self.close_fifo_locked(&mut drain);
-                return Err(zx::Status::BAD_STATE);
-            }
-            if !read_only
-                && !checked_journal_space
-                && self.state.lock().reader.pending_transactions_count() > 0
-            {
-                drop(drain);
-                continue;
-            }
-            break drain;
-        };
+                let mut drain = self.drain_state.lock().await;
+                if self.is_closed() {
+                    return if is_consumer { Ok(()) } else { Err(zx::Status::BAD_STATE) };
+                }
+                if is_consumer && self.closing.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if journal.is_terminated() {
+                    self.close_fifo_locked(&mut drain);
+                    return Err(zx::Status::BAD_STATE);
+                }
+                if !read_only
+                    && !checked_journal_space
+                    && self.state.lock().reader.pending_transactions_count() > 0
+                {
+                    drop(drain);
+                    continue;
+                }
+                break drain;
+            };
 
-        let drain_res: Result<(), Error> = async {
-            let batch = self.state.lock().reader.drain_batch(usize::MAX)?;
-            match batch {
-                Some(batch) => self.apply_batch_and_commit_locked(&mut drain, batch).await,
-                None => {
-                    if mode != DrainMode::Close && drain.needs_replenishment() {
-                        self.replenish_credits_locked(&mut drain)?;
+            let chunk_cap =
+                usize::try_from(journal.available_journal_space() / TRANSACTION_MAX_JOURNAL_USAGE)
+                    .unwrap_or(usize::MAX)
+                    .max(1);
+            let max_items = match mode {
+                DrainMode::Close => usize::MAX,
+                DrainMode::Consumer => chunk_cap,
+                DrainMode::Barrier | DrainMode::ForObject(_) => {
+                    let rem = *remaining_barrier.get_or_insert_with(|| {
+                        self.state.lock().reader.pending_transactions_count()
+                    });
+                    chunk_cap.min(rem)
+                }
+            };
+
+            let drain_res: Result<usize, Error> = async {
+                let batch = match mode {
+                    DrainMode::ForObject(object_id) => {
+                        self.state.lock().reader.drain_batch_if_any_match(max_items, |cmd| {
+                            command_touches_object(cmd, object_id)
+                        })?
                     }
-                    Ok(())
+                    _ => self.state.lock().reader.drain_batch(max_items)?,
+                };
+                match batch {
+                    Some(batch) => {
+                        let count = batch.len();
+                        self.apply_batch_and_commit_locked(&mut drain, batch).await?;
+                        Ok(count)
+                    }
+                    None => {
+                        if mode != DrainMode::Close && drain.needs_replenishment() {
+                            self.replenish_credits_locked(&mut drain)?;
+                        }
+                        Ok(0)
+                    }
                 }
             }
-        }
-        .await;
-        if let Err(e) = drain_res {
-            error!(
-                e:?,
-                store_id = self.store.store_object_id();
-                "Error draining remote volume FIFO transactions; closing FIFO"
-            );
-            self.close_fifo_locked(&mut drain);
-            return Err(map_to_status(e));
-        }
+            .await;
+            let drained_count = match drain_res {
+                Ok(count) => count,
+                Err(e) => {
+                    error!(
+                        e:?,
+                        store_id = self.store.store_object_id();
+                        "Error draining remote volume FIFO transactions; closing FIFO"
+                    );
+                    self.close_fifo_locked(&mut drain);
+                    return Err(map_to_status(e));
+                }
+            };
 
-        if mode == DrainMode::Close {
-            let pending = self.state.lock().reader.pending_transactions_count();
-            self.close_fifo_locked(&mut drain);
-            if pending > 0 {
-                warn!(
-                    store_id = self.store.store_object_id(),
-                    pending;
-                    "Remote volume FIFO still had pending entries after close drain; closing"
-                );
-                return Err(zx::Status::BAD_STATE);
+            if mode == DrainMode::Close {
+                let pending = self.state.lock().reader.pending_transactions_count();
+                self.close_fifo_locked(&mut drain);
+                if pending > 0 {
+                    warn!(
+                        store_id = self.store.store_object_id(),
+                        pending;
+                        "Remote volume FIFO still had pending entries after close drain; closing"
+                    );
+                    return Err(zx::Status::BAD_STATE);
+                }
+                break;
+            }
+
+            if let Some(rem) = &mut remaining_barrier {
+                *rem = rem.saturating_sub(drained_count);
+                if drained_count == 0 || *rem == 0 {
+                    break;
+                }
+            } else {
+                break;
             }
         }
         Ok(())
     }
 
-    /// Drains all pending FIFO entries currently visible across the volume in a single batch.
-    // TODO(https://fxbug.dev/581829884): Support draining only up to the last queued mutation
-    // affecting a given object so per-object RPCs do not unnecessarily drain unrelated entries.
+    /// Drains all pending FIFO entries currently visible across the volume.
     async fn drain_all_pending(&self) -> Result<(), zx::Status> {
         self.drain_fifo(DrainMode::Barrier).await
+    }
+
+    /// Drains pending FIFO entries if at least one currently queued command touches `object_id`.
+    async fn drain_for_object(&self, object_id: u64) -> Result<(), zx::Status> {
+        self.drain_fifo(DrainMode::ForObject(object_id)).await
     }
 
     async fn fifo_consumer_loop(self: Arc<Self>) {
@@ -1227,7 +1492,7 @@ impl FxRemoteVolume {
                 } else {
                     RemoteVmo::new(handle)
                 };
-                placeholder.commit(&vmo);
+                let vmo = placeholder.commit(vmo)?;
                 Ok(TryOpenResult::Opened(vmo))
             }
         }
@@ -1255,7 +1520,7 @@ impl FxRemoteVolume {
             return Err(zx::Status::ACCESS_DENIED);
         }
         self.validate_remote_object_id(object_id)?;
-        self.drain_all_pending().await?;
+        self.drain_for_object(object_id).await?;
         let scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
         let vmo = loop {
             match self.try_get_or_load_vmo_locked_inner(object_id, Some(verity_error)).await? {
@@ -1342,7 +1607,7 @@ impl FxRemoteVolume {
         flags: fio::VmoFlags,
     ) -> Result<zx::Vmo, zx::Status> {
         self.validate_remote_object_id(object_id)?;
-        self.drain_all_pending().await?;
+        self.drain_for_object(object_id).await?;
 
         let Some(_scope_guard) = self.pager_scope.try_active_guard() else {
             return Err(zx::Status::BAD_STATE);
@@ -1446,8 +1711,9 @@ impl FxRemoteVolume {
         if value.len() > MAX_XATTR_VALUE_SIZE {
             return Err(map_to_status(FxfsError::TooBig.into()));
         }
-        self.drain_all_pending().await?;
+        self.drain_for_object(object_id).await?;
         let _scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
+        let reserved = self.reserve_node_waiting_for_verity(object_id).await?;
 
         let store_id = self.store.store_object_id();
         let mut transaction = self
@@ -1455,50 +1721,45 @@ impl FxRemoteVolume {
             .new_transaction(lock_keys![LockKey::object(store_id, object_id)], Options::default())
             .await
             .map_err(map_to_status)?;
+        if self.node_cache.is_purging(object_id) {
+            return Err(zx::Status::NOT_FOUND);
+        }
 
-        let is_file = match self
-            .store
-            .tree()
-            .find_value(&ObjectKey::object(object_id))
-            .await
-            .map_err(map_to_status)?
-        {
-            Some(ObjectValue::Object { kind: ObjectKind::File { .. }, .. }) => true,
-            Some(ObjectValue::Object {
-                kind:
-                    ObjectKind::Directory { .. }
-                    | ObjectKind::Symlink { .. }
-                    | ObjectKind::EncryptedSymlink { .. }
-                    | ObjectKind::NonInlineSymlink { .. },
-                ..
-            }) => false,
-            _ => return Err(zx::Status::NOT_FOUND),
-        };
-        let attr_id = if is_file {
-            match self.node_cache.get_or_reserve(object_id).await? {
-                NodeGetResult::Vmo(vmo) => {
-                    vmo.store_handle()
-                        .create_graveyarded_extended_attribute(&mut transaction, value, |_| true)
-                        .await
-                }
-                NodeGetResult::VerityTransition(vmo) => {
-                    vmo.store_handle()
-                        .create_graveyarded_extended_attribute(&mut transaction, value, |_| true)
-                        .await
-                }
-                NodeGetResult::Placeholder(_placeholder) => {
-                    self.store_handle(object_id)
-                        .create_graveyarded_extended_attribute(&mut transaction, value, |_| true)
-                        .await
-                }
+        let attr_id = match &reserved {
+            ReservedNode::Vmo(vmo) => {
+                vmo.store_handle()
+                    .create_graveyarded_extended_attribute(&mut transaction, value, |attr_id| {
+                        !self.node_cache.is_attribute_purging(object_id, attr_id)
+                    })
+                    .await
             }
-            .map_err(map_to_status)?
-        } else {
-            self.store_handle(object_id)
-                .create_graveyarded_extended_attribute(&mut transaction, value, |_| true)
-                .await
-                .map_err(map_to_status)?
-        };
+            ReservedNode::Placeholder(_placeholder) => {
+                match self
+                    .store
+                    .tree()
+                    .find_value(&ObjectKey::object(object_id))
+                    .await
+                    .map_err(map_to_status)?
+                {
+                    Some(ObjectValue::Object {
+                        kind:
+                            ObjectKind::File { .. }
+                            | ObjectKind::Directory { .. }
+                            | ObjectKind::Symlink { .. }
+                            | ObjectKind::EncryptedSymlink { .. }
+                            | ObjectKind::NonInlineSymlink { .. },
+                        ..
+                    }) => {}
+                    _ => return Err(zx::Status::NOT_FOUND),
+                }
+                self.store_handle(object_id)
+                    .create_graveyarded_extended_attribute(&mut transaction, value, |attr_id| {
+                        !self.node_cache.is_attribute_purging(object_id, attr_id)
+                    })
+                    .await
+            }
+        }
+        .map_err(map_to_status)?;
         transaction.commit().await.map_err(map_to_status)?;
         Ok(attr_id.raw())
     }
@@ -1520,8 +1781,9 @@ impl FxRemoteVolume {
         if value.len() > fxfs_crypto::MAX_SYMLINK_LEN {
             return Err(map_to_status(FxfsError::BadPath.into()));
         }
-        self.drain_all_pending().await?;
+        self.drain_for_object(object_id).await?;
         let _scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
+        let _reserved = self.reserve_node_waiting_for_verity(object_id).await?;
 
         let store_id = self.store.store_object_id();
         let keys = lock_keys![
@@ -1530,6 +1792,9 @@ impl FxRemoteVolume {
         ];
         let mut transaction =
             self.store.new_transaction(keys, Options::default()).await.map_err(map_to_status)?;
+        if self.node_cache.is_purging(object_id) {
+            return Err(zx::Status::NOT_FOUND);
+        }
 
         // 1. Verify the target exists and is a `NonInlineSymlink`.
         match self
@@ -1599,14 +1864,20 @@ impl FxRemoteVolume {
         if attr_id != AttributeId::DATA && !attr_id.is_xattr() {
             return Err(zx::Status::INVALID_ARGS);
         }
-        self.drain_all_pending().await?;
+        self.drain_for_object(object_id).await?;
         let _scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
+        let reserved = self.reserve_node_waiting_for_verity(object_id).await?;
 
         let fs = self.store.filesystem();
         let _read_lock = fs
             .lock_manager()
             .read_lock(lock_keys![LockKey::object(self.store.store_object_id(), object_id)])
             .await;
+        if self.node_cache.is_purging(object_id)
+            || (attr_id.is_xattr() && self.node_cache.is_attribute_purging(object_id, attr_id))
+        {
+            return Err(zx::Status::NOT_FOUND);
+        }
         if attr_id == AttributeId::DATA {
             match self
                 .store
@@ -1633,10 +1904,9 @@ impl FxRemoteVolume {
             }
             Ok(buf.into_vec())
         } else {
-            let buf = match self.node_cache.get_or_reserve(object_id).await? {
-                NodeGetResult::Vmo(vmo) => vmo.store_handle().read_attr(attr_id).await,
-                NodeGetResult::VerityTransition(vmo) => vmo.store_handle().read_attr(attr_id).await,
-                NodeGetResult::Placeholder(_placeholder) => {
+            let buf = match reserved {
+                ReservedNode::Vmo(vmo) => vmo.store_handle().read_attr(attr_id).await,
+                ReservedNode::Placeholder(_placeholder) => {
                     self.store_handle(object_id).read_attr(attr_id).await
                 }
             }
@@ -1700,31 +1970,78 @@ impl FxRemoteVolume {
         res
     }
 
-    #[trace("oid" => object_id)]
-    async fn handle_sync(&self, object_id: u64) -> Result<(), zx::Status> {
-        self.validate_remote_object_id(object_id)?;
-        self.drain_all_pending().await?;
-        let _scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
+    /// Best-effort flush of all cached non-verity files for directory `Sync` (`syncfs`), waiting
+    /// for any in-flight `EnableVerity` transitions and re-flushing those files afterward so dirty
+    /// pages are persisted before `Sync` returns even if `EnableVerity` is still flushing or aborts
+    /// with dirty pages remaining in memory.
+    #[trace]
+    async fn sync_all_cached_files(&self) {
+        let (nodes, transitioning) = self.node_cache.snapshot_cached_vmos();
+        for node in nodes {
+            if let Some(handle) = node.paged_handle()
+                && let Err(e) = handle.flush(FlushType::Sync).await
+            {
+                warn!(
+                    store_id = self.store.store_object_id(),
+                    oid = node.object_id(),
+                    error:? = e;
+                    "Failed to flush remote VMO",
+                );
+            }
+        }
+        for vmo in transitioning {
+            let oid = vmo.object_id();
+            self.wait_for_verity_transition(vmo).await;
+            loop {
+                match self.node_cache.get_if_cached(oid) {
+                    Ok(Some(TryOpenResult::Opened(node))) => {
+                        if let Some(handle) = node.paged_handle()
+                            && let Err(e) = handle.flush(FlushType::Sync).await
+                        {
+                            warn!(
+                                store_id = self.store.store_object_id(),
+                                oid,
+                                error:? = e;
+                                "Failed to flush remote VMO after verity transition",
+                            );
+                        }
+                        break;
+                    }
+                    Ok(Some(TryOpenResult::VerityTransition(next))) => {
+                        self.wait_for_verity_transition(next).await;
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
 
-        let read_only = self.store.filesystem().options().read_only;
-        let cached_vmo = loop {
-            match self.node_cache.get_if_cached(object_id) {
-                Some(TryOpenResult::Opened(opened)) => break Some(opened),
+    #[trace("oid" => object_id)]
+    async fn handle_sync(&self, object_id: u64, mode: ffxfs::SyncMode) -> Result<(), zx::Status> {
+        self.validate_remote_object_id(object_id)?;
+        self.drain_for_object(object_id).await?;
+        let scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
+        let target = loop {
+            match self.node_cache.get_if_cached(object_id)? {
+                Some(TryOpenResult::Opened(vmo)) => break SyncTarget::CachedFile(vmo),
                 Some(TryOpenResult::VerityTransition(transitioning)) => {
                     self.wait_for_verity_transition(transitioning).await;
                 }
                 None => {
-                    if !matches!(
-                        self.store
-                            .tree()
-                            .find_value(&ObjectKey::object(object_id))
-                            .await
-                            .map_err(map_to_status)?,
-                        Some(ObjectValue::Object { .. })
-                    ) {
-                        return Err(zx::Status::NOT_FOUND);
-                    }
-                    break None;
+                    break self
+                        .store
+                        .tree()
+                        .find_map(&ObjectKey::object(object_id), |item| match item.value {
+                            ObjectValue::Object { kind: ObjectKind::Directory { .. }, .. } => {
+                                Some(SyncTarget::Directory)
+                            }
+                            ObjectValue::Object { .. } => Some(SyncTarget::Other),
+                            _ => None,
+                        })
+                        .await
+                        .map_err(map_to_status)?
+                        .flatten()
+                        .ok_or(zx::Status::NOT_FOUND)?;
                 }
             }
         };
@@ -1733,17 +2050,40 @@ impl FxRemoteVolume {
         // POSIX `fsync`/`syncfs`/`sync` and `FxFile::sync`. Read-only mounts have no dirty pages,
         // and `FxFilesystem` does not spawn a journal flush task when opened `read_only` (matching
         // `FxFilesystem::close`).
-        if read_only {
+        if self.store.filesystem().options().read_only {
             return Ok(());
         }
-        if let Some(vmo) = cached_vmo
-            && let Some(handle) = vmo.paged_handle()
-        {
-            handle.flush(FlushType::Sync).await.map_err(map_to_status)?;
+        let flush_device = match target {
+            SyncTarget::Directory => {
+                // `syncfs` must drain all pending FIFO mutations volume-wide before flushing.
+                self.drain_all_pending().await?;
+                if self.node_cache.is_purging(object_id) {
+                    return Err(zx::Status::NOT_FOUND);
+                }
+                self.sync_all_cached_files().await;
+                true
+            }
+            SyncTarget::CachedFile(vmo) => {
+                if let Some(handle) = vmo.paged_handle() {
+                    handle.flush(FlushType::Sync).await.map_err(map_to_status)?;
+                }
+                false
+            }
+            SyncTarget::Other => false,
+        };
+        if mode == ffxfs::SyncMode::Full {
+            self.store
+                .filesystem()
+                .sync(SyncOptions {
+                    flush_device,
+                    defer_padding: !flush_device,
+                    ..Default::default()
+                })
+                .await
+                .map_err(map_to_status)?;
+            drop(scope_guard);
+            self.try_replenish_credits().await;
         }
-        self.store.filesystem().sync(SyncOptions::default()).await.map_err(map_to_status)?;
-        drop(_scope_guard);
-        self.try_replenish_credits().await;
         Ok(())
     }
 
@@ -1758,6 +2098,70 @@ impl FxRemoteVolume {
         let res = vmo.enable_verity_inner(options).await.map(|_opened_verity| ());
         drop(vmo);
         res
+    }
+
+    #[trace("oid" => object_id)]
+    async fn handle_get_verity_descriptor(
+        self: &Arc<Self>,
+        object_id: u64,
+    ) -> Result<(fio::VerificationOptions, Vec<u8>), zx::Status> {
+        self.validate_remote_object_id(object_id)?;
+        self.drain_for_object(object_id).await?;
+        let _scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
+        let reserved = self.reserve_node_waiting_for_verity(object_id).await?;
+
+        let fs = self.store.filesystem();
+        let read_lock = fs
+            .lock_manager()
+            .read_lock(lock_keys![LockKey::object(self.store.store_object_id(), object_id)])
+            .await;
+        if self.node_cache.is_purging(object_id) {
+            return Err(zx::Status::NOT_FOUND);
+        }
+
+        match reserved {
+            ReservedNode::Vmo(vmo) => {
+                // `OpenedNode<RemoteVmo>` already pins the node against purge/tombstoning. Drop
+                // `LockKey::Object` before reading `FSVERITY_MERKLE` (which acquires
+                // `LockKey::ObjectAttribute`) to preserve Fxfs's lock ordering.
+                drop(read_lock);
+                vmo.get_verity_descriptor()
+                    .await
+                    .map_err(map_to_status)?
+                    .ok_or(zx::Status::NOT_SUPPORTED)
+            }
+            ReservedNode::Placeholder(_placeholder) => {
+                // Keep uncached files uncached (and unregistered from the driver pager) by reading
+                // via a transient handle without committing `_placeholder`.
+                self.store
+                    .tree()
+                    .find_map(&ObjectKey::object(object_id), |item| match item.value {
+                        ObjectValue::Object { kind: ObjectKind::File { .. }, .. } => Ok(()),
+                        ObjectValue::Object { .. } => Err(zx::Status::NOT_SUPPORTED),
+                        _ => Err(zx::Status::NOT_FOUND),
+                    })
+                    .await
+                    .map_err(map_to_status)?
+                    .unwrap_or(Err(zx::Status::NOT_FOUND))?;
+                let handle = ObjectStore::open_object(self, object_id, HandleOptions::default())
+                    .await
+                    .map_err(map_to_status)?;
+                if !handle.is_verified_file() {
+                    return Err(zx::Status::NOT_SUPPORTED);
+                }
+                // Drop `LockKey::Object` before `get_descriptor()` acquires
+                // `LockKey::ObjectAttribute(FSVERITY_MERKLE)` so we preserve canonical lock order
+                // (`node_cache` -> `LockKey::ObjectAttribute` -> `LockKey::Object`). A verified
+                // file's descriptor and Merkle attribute are immutable, and `_placeholder` defers
+                // any concurrent `Purge`.
+                drop(read_lock);
+                handle
+                    .get_descriptor()
+                    .await
+                    .map_err(map_to_status)?
+                    .ok_or(zx::Status::NOT_SUPPORTED)
+            }
+        }
     }
 
     async fn unmount(self: &Arc<Self>) -> Result<(), Error> {
@@ -1895,12 +2299,12 @@ impl FxRemoteVolume {
                         },
                     );
                 }
-                Ok(ffxfs::RemoteVolumeRequest::Sync { object_id, responder }) => {
+                Ok(ffxfs::RemoteVolumeRequest::Sync { object_id, mode, responder }) => {
                     self.spawn_rpc(
                         move |res| {
                             let _ = responder.send(res);
                         },
-                        move |this| async move { this.handle_sync(object_id).await },
+                        move |this| async move { this.handle_sync(object_id, mode).await },
                     );
                 }
                 Ok(ffxfs::RemoteVolumeRequest::EnableVerity { object_id, options, responder }) => {
@@ -1910,6 +2314,21 @@ impl FxRemoteVolume {
                         },
                         move |this| async move {
                             this.handle_enable_verity(object_id, options).await
+                        },
+                    );
+                }
+                Ok(ffxfs::RemoteVolumeRequest::GetVerityDescriptor { object_id, responder }) => {
+                    self.spawn_rpc(
+                        move |res: Result<(fio::VerificationOptions, Vec<u8>), i32>| {
+                            let _ = match res {
+                                Ok((ref options, ref root_hash)) => {
+                                    responder.send(Ok((options, root_hash.as_slice())))
+                                }
+                                Err(e) => responder.send(Err(e)),
+                            };
+                        },
+                        move |this| async move {
+                            this.handle_get_verity_descriptor(object_id).await
                         },
                     );
                 }

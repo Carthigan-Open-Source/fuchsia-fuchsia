@@ -33,8 +33,8 @@ use starnix_lifecycle::AtomicCounter;
 use starnix_logging::{log_error, log_trace, log_warn, track_stub};
 use starnix_sync::{
     AtomicMonotonicInstant, DynamicLockDepRwLock, FuseConnectionStateLock, FuseConnectionsLock,
-    FuseNodeStateLock, LockDepGuard, LockDepMutex, LockDepReadGuard, LockDepWriteGuard,
-    LockGuarded, WriteProof, WriteProofToken,
+    FuseDirEntryStateLock, FuseNodeStateLock, LockDepGuard, LockDepMutex, LockDepReadGuard,
+    LockDepWriteGuard, LockGuarded, WriteProof, WriteProofToken,
 };
 use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_types::time::{NANOS_PER_SECOND, timespec_from_time};
@@ -53,7 +53,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -376,6 +376,7 @@ impl FuseConnections {
             id: self.next_identifier.next(),
             creds: current_task.current_fscred(),
             default_permissions: LockGuarded::new(AtomicBool::new(false)),
+            attr_version: AtomicU64::new(0),
             state: Default::default(),
         });
         self.connections.lock().push(Arc::downgrade(&connection));
@@ -565,6 +566,14 @@ struct FuseNodeMutableState {
     /// Taken by `create_dir_entry_ops` so that the new `DirEntry` is not revalidated before the
     /// deadline, like Linux does with `fuse_change_entry_timeout()`.
     entry_valid_until: Option<zx::MonotonicInstant>,
+
+    /// Monotonic invalidation stamp updated from `FuseConnection::attr_version` on every
+    /// invalidation of this node, used to skip caching stale deadlines.
+    attr_version: u64,
+
+    /// Sampled `attr_version` of the last reply copied into `FsNodeInfo`, used to prevent
+    /// out-of-order older replies from overwriting fresher cached attributes.
+    info_version: u64,
 }
 
 #[derive(Debug)]
@@ -681,8 +690,11 @@ impl FuseNode {
         current_task: &CurrentTask,
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
-        let response =
-            self.connection.lock().execute_operation(current_task, self, FuseOperation::GetAttr)?;
+        let (response, attr_version) = self.connection.lock().execute_operation_with_version(
+            current_task,
+            self,
+            FuseOperation::GetAttr,
+        )?;
         let uapi::fuse_attr_out { attr_valid, attr_valid_nsec, attr, .. } =
             if let FuseResponse::Attr(attr) = response {
                 attr
@@ -694,6 +706,7 @@ impl FuseNode {
             &mut info,
             attr,
             attr_valid_to_duration(attr_valid, attr_valid_nsec),
+            attr_version,
         )?;
         Ok(LockDepWriteGuard::downgrade(info))
     }
@@ -714,11 +727,12 @@ impl FuseNode {
                 return Ok(info.size as off_t);
             }
         }
-        let response = self.connection.lock().execute_operation_allowing_bad(
-            current_task,
-            self,
-            FuseOperation::GetAttr,
-        )?;
+        let (response, attr_version) =
+            self.connection.lock().execute_operation_allowing_bad_with_version(
+                current_task,
+                self,
+                FuseOperation::GetAttr,
+            )?;
         let FuseResponse::Attr(uapi::fuse_attr_out { attr_valid, attr_valid_nsec, attr, .. }) =
             response
         else {
@@ -731,12 +745,27 @@ impl FuseNode {
             return error!(EIO);
         }
         let attr_valid_duration = attr_valid_to_duration(attr_valid, attr_valid_nsec);
-        self.apply_validated_attr_if_not_bad(node, attr, attr_valid_duration);
+        self.apply_validated_attr_if_not_bad(node, attr, attr_valid_duration, attr_version);
         Ok(attr.size as off_t)
     }
 
-    fn invalidate_attributes(&self) {
+    fn is_attr_stale(&self, sampled_version: u64) -> bool {
+        self.state.lock().attr_version > sampled_version
+    }
+
+    fn invalidate_attributes(&self) -> u64 {
+        self.invalidate_attributes_impl(false)
+    }
+
+    fn invalidate_attributes_and_info(&self) -> u64 {
+        self.invalidate_attributes_impl(true)
+    }
+
+    fn invalidate_attributes_impl(&self, advance_info: bool) -> u64 {
+        let mut state = self.state.lock();
+        let version = self.stamp_version_locked(&mut state, advance_info);
         self.attributes_valid_until.store(zx::MonotonicInstant::INFINITE_PAST, Ordering::Relaxed);
+        version
     }
 
     fn is_valid_attr(&self, attributes: &uapi::fuse_attr) -> bool {
@@ -761,8 +790,16 @@ impl FuseNode {
     }
 
     /// Records a positive lookup/link reference to `entry` on `self`, refreshing
-    /// `entry_valid_until` and, when `apply_attr` is true, applying `entry.attr` unless bad.
-    fn record_entry_lookup(&self, node: &FsNode, entry: &uapi::fuse_entry_out, apply_attr: bool) {
+    /// `entry_valid_until` (unless `entry_stale` is true) and, when `apply_attr` is true, applying
+    /// `entry.attr` unless bad or stale.
+    fn record_entry_lookup(
+        &self,
+        node: &FsNode,
+        entry: &uapi::fuse_entry_out,
+        apply_attr: bool,
+        attr_version: u64,
+        entry_stale: bool,
+    ) {
         let entry_valid_until = zx::MonotonicInstant::after(attr_valid_to_duration(
             entry.entry_valid,
             entry.entry_valid_nsec,
@@ -770,63 +807,93 @@ impl FuseNode {
         {
             let mut state = self.state.lock();
             state.nlookup += 1;
-            state.entry_valid_until = Some(entry_valid_until);
+            state.entry_valid_until = (!entry_stale).then_some(entry_valid_until);
         }
         if apply_attr {
             let attr_valid_duration =
                 attr_valid_to_duration(entry.attr_valid, entry.attr_valid_nsec);
-            self.apply_validated_attr_if_not_bad(node, entry.attr, attr_valid_duration);
+            self.apply_validated_attr_if_not_bad(
+                node,
+                entry.attr,
+                attr_valid_duration,
+                attr_version,
+            );
         }
     }
 
     /// Applies already-validated `attributes` to `node` unless this node is (or concurrently
-    /// becomes) bad.
+    /// becomes) bad or has been invalidated since `attr_version`.
     fn apply_validated_attr_if_not_bad(
         &self,
         node: &FsNode,
         attributes: uapi::fuse_attr,
         attr_valid_duration: zx::MonotonicDuration,
+        attr_version: u64,
     ) {
         if !self.is_bad() {
             node.update_info(|info| {
                 // Re-check under the info lock in case another thread marked the node bad
                 // concurrently; leave cached `FsNodeInfo` untouched once bad.
                 if !self.is_bad() {
-                    Self::apply_validated_attr(
-                        info,
-                        attributes,
-                        attr_valid_duration,
-                        &self.attributes_valid_until,
-                    );
+                    self.apply_validated_attr(info, attributes, attr_valid_duration, attr_version);
                 }
             });
         }
     }
 
-    /// Validates `attributes` against this node's immutable `file_type` before mutating `info`.
-    /// Marks the node bad and returns `EIO` without modifying `info` on failure.
+    /// Validates `attributes` against this node's immutable `file_type` before updating `info`.
+    /// Marks the node bad and returns `EIO` without modifying `info` on failure; skips stale
+    /// `info` overwrites and cache deadlines when a newer reply or invalidation has landed.
     fn update_node_info_from_attr(
         &self,
         info: &mut LockDepWriteGuard<'_, FsNodeInfo>,
         attributes: uapi::fuse_attr,
         attr_valid_duration: zx::MonotonicDuration,
+        attr_version: u64,
     ) -> Result<(), Errno> {
         self.validate_attr(&attributes, WriteProofToken::from(&*info))?;
-        Self::apply_validated_attr(
-            info,
-            attributes,
-            attr_valid_duration,
-            &self.attributes_valid_until,
-        );
+        self.apply_validated_attr(info, attributes, attr_valid_duration, attr_version);
         Ok(())
     }
 
+    /// Copies `attributes` into `info` unless an even newer reply (`info_version > attr_version`)
+    /// has already been applied, and, when copied, updates `attributes_valid_until` only if this
+    /// node has not been invalidated since `attr_version`.
     fn apply_validated_attr(
+        &self,
         info: &mut FsNodeInfo,
         attributes: uapi::fuse_attr,
         attr_valid_duration: zx::MonotonicDuration,
-        node_attributes_valid_until: &AtomicMonotonicInstant,
+        attr_version: u64,
     ) {
+        let mut state = self.state.lock();
+        if attr_version >= state.info_version {
+            Self::copy_attr_to_info(info, attributes);
+            state.info_version = attr_version;
+            if state.attr_version <= attr_version {
+                self.attributes_valid_until
+                    .store(zx::MonotonicInstant::after(attr_valid_duration), Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn stamp_version_locked(&self, state: &mut FuseNodeMutableState, advance_info: bool) -> u64 {
+        let version = self.connection.bump_attr_version();
+        state.attr_version = state.attr_version.max(version);
+        if advance_info {
+            state.info_version = state.info_version.max(version);
+        }
+        version
+    }
+
+    /// Advances both `attr_version` and `info_version` from the connection counter so earlier
+    /// in-flight fetches cannot overwrite attributes updated by a local `SETATTR`.
+    fn advance_version(&self) {
+        let mut state = self.state.lock();
+        self.stamp_version_locked(&mut state, true);
+    }
+
+    fn copy_attr_to_info(info: &mut FsNodeInfo, attributes: uapi::fuse_attr) {
         info.mode = FileMode::from_bits(attributes.mode) & FUSE_MODE_MASK;
         info.size = attributes.size as usize;
         info.blocks = attributes.blocks as usize;
@@ -838,9 +905,6 @@ impl FuseNode {
         info.time_access = attr_time_to_instant(attributes.atime, attributes.atimensec);
         info.time_modify = attr_time_to_instant(attributes.mtime, attributes.mtimensec);
         info.rdev = DeviceId::from_bits(attributes.rdev as u64);
-
-        node_attributes_valid_until
-            .store(zx::MonotonicInstant::after(attr_valid_duration), Ordering::Relaxed);
     }
 
     /// Validates a newly created `fuse_entry_out` against `expected_file_type` and builds its
@@ -851,9 +915,10 @@ impl FuseNode {
         name: &FsStr,
         entry: &uapi::fuse_entry_out,
         expected_file_type: FileMode,
+        attr_version: u64,
     ) -> Result<FsNodeHandle, Errno> {
         validate_new_entry(entry, expected_file_type)?;
-        self.fs_node_from_entry(node, name, entry)
+        self.fs_node_from_entry(node, name, entry, attr_version)
     }
 
     /// Build a FsNodeHandle from a FuseResponse that is expected to be a FuseResponse::Entry.
@@ -862,9 +927,14 @@ impl FuseNode {
         node: &FsNode,
         name: &FsStr,
         entry: &uapi::fuse_entry_out,
+        attr_version: u64,
     ) -> Result<FsNodeHandle, Errno> {
         self.fs_node_from_entry_with_options(
-            node, name, entry, /* reject_bound_socket = */ false,
+            node,
+            name,
+            entry,
+            attr_version,
+            /* reject_bound_socket = */ false,
         )
     }
 
@@ -873,6 +943,7 @@ impl FuseNode {
         node: &FsNode,
         name: &FsStr,
         entry: &uapi::fuse_entry_out,
+        attr_version: u64,
         reject_bound_socket: bool,
     ) -> Result<FsNodeHandle, Errno> {
         if entry.nodeid == 0 {
@@ -910,11 +981,11 @@ impl FuseNode {
                 let mut info = FsNodeInfo::default();
                 let attr_valid_duration =
                     attr_valid_to_duration(entry.attr_valid, entry.attr_valid_nsec);
-                FuseNode::apply_validated_attr(
+                fuse_node.apply_validated_attr(
                     &mut info,
                     entry.attr,
                     attr_valid_duration,
-                    &fuse_node.attributes_valid_until,
+                    attr_version,
                 );
                 Ok(FsNode::new_uncached(
                     entry.attr.ino,
@@ -942,7 +1013,13 @@ impl FuseNode {
         }
         // . and .. do not get their lookup count increased, nor a `DirEntry` of their own.
         if !DirEntry::is_reserved_name(name) {
-            FuseNode::from_node(&node).record_entry_lookup(&node, &entry, !created);
+            FuseNode::from_node(&node).record_entry_lookup(
+                &node,
+                &entry,
+                !created,
+                attr_version,
+                self.is_attr_stale(attr_version),
+            );
         }
         Ok(node)
     }
@@ -1391,7 +1468,7 @@ impl FileOps for FuseFileObject {
         } else {
             *PAGE_SIZE as usize
         };
-        let response = state.execute_operation(
+        let (response, attr_version) = state.execute_operation_with_version(
             current_task,
             node,
             FuseOperation::Readdir {
@@ -1418,7 +1495,9 @@ impl FileOps for FuseFileObject {
                 // Skip `.` and `..` so READDIRPLUS replies for reserved names (which may carry
                 // `FUSE_ROOT_ID`) are never passed to `fs_node_from_entry`.
                 if entry.nodeid != 0 && !DirEntry::is_reserved_name(name.as_ref()) {
-                    if let Err(e) = node.fs_node_from_entry(file.node(), name.as_ref(), &entry) {
+                    if let Err(e) =
+                        node.fs_node_from_entry(file.node(), name.as_ref(), &entry, attr_version)
+                    {
                         log_error!("Unable to prefill entry: {e:?}");
                     }
                 }
@@ -1525,20 +1604,39 @@ impl FileOps for FuseFileObject {
                 {
                     info.size = new_size;
                 }
-                node.invalidate_attributes();
+                node.invalidate_attributes_and_info();
             }
         });
         Ok(())
     }
 }
 
+#[derive(Default)]
+struct FuseDirEntryState {
+    invalidation_version: u64,
+    valid_version: u64,
+}
+
 struct FuseDirEntry {
+    /// Lockless fast-path read of the entry validity deadline; updates and invalidations are
+    /// serialized by `state` so a stale reply never publishes a transient future deadline.
     valid_until: AtomicMonotonicInstant,
+    state: LockDepMutex<FuseDirEntryState, FuseDirEntryStateLock>,
 }
 
 impl FuseDirEntry {
-    fn invalidate(&self) {
+    fn invalidate(&self, version: u64) {
+        let mut state = self.state.lock();
+        state.invalidation_version = state.invalidation_version.max(version);
         self.valid_until.store(zx::MonotonicInstant::INFINITE_PAST, Ordering::Relaxed);
+    }
+
+    fn store_valid_until(&self, deadline: zx::MonotonicInstant, sampled_version: u64) {
+        let mut state = self.state.lock();
+        if sampled_version >= state.valid_version && state.invalidation_version <= sampled_version {
+            state.valid_version = sampled_version;
+            self.valid_until.store(deadline, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1548,8 +1646,8 @@ impl DirEntryOps for FuseDirEntry {
         current_task: &CurrentTask,
         dir_entry: &DirEntry,
     ) -> Result<RevalidateResult, Errno> {
-        // Relaxed because the attributes valid until atomic is not used to synchronize
-        // anything.
+        // Relaxed load for the lockless fast path; deadline stores and invalidations are
+        // serialized under `state`.
         const VALID_UNTIL_ORDERING: Ordering = Ordering::Relaxed;
 
         let node = FuseNode::from_node(&dir_entry.node);
@@ -1575,20 +1673,23 @@ impl DirEntryOps for FuseDirEntry {
             (parent, name)
         };
         let parent = FuseNode::from_node(&parent.node);
-        let uapi::fuse_entry_out {
-            nodeid,
-            generation,
-            entry_valid,
-            entry_valid_nsec,
-            attr,
-            attr_valid,
-            attr_valid_nsec,
-        } = match parent.connection.lock().execute_operation(
+        let (
+            uapi::fuse_entry_out {
+                nodeid,
+                generation,
+                entry_valid,
+                entry_valid_nsec,
+                attr,
+                attr_valid,
+                attr_valid_nsec,
+            },
+            attr_version,
+        ) = match parent.connection.lock().execute_operation_with_version(
             current_task,
             parent,
             FuseOperation::Lookup { name },
         ) {
-            Ok(FuseResponse::Entry(entry)) => entry,
+            Ok((FuseResponse::Entry(entry), attr_version)) => (entry, attr_version),
             Ok(_) => return error!(EINVAL),
             Err(errno) => {
                 if errno == ENOENT {
@@ -1616,15 +1717,12 @@ impl DirEntryOps for FuseDirEntry {
             if node.is_bad() {
                 return RevalidateResult::Evict;
             }
-            FuseNode::apply_validated_attr(
-                info,
-                attr,
-                attr_valid_duration,
-                &node.attributes_valid_until,
-            );
-            self.valid_until.store(entry_valid_until, VALID_UNTIL_ORDERING);
+            node.apply_validated_attr(info, attr, attr_valid_duration, attr_version);
             RevalidateResult::Valid
         });
+        if matches!(result, RevalidateResult::Valid) {
+            self.store_valid_until(entry_valid_until, attr_version);
+        }
 
         Ok(result)
     }
@@ -1723,7 +1821,7 @@ impl FsNodeOps for FuseNode {
             .entry_valid_until
             .take()
             .unwrap_or(zx::MonotonicInstant::INFINITE_PAST);
-        Box::new(FuseDirEntry { valid_until: valid_until.into() })
+        Box::new(FuseDirEntry { valid_until: valid_until.into(), state: Default::default() })
     }
 
     fn create_file_ops(
@@ -1774,12 +1872,17 @@ impl FsNodeOps for FuseNode {
         current_task: &CurrentTask,
         name: &FsStr,
     ) -> Result<FsNodeHandle, Errno> {
-        let response = self.connection.lock().execute_operation(
+        let (response, attr_version) = self.connection.lock().execute_operation_with_version(
             current_task,
             self,
             FuseOperation::Lookup { name: name.to_owned() },
         )?;
-        self.fs_node_from_entry(&entry.node, name, response.entry().ok_or_else(|| errno!(EINVAL))?)
+        self.fs_node_from_entry(
+            &entry.node,
+            name,
+            response.entry().ok_or_else(|| errno!(EINVAL))?,
+            attr_version,
+        )
     }
 
     fn mknod(
@@ -1796,7 +1899,7 @@ impl FsNodeOps for FuseNode {
             let mut connection = self.connection.lock();
 
             if mode.is_reg() && dev == DeviceId::NONE && !connection.no_create {
-                match connection.execute_operation(
+                match connection.execute_operation_with_version(
                     current_task,
                     self,
                     FuseOperation::Create(
@@ -1809,7 +1912,7 @@ impl FsNodeOps for FuseNode {
                         name.to_owned(),
                     ),
                 ) {
-                    Ok(response) => {
+                    Ok((response, attr_version)) => {
                         let FuseResponse::Create(response) = response else {
                             return error!(EINVAL);
                         };
@@ -1845,7 +1948,7 @@ impl FsNodeOps for FuseNode {
                             log_error!("Error when releasing fh: {e:?}");
                         }
 
-                        return Ok(response.entry);
+                        return Ok((response.entry, attr_version));
                     }
                     Err(e) if e == ENOSYS => {
                         connection.no_create = true;
@@ -1855,28 +1958,25 @@ impl FsNodeOps for FuseNode {
                 }
             }
 
-            let entry = connection
-                .execute_operation(
-                    current_task,
-                    self,
-                    FuseOperation::Mknod {
-                        mknod_in: uapi::fuse_mknod_in {
-                            mode: mode.bits(),
-                            rdev: dev.bits() as u32,
-                            umask,
-                            padding: 0,
-                        },
-                        name: name.to_owned(),
+            let (response, attr_version) = connection.execute_operation_with_version(
+                current_task,
+                self,
+                FuseOperation::Mknod {
+                    mknod_in: uapi::fuse_mknod_in {
+                        mode: mode.bits(),
+                        rdev: dev.bits() as u32,
+                        umask,
+                        padding: 0,
                     },
-                )?
-                .entry()
-                .copied()
-                .ok_or_else(|| errno!(EINVAL))?;
+                    name: name.to_owned(),
+                },
+            )?;
+            let entry = response.entry().copied().ok_or_else(|| errno!(EINVAL))?;
             validate_new_entry(&entry, mode.fmt())?;
-            Ok(entry)
+            Ok((entry, attr_version))
         };
 
-        let entry = get_entry()?;
+        let (entry, attr_version) = get_entry()?;
         // Reject reusing a cached node that already has a bound socket on every socket `FUSE_MKNOD`
         // (both `bind(2)` and plain `mknod(2)`) so the reply cannot overwrite cached attributes or
         // entry validity of the bound socket. `fs_node_from_entry_with_options` only rejects
@@ -1889,6 +1989,7 @@ impl FsNodeOps for FuseNode {
             node,
             name,
             &entry,
+            attr_version,
             /* reject_bound_socket = */ mode.is_sock(),
         )
     }
@@ -1901,7 +2002,7 @@ impl FsNodeOps for FuseNode {
         mode: FileMode,
         _owner: FsCred,
     ) -> Result<FsNodeHandle, Errno> {
-        let response = self.connection.lock().execute_operation(
+        let (response, attr_version) = self.connection.lock().execute_operation_with_version(
             current_task,
             self,
             FuseOperation::Mkdir {
@@ -1913,7 +2014,7 @@ impl FsNodeOps for FuseNode {
             },
         )?;
         let entry = response.entry().ok_or_else(|| errno!(EINVAL))?;
-        self.fs_node_from_new_entry(node, name, entry, FileMode::IFDIR)
+        self.fs_node_from_new_entry(node, name, entry, FileMode::IFDIR, attr_version)
     }
 
     fn create_symlink(
@@ -1924,13 +2025,13 @@ impl FsNodeOps for FuseNode {
         target: &FsStr,
         _owner: FsCred,
     ) -> Result<FsNodeHandle, Errno> {
-        let response = self.connection.lock().execute_operation(
+        let (response, attr_version) = self.connection.lock().execute_operation_with_version(
             current_task,
             self,
             FuseOperation::Symlink { target: target.to_owned(), name: name.to_owned() },
         )?;
         let entry = response.entry().ok_or_else(|| errno!(EINVAL))?;
-        self.fs_node_from_new_entry(node, name, entry, FileMode::IFLNK)
+        self.fs_node_from_new_entry(node, name, entry, FileMode::IFLNK, attr_version)
     }
 
     fn readlink(&self, _node: &FsNode, current_task: &CurrentTask) -> Result<SymlinkTarget, Errno> {
@@ -1953,7 +2054,7 @@ impl FsNodeOps for FuseNode {
         child: &FsNodeHandle,
     ) -> Result<(), Errno> {
         let child_node = FuseNode::from_node(child);
-        let response = self.connection.lock().execute_operation(
+        let (response, attr_version) = self.connection.lock().execute_operation_with_version(
             current_task,
             self,
             FuseOperation::Link {
@@ -1966,7 +2067,41 @@ impl FsNodeOps for FuseNode {
         if entry.nodeid != child_node.nodeid || entry.generation != child_node.generation {
             return error!(EINVAL);
         }
-        child_node.record_entry_lookup(child, entry, true);
+        child_node.record_entry_lookup(
+            child,
+            entry,
+            /* apply_attr = */ false,
+            attr_version,
+            self.is_attr_stale(attr_version),
+        );
+        if !child_node.is_bad() {
+            let attr_valid_duration =
+                attr_valid_to_duration(entry.attr_valid, entry.attr_valid_nsec);
+            child.update_info(|info| {
+                if !child_node.is_bad() {
+                    let mut state = child_node.state.lock();
+                    let cache_deadline = state.attr_version <= attr_version;
+                    if attr_version >= state.info_version {
+                        Self::copy_attr_to_info(info, entry.attr);
+                        child_node.stamp_version_locked(&mut state, true);
+                        if cache_deadline {
+                            child_node.attributes_valid_until.store(
+                                zx::MonotonicInstant::after(attr_valid_duration),
+                                Ordering::Relaxed,
+                            );
+                        }
+                    } else {
+                        // A newer reply landed while `FUSE_LINK` was in flight; advance the
+                        // stamps and expire the cached deadline so the next stat refreshes the
+                        // post-link attributes instead of serving stale `nlink`/`ctime`.
+                        child_node.stamp_version_locked(&mut state, true);
+                        child_node
+                            .attributes_valid_until
+                            .store(zx::MonotonicInstant::INFINITE_PAST, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
         Ok(())
     }
 
@@ -2012,7 +2147,7 @@ impl FsNodeOps for FuseNode {
         }
 
         node.update_info(|info| {
-            let response = self.connection.lock().execute_operation(
+            let (response, attr_version) = self.connection.lock().execute_operation_with_version(
                 current_task,
                 self,
                 FuseOperation::SetAttr(attributes),
@@ -2023,11 +2158,20 @@ impl FsNodeOps for FuseNode {
                 } else {
                     return error!(EINVAL);
                 };
-            self.update_node_info_from_attr(
-                info,
-                attr,
-                attr_valid_to_duration(attr_valid, attr_valid_nsec),
-            )?;
+            self.validate_attr(&attr, WriteProofToken::from(&*info))?;
+            let mut state = self.state.lock();
+            let cache_deadline = state.attr_version <= attr_version;
+            Self::copy_attr_to_info(info, attr);
+            self.stamp_version_locked(&mut state, true);
+            if cache_deadline {
+                self.attributes_valid_until.store(
+                    zx::MonotonicInstant::after(attr_valid_to_duration(
+                        attr_valid,
+                        attr_valid_nsec,
+                    )),
+                    Ordering::Relaxed,
+                );
+            }
             Ok(())
         })
     }
@@ -2113,7 +2257,9 @@ impl FsNodeOps for FuseNode {
         let FuseResponse::Attr(attr_out) = response else {
             return error!(EINVAL);
         };
-        self.validate_attr(&attr_out.attr, info_write_proof)
+        self.validate_attr(&attr_out.attr, info_write_proof)?;
+        self.advance_version();
+        Ok(())
     }
 
     fn validate_update_attributes(&self) -> Result<(), Errno> {
@@ -2267,6 +2413,10 @@ struct FuseConnection {
     /// Whether the kernel performs default access checks on behalf of the FUSE fs.
     default_permissions: LockGuarded<AtomicBool, FuseMutableState>,
 
+    /// Monotonic counter incremented on every attribute invalidation to stamp `FuseNode`s and
+    /// `FuseDirEntry`s.
+    attr_version: AtomicU64,
+
     /// Mutable state of the connection.
     state: LockDepMutex<FuseMutableState, FuseConnectionStateLock>,
 }
@@ -2295,6 +2445,14 @@ impl WriteProof<FuseMutableState> for FuseMutableStateGuard<'_> {
 }
 
 impl FuseConnection {
+    fn attr_version(&self) -> u64 {
+        self.attr_version.load(Ordering::SeqCst)
+    }
+
+    fn bump_attr_version(&self) -> u64 {
+        self.attr_version.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     fn lock<'a>(&'a self) -> FuseMutableStateGuard<'a> {
         FuseMutableStateGuard(Guard::<'a, FuseConnection, LockDepGuard<'a, FuseMutableState>>::new(
             self,
@@ -2478,6 +2636,16 @@ impl<'a> FuseMutableStateGuard<'a> {
         node: &FuseNode,
         operation: FuseOperation,
     ) -> Result<FuseResponse, Errno> {
+        self.execute_operation_with_version(current_task, node, operation)
+            .map(|(response, _)| response)
+    }
+
+    fn execute_operation_with_version(
+        &mut self,
+        current_task: &CurrentTask,
+        node: &FuseNode,
+        operation: FuseOperation,
+    ) -> Result<(FuseResponse, u64), Errno> {
         // On Linux, `poll(2)`/`epoll(7)`, `lseek(2)` (`SEEK_DATA`/`SEEK_HOLE`), and
         // `statfs(2)`/`fstatfs(2)` still forward their FUSE requests on bad inodes instead of
         // failing immediately with `EIO`.
@@ -2497,15 +2665,15 @@ impl<'a> FuseMutableStateGuard<'a> {
             return error!(EIO);
         }
 
-        self.execute_operation_allowing_bad(current_task, node, operation)
+        self.execute_operation_allowing_bad_with_version(current_task, node, operation)
     }
 
-    fn execute_operation_allowing_bad(
+    fn execute_operation_allowing_bad_with_version(
         &mut self,
         current_task: &CurrentTask,
         node: &FuseNode,
         operation: FuseOperation,
-    ) -> Result<FuseResponse, Errno> {
+    ) -> Result<(FuseResponse, u64), Errno> {
         // Block until we have a valid configuration to make sure that the FUSE
         // implementation has initialized, indicated by its response to the
         // `FUSE_INIT` request. Obviously, we skip this check for the `FUSE_INIT`
@@ -2514,12 +2682,13 @@ impl<'a> FuseMutableStateGuard<'a> {
             self.wait_for_configuration_ready(current_task)?;
         }
 
+        let attr_version = node.connection.attr_version();
         if let Some(result) = self.operations_state.get(&operation.opcode()) {
-            return result.clone();
+            return result.clone().map(|response| (response, attr_version));
         }
         if !operation.has_response() || operation.is_async() {
             self.queue_operation(current_task, node.nodeid, operation, /* waiter = */ None)?;
-            return Ok(FuseResponse::None);
+            return Ok((FuseResponse::None, attr_version));
         }
         let waiter = Waiter::with_options(WaiterOptions::UNSAFE_CALLSTACK);
         let unique_id =
@@ -2530,7 +2699,7 @@ impl<'a> FuseMutableStateGuard<'a> {
                 return error!(ECONNABORTED);
             }
             if let Some(response) = self.get_response(unique_id) {
-                return response;
+                return response.map(|response| (response, attr_version));
             }
             match Guard::<'a, FuseConnection, LockDepGuard<'a, FuseMutableState>>::unlocked(
                 self,
@@ -2849,9 +3018,9 @@ fn handle_fuse_notification(
                 parent_node.canonical_dir_entry().ok_or_else(|| errno!(ENOENT))?
             };
             let child = parent_dir.lookup_cached_child(name).ok_or_else(|| errno!(ENOENT))?;
-            FuseNode::from_node(&parent_dir.node).invalidate_attributes();
+            let version = FuseNode::from_node(&parent_dir.node).invalidate_attributes();
             if let Some(ops) = child.downcast_ops::<FuseDirEntry>() {
-                ops.invalidate();
+                ops.invalidate(version);
             }
             if out.flags & uapi::FUSE_EXPIRE_ONLY == 0 {
                 // Note: `evict_subtree` acquires descendant `children` write locks (unlike Linux

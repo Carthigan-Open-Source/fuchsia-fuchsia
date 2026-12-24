@@ -275,6 +275,31 @@ fx_cc_library(
 )
 
 fx_cc_library(
+    name = "composite",
+    srcs = ["composite.cc"],
+    hdrs = ["include/usb/composite.h"],
+    implementation_deps = [
+        ":interface-list",
+    ],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/connectivity/ethernet/drivers/usb-cdc-ecm:__subpackages__",
+        "//src/devices/usb:__subpackages__",
+        "//src/media/audio/drivers/usb-audio:__subpackages__",
+    ],
+    deps = [
+        ":descriptors",
+        "//sdk/fidl/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+        "//sdk/lib/fit",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "peripheral",
     hdrs = ["include/usb/peripheral.h"],
     includes = ["include"],
@@ -395,8 +420,6 @@ fx_cc_library(
         "//src/camera/drivers/usb_video/tests:__pkg__",
         "//src/connectivity/bluetooth/hci/transport/usb:__pkg__",
         "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
-        "//src/devices/serial/drivers/ftdi:__pkg__",
-        "//src/devices/serial/drivers/ftdi/test:__pkg__",
         "//src/devices/usb/drivers/usb-bus:__pkg__",
         "//src/devices/usb/drivers/usb-composite:__pkg__",
         "//src/devices/usb/drivers/usb-virtual-bus:__pkg__",

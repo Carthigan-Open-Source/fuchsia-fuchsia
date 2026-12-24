@@ -56,7 +56,7 @@ use starnix_uapi::{
     fsverity_descriptor, gid_t, mode, off_t, statfs, uid_t,
 };
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use sync_io_client::{RemoteIo, SyncIo, SyncIoDirectory};
 use syncio::zxio::{
@@ -414,11 +414,12 @@ impl<I: SyncIo> FileSystemOps for RemoteFs<I> {
 struct Factory<'a> {
     node_info: &'a mut FsNodeInfo,
     uncached: bool,
+    writable_connection: bool,
 }
 
 impl<'a> Factory<'a> {
-    fn new(node_info: &'a mut FsNodeInfo, uncached: bool) -> Self {
-        Self { node_info, uncached }
+    fn new(node_info: &'a mut FsNodeInfo, uncached: bool, writable_connection: bool) -> Self {
+        Self { node_info, uncached, writable_connection }
     }
 
     fn initial_info_state(&self, has_attributes: bool) -> InitialInfoState {
@@ -472,6 +473,7 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
                 io,
                 initial_info_state,
                 attrs.immutable_attributes.change_time,
+                self.writable_connection,
             )),
             id,
         ))
@@ -495,12 +497,14 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
                 io,
                 initial_info_state,
                 attrs.immutable_attributes.change_time,
+                self.writable_connection,
             ))
         } else {
             Box::new(RemoteNode::new(
                 io,
                 initial_info_state,
                 attrs.immutable_attributes.change_time,
+                self.writable_connection,
             ))
         };
         update_info_from_fidl(
@@ -525,11 +529,16 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for Factory<'a> {
 struct LookupFactory<'a> {
     fs: &'a FileSystemHandle,
     current_task: &'a CurrentTask,
+    writable_connection: bool,
 }
 
 impl<'a> LookupFactory<'a> {
-    fn new(fs: &'a FileSystemHandle, current_task: &'a CurrentTask) -> Self {
-        Self { fs, current_task }
+    fn new(
+        fs: &'a FileSystemHandle,
+        current_task: &'a CurrentTask,
+        writable_connection: bool,
+    ) -> Self {
+        Self { fs, current_task, writable_connection }
     }
 
     fn get_node<I: SyncIo>(
@@ -633,17 +642,21 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
 
     fn create_directory(self, io: I, info: fio::DirectoryInfo) -> Self::Result {
         let initial_info_state = self.initial_info_state::<I>();
+        let writable_connection = self.writable_connection;
         self.get_node(
             io,
             get_attributes(&info.attributes),
             fio::NodeProtocolKinds::DIRECTORY,
             |mode| mode.is_dir(),
-            |io, _mode| Box::new(RemoteNode::new(io, initial_info_state, None)),
+            |io, _mode| {
+                Box::new(RemoteNode::new(io, initial_info_state, None, writable_connection))
+            },
         )
     }
 
     fn create_file(self, io: I, info: fio::FileInfo) -> Self::Result {
         let initial_info_state = self.initial_info_state::<I>();
+        let writable_connection = self.writable_connection;
         self.get_node(
             io,
             get_attributes(&info.attributes),
@@ -651,9 +664,14 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
             |mode| mode.is_reg() || mode.is_special(),
             |io, mode| {
                 if mode.is_special() {
-                    Box::new(RemoteSpecialNode::new(io, initial_info_state, None))
+                    Box::new(RemoteSpecialNode::new(
+                        io,
+                        initial_info_state,
+                        None,
+                        writable_connection,
+                    ))
                 } else {
-                    Box::new(RemoteNode::new(io, initial_info_state, None))
+                    Box::new(RemoteNode::new(io, initial_info_state, None, writable_connection))
                 }
             },
         )
@@ -665,6 +683,7 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
         if target.is_none() {
             return error!(EIO);
         }
+        let writable_connection = self.writable_connection;
         let node = self.get_node(
             io,
             get_attributes(&info.attributes),
@@ -672,7 +691,7 @@ impl<'a, I: SyncIo> sync_io_client::Factory<I> for LookupFactory<'a> {
             |mode| mode.is_lnk(),
             |io, _mode| {
                 Box::new(RemoteSymlink::new(
-                    BaseNode::new(io, initial_info_state, None),
+                    BaseNode::new(io, initial_info_state, None, writable_connection),
                     target.take().unwrap(),
                 ))
             },
@@ -785,7 +804,7 @@ impl<I: SyncIo> RemoteFs<I> {
                     | fio::NodeAttributesQuery::MODE
                     | fio::NodeAttributesQuery::UID
                     | fio::NodeAttributesQuery::GID,
-                Factory::new(&mut node_info, uncached),
+                Factory::new(&mut node_info, uncached, root_rights.intersects(WRITABLE_RIGHTS)),
             )
             .map_err(map_sync_io_client_error)??;
         if node_info.casefold && !casefold {
@@ -927,16 +946,26 @@ struct BaseNode<I> {
     /// `i64::MIN` when no creation `change_time` is provided so existing on-disk timestamps are
     /// never altered before the first refresh or mutation occurs.
     ctime_floor: LockGuarded<AtomicI64, FsNodeInfo>,
+
+    /// Whether the underlying `fuchsia.io` connection's root rights intersect `WRITABLE_RIGHTS`,
+    /// used by `FsNodeOps::forget` and `BaseNode::fetch_and_refresh_info`.
+    writable_connection: bool,
 }
 
 impl<I> BaseNode<I> {
-    fn new(io: I, initial_info_state: InitialInfoState, initial_change_time: Option<u64>) -> Self {
+    fn new(
+        io: I,
+        initial_info_state: InitialInfoState,
+        initial_change_time: Option<u64>,
+        writable_connection: bool,
+    ) -> Self {
         let initial_floor =
             initial_change_time.map_or(i64::MIN, |ct| i64::try_from(ct).unwrap_or(i64::MAX));
         Self {
             io,
             info_state: InfoState::new(initial_info_state),
             ctime_floor: LockGuarded::new(AtomicI64::new(initial_floor)),
+            writable_connection,
         }
     }
 
@@ -972,6 +1001,7 @@ impl<I> BaseNode<I> {
 impl<I: SyncIo> BaseNode<I> {
     fn fetch_and_refresh_info<'a>(
         &self,
+        is_writable: impl FnOnce() -> bool,
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
         flags: StatxFlags,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
@@ -981,14 +1011,19 @@ impl<I: SyncIo> BaseNode<I> {
         self.info_state.maybe_refresh(
             info,
             |info| {
+                let pending_atime =
+                    self.writable_connection && info.read().pending_time_access_update;
+                let flush_atime = pending_atime && is_writable();
                 let mut query = NODE_INFO_ATTRIBUTES;
-                if info.read().pending_time_access_update {
+                if flush_atime {
                     query |= fio::NodeAttributesQuery::PENDING_ACCESS_TIME_UPDATE;
                 }
                 let (mutable, immutable) =
                     self.io.attr_get(query).map_err(map_sync_io_client_error)?;
                 let mut info = info.write();
-                info.pending_time_access_update = false;
+                if flush_atime || !self.writable_connection {
+                    info.pending_time_access_update = false;
+                }
                 let prev_ctime = info.time_status_change;
                 update_info_from_fidl(&mut info, &mutable, &immutable);
                 self.clamp_ctime(&mut info, immutable.change_time.is_some(), prev_ctime);
@@ -1164,9 +1199,14 @@ impl DirEntryOps for UncachedDirEntryOps {
 }
 
 impl<I> RemoteNode<I> {
-    fn new(io: I, initial_info_state: InitialInfoState, initial_change_time: Option<u64>) -> Self {
+    fn new(
+        io: I,
+        initial_info_state: InitialInfoState,
+        initial_change_time: Option<u64>,
+        writable_connection: bool,
+    ) -> Self {
         Self {
-            node: BaseNode::new(io, initial_info_state, initial_change_time),
+            node: BaseNode::new(io, initial_info_state, initial_change_time, writable_connection),
             memory: RemoteMemoryCache::default(),
         }
     }
@@ -1200,38 +1240,45 @@ impl<I: SyncIo> RemoteNode<I> {
                 let allocate_mode =
                     if keep_size { AllocateMode::KEEP_SIZE } else { AllocateMode::empty() };
 
-                will_dirty(&[&self.node], || {
-                    self.node
-                        .io
-                        .allocate(offset, length, allocate_mode)
-                        .map_err(|status| from_status_like_fdio!(status))?;
-                    // Keep `FsNodeInfo::size` accurate for `get_size`, matching `write`.
-                    if let Some(new_size) = new_size {
-                        node.update_info(|info| {
-                            if new_size > info.size {
-                                info.size = new_size;
-                            }
-                        });
-                    }
-                    Ok(())
-                })
+                // Do not roll back on error: on Fxfs, `allocate` can grow the VMO stream size and
+                // commit partial extents before failing (e.g. with `NO_SPACE`). Mark `TRUNCATED`
+                // on error so `get_size` (`SEEK_END`, `O_APPEND`) refreshes instead of reading a
+                // stale cached size.
+                let mut guard = self.node.info_state.dirty_op_guard(false);
+                if let Err(status) = self.node.io.allocate(offset, length, allocate_mode) {
+                    guard.mark_truncated();
+                    return Err(from_status_like_fdio!(status));
+                }
+                // Keep `FsNodeInfo::size` accurate for `get_size`, matching `write`.
+                if let Some(new_size) = new_size {
+                    node.update_info(|info| {
+                        if new_size > info.size {
+                            info.size = new_size;
+                        }
+                    });
+                }
+                Ok(())
             }
             FallocMode::PunchHole => {
                 node.fail_if_locked(current_task, &node.info())?;
                 node.clear_privilege_bits(current_task)?;
 
-                will_dirty(&[&self.node], || {
-                    match self.node.io.allocate(
-                        offset,
-                        length,
-                        AllocateMode::PUNCH_HOLE | AllocateMode::KEEP_SIZE,
-                    ) {
-                        Ok(()) => Ok(()),
-                        Err(zx::Status::NOT_SUPPORTED) => Ok(()),
-                        Err(status) => Err(from_status_like_fdio!(status)),
+                let mut guard = self.node.info_state.dirty_op_guard(false);
+                match self.node.io.allocate(
+                    offset,
+                    length,
+                    AllocateMode::PUNCH_HOLE | AllocateMode::KEEP_SIZE,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(zx::Status::NOT_SUPPORTED) => {
+                        guard.rollback_on_drop();
+                        Ok(())
                     }
-                })?;
-                Ok(())
+                    Err(status) => {
+                        guard.mark_truncated();
+                        Err(from_status_like_fdio!(status))
+                    }
+                }
             }
             _ => error!(EOPNOTSUPP),
         }
@@ -1277,7 +1324,7 @@ impl<I: SyncIo> RemoteNode<I> {
             nodes.push(r);
         }
 
-        will_dirty::<I, _, _>(&nodes, || {
+        will_dirty::<I, _, _, _>(&nodes, || {
             old_parent_ops
                 .node
                 .io
@@ -1330,7 +1377,7 @@ impl<I: SyncIo> RemoteNode<I> {
             })
             .map(|xattr| xattr.value.clone());
 
-        let (ops, node_id) = will_dirty(&[&self.node], || {
+        let open_child = || {
             self.node
                 .io
                 .open(
@@ -1349,10 +1396,16 @@ impl<I: SyncIo> RemoteNode<I> {
                         | fio::NodeAttributesQuery::ID
                         | fio::NodeAttributesQuery::CASEFOLD
                         | fio::NodeAttributesQuery::ENCRYPTION_POLICY,
-                    Factory::new(&mut node_info, false),
+                    Factory::new(&mut node_info, false, self.node.writable_connection),
                 )
-                .map_err(|status| from_status_like_fdio!(status, name_str))?
-        })?;
+                .map_err(|status| from_status_like_fdio!(status, name_str))
+        };
+        // `O_TMPFILE` (`name.is_none()`) creates an unnamed node without modifying the parent
+        // directory's entries or timestamps, so avoid invalidating the parent's cached info.
+        // Unwrap the inner `Factory` result outside `will_dirty` so malformed metadata returned
+        // after remote entry creation does not roll the parent directory back to `IN_SYNC`.
+        let (ops, node_id) =
+            if name.is_some() { will_dirty(&[&self.node], open_child)? } else { open_child()? }?;
 
         let node_id = if RemoteFs::<I>::has_remote_ids(&fs) { node_id } else { fs.allocate_ino() };
 
@@ -1605,7 +1658,12 @@ fn new_remote_fs_node_file(
         _ => None,
     };
     let node = fs.create_node_and_allocate_node_id(
-        RemoteNode::new(io, InitialInfoState::InSync, immutable.change_time),
+        RemoteNode::new(
+            io,
+            InitialInfoState::InSync,
+            immutable.change_time,
+            /* writable_connection = */ true,
+        ),
         info,
     );
     if let Some(data) = selinux_context {
@@ -1975,7 +2033,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
                 RemoteFs::<I>::root_rights(&fs),
                 None,
                 query,
-                LookupFactory::new(&fs, current_task),
+                LookupFactory::new(&fs, current_task, self.node.writable_connection),
             )
             .map_err(|status| from_status_like_fdio!(status, name))?
     }
@@ -2017,7 +2075,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         self.node
             .io
             .open_pipelined(&names_str, RemoteFs::<I>::root_rights(&fs), query, || {
-                LookupFactory::new(&fs, current_task)
+                LookupFactory::new(&fs, current_task, self.node.writable_connection)
             })
             .map(|r| r.map_err(|status| from_status_like_fdio!(status)).flatten())
             .collect()
@@ -2033,19 +2091,27 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
     ) -> Result<(), Errno> {
         node.fail_if_locked(current_task, &node.info())?;
 
-        let _guard = self.node.info_state.dirty_op_guard(true);
+        let mut guard = self.node.info_state.dirty_op_guard(true);
 
-        self.node.io.truncate(length).map_err(|status| from_status_like_fdio!(status))
+        let result = self.node.io.truncate(length).map_err(|status| from_status_like_fdio!(status));
+        if result.is_err() {
+            guard.rollback_on_drop();
+        }
+        result
     }
 
     fn fetch_and_refresh_info<'a>(
         &self,
-        _node: &FsNode,
+        node: &FsNode,
         _current_task: &CurrentTask,
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
         flags: StatxFlags,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
-        self.node.fetch_and_refresh_info(info, flags)
+        self.node.fetch_and_refresh_info(
+            || !node.fs().flags().contains(FileSystemFlags::RDONLY),
+            info,
+            flags,
+        )
     }
 
     fn update_attributes(
@@ -2072,7 +2138,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         // children lock, so we don't have to worry about conflicts on this path, and 2. the remote
         // filesystem tracks the link counts so we don't need to update them here.
         let name = get_name_str(name)?;
-        will_dirty::<I, _, _>(&[node, child], || {
+        will_dirty::<I, _, _, _>(&[node, child], || {
             self.node
                 .io
                 .unlink(name, fio::UnlinkFlags::empty())
@@ -2099,23 +2165,34 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         })?;
 
         let fs = node.fs();
-
-        let node_id = if RemoteFs::<I>::has_remote_ids(&fs) {
-            io.attr_get(fio::NodeAttributesQuery::ID)
-                .map_err(|status| from_status_like_fdio!(status))?
-                .1
-                .id
-                .unwrap_or_default()
-        } else {
-            fs.allocate_ino()
+        let mut info = FsNodeInfo {
+            size: target.len(),
+            ..FsNodeInfo::new(FileMode::IFLNK | FileMode::ALLOW_ALL, owner)
         };
+        let (node_id, initial_info_state, initial_change_time) =
+            if RemoteFs::<I>::has_remote_ids(&fs) {
+                let (mutable, immutable) = io
+                    .attr_get(NODE_INFO_ATTRIBUTES | fio::NodeAttributesQuery::ID)
+                    .map_err(|status| from_status_like_fdio!(status))?;
+                update_info_from_fidl(&mut info, &mutable, &immutable);
+                info.size = target.len();
+                (immutable.id.unwrap_or_default(), InitialInfoState::InSync, immutable.change_time)
+            } else {
+                (fs.allocate_ino(), InitialInfoState::Dirty, None)
+            };
+        RemoteFs::<I>::attr_overrides(&fs).apply(&mut info);
         Ok(fs.create_node(
             node_id,
-            RemoteSymlink::new(BaseNode::new(io, InitialInfoState::Dirty, None), target.as_bytes()),
-            FsNodeInfo {
-                size: target.len(),
-                ..FsNodeInfo::new(FileMode::IFLNK | FileMode::ALLOW_ALL, owner)
-            },
+            RemoteSymlink::new(
+                BaseNode::new(
+                    io,
+                    initial_info_state,
+                    initial_change_time,
+                    self.node.writable_connection,
+                ),
+                target.as_bytes(),
+            ),
+            info,
         ))
     }
 
@@ -2158,7 +2235,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         }
         let name = get_name_str(name)?;
 
-        will_dirty::<I, _, _>(&[node, child], || {
+        will_dirty::<I, _, _, _>(&[node, child], || {
             if let Some(child) = child.downcast_ops::<RemoteNode<I>>() {
                 child.node.io.link_into(&self.node.io, name).map_err(|status| match status {
                     zx::Status::BAD_STATE => errno!(EXDEV),
@@ -2178,8 +2255,8 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
     }
 
     fn forget(self: Box<Self>, _current_task: &CurrentTask, info: FsNodeInfo) -> Result<(), Errno> {
-        // Before forgetting this node, update atime if we need to.
-        if info.pending_time_access_update {
+        // Before forgetting this node, update atime if we need to and the connection is writable.
+        if info.pending_time_access_update && self.node.writable_connection {
             self.node
                 .io
                 .attr_get(fio::NodeAttributesQuery::PENDING_ACCESS_TIME_UPDATE)
@@ -2291,12 +2368,15 @@ impl<I: SyncIo> RemoteSpecialNode<I> {
         mut io: I,
         initial_info_state: InitialInfoState,
         initial_change_time: Option<u64>,
+        writable_connection: bool,
     ) -> Self {
         // Special nodes (devices, FIFOs, sockets) are opened as `PROTOCOL_FILE` for metadata and
         // xattr operations only and never perform remote file I/O, so release any `zx::Stream`
         // returned in `FileInfo.stream`.
         io.discard_stream();
-        Self { node: BaseNode::new(io, initial_info_state, initial_change_time) }
+        Self {
+            node: BaseNode::new(io, initial_info_state, initial_change_time, writable_connection),
+        }
     }
 }
 
@@ -2316,12 +2396,16 @@ impl<I: SyncIo> FsNodeOps for RemoteSpecialNode<I> {
 
     fn fetch_and_refresh_info<'a>(
         &self,
-        _node: &FsNode,
+        node: &FsNode,
         _current_task: &CurrentTask,
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
         flags: StatxFlags,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
-        self.node.fetch_and_refresh_info(info, flags)
+        self.node.fetch_and_refresh_info(
+            || !node.fs().flags().contains(FileSystemFlags::RDONLY),
+            info,
+            flags,
+        )
     }
 
     fn update_attributes(
@@ -2748,7 +2832,10 @@ impl<I: SyncIo> FileOps for RemoteFileObject<I> {
         offset: usize,
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno> {
-        will_dirty::<I, _, _>(&[&***file.node()], || {
+        if data.available() == 0 {
+            return Ok(0);
+        }
+        will_dirty::<I, _, _, _>(&[&***file.node()], || {
             let written = Self::io(file).write_from_input_buffer(offset as u64, data)?;
 
             // If we increased the file size, we need to update that here so that `NodeInfo::size`
@@ -3131,12 +3218,16 @@ impl<I: SyncIo> FsNodeOps for RemoteSymlink<I> {
 
     fn fetch_and_refresh_info<'a>(
         &self,
-        _node: &FsNode,
+        node: &FsNode,
         _current_task: &CurrentTask,
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
         flags: StatxFlags,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
-        self.node.fetch_and_refresh_info(info, flags)
+        self.node.fetch_and_refresh_info(
+            || !node.fs().flags().contains(FileSystemFlags::RDONLY),
+            info,
+            flags,
+        )
     }
 
     fn update_attributes(
@@ -3151,8 +3242,8 @@ impl<I: SyncIo> FsNodeOps for RemoteSymlink<I> {
     }
 
     fn forget(self: Box<Self>, _current_task: &CurrentTask, info: FsNodeInfo) -> Result<(), Errno> {
-        // Before forgetting this node, update atime if we need to.
-        if info.pending_time_access_update {
+        // Before forgetting this node, update atime if we need to and the connection is writable.
+        if info.pending_time_access_update && self.node.writable_connection {
             self.node
                 .io
                 .attr_get(fio::NodeAttributesQuery::PENDING_ACCESS_TIME_UPDATE)
@@ -3283,30 +3374,36 @@ enum InitialInfoState {
 }
 
 /// Used to keep track of whether node info is in sync or dirty so that we can avoid communicating
-/// exernally if we think the node information is in sync.
-// The top four bits are special (see below). The remaining bits are a count of the number of
-// in-flight dirty operations.
-struct InfoState(AtomicU32);
+/// externally if we think the node information is in sync.
+///
+/// The upper 32 bits store a wrapping sequence counter (`dirty_seq`) incremented whenever a dirty
+/// operation begins. The lower 32 bits store `IN_SYNC`, `PENDING_REFRESH`, `TRUNCATED`,
+/// `UNCACHED`, and a count of the number of in-flight dirty operations.
+struct InfoState(AtomicU64);
 
 impl InfoState {
+    const SEQ_SHIFT: u32 = 32;
+    const SEQ_INC: u64 = 1u64 << Self::SEQ_SHIFT;
+    const STATE_MASK: u64 = u32::MAX as u64;
+
     /// When this bit is set and the PENDING_REFRESH bit is *not* set, the node information is in
     /// sync with the external node.
-    const IN_SYNC: u32 = 0x8000_0000;
+    const IN_SYNC: u64 = 0x8000_0000;
 
     /// When this bit is set in `info_state`, it means the node information is currently being
     /// refreshed.
-    const PENDING_REFRESH: u32 = 0x4000_0000;
+    const PENDING_REFRESH: u64 = 0x4000_0000;
 
     /// When this bit is set, it means the node has been truncated and so the size might not be
     /// accurate.
-    const TRUNCATED: u32 = 0x2000_0000;
+    const TRUNCATED: u64 = 0x2000_0000;
 
     /// When this bit is set, metadata caching is permanently disabled on this node because an
     /// external Fuchsia component may modify the backing filesystem directly.
-    const UNCACHED: u32 = 0x1000_0000;
+    const UNCACHED: u64 = 0x1000_0000;
 
     /// The remaining bits are used to track a count of the number of in-flight dirty operations.
-    const COUNT_MASK: u32 = Self::UNCACHED - 1;
+    const COUNT_MASK: u64 = Self::UNCACHED - 1;
 
     fn new(initial: InitialInfoState) -> Self {
         let bits = match initial {
@@ -3314,41 +3411,51 @@ impl InfoState {
             InitialInfoState::Dirty => 0,
             InitialInfoState::Uncached => Self::UNCACHED,
         };
-        Self(AtomicU32::new(bits))
+        Self(AtomicU64::new(bits))
     }
 
     fn is_uncached(&self) -> bool {
         self.0.load(Ordering::Relaxed) & Self::UNCACHED != 0
     }
 
+    #[cfg(test)]
+    fn state_bits(&self) -> u64 {
+        self.0.load(Ordering::Relaxed) & Self::STATE_MASK
+    }
+
     /// This guard should be taken whilst an operation that might result in dirty node information
     /// is in flight.  If `for_truncate` is true, this will also set the `TRUNCATED` bit.
     fn dirty_op_guard(&self, for_truncate: bool) -> DirtyOpGuard<'_> {
-        // Increment the count indicating a dirty operation is in flight and also clear the
-        // `IN_SYNC` bit to indicate the node information will need refreshing from its external
-        // source.
+        // Increment the count indicating a dirty operation is in flight, clear `IN_SYNC`, and
+        // bump the wrapping upper 32-bit sequence counter so an earlier failing operation cannot
+        // restore `IN_SYNC` after a concurrent dirty operation starts.
         let mut current = self.0.load(Ordering::Relaxed);
         if current & Self::UNCACHED != 0 {
             // Uncached nodes always refresh on every access and never track cached dirty state.
             // Return a no-op guard so internal callers that bypass VFS `MS_RDONLY` checks (such
             // as SELinux `rootcontext=` labeling on an unlabeled root) fall through cleanly to the
             // read-only backing handle instead of mutating `InfoState`.
-            return DirtyOpGuard(None);
+            return DirtyOpGuard::noop();
         }
-        let for_truncate = if for_truncate { Self::TRUNCATED } else { 0 };
+        let truncate_bit = if for_truncate { Self::TRUNCATED } else { 0 };
         loop {
             assert!(current & Self::COUNT_MASK != Self::COUNT_MASK); // Check overflow
-            match self.0.compare_exchange_weak(
-                current,
-                ((current & !Self::IN_SYNC) + 1) | for_truncate,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
+            let next =
+                (((current & !Self::IN_SYNC) + 1) | truncate_bit).wrapping_add(Self::SEQ_INC);
+            match self.0.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    return DirtyOpGuard {
+                        state: Some(self),
+                        entry_seq: next & !Self::STATE_MASK,
+                        was_clean: (current & Self::STATE_MASK) == Self::IN_SYNC,
+                        for_truncate,
+                        rollback: false,
+                    };
+                }
                 Err(old) => current = old,
             }
         }
-        DirtyOpGuard(Some(self))
     }
 
     /// Calls `refresh` if node information needs to be refreshed, or `not_needed` if node
@@ -3372,7 +3479,7 @@ impl InfoState {
         // NOTE: Multiple threads can be refreshing at the same time, but only one of them will
         // succeed in setting the `PENDING_REFRESH` bit.
         let mut did_set_pending_refresh = false;
-        while current & !Self::TRUNCATED == 0 {
+        while current & (Self::STATE_MASK & !Self::TRUNCATED) == 0 {
             match self.0.compare_exchange_weak(
                 current,
                 current | Self::IN_SYNC | Self::PENDING_REFRESH,
@@ -3390,7 +3497,7 @@ impl InfoState {
         // Skip the update if the cached information is in sync and there are no pending dirty
         // operations.  If there's a pending atime update, we'll skip updating that now; it
         // shouldn't be necessary and we can do it later.
-        if current == Self::IN_SYNC {
+        if (current & Self::STATE_MASK) == Self::IN_SYNC {
             return not_needed(info);
         }
 
@@ -3399,21 +3506,21 @@ impl InfoState {
         if did_set_pending_refresh {
             if result.is_ok() {
                 // If the TRUNCATED bit was set, we can clear it now so long as no other dirty
-                // operations took place.
+                // operations took place (verified via the upper 32-bit sequence counter).
                 if current & Self::TRUNCATED != 0 {
-                    // Assuming no other thread has changed the state, this is what we
-                    // expect the current value to be.
-                    let mut current = Self::TRUNCATED | Self::IN_SYNC | Self::PENDING_REFRESH;
-                    while current == Self::TRUNCATED | Self::IN_SYNC | Self::PENDING_REFRESH {
-                        match self.0.compare_exchange_weak(
-                            current,
-                            Self::IN_SYNC,
+                    let seq = current & !Self::STATE_MASK;
+                    let expected = seq | Self::TRUNCATED | Self::IN_SYNC | Self::PENDING_REFRESH;
+                    if self
+                        .0
+                        .compare_exchange(
+                            expected,
+                            seq | Self::IN_SYNC,
                             Ordering::Relaxed,
                             Ordering::Relaxed,
-                        ) {
-                            Ok(_) => return result,
-                            Err(old) => current = old,
-                        }
+                        )
+                        .is_ok()
+                    {
+                        return result;
                     }
                     // In this case, we fall through and just clear the PENDING_REFRESH bit, but we
                     // leave the TRUNCATED bit untouched.
@@ -3449,22 +3556,66 @@ impl InfoState {
     }
 }
 
-struct DirtyOpGuard<'a>(Option<&'a InfoState>);
+struct DirtyOpGuard<'a> {
+    state: Option<&'a InfoState>,
+    entry_seq: u64,
+    was_clean: bool,
+    for_truncate: bool,
+    rollback: bool,
+}
 
-impl Drop for DirtyOpGuard<'_> {
-    fn drop(&mut self) {
-        // Decrement the count we took when we created the guard.
-        if let Some(state) = self.0 {
-            state.0.fetch_sub(1, Ordering::Relaxed);
+impl DirtyOpGuard<'_> {
+    fn noop() -> Self {
+        Self { state: None, entry_seq: 0, was_clean: false, for_truncate: false, rollback: false }
+    }
+
+    /// Marks the node's cached size as potentially inaccurate while this guard is held (for
+    /// example, after a failing operation that may have partially changed the remote file size),
+    /// preventing rollback to `IN_SYNC` on drop.
+    fn mark_truncated(&mut self) {
+        if let Some(state) = self.state {
+            state.0.fetch_or(InfoState::TRUNCATED, Ordering::Relaxed);
+            self.was_clean = false;
+        }
+    }
+
+    /// Marks the guarded operation as failed so `Drop` restores `IN_SYNC` if the node was cleanly
+    /// `IN_SYNC` on entry and no other dirty operation intervened.
+    fn rollback_on_drop(&mut self) {
+        if self.state.is_some() {
+            self.rollback = true;
         }
     }
 }
 
+impl Drop for DirtyOpGuard<'_> {
+    fn drop(&mut self) {
+        let Some(state) = self.state else {
+            return;
+        };
+        if self.rollback && self.was_clean {
+            let truncate_bit = if self.for_truncate { InfoState::TRUNCATED } else { 0 };
+            let expected = self.entry_seq | truncate_bit | 1;
+            let restored = self.entry_seq | InfoState::IN_SYNC;
+            if state
+                .0
+                .compare_exchange(expected, restored, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+        // Decrement the count we took when we created the guard. Since `count >= 1`, this cannot
+        // borrow from the upper 32-bit sequence counter.
+        state.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// A wrapper to be used around calls that will end up making node info dirty.
-fn will_dirty<'a, I: SyncIo, N: TryInto<&'a BaseNode<I>> + Copy, T>(
+fn will_dirty<'a, I: SyncIo, N: TryInto<&'a BaseNode<I>> + Copy, T, E>(
     nodes: &[N],
-    f: impl FnOnce() -> T,
-) -> T {
+    f: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
     // We are about to execute an operation that will make the cached information for one or more
     // nodes out of date, and we must deal with races.  If we mark the node as dirty first, another
     // thread could sneak in and refresh the node information before this operation has finished,
@@ -3476,15 +3627,28 @@ fn will_dirty<'a, I: SyncIo, N: TryInto<&'a BaseNode<I>> + Copy, T>(
     // information will fetch fresh information, but, importantly, they'll leave the node marked as
     // dirty.  Once this operation has finished, we'll indicate this operation is no longer
     // in-flight, and then the next time information is refreshed, we'll mark the node information
-    // as being in sync.
+    // as being in sync.  If the operation fails, we atomically restore `IN_SYNC` on each distinct
+    // node that was clean on entry and experienced no concurrent dirty operation.
 
-    let _guards: SmallVec<[_; 4]> = nodes
-        .iter()
-        .filter_map(|n| N::try_into(*n).ok())
-        .map(|n| n.info_state.dirty_op_guard(false))
-        .collect();
+    // Deduplicate nodes by pointer identity so operations such as intra-directory `rename` do not
+    // acquire two guards for the same node and prevent rollback on failure.
+    let mut unique_nodes: SmallVec<[&BaseNode<I>; 4]> = SmallVec::new();
+    for node in nodes.iter().filter_map(|n| N::try_into(*n).ok()) {
+        if !unique_nodes.iter().any(|existing| std::ptr::eq(*existing, node)) {
+            unique_nodes.push(node);
+        }
+    }
 
-    f()
+    let mut guards: SmallVec<[_; 4]> =
+        unique_nodes.into_iter().map(|n| n.info_state.dirty_op_guard(false)).collect();
+
+    let result = f();
+    if result.is_err() {
+        for guard in &mut guards {
+            guard.rollback_on_drop();
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -3525,7 +3689,7 @@ mod test {
     };
     use std::collections::BTreeMap;
     use std::sync::Barrier;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
 
@@ -5300,23 +5464,26 @@ mod test {
 
         fasync::unblock(move || {
             let io = RemoteIo::new(client.into_channel().into());
-            let node = BaseNode::new(io, InitialInfoState::InSync, None);
+            let node = BaseNode::new(io, InitialInfoState::InSync, None, true);
             let info = DynamicLockDepRwLock::new::<FsNodeInfoLevel>(FsNodeInfo::default());
 
             // 1. Initial fetch. Should return cached info immediately.
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 0);
             {
-                let _info =
-                    node.fetch_and_refresh_info(&info, StatxFlags::empty()).expect("fetch failed");
+                let _info = node
+                    .fetch_and_refresh_info(
+                        || unreachable!("cached hit should not check mount writability"),
+                        &info,
+                        StatxFlags::empty(),
+                    )
+                    .expect("fetch failed");
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 0);
 
             // 2. Spawn a thread to perform a dirty operation.
             std::thread::scope(|s| {
                 s.spawn(|| {
-                    will_dirty(&[&node], || {
-                        node.io.truncate(0).expect("truncate failed");
-                    });
+                    will_dirty(&[&node], || node.io.truncate(0)).expect("truncate failed");
                 });
 
                 // Wait for the operation to start.
@@ -5325,7 +5492,7 @@ mod test {
                 // Now the node is dirty. Fetching attributes should trigger a request.
                 {
                     let _info = node
-                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .fetch_and_refresh_info(|| true, &info, StatxFlags::empty())
                         .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 1);
@@ -5333,7 +5500,7 @@ mod test {
                 // A second fetch should trigger another request.
                 {
                     let _info = node
-                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .fetch_and_refresh_info(|| true, &info, StatxFlags::empty())
                         .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 2);
@@ -5344,15 +5511,21 @@ mod test {
 
             // 3. Operation finished. The next fetch should trigger a request.
             {
-                let _info =
-                    node.fetch_and_refresh_info(&info, StatxFlags::empty()).expect("fetch failed");
+                let _info = node
+                    .fetch_and_refresh_info(|| true, &info, StatxFlags::empty())
+                    .expect("fetch failed");
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
 
             // 4. Subsequent fetch should return cached info.
             {
-                let _info =
-                    node.fetch_and_refresh_info(&info, StatxFlags::empty()).expect("fetch failed");
+                let _info = node
+                    .fetch_and_refresh_info(
+                        || unreachable!("cached hit should not check mount writability"),
+                        &info,
+                        StatxFlags::empty(),
+                    )
+                    .expect("fetch failed");
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
         })
@@ -5426,14 +5599,14 @@ mod test {
 
         fasync::unblock(move || {
             let io = RemoteIo::new(client.into_channel().into());
-            let node = BaseNode::new(io, InitialInfoState::Dirty, None);
+            let node = BaseNode::new(io, InitialInfoState::Dirty, None, true);
             let info = DynamicLockDepRwLock::new::<FsNodeInfoLevel>(FsNodeInfo::default());
 
             std::thread::scope(|s| {
                 // 1. Start Refresh Thread
                 let refresh_thread = s.spawn(|| {
                     let _info = node
-                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .fetch_and_refresh_info(|| true, &info, StatxFlags::empty())
                         .expect("fetch failed");
                 });
 
@@ -5441,9 +5614,7 @@ mod test {
 
                 // 2. Start Dirty Thread
                 let dirty_thread = s.spawn(|| {
-                    will_dirty(&[&node], || {
-                        node.io.truncate(0).expect("truncate failed");
-                    });
+                    will_dirty(&[&node], || node.io.truncate(0)).expect("truncate failed");
                 });
 
                 resize_started.wait();
@@ -5456,7 +5627,7 @@ mod test {
                 // 4. Refresh #2 (Should fetch because dirty op is in flight)
                 {
                     let _info = node
-                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .fetch_and_refresh_info(|| true, &info, StatxFlags::empty())
                         .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 2);
@@ -5468,7 +5639,7 @@ mod test {
                 // 6. Refresh #3 (Should fetch because dirty op finished, but state was 0)
                 {
                     let _info = node
-                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .fetch_and_refresh_info(|| true, &info, StatxFlags::empty())
                         .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
@@ -5476,7 +5647,11 @@ mod test {
                 // 7. Refresh #4 (Should be cached)
                 {
                     let _info = node
-                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .fetch_and_refresh_info(
+                            || unreachable!("cached hit should not check mount writability"),
+                            &info,
+                            StatxFlags::empty(),
+                        )
                         .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
@@ -7202,27 +7377,27 @@ mod test {
         let state = InfoState::new(InitialInfoState::InSync);
         {
             let _guard = state.dirty_op_guard(false);
-            assert_eq!(state.0.load(Ordering::Relaxed), 1); // IN_SYNC bit cleared, count 1
+            assert_eq!(state.state_bits(), 1); // IN_SYNC bit cleared, count 1
             assert!(!state.is_size_accurate());
         }
-        assert_eq!(state.0.load(Ordering::Relaxed), 0);
+        assert_eq!(state.state_bits(), 0);
         assert!(state.is_size_accurate());
 
         {
             let _guard = state.dirty_op_guard(true);
-            assert_eq!(state.0.load(Ordering::Relaxed), InfoState::TRUNCATED | 1);
+            assert_eq!(state.state_bits(), InfoState::TRUNCATED | 1);
             assert!(!state.is_size_accurate());
         }
-        assert_eq!(state.0.load(Ordering::Relaxed), InfoState::TRUNCATED);
+        assert_eq!(state.state_bits(), InfoState::TRUNCATED);
         assert!(!state.is_size_accurate());
 
         {
             let _guard1 = state.dirty_op_guard(true);
             let _guard2 = state.dirty_op_guard(true);
-            assert_eq!(state.0.load(Ordering::Relaxed), InfoState::TRUNCATED | 2);
+            assert_eq!(state.state_bits(), InfoState::TRUNCATED | 2);
             assert!(!state.is_size_accurate());
         }
-        assert_eq!(state.0.load(Ordering::Relaxed), InfoState::TRUNCATED);
+        assert_eq!(state.state_bits(), InfoState::TRUNCATED);
         assert!(!state.is_size_accurate());
     }
 
@@ -7233,12 +7408,12 @@ mod test {
         {
             let _guard = state.dirty_op_guard(true);
         }
-        assert_eq!(state.0.load(Ordering::Relaxed), InfoState::TRUNCATED);
+        assert_eq!(state.state_bits(), InfoState::TRUNCATED);
 
         let info = DynamicLockDepRwLock::new::<FsNodeInfoLevel>(FsNodeInfo::default());
         state.maybe_refresh(&info, |_| Ok(()), |_| unreachable!()).unwrap();
 
-        assert_eq!(state.0.load(Ordering::Relaxed), InfoState::IN_SYNC);
+        assert_eq!(state.state_bits(), InfoState::IN_SYNC);
         assert!(state.is_size_accurate());
     }
 
@@ -7282,14 +7457,14 @@ mod test {
                 |_| {
                     // Simulate a dirty op starting while refresh is in progress
                     let _guard = state.dirty_op_guard(false);
-                    assert_eq!(state.0.load(Ordering::Relaxed), InfoState::PENDING_REFRESH | 1);
+                    assert_eq!(state.state_bits(), InfoState::PENDING_REFRESH | 1);
                     Ok(())
                 },
                 |_| unreachable!(),
             )
             .unwrap();
 
-        assert_eq!(state.0.load(Ordering::Relaxed), 0);
+        assert_eq!(state.state_bits(), 0);
     }
 
     #[::fuchsia::test]
@@ -10012,10 +10187,15 @@ mod test {
         // `dirty_op_guard` must be a no-op on uncached nodes (preserving `UNCACHED` without
         // panicking if an internal caller invokes a mutating node op bypassing VFS `MS_RDONLY`).
         for for_truncate in [false, true] {
-            let guard = state.dirty_op_guard(for_truncate);
-            assert_eq!(state.0.load(Ordering::Relaxed), InfoState::UNCACHED);
-            drop(guard);
-            assert_eq!(state.0.load(Ordering::Relaxed), InfoState::UNCACHED);
+            for rollback in [false, true] {
+                let mut guard = state.dirty_op_guard(for_truncate);
+                assert_eq!(state.state_bits(), InfoState::UNCACHED);
+                if rollback {
+                    guard.rollback_on_drop();
+                }
+                drop(guard);
+                assert_eq!(state.state_bits(), InfoState::UNCACHED);
+            }
         }
     }
 
@@ -11059,5 +11239,1010 @@ mod test {
         .await;
 
         fixture.close().await;
+    }
+
+    #[derive(Default)]
+    struct TrackingSyncState {
+        attr_get_queries: Mutex<Vec<fio::NodeAttributesQuery>>,
+        attr_set_count: AtomicU32,
+        write_count: AtomicU32,
+        omit_root_attributes: AtomicBool,
+        use_remote_ids: AtomicBool,
+        fail_mutations: AtomicBool,
+        writable: AtomicBool,
+        malformed_create_node: AtomicBool,
+        allocate_status: Mutex<Option<zx::Status>>,
+        change_time: AtomicU64,
+    }
+
+    impl TrackingSyncState {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                use_remote_ids: AtomicBool::new(true),
+                writable: AtomicBool::new(true),
+                change_time: AtomicU64::new(5000),
+                ..Default::default()
+            })
+        }
+
+        fn should_fail_mutation(&self) -> bool {
+            !self.writable.load(Ordering::SeqCst) || self.fail_mutations.load(Ordering::SeqCst)
+        }
+
+        fn attr_get_count(&self) -> usize {
+            self.attr_get_queries.lock().len()
+        }
+
+        fn take_attr_get_queries(&self) -> Vec<fio::NodeAttributesQuery> {
+            std::mem::take(&mut *self.attr_get_queries.lock())
+        }
+    }
+
+    #[derive(Clone)]
+    struct TrackingSyncIo {
+        id: u64,
+        state: Arc<TrackingSyncState>,
+    }
+
+    impl SyncIo for TrackingSyncIo {
+        type Directory = MockSyncDirectory;
+
+        fn attr_get(
+            &self,
+            query: fio::NodeAttributesQuery,
+        ) -> Result<(fio::MutableNodeAttributes, fio::ImmutableNodeAttributes), zx::Status>
+        {
+            self.state.attr_get_queries.lock().push(query);
+            let mode = if self.id == 1 {
+                FileMode::IFDIR.bits() | 0o755
+            } else {
+                FileMode::IFREG.bits() | 0o644
+            };
+            let ct = self.state.change_time.load(Ordering::SeqCst);
+            Ok((
+                fio::MutableNodeAttributes {
+                    mode: Some(mode),
+                    modification_time: Some(ct),
+                    access_time: Some(ct),
+                    ..Default::default()
+                },
+                fio::ImmutableNodeAttributes {
+                    id: Some(self.id),
+                    link_count: Some(1),
+                    content_size: Some(0),
+                    storage_size: Some(0),
+                    change_time: Some(ct),
+                    ..Default::default()
+                },
+            ))
+        }
+
+        fn attr_set(&self, _attributes: fio::MutableNodeAttributes) -> Result<(), zx::Status> {
+            self.state.attr_set_count.fetch_add(1, Ordering::SeqCst);
+            if self.state.should_fail_mutation() {
+                return Err(zx::Status::ACCESS_DENIED);
+            }
+            Ok(())
+        }
+
+        fn query_filesystem(&self) -> Result<fio::FilesystemInfo, zx::Status> {
+            let fs_type = if self.state.use_remote_ids.load(Ordering::SeqCst) {
+                fidl_fuchsia_fs::VfsType::Fxfs.into_primitive()
+            } else {
+                fidl_fuchsia_fs::VfsType::Memfs.into_primitive()
+            };
+            Ok(fio::FilesystemInfo {
+                total_bytes: 1024 * 1024,
+                used_bytes: 4096,
+                total_nodes: 1000,
+                used_nodes: 10,
+                free_shared_pool_bytes: 0,
+                fs_id: 99,
+                block_size: 4096,
+                max_filename_size: 255,
+                fs_type,
+                padding: 0,
+                name: [0; 32],
+            })
+        }
+
+        fn open<F: sync_io_client::Factory<Self>>(
+            &self,
+            path: &str,
+            flags: fio::Flags,
+            _attributes: Option<fio::MutableNodeAttributes>,
+            _query: fio::NodeAttributesQuery,
+            factory: F,
+        ) -> Result<F::Result, zx::Status> {
+            let ct = self.state.change_time.load(Ordering::SeqCst);
+            if path == "." && !flags.contains(fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY) {
+                let attributes = if self.state.omit_root_attributes.load(Ordering::SeqCst) {
+                    None
+                } else {
+                    Some(fio::NodeAttributes2 {
+                        mutable_attributes: fio::MutableNodeAttributes {
+                            mode: Some(FileMode::IFDIR.bits() | 0o755),
+                            modification_time: Some(ct),
+                            access_time: Some(ct),
+                            ..Default::default()
+                        },
+                        immutable_attributes: fio::ImmutableNodeAttributes {
+                            id: Some(1),
+                            link_count: Some(2),
+                            change_time: Some(ct),
+                            protocols: Some(fio::NodeProtocolKinds::DIRECTORY),
+                            ..Default::default()
+                        },
+                    })
+                };
+                return Ok(factory.create_directory(
+                    TrackingSyncIo { id: 1, state: Arc::clone(&self.state) },
+                    fio::DirectoryInfo { attributes, ..Default::default() },
+                ));
+            }
+            if flags.contains(fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY)
+                || path == "file"
+                || flags.contains(fio::Flags::FLAG_MUST_CREATE)
+            {
+                if flags.intersects(
+                    fio::Flags::FLAG_MUST_CREATE | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
+                ) && self.state.should_fail_mutation()
+                {
+                    return Err(zx::Status::ACCESS_DENIED);
+                }
+                if flags.contains(fio::Flags::FLAG_MUST_CREATE)
+                    && self.state.malformed_create_node.load(Ordering::SeqCst)
+                {
+                    return Ok(factory.create_node(
+                        TrackingSyncIo { id: 4, state: Arc::clone(&self.state) },
+                        fio::NodeInfo::default(),
+                    ));
+                }
+                let child_id = if flags.contains(fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY) {
+                    3
+                } else {
+                    2
+                };
+                return Ok(factory.create_file(
+                    TrackingSyncIo { id: child_id, state: Arc::clone(&self.state) },
+                    fio::FileInfo {
+                        attributes: Some(fio::NodeAttributes2 {
+                            mutable_attributes: fio::MutableNodeAttributes {
+                                mode: Some(FileMode::IFREG.bits() | 0o644),
+                                modification_time: Some(ct),
+                                access_time: Some(ct),
+                                ..Default::default()
+                            },
+                            immutable_attributes: fio::ImmutableNodeAttributes {
+                                id: Some(child_id),
+                                link_count: Some(1),
+                                content_size: Some(0),
+                                storage_size: Some(0),
+                                change_time: Some(ct),
+                                protocols: Some(fio::NodeProtocolKinds::FILE),
+                                ..Default::default()
+                            },
+                        }),
+                        ..Default::default()
+                    },
+                ));
+            }
+            Err(zx::Status::NOT_FOUND)
+        }
+
+        fn open_pipelined<F: sync_io_client::Factory<Self>>(
+            &self,
+            _paths: &[&str],
+            _flags: fio::Flags,
+            _query: fio::NodeAttributesQuery,
+            _create_factory: impl FnMut() -> F,
+        ) -> impl Iterator<Item = Result<F::Result, zx::Status>> {
+            std::iter::empty()
+        }
+
+        fn link_into(&self, _target_dir: &Self, _name: &str) -> Result<(), zx::Status> {
+            Err(zx::Status::ACCESS_DENIED)
+        }
+
+        fn unlink(&self, _name: &str, _flags: fio::UnlinkFlags) -> Result<(), zx::Status> {
+            if self.state.should_fail_mutation() {
+                return Err(zx::Status::ACCESS_DENIED);
+            }
+            Ok(())
+        }
+
+        fn rename(
+            &self,
+            _old_path: &str,
+            _new_dir: &Self,
+            _new_path: &str,
+        ) -> Result<(), zx::Status> {
+            if self.state.should_fail_mutation() {
+                return Err(zx::Status::ACCESS_DENIED);
+            }
+            Ok(())
+        }
+
+        fn create_symlink(&self, _name: &str, _target: &[u8]) -> Result<Self, zx::Status> {
+            if self.state.should_fail_mutation() {
+                return Err(zx::Status::ACCESS_DENIED);
+            }
+            Ok(TrackingSyncIo { id: 10, state: Arc::clone(&self.state) })
+        }
+
+        fn read_partial(&self, _offset: u64, _max: usize) -> Result<(Vec<u8>, bool), zx::Status> {
+            Ok((vec![], true))
+        }
+
+        fn write(&self, _offset: u64, data: &[u8]) -> Result<usize, zx::Status> {
+            self.state.write_count.fetch_add(1, Ordering::SeqCst);
+            if !self.state.writable.load(Ordering::SeqCst) {
+                return Err(zx::Status::ACCESS_DENIED);
+            }
+            if self.state.fail_mutations.load(Ordering::SeqCst) {
+                return Err(zx::Status::IO);
+            }
+            Ok(data.len())
+        }
+
+        fn supports_vectored(&self) -> bool {
+            false
+        }
+
+        unsafe fn readv(
+            &self,
+            _offset: u64,
+            _iovecs: &mut [zx::sys::zx_iovec_t],
+        ) -> Result<usize, zx::Status> {
+            Err(zx::Status::NOT_SUPPORTED)
+        }
+
+        fn writev(
+            &self,
+            _offset: u64,
+            _iovecs: &[zx::sys::zx_iovec_t],
+        ) -> Result<usize, zx::Status> {
+            Err(zx::Status::NOT_SUPPORTED)
+        }
+
+        fn truncate(&self, _length: u64) -> Result<(), zx::Status> {
+            if self.state.should_fail_mutation() {
+                return Err(zx::Status::ACCESS_DENIED);
+            }
+            Ok(())
+        }
+
+        fn vmo_get(&self, _flags: zx::VmarFlags) -> Result<zx::Vmo, zx::Status> {
+            Err(zx::Status::NOT_SUPPORTED)
+        }
+
+        fn sync(&self) -> Result<(), zx::Status> {
+            Ok(())
+        }
+
+        fn enable_verity(
+            &self,
+            _descriptor: &zxio_fsverity_descriptor_t,
+        ) -> Result<(), zx::Status> {
+            Err(zx::Status::NOT_SUPPORTED)
+        }
+
+        fn allocate(
+            &self,
+            _offset: u64,
+            _length: u64,
+            _mode: syncio::AllocateMode,
+        ) -> Result<(), zx::Status> {
+            Err(self.state.allocate_status.lock().unwrap_or(zx::Status::NOT_SUPPORTED))
+        }
+
+        fn xattr_get(&self, _name: &[u8]) -> Result<Vec<u8>, zx::Status> {
+            Err(zx::Status::NOT_FOUND)
+        }
+
+        fn xattr_set(
+            &self,
+            _name: &[u8],
+            _value: &[u8],
+            _mode: syncio::XattrSetMode,
+        ) -> Result<(), zx::Status> {
+            if self.state.should_fail_mutation() {
+                return Err(zx::Status::ACCESS_DENIED);
+            }
+            Ok(())
+        }
+
+        fn xattr_remove(&self, _name: &[u8]) -> Result<(), zx::Status> {
+            if self.state.should_fail_mutation() {
+                return Err(zx::Status::ACCESS_DENIED);
+            }
+            Ok(())
+        }
+
+        fn xattr_list(&self) -> Result<Vec<Vec<u8>>, zx::Status> {
+            Ok(vec![])
+        }
+
+        fn open_directory(&self) -> Result<Self::Directory, zx::Status> {
+            Ok(MockSyncDirectory)
+        }
+    }
+
+    fn mount_tracking_fs(
+        kernel: &Kernel,
+        state: Arc<TrackingSyncState>,
+        rights: fio::Flags,
+        flags: FileSystemFlags,
+    ) -> (FileSystemHandle, NamespaceNode) {
+        state.writable.store(rights.intersects(WRITABLE_RIGHTS), Ordering::SeqCst);
+        let mut options = FileSystemOptions { flags, ..Default::default() };
+        let (remotefs, root_node, info, node_id) = RemoteFs::new_with_io(
+            TrackingSyncIo { id: 1, state },
+            rights,
+            &options,
+            "tracking_remotefs",
+        )
+        .expect("new_with_io failed");
+        if !rights.contains(fio::PERM_WRITABLE) {
+            options.flags |= FileSystemFlags::RDONLY;
+        }
+        let use_remote_ids = remotefs.use_remote_ids();
+        let fs =
+            FileSystem::new(kernel, CacheMode::Cached(kernel.fs_cache_config()), remotefs, options)
+                .expect("FileSystem::new failed");
+        let root_ino = if use_remote_ids { node_id } else { fs.allocate_ino() };
+        fs.create_root_with_info(root_ino, root_node, info);
+        let root = Namespace::new(fs.clone()).root();
+        (fs, root)
+    }
+
+    #[test]
+    fn test_info_state_rollback_and_concurrency() {
+        let info = DynamicLockDepRwLock::new::<FsNodeInfoLevel>(FsNodeInfo::default());
+
+        // 1. Isolated failed dirty op restores `IN_SYNC`.
+        let state = InfoState::new(InitialInfoState::InSync);
+        {
+            let mut guard = state.dirty_op_guard(false);
+            assert_eq!(state.state_bits(), 1);
+            guard.rollback_on_drop();
+        }
+        assert_eq!(state.state_bits(), InfoState::IN_SYNC);
+        assert!(state.is_size_accurate());
+
+        // 2. Isolated failed truncate restores `IN_SYNC` and clears `TRUNCATED`.
+        {
+            let mut guard = state.dirty_op_guard(true);
+            assert_eq!(state.state_bits(), InfoState::TRUNCATED | 1);
+            assert!(!state.is_size_accurate());
+            guard.rollback_on_drop();
+        }
+        assert_eq!(state.state_bits(), InfoState::IN_SYNC);
+        assert!(state.is_size_accurate());
+
+        // 3. ABA: a concurrent dirty op that starts and finishes before rollback prevents
+        //    restoring `IN_SYNC` because `dirty_seq` incremented.
+        {
+            let mut guard1 = state.dirty_op_guard(false);
+            {
+                let _guard2 = state.dirty_op_guard(false);
+                assert_eq!(state.state_bits(), 2);
+            }
+            assert_eq!(state.state_bits(), 1);
+            guard1.rollback_on_drop();
+        }
+        assert_eq!(state.state_bits(), 0);
+
+        // 4. Refresh back to clean; an active concurrent dirty op prevents rollback.
+        state.maybe_refresh(&info, |_| Ok(()), |_| unreachable!()).unwrap();
+        assert_eq!(state.state_bits(), InfoState::IN_SYNC);
+        let guard2;
+        {
+            let mut guard1 = state.dirty_op_guard(false);
+            guard2 = state.dirty_op_guard(false);
+            guard1.rollback_on_drop();
+        }
+        assert_eq!(state.state_bits(), 1);
+        drop(guard2);
+        assert_eq!(state.state_bits(), 0);
+
+        // 5. Entering while already dirty does not restore `IN_SYNC` on rollback.
+        {
+            let mut guard = state.dirty_op_guard(false);
+            guard.rollback_on_drop();
+        }
+        assert_eq!(state.state_bits(), 0);
+
+        // 6. Entering while `PENDING_REFRESH` is set does not restore `IN_SYNC` on rollback.
+        state
+            .maybe_refresh(
+                &info,
+                |_| {
+                    let mut guard = state.dirty_op_guard(false);
+                    assert_eq!(state.state_bits(), InfoState::PENDING_REFRESH | 1);
+                    guard.rollback_on_drop();
+                    Ok(())
+                },
+                |_| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(state.state_bits(), 0);
+
+        // 7. Sequence wraparound from `u32::MAX` to `0` preserves lower state bits.
+        state.0.store(
+            ((u32::MAX as u64) << InfoState::SEQ_SHIFT) | InfoState::IN_SYNC,
+            Ordering::Relaxed,
+        );
+        {
+            let mut guard = state.dirty_op_guard(false);
+            assert_eq!(state.0.load(Ordering::Relaxed), 1);
+            guard.rollback_on_drop();
+        }
+        assert_eq!(state.0.load(Ordering::Relaxed), InfoState::IN_SYNC);
+
+        // 8. `mark_truncated` sets `TRUNCATED` while held, invalidates `is_size_accurate`,
+        //    blocks rollback, and clears on refresh (while remaining a no-op on `UNCACHED`).
+        {
+            let mut guard = state.dirty_op_guard(false);
+            guard.mark_truncated();
+            guard.rollback_on_drop();
+            assert_eq!(state.state_bits(), InfoState::TRUNCATED | 1);
+            assert!(!state.is_size_accurate());
+        }
+        assert_eq!(state.state_bits(), InfoState::TRUNCATED);
+        assert!(!state.is_size_accurate());
+        state.maybe_refresh(&info, |_| Ok(()), |_| unreachable!()).unwrap();
+        assert_eq!(state.state_bits(), InfoState::IN_SYNC);
+        assert!(state.is_size_accurate());
+
+        let uncached = InfoState::new(InitialInfoState::Uncached);
+        {
+            let mut guard = uncached.dirty_op_guard(false);
+            guard.mark_truncated();
+        }
+        assert_eq!(uncached.state_bits(), InfoState::UNCACHED);
+        assert!(!uncached.is_size_accurate());
+    }
+
+    #[test]
+    fn test_will_dirty_deduplication() {
+        let state = TrackingSyncState::new();
+        let node =
+            BaseNode::new(TrackingSyncIo { id: 1, state }, InitialInfoState::InSync, None, true);
+
+        // Passing the same node twice (e.g. intra-directory rename) restores `IN_SYNC` on error.
+        let res: Result<(), Errno> = will_dirty(&[&node, &node], || error!(EACCES));
+        assert_eq!(res, error!(EACCES));
+        assert_eq!(node.info_state.state_bits(), InfoState::IN_SYNC);
+
+        // Returning `Ok` clears `IN_SYNC` and leaves the node dirty.
+        let res: Result<(), Errno> = will_dirty(&[&node, &node], || Ok(()));
+        assert!(res.is_ok());
+        assert_eq!(node.info_state.state_bits(), 0);
+    }
+
+    #[::fuchsia::test]
+    async fn test_ro_mount_preserves_in_sync_and_skips_atime_flush() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+
+            // 1. `!PERM_WRITABLE` mount stays `IN_SYNC` without issuing `attr_get`; failed direct
+            //    mutating ops return `EACCES` and roll back to `IN_SYNC`.
+            let state = TrackingSyncState::new();
+            let (ro_fs, ro_root) = mount_tracking_fs(
+                kernel,
+                Arc::clone(&state),
+                fio::PERM_READABLE,
+                FileSystemFlags::empty(),
+            );
+            assert!(
+                !ro_root
+                    .entry
+                    .node
+                    .downcast_ops::<RemoteNode<TrackingSyncIo>>()
+                    .unwrap()
+                    .node
+                    .writable_connection
+            );
+            assert!(ro_fs.flags().contains(FileSystemFlags::RDONLY));
+            ro_root.entry.node.update_info(|info| info.pending_time_access_update = true);
+            {
+                let info =
+                    ro_root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                // Cached (`not_needed`) path returns the read guard without mutating `info`.
+                assert!(info.pending_time_access_update);
+            }
+            assert_eq!(state.attr_get_count(), 0);
+
+            assert_eq!(
+                ro_root.entry.node.ops().set_xattr(
+                    &ro_root.entry.node,
+                    current_task,
+                    "user.k".into(),
+                    b"v",
+                    XattrOp::Set,
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                ro_root.entry.node.ops().remove_xattr(
+                    &ro_root.entry.node,
+                    current_task,
+                    "user.k".into(),
+                ),
+                error!(EACCES)
+            );
+            ro_root
+                .entry
+                .node
+                .fetch_and_refresh_info(current_task)
+                .expect("fetch after RO xattr ops failed");
+            assert_eq!(state.attr_get_count(), 0);
+
+            // `forget` on a non-writable connection skips `PENDING_ACCESS_TIME_UPDATE`.
+            let ro_node = Box::new(RemoteNode::new(
+                TrackingSyncIo { id: 2, state: Arc::clone(&state) },
+                InitialInfoState::InSync,
+                None,
+                false,
+            ));
+            let mut info = FsNodeInfo::default();
+            info.pending_time_access_update = true;
+            ro_node.forget(current_task, info).expect("ro forget failed");
+            let ro_symlink = Box::new(RemoteSymlink::new(
+                BaseNode::new(
+                    TrackingSyncIo { id: 3, state: Arc::clone(&state) },
+                    InitialInfoState::InSync,
+                    None,
+                    false,
+                ),
+                b"target".as_slice(),
+            ));
+            let mut symlink_info = FsNodeInfo::default();
+            symlink_info.pending_time_access_update = true;
+            ro_symlink.forget(current_task, symlink_info).expect("ro symlink forget failed");
+            assert_eq!(state.attr_get_count(), 0);
+
+            // `forget` on a writable connection still flushes `PENDING_ACCESS_TIME_UPDATE`.
+            let rw_node = Box::new(RemoteNode::new(
+                TrackingSyncIo { id: 2, state: Arc::clone(&state) },
+                InitialInfoState::InSync,
+                None,
+                true,
+            ));
+            let mut info = FsNodeInfo::default();
+            info.pending_time_access_update = true;
+            rw_node.forget(current_task, info).expect("rw forget failed");
+            assert_eq!(
+                state.take_attr_get_queries(),
+                vec![fio::NodeAttributesQuery::PENDING_ACCESS_TIME_UPDATE]
+            );
+
+            // 2. RO mount with missing initial root attributes refreshes once (without
+            //    `PENDING_ACCESS_TIME_UPDATE`) and remains `IN_SYNC` thereafter.
+            let missing_state = TrackingSyncState::new();
+            missing_state.omit_root_attributes.store(true, Ordering::SeqCst);
+            let (_missing_fs, missing_root) = mount_tracking_fs(
+                kernel,
+                Arc::clone(&missing_state),
+                fio::PERM_READABLE,
+                FileSystemFlags::empty(),
+            );
+            missing_root.entry.node.update_info(|info| info.pending_time_access_update = true);
+            {
+                let info = missing_root
+                    .entry
+                    .node
+                    .fetch_and_refresh_info_with_flags(current_task, StatxFlags::AT_STATX_DONT_SYNC)
+                    .expect("dont_sync failed");
+                assert!(info.pending_time_access_update);
+            }
+            assert_eq!(missing_state.attr_get_count(), 0);
+
+            {
+                let info = missing_root
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("initial refresh failed");
+                assert!(!info.pending_time_access_update);
+            }
+            let queries = missing_state.take_attr_get_queries();
+            assert_eq!(queries, vec![NODE_INFO_ATTRIBUTES]);
+
+            missing_root
+                .entry
+                .node
+                .fetch_and_refresh_info(current_task)
+                .expect("cached fetch failed");
+            assert_eq!(missing_state.attr_get_count(), 0);
+
+            // 3. Writable mount remounted RW -> `RDONLY` -> RW preserves
+            //    `pending_time_access_update` and newer `time_access` while `RDONLY` (on both
+            //    cached `stat` and dirty refresh), then flushes `PENDING_ACCESS_TIME_UPDATE` once
+            //    remounted RW.
+            let remount_state = TrackingSyncState::new();
+            let (remount_fs, remount_root) = mount_tracking_fs(
+                kernel,
+                Arc::clone(&remount_state),
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+                FileSystemFlags::empty(),
+            );
+            assert!(
+                remount_root
+                    .entry
+                    .node
+                    .downcast_ops::<RemoteNode<TrackingSyncIo>>()
+                    .unwrap()
+                    .node
+                    .writable_connection
+            );
+            assert!(!remount_fs.flags().contains(FileSystemFlags::RDONLY));
+            let newer_atime = UtcInstant::from_nanos(99_999);
+            remount_root.entry.node.update_info(|info| {
+                info.pending_time_access_update = true;
+                info.time_access = newer_atime;
+            });
+
+            remount_fs
+                .reconfigure(current_task, FileSystemFlags::RDONLY, &MountParams::default())
+                .expect("remount RDONLY failed");
+            assert!(remount_fs.flags().contains(FileSystemFlags::RDONLY));
+            // Cached `stat` while `RDONLY` does not issue `attr_get` or drop pending atime.
+            {
+                let info = remount_root
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("cached RDONLY fetch failed");
+                assert!(info.pending_time_access_update);
+                assert_eq!(info.time_access, newer_atime);
+            }
+            assert_eq!(remount_state.attr_get_count(), 0);
+
+            // A succeeding internal mutation on the writable backing handle while `RDONLY` still
+            // invalidates `IN_SYNC`; the subsequent refresh omits `PENDING_ACCESS_TIME_UPDATE` and
+            // preserves `pending_time_access_update` and `newer_atime`.
+            remount_root
+                .entry
+                .node
+                .ops()
+                .set_xattr(
+                    &remount_root.entry.node,
+                    current_task,
+                    "user.k".into(),
+                    b"v",
+                    XattrOp::Set,
+                )
+                .expect("direct set_xattr on writable handle failed");
+            {
+                let info = remount_root
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("dirty RDONLY fetch failed");
+                assert!(info.pending_time_access_update);
+                assert_eq!(info.time_access, newer_atime);
+            }
+            assert_eq!(remount_state.take_attr_get_queries(), vec![NODE_INFO_ATTRIBUTES]);
+
+            // Remounting back to RW flushes `PENDING_ACCESS_TIME_UPDATE` on the next refresh.
+            remount_fs
+                .reconfigure(current_task, FileSystemFlags::empty(), &MountParams::default())
+                .expect("remount RW failed");
+            assert!(!remount_fs.flags().contains(FileSystemFlags::RDONLY));
+            remount_root
+                .entry
+                .node
+                .ops()
+                .set_xattr(
+                    &remount_root.entry.node,
+                    current_task,
+                    "user.k".into(),
+                    b"v2",
+                    XattrOp::Set,
+                )
+                .expect("RW set_xattr failed");
+            {
+                let info = remount_root
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("RW fetch failed");
+                assert!(!info.pending_time_access_update);
+            }
+            assert_eq!(
+                remount_state.take_attr_get_queries(),
+                vec![NODE_INFO_ATTRIBUTES | fio::NodeAttributesQuery::PENDING_ACCESS_TIME_UPDATE]
+            );
+
+            // 4. Uncached RO mount (`-o ro,uncached`) still refreshes on every `stat` while
+            //    omitting `PENDING_ACCESS_TIME_UPDATE` and clearing `pending_time_access_update`.
+            let uncached_state = TrackingSyncState::new();
+            let uncached_opts = FileSystemOptions {
+                flags: FileSystemFlags::RDONLY,
+                params: MountParams::parse(b"uncached".into()).expect("parse uncached"),
+                ..Default::default()
+            };
+            let (uncached_rfs, uncached_root_node, uncached_info, uncached_id) =
+                RemoteFs::new_with_io_internal(
+                    TrackingSyncIo { id: 1, state: Arc::clone(&uncached_state) },
+                    fio::PERM_READABLE,
+                    &uncached_opts,
+                    "remotefs",
+                    /* allow_plain_options = */ true,
+                )
+                .expect("new_with_io_internal uncached failed");
+            let uncached_fs =
+                FileSystem::new(kernel, CacheMode::Uncached, uncached_rfs, uncached_opts)
+                    .expect("FileSystem::new uncached failed");
+            uncached_fs.create_root_with_info(uncached_id, uncached_root_node, uncached_info);
+            let uncached_root = Namespace::new(uncached_fs).root();
+            for _ in 0..2 {
+                uncached_root.entry.node.update_info(|info| info.pending_time_access_update = true);
+                let info = uncached_root
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("uncached fetch failed");
+                assert!(!info.pending_time_access_update);
+            }
+            assert_eq!(
+                uncached_state.take_attr_get_queries(),
+                vec![NODE_INFO_ATTRIBUTES, NODE_INFO_ATTRIBUTES]
+            );
+
+            // Look up a child file through `LookupFactory` and verify its uncached refresh also
+            // omits `PENDING_ACCESS_TIME_UPDATE` and clears `pending_time_access_update`.
+            let uncached_file = uncached_root
+                .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                .expect("lookup uncached file failed");
+            for _ in 0..2 {
+                uncached_file.entry.node.update_info(|info| info.pending_time_access_update = true);
+                let info = uncached_file
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("uncached child fetch failed");
+                assert!(!info.pending_time_access_update);
+            }
+            assert_eq!(
+                uncached_state.take_attr_get_queries(),
+                vec![NODE_INFO_ATTRIBUTES, NODE_INFO_ATTRIBUTES]
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_symlink_tmpfile_zero_write_and_empty_update_attributes() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let state = TrackingSyncState::new();
+            state.change_time.store(12_345, Ordering::SeqCst);
+            let (_fs, root) = mount_tracking_fs(
+                kernel,
+                Arc::clone(&state),
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+                FileSystemFlags::empty(),
+            );
+
+            // 1. `create_tmpfile` (`O_TMPFILE`) does not dirty the parent directory.
+            let _tmpfile = root
+                .create_tmpfile(current_task, mode!(IFREG, 0o600), OpenFlags::RDWR)
+                .expect("create_tmpfile failed");
+            root.entry.node.fetch_and_refresh_info(current_task).expect("parent stat failed");
+            assert_eq!(state.attr_get_count(), 0);
+
+            // 2. `create_symlink` with `has_remote_ids` queries `NODE_INFO_ATTRIBUTES | ID`,
+            //    preserves `IFLNK` / `target.len()` / `ctime_floor`, and starts `IN_SYNC`.
+            let target = "some/symlink/target";
+            let symlink = root
+                .create_symlink(current_task, "link".into(), target.into())
+                .expect("create_symlink failed");
+            assert_eq!(
+                state.take_attr_get_queries(),
+                vec![NODE_INFO_ATTRIBUTES | fio::NodeAttributesQuery::ID]
+            );
+            {
+                let info = symlink
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("symlink stat failed");
+                assert!(info.mode.is_lnk());
+                assert_eq!(info.size, target.len());
+                assert_eq!(info.time_status_change.into_nanos(), 12_345);
+            }
+            assert_eq!(state.attr_get_count(), 0);
+            // Lowering the backing `change_time` cannot regress `ctime` below the creation floor.
+            state.change_time.store(1_000, Ordering::SeqCst);
+            symlink
+                .entry
+                .node
+                .ops()
+                .set_xattr(&symlink.entry.node, current_task, "user.s".into(), b"1", XattrOp::Set)
+                .expect("symlink set_xattr failed");
+            {
+                let info = symlink
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("symlink refresh failed");
+                assert_eq!(info.time_status_change.into_nanos(), 12_345);
+            }
+            let _ = state.take_attr_get_queries();
+            state.change_time.store(12_345, Ordering::SeqCst);
+
+            // Without `has_remote_ids` (e.g. Memfs), `create_symlink` skips the creation-time
+            // `attr_get`, allocates a local inode ID, and starts `Dirty` so the first `stat`
+            // refreshes once and subsequent `stat`s hit the cache.
+            let memfs_state = TrackingSyncState::new();
+            memfs_state.use_remote_ids.store(false, Ordering::SeqCst);
+            let (_memfs, memfs_root) = mount_tracking_fs(
+                kernel,
+                Arc::clone(&memfs_state),
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+                FileSystemFlags::empty(),
+            );
+            let memfs_symlink = memfs_root
+                .create_symlink(current_task, "link".into(), target.into())
+                .expect("non-remote-id create_symlink failed");
+            assert_eq!(memfs_state.attr_get_count(), 0);
+            assert_ne!(memfs_symlink.entry.node.ino, 10);
+            {
+                let info = memfs_symlink.entry.node.info();
+                assert!(info.mode.is_lnk());
+                assert_eq!(info.size, target.len());
+            }
+            {
+                let info = memfs_symlink
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("non-remote-id symlink first stat failed");
+                assert!(info.mode.is_lnk());
+            }
+            assert_eq!(memfs_state.take_attr_get_queries(), vec![NODE_INFO_ATTRIBUTES]);
+            memfs_symlink
+                .entry
+                .node
+                .fetch_and_refresh_info(current_task)
+                .expect("non-remote-id symlink cached stat failed");
+            assert_eq!(memfs_state.attr_get_count(), 0);
+
+            // 3. Zero-byte `write` does not issue a remote write or dirty the file.
+            let file_node = root
+                .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                .expect("lookup file failed");
+            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open file failed");
+            assert_eq!(
+                file.write(current_task, &mut VecInputBuffer::new(&[])).expect("0-byte write"),
+                0
+            );
+            assert_eq!(state.write_count.load(Ordering::SeqCst), 0);
+            file_node.entry.node.fetch_and_refresh_info(current_task).expect("file stat failed");
+            assert_eq!(state.attr_get_count(), 0);
+
+            // 4. Empty `MutableNodeAttributes` (`TIME_CHANGE` only) reaches
+            //    `BaseNode::update_attributes`, skips `attr_set`, and preserves `IN_SYNC`.
+            let prev_ctime = file_node.entry.node.info().time_status_change;
+            file_node
+                .entry
+                .node
+                .update_attributes(current_task, FsNodeAttrFlags::TIME_CHANGE, |_info| Ok(()))
+                .expect("empty update_attributes failed");
+            assert!(file_node.entry.node.info().time_status_change > prev_ctime);
+            assert_eq!(state.attr_set_count.load(Ordering::SeqCst), 0);
+            file_node.entry.node.fetch_and_refresh_info(current_task).expect("file stat failed");
+            assert_eq!(state.attr_get_count(), 0);
+
+            // 5. Failed `update_attributes`, failed `truncate`, and failed non-zero `write`
+            //    restore `IN_SYNC`.
+            state.fail_mutations.store(true, Ordering::SeqCst);
+            let err = file_node.entry.node.update_attributes(
+                current_task,
+                FsNodeAttrFlags::MODE,
+                |info| {
+                    info.mode = mode!(IFREG, 0o600);
+                    Ok(())
+                },
+            );
+            assert!(err.is_err());
+            file_node.entry.node.fetch_and_refresh_info(current_task).expect("file stat failed");
+            assert_eq!(state.attr_get_count(), 0);
+
+            let err = file_node.entry.node.truncate(current_task, &file_node.mount, 16);
+            assert!(err.is_err());
+            file_node.entry.node.fetch_and_refresh_info(current_task).expect("file stat failed");
+            assert_eq!(state.attr_get_count(), 0);
+
+            let err = file.write(current_task, &mut VecInputBuffer::new(b"abc"));
+            assert_eq!(err, error!(EIO));
+            assert_eq!(state.write_count.load(Ordering::SeqCst), 1);
+            file_node.entry.node.fetch_and_refresh_info(current_task).expect("file stat failed");
+            assert_eq!(state.attr_get_count(), 0);
+
+            // 6. Real non-zero write invalidates `IN_SYNC` (`TimestampPolicy::FilesystemManaged`),
+            //    and a writable refresh flushes `PENDING_ACCESS_TIME_UPDATE`.
+            state.fail_mutations.store(false, Ordering::SeqCst);
+            file_node.entry.node.update_info(|info| info.pending_time_access_update = true);
+            assert_eq!(
+                file.write(current_task, &mut VecInputBuffer::new(b"abc")).expect("write failed"),
+                3
+            );
+            assert_eq!(state.write_count.load(Ordering::SeqCst), 2);
+            {
+                let info = file_node
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("file stat failed");
+                assert!(!info.pending_time_access_update);
+            }
+            assert_eq!(
+                state.take_attr_get_queries(),
+                vec![NODE_INFO_ATTRIBUTES | fio::NodeAttributesQuery::PENDING_ACCESS_TIME_UPDATE]
+            );
+
+            // 7. `PunchHole` returning `NOT_SUPPORTED` succeeds without dirtying the file or
+            //    invalidating `get_size`, while other `Allocate` and `PunchHole` errors leave the
+            //    file dirty and mark `TRUNCATED` so `get_size` refreshes instead of reading a
+            //    stale cached size.
+            file.fallocate(current_task, FallocMode::PunchHole, 0, 4096)
+                .expect("punch hole NOT_SUPPORTED should return Ok(())");
+            assert_eq!(file_node.entry.node.get_size(current_task).expect("get_size failed"), 0);
+            file_node.entry.node.fetch_and_refresh_info(current_task).expect("file stat failed");
+            assert_eq!(state.attr_get_count(), 0);
+
+            file_node.entry.node.update_info(|info| info.size = 123);
+            *state.allocate_status.lock() = Some(zx::Status::NO_SPACE);
+            let err =
+                file.fallocate(current_task, FallocMode::Allocate { keep_size: false }, 0, 4096);
+            *state.allocate_status.lock() = None;
+            assert_eq!(err, error!(ENOSPC));
+            assert_eq!(file_node.entry.node.get_size(current_task).expect("get_size failed"), 0);
+            assert_eq!(state.attr_get_count(), 1);
+            let _ = state.take_attr_get_queries();
+            file_node.entry.node.fetch_and_refresh_info(current_task).expect("file stat failed");
+            assert_eq!(state.attr_get_count(), 0);
+
+            file_node.entry.node.update_info(|info| info.size = 456);
+            *state.allocate_status.lock() = Some(zx::Status::IO);
+            let err = file.fallocate(current_task, FallocMode::PunchHole, 0, 4096);
+            *state.allocate_status.lock() = None;
+            assert_eq!(err, error!(EIO));
+            assert_eq!(file_node.entry.node.get_size(current_task).expect("get_size failed"), 0);
+            assert_eq!(state.attr_get_count(), 1);
+            let _ = state.take_attr_get_queries();
+            file_node.entry.node.fetch_and_refresh_info(current_task).expect("file stat failed");
+            assert_eq!(state.attr_get_count(), 0);
+
+            // 8. Failed `create_node` (remote open error) restores parent `IN_SYNC`, while
+            //    `create_child` rejecting malformed `Factory` metadata with `EIO` after remote
+            //    open succeeds leaves the parent directory dirty (`!IN_SYNC`).
+            root.entry.node.fetch_and_refresh_info(current_task).expect("parent refresh failed");
+            let _ = state.take_attr_get_queries();
+            state.fail_mutations.store(true, Ordering::SeqCst);
+            let err = root.create_node(
+                current_task,
+                "denied".into(),
+                mode!(IFREG, 0o644),
+                DeviceId::NONE,
+            );
+            state.fail_mutations.store(false, Ordering::SeqCst);
+            assert_eq!(err.unwrap_err(), errno!(EACCES));
+            root.entry.node.fetch_and_refresh_info(current_task).expect("parent stat failed");
+            assert_eq!(state.attr_get_count(), 0);
+
+            state.malformed_create_node.store(true, Ordering::SeqCst);
+            let err =
+                root.create_node(current_task, "bad".into(), mode!(IFREG, 0o644), DeviceId::NONE);
+            state.malformed_create_node.store(false, Ordering::SeqCst);
+            assert_eq!(err.unwrap_err(), errno!(EIO));
+            root.entry.node.fetch_and_refresh_info(current_task).expect("parent stat failed");
+            assert_eq!(state.attr_get_count(), 1);
+        })
+        .await;
     }
 }

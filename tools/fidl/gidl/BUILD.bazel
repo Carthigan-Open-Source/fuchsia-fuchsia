@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules:golden_files.bzl", "verify_golden_files")
 load(
     "//src/tests/fidl/conformance_suite:gidl_conformance_suite.bzl",
@@ -129,6 +130,7 @@ verify_golden_files(
         "goldens/lean_curry_golden.lean.golden",
         "goldens/rust_curry_golden.rs.golden",
     ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//build/bazel/rules/tests:__pkg__",
         "//tools/fidl:__subpackages__",

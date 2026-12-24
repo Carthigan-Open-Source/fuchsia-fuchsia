@@ -1,0 +1,183 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "lib",
+    srcs = [
+        "control_server.cc",
+        "cpu_ctrl_server.cc",
+        "temperature_server.cc",
+    ],
+    hdrs = [
+        "control_server.h",
+        "cpu_ctrl_server.h",
+        "temperature_server.h",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_cpp",
+        "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//src/power/power-manager/testing/fuchsia.powermanager.driver.fidl:fuchsia.powermanager.driver.temperaturecontrol_cpp",
+    ],
+    alwayslink = True,
+)
+
+dml_outputs(
+    name = "fake-temperature-dml",
+    component_name = "fake-temperature",
+    dml = "meta/fake-temperature-driver.dml",
+    driver_name = "fake-temperature-driver",
+)
+
+dml_outputs(
+    name = "fake-temperature2-dml",
+    component_name = "fake-temperature2",
+    dml = "meta/fake-temperature2-driver.dml",
+    driver_name = "fake-temperature2-driver",
+)
+
+# Uses the bind rules generated from `fake-temperature2-dml`.
+dml_outputs(
+    name = "fake-cpu-ctrl-dml",
+    component_name = "fake-cpu-ctrl",
+    disable_autobind = True,
+    dml = "meta/fake-cpu-ctrl-driver.dml",
+    driver_name = "fake-cpu-ctrl-driver",
+)
+
+# Uses the bind rules generated from `fake-temperature-dml`.
+dml_outputs(
+    name = "nelson-fake-driver-dml",
+    component_name = "nelson-fake-driver",
+    disable_autobind = True,
+    dml = "meta/fake-nelson-driver.dml",
+    driver_name = "fake-nelson-driver",
+)
+
+driver_bind_bytecode(
+    name = "bind-to-platform",
+    bind_output = "bind-to-platform.bindbc",
+    dml = ":fake-temperature-dml",
+    deps = [
+        "//src/power/power-manager/testing/fuchsia.powermanager.driver.bind:powermanager_bindlib",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "bind-to-temp",
+    bind_output = "bind-to-temp.bindbc",
+    dml = ":fake-temperature2-dml",
+    deps = [
+        "//src/power/power-manager/testing/fuchsia.powermanager.driver.bind:powermanager_bindlib",
+    ],
+)
+
+cc_driver(
+    name = "fake-temperature",
+    srcs = [
+        "temperature_driver.cc",
+        "temperature_driver.h",
+    ],
+    deps = [
+        ":lib",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "component",
+    dml = ":fake-temperature-dml",
+    visibility = [
+        "//src/power:__pkg__",
+        "//src/power/cpu-manager/integration/tests:__pkg__",
+        "//src/power/power-manager/integration/test:__pkg__",
+    ],
+    deps = [
+        ":bind-to-platform",
+        ":fake-temperature",
+    ],
+)
+
+# this binds to sys/temp
+cc_driver(
+    name = "fake-temperature2",
+    srcs = [
+        "temperature_driver.cc",
+        "temperature_driver.h",
+    ],
+    deps = [
+        ":lib",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "component2",
+    dml = ":fake-temperature2-dml",
+    visibility = ["//src/power:__pkg__"],
+    deps = [
+        ":bind-to-temp",
+        ":fake-temperature2",
+    ],
+)
+
+cc_driver(
+    name = "fake-cpu-ctrl",
+    srcs = [
+        "cpu_ctrl_driver.cc",
+        "cpu_ctrl_driver.h",
+    ],
+    deps = [
+        ":lib",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "fake-cpu-ctrl-component",
+    dml = ":fake-cpu-ctrl-dml",
+    visibility = [
+        "//src/power:__pkg__",
+        "//src/power/cpu-manager/integration/tests:__pkg__",
+        "//src/power/power-manager/integration/test:__pkg__",
+    ],
+    deps = [
+        ":bind-to-temp",
+        ":fake-cpu-ctrl",
+    ],
+)
+
+cc_driver(
+    name = "nelson-fake-driver",
+    srcs = [
+        "nelson_driver.cc",
+        "nelson_driver.h",
+    ],
+    deps = [
+        ":lib",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "nelson-component",
+    dml = ":nelson-fake-driver-dml",
+    visibility = [
+        "//src/power:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":bind-to-platform",
+        ":nelson-fake-driver",
+    ],
+)

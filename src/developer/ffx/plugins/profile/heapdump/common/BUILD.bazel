@@ -41,8 +41,6 @@ rustc_library(
 host_rustc_test(
     name = "ffx_profile_heapdump_common_test",
     crate = ":ffx_profile_heapdump_common",
-    # Needed so bazel2gn emits output_name = "ffx_profile_heapdump_common_lib_test" in BUILD.gn.
-    crate_name = "ffx_profile_heapdump_common_lib_test",
     deps = [
         "//src/lib/fidl/rust/fidl",
         "//third_party/rust_crates/vendor:hex",

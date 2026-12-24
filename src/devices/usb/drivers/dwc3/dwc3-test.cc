@@ -1079,13 +1079,16 @@ TEST_F(UnmanagedTestFixture, GetHardwareInfo) {
   EXPECT_OK(dut_.StopDriver().status_value());
 }
 
-typedef struct {
+struct Param {
   // Full core_id + versioning information.
   uint32_t version_register;
 
   // True if the driver is expected to start.
   bool should_start;
-} Param;
+
+  // True if DEPCMD.CLEARPENDIN (DWC_usb3 >= 2.60a or DWC_usb31) is supported.
+  bool supports_clear_pend_in = false;
+};
 
 // clang-format off
 const auto kCases = testing::Values(
@@ -1093,17 +1096,20 @@ const auto kCases = testing::Values(
     Param{0xffffffff, false},
     Param{0x5500101a, false},
     Param{0x5532101a, false},
-    Param{0x5533101a, true},
-    Param{0x5533101a, true},
-    Param{0x5533308a, true},
-    Param{0x5533309a, true},
-    Param{0x5533309b, true},
-    Param{0x5533310a, true},
-    Param{0x5533310b, true},
-    Param{0x5533311a, true},
-    Param{0x55333110, true},
-    Param{0x5533401a, true},
-    Param{0x5534101a, false});  // 5534 is invalid core id.
+    Param{0x5533101a, true, false},
+    Param{0x5533101a, true, false},
+    Param{0x5533308a, true, true},
+    Param{0x5533309a, true, true},
+    Param{0x5533309b, true, true},
+    Param{0x5533310a, true, true},
+    Param{0x5533310b, true, true},
+    Param{0x5533311a, true, true},
+    Param{0x55333110, true, true},
+    Param{0x5533401a, true, true},
+    Param{0x5534101a, false},  // 5534 is invalid core id.
+    Param{0x5533250a, true, false},
+    Param{0x5533260a, true, true},
+    Param{0x3331100a, true, true});
 // clang-format on
 
 using Parameterized = TestFixture<false, testing::TestWithParam<Param>>;
@@ -1130,6 +1136,8 @@ TEST_P(Parameterized, TestHwVersion) {
   WaitForPhy();
 
   if (p.should_start) {
+    dut_.RunInDriverContext(
+        [&](Dwc3& drv) { EXPECT_EQ(drv.supports_clear_pend_in(), p.supports_clear_pend_in); });
     EXPECT_EQ(dut_.StopDriver().status_value(), ZX_OK);
   }
 }

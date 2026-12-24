@@ -1512,6 +1512,7 @@ void UsbXhci::UsbHciSetBusInterface(const usb_bus_interface_protocol_t* bus_intf
   }
 
   sync_completion_signal(&bringup_);
+  // Matched by busReadyMarker in tests/e2e/common_test.go.
   fdf::info("xhci: UsbHciSetBusInterface completed, signaled bringup_");
 }
 size_t UsbXhci::UsbHciGetMaxDeviceCount() {

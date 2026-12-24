@@ -54,6 +54,17 @@ class FileAccess:
             return True
         return False
 
+    def list_subdirectories(self, label: GnLabel) -> list[str]:
+        """Lists sorted immediate subdirectory names under `label`."""
+        GnLabel.check_type(label)
+        path = os.path.join(self.fuchsia_source_path_str, label.path_str)
+        if not os.path.isdir(path):
+            return []
+        self.visited_files.add(path)
+        return sorted(
+            entry.name for entry in os.scandir(path) if entry.is_dir()
+        )
+
     def search_directory(
         self, label: GnLabel, path_predicate: Callable[[str], bool]
     ) -> list[GnLabel]:

@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
@@ -34,8 +33,6 @@ rustc_binary(
 rustc_test(
     name = "bin_test",
     crate = ":bin",
-    # Preserves GN with_unit_tests output_name through bazel2gn.
-    crate_name = "odpm_util_bin_test",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
@@ -61,15 +58,5 @@ fx_package(
     package_name = "odpm_util",
     package_repository_name = "fuchsia.com",
     resources = [":odpm_util_packaged_bin"],
-    visibility = ["//vendor/google/boards:__subpackages__"],
-)
-
-# Kept as a prebuilt package wrapper around GN `odpm_util` for downstream SDK
-# board input bundles until they switch directly to `:package` via
-# `board_input_bundle_from_fuchsia_platform` (https://fxbug.dev/583936559).
-# @bazel2gn:skip
-fuchsia_prebuilt_package(
-    name = "odpm_util",
-    archive = "@gn_targets//src/devices/power/bin/odpm-util:odpm_util",
     visibility = ["//vendor/google/boards:__subpackages__"],
 )

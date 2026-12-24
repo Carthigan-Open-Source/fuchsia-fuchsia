@@ -6,7 +6,6 @@ load("//tools/fidl/fidlc/testdata:fidl_golden_library.bzl", "fidl_golden_library
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange
 fidl_golden_library(
     name = "test.anonymous",
     srcs = ["anonymous.test.fidl"],
@@ -338,6 +337,7 @@ genrule(
         "handles_in_types.test.fidl",
         "inheritance.test.fidl",
         "inheritance_with_recursive_decl.test.fidl",
+        "keywords.test.fidl",
         "new_type.test.fidl",
         "nonzero.test.fidl",
         "nullable.test.fidl",
@@ -363,6 +363,8 @@ genrule(
     ],
     outs = ["files_in_standalone_libraries_exist.verified"],
     cmd = "touch $@",
-    visibility = ["//tools/fidl/fidlc:__pkg__"],
+    visibility = [
+        "//build/bazel/rules/tests:__pkg__",
+        "//tools/fidl/fidlc:__pkg__",
+    ],
 )
-# LINT.ThenChange(BUILD.gn)

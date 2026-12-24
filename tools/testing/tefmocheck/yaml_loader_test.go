@@ -942,8 +942,75 @@ func TestCasDownloadChecks(t *testing.T) {
 		wantDomain   runtests.InfraDomain
 	}{
 		{
-			name:         "cas_symlink_conflict matches on BOT_DIED",
+			name:         "cas_no_space_left_on_device matches download ENOSPC on BOT_DIED",
+			log:          "cas: failed to download files: write /b/s/w/ir/out/not-default/host_x64/rust-sysroot/bin/lib/rustlib/aarch64-unknown-linux-gnu/lib/libgimli-46c954fa569b58be.rmeta: no space left on device\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_no_space_left_on_device",
+			wantCategory: runtests.CategoryInfra,
+			wantDomain:   runtests.InfraDomainEnvironment,
+		},
+		{
+			name:         "cas_no_space_left_on_device precedes cas_symlink_conflict on symlink ENOSPC",
+			log:          "cas: failed to create symlink: symlink ../../../foo /b/s/w/ir/bar: no space left on device\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_no_space_left_on_device",
+			wantCategory: runtests.CategoryInfra,
+			wantDomain:   runtests.InfraDomainEnvironment,
+		},
+		{
+			name:         "cas_no_space_left_on_device precedes cas_symlink_conflict on quoted symlink ENOSPC",
+			log:          "cas: failed to create symlink \"out/not-default/bar\": symlink ../../../foo bar: no space left on device\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_no_space_left_on_device",
+			wantCategory: runtests.CategoryInfra,
+			wantDomain:   runtests.InfraDomainEnvironment,
+		},
+		{
+			name:         "cas_no_space_left_on_device matches after earlier non-matching cas lines",
+			log:          "replicas: 3\ncas: starting download\ncas: failed to write stats json: write /tmp/stats.json: no space left on device\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_no_space_left_on_device",
+			wantCategory: runtests.CategoryInfra,
+			wantDomain:   runtests.InfraDomainEnvironment,
+		},
+		{
+			name:         "cas_symlink_conflict matches failed to create symlink on BOT_DIED",
 			log:          "cas: failed to create symlink: symlink ../../../../../../tools /b/s/w/ir/out/not-default/gen/build/bazel/workspace/tools: file exists\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_symlink_conflict",
+			wantCategory: runtests.CategorySystemOrTest,
+		},
+		{
+			name:         "cas_symlink_conflict matches quoted failed to create symlink on BOT_DIED",
+			log:          "cas: failed to create symlink \"out/not-default/gen/build/bazel/workspace/tools\": symlink ../../../../../../tools out/not-default/gen/build/bazel/workspace/tools: file exists\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_symlink_conflict",
+			wantCategory: runtests.CategorySystemOrTest,
+		},
+		{
+			name:         "cas_symlink_conflict matches failed to remove non-empty dir on BOT_DIED",
+			log:          "cas: failed to remove existing output \"/b/s/w/ir/out/not-default/gen/build/bazel/output_base/external/fuchsia_sdk_common++fuchsia_build_config_ext+fuchsia_build_config/host_prebuilts/clang\": remove /b/s/w/ir/out/not-default/gen/build/bazel/output_base/external/fuchsia_sdk_common++fuchsia_build_config_ext+fuchsia_build_config/host_prebuilts/clang: directory not empty\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_symlink_conflict",
+			wantCategory: runtests.CategorySystemOrTest,
+		},
+		{
+			name:         "cas_symlink_conflict matches failed to remove existing directory on BOT_DIED",
+			log:          "cas: failed to remove existing output \"out/not-default/gen/build/bazel/output_base/external/fuchsia_sdk_common++fuchsia_build_config_ext+fuchsia_build_config/host_prebuilts/clang\": path \"out/not-default/gen/build/bazel/output_base/external/fuchsia_sdk_common++fuchsia_build_config_ext+fuchsia_build_config/host_prebuilts/clang\" is a directory\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_symlink_conflict",
+			wantCategory: runtests.CategorySystemOrTest,
+		},
+		{
+			name:         "cas_symlink_conflict matches existing non-directory on BOT_DIED",
+			log:          "cas: path \"out/not-default/host_prebuilts/clang\" exists and is not a directory\n",
+			state:        "BOT_DIED",
+			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_symlink_conflict",
+			wantCategory: runtests.CategorySystemOrTest,
+		},
+		{
+			name:         "cas_symlink_conflict matches after earlier non-matching cas lines",
+			log:          "replicas: 3\ncas: starting download\ncas: failed to remove existing output \"/b/s/w/ir/foo\": remove /b/s/w/ir/foo: directory not empty\n",
 			state:        "BOT_DIED",
 			wantName:     "testing_failure_mode/string_in_log/infra_and_test_std_and_klog.txt/cas_symlink_conflict",
 			wantCategory: runtests.CategorySystemOrTest,
@@ -966,8 +1033,38 @@ func TestCasDownloadChecks(t *testing.T) {
 		},
 		{
 			name:     "cas checks do not match on COMPLETED",
-			log:      "cas: failed to create symlink: file exists\ncas: failed to download files: rpc error: code = Unavailable\ninternal failure: timedout after 3000 seconds (cmd=/b/s/w/cas download)\n",
+			log:      "cas: failed to download files: write /b/s/w/ir/foo: no space left on device\ncas: failed to create symlink: file exists\ncas: failed to create symlink \"out/foo\": file exists\ncas: failed to remove existing output \"/b/s/w/ir/foo\": remove /b/s/w/ir/foo: directory not empty\ncas: failed to remove existing output \"out/foo\": path \"out/foo\" is a directory\ncas: path \"out/foo\" exists and is not a directory\ncas: failed to download files: rpc error: code = Unavailable\ninternal failure: timedout after 3000 seconds (cmd=/b/s/w/cas download)\n",
 			state:    "COMPLETED",
+			wantName: "",
+		},
+		{
+			name:     "cas_no_space_left_on_device does not match non-cas or mid-line ENOSPC on BOT_DIED",
+			log:      "write /tmp/foo: no space left on device\nreplicas: write /tmp/bar: no space left on device\nfoo cas: write /tmp/baz: no space left on device\n",
+			state:    "BOT_DIED",
+			wantName: "",
+		},
+		{
+			name:     "cas_no_space_left_on_device does not match across newlines on BOT_DIED",
+			log:      "cas: failed to download files: context canceled\nwrite /tmp/foo: no space left on device\n",
+			state:    "BOT_DIED",
+			wantName: "",
+		},
+		{
+			name:     "cas_symlink_conflict does not match non-conflict remove errors or unrelated dir errors on BOT_DIED",
+			log:      "cas: failed to remove existing output \"/b/s/w/ir/foo\": remove /b/s/w/ir/foo: permission denied\ncas: failed to remove existing output \"/b/s/w/ir/bar\": remove /b/s/w/ir/bar: read-only file system\ncas: failed to create directory \"out/foo\": permission denied\ncas: failed to clean cache dir: remove /b/s/cas_cache/tmp: directory not empty\ncas: failed to clean cache dir: path \"/b/s/cas_cache/tmp\" is a directory\ncas: failed to clean cache dir: path \"/b/s/cas_cache/tmp\" exists and is not a directory\n",
+			state:    "BOT_DIED",
+			wantName: "",
+		},
+		{
+			name:     "cas_symlink_conflict does not match non-cas or mid-line errors on BOT_DIED",
+			log:      "foo cas: failed to create symlink: file exists\nfoo cas: failed to create symlink \"out/foo\": file exists\nfoo cas: failed to remove existing output \"/b/s/w/ir/foo\": remove /b/s/w/ir/foo: directory not empty\nfoo cas: failed to remove existing output \"out/foo\": path \"out/foo\" is a directory\nfoo cas: path \"out/foo\" exists and is not a directory\nreplicas: failed to remove existing output \"/b/s/w/ir/foo\": directory not empty\n",
+			state:    "BOT_DIED",
+			wantName: "",
+		},
+		{
+			name:     "cas_symlink_conflict does not match across newlines on BOT_DIED",
+			log:      "cas: failed to remove existing output \"/b/s/w/ir/foo\": permission denied\nremove /b/s/w/ir/bar: directory not empty\ncas: failed to remove existing output \"out/foo\": permission denied\npath \"out/bar\" is a directory\ncas: path \"out/foo\n\" exists and is not a directory\n",
+			state:    "BOT_DIED",
 			wantName: "",
 		},
 		{
@@ -999,8 +1096,8 @@ func TestCasDownloadChecks(t *testing.T) {
 				}
 				return
 			}
-			if len(got) == 0 || got[0].Name != tc.wantName {
-				t.Fatalf("RunChecks = %+v, want first check %q", got, tc.wantName)
+			if len(got) != 1 || got[0].Name != tc.wantName {
+				t.Fatalf("RunChecks = %+v, want single check %q", got, tc.wantName)
 			}
 			if fm.Category != tc.wantCategory {
 				t.Errorf("failure_mode.Category = %q, want %q", fm.Category, tc.wantCategory)

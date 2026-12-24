@@ -6,7 +6,7 @@
 
 #include <fidl/fuchsia.component.runner/cpp/wire_types.h>
 #include <fidl/fuchsia.device/cpp/markers.h>
-#include <fidl/fuchsia.driver.framework/cpp/wire_test_base.h>
+#include <fidl/fuchsia.driver.framework/cpp/test_base.h>
 #include <fidl/test.placeholders/cpp/wire.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
@@ -17,10 +17,15 @@
 #include <lib/driver/testing/cpp/test_node.h>
 #include <lib/fidl/cpp/wire/connect_service.h>
 #include <lib/fidl/cpp/wire/transaction.h>
+#include <lib/fit/result.h>
 #include <lib/svc/dir.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/vmo.h>
 #include <zircon/rights.h>
+
+#include <iterator>
+#include <optional>
+#include <string_view>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <ddktl/device.h>
@@ -861,6 +866,105 @@ TEST_F(DeviceTest, PublishInspectInvalidVmo) {
   compat::Device device(compat::kDefaultDevice, &ops, nullptr, std::nullopt, logger(),
                         dispatcher());
   EXPECT_EQ(ZX_ERR_BAD_HANDLE, device.PublishInspect(zx::vmo()));
+}
+
+class RecordingNode : public fidl::testing::TestBase<fdf::Node> {
+ public:
+  void AddChild(AddChildRequest& request, AddChildCompleter::Sync& completer) override {
+    children_.push_back(std::move(request.args()));
+    controllers_.push_back(std::move(request.controller()));
+    completer.Reply(fit::ok());
+  }
+
+  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
+    ADD_FAILURE() << "Unexpected Node call: " << name;
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fdf::Node> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {
+    ADD_FAILURE() << "Unexpected unknown Node method ordinal: " << metadata.method_ordinal;
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  const std::vector<fdf::NodeAddArgs>& children() const { return children_; }
+
+ private:
+  std::vector<fdf::NodeAddArgs> children_;
+  std::vector<fidl::ServerEnd<fdf::NodeController>> controllers_;
+};
+
+// Tests that CreateNode sets devfs_args.class_name only for protocols mapped to
+// a devfs class (not marked PF_NOPUB in protodefs.h), while still setting the
+// devfs connectors and BIND_PROTOCOL property for all protocols. These are the
+// preconditions for the node's devfs entries being set up properly.
+TEST_F(DeviceTest, CreateNodeSetsClassNameOnlyForMappedProtocols) {
+  RecordingNode recording_node;
+  auto [node_client, node_server] = fidl::Endpoints<fdf::Node>::Create();
+  fidl::ServerBinding<fdf::Node> binding(dispatcher(), std::move(node_server), &recording_node,
+                                         fidl::kIgnoreBindingClosure);
+
+  zx_protocol_device_t ops{};
+  compat::Device parent(compat::kDefaultDevice, &ops, nullptr, std::nullopt, logger(),
+                        dispatcher());
+  parent.Bind({std::move(node_client), dispatcher()});
+
+  struct Case {
+    const char* name;
+    uint32_t proto_id;
+    std::optional<std::string_view> expected_class_name;
+  };
+  constexpr Case kCases[] = {
+      {.name = "temp-child",
+       .proto_id = ZX_PROTOCOL_TEMPERATURE,
+       .expected_class_name = "temperature"},
+      {.name = "test-child", .proto_id = ZX_PROTOCOL_TEST, .expected_class_name = "test"},
+      {.name = "ctap-child", .proto_id = ZX_PROTOCOL_CTAP, .expected_class_name = std::nullopt},
+      {.name = "eth-impl-child",
+       .proto_id = ZX_PROTOCOL_ETHERNET_IMPL,
+       .expected_class_name = std::nullopt},
+  };
+
+  for (const Case& test_case : kCases) {
+    SCOPED_TRACE(test_case.name);
+    device_add_args_t args{.name = test_case.name, .proto_id = test_case.proto_id};
+    zx_device_t* child = nullptr;
+    ASSERT_EQ(ZX_OK, parent.Add(&args, &child));
+    ASSERT_EQ(ZX_OK, child->CreateNode());
+  }
+  ASSERT_TRUE(RunLoopUntilIdle());
+
+  EXPECT_EQ(recording_node.children().size(), std::size(kCases));
+  if (recording_node.children().size() == std::size(kCases)) {
+    for (size_t i = 0; i < std::size(kCases); ++i) {
+      SCOPED_TRACE(kCases[i].name);
+      const fdf::NodeAddArgs& recorded = recording_node.children()[i];
+      EXPECT_EQ(recorded.name(), kCases[i].name);
+      EXPECT_TRUE(recorded.devfs_args().has_value());
+      if (recorded.devfs_args().has_value()) {
+        const fdf::DevfsAddArgs& devfs_args = recorded.devfs_args().value();
+        EXPECT_TRUE(devfs_args.connector().has_value() && devfs_args.connector()->is_valid());
+        EXPECT_TRUE(devfs_args.controller_connector().has_value() &&
+                    devfs_args.controller_connector()->is_valid());
+        EXPECT_EQ(devfs_args.class_name(), kCases[i].expected_class_name);
+      }
+      EXPECT_TRUE(recorded.properties2().has_value());
+      if (recorded.properties2().has_value()) {
+        const auto& properties = recorded.properties2().value();
+        EXPECT_EQ(properties.size(), 1ul);
+        if (properties.size() == 1ul) {
+          EXPECT_EQ(properties[0].key(), bind_fuchsia::PROTOCOL);
+          EXPECT_TRUE(properties[0].value().int_value().has_value());
+          if (properties[0].value().int_value().has_value()) {
+            EXPECT_EQ(properties[0].value().int_value().value(), kCases[i].proto_id);
+          }
+        }
+      }
+    }
+  }
+
+  parent.Unbind();
+  ASSERT_TRUE(RunLoopUntilIdle());
 }
 
 }  // namespace

@@ -92,7 +92,6 @@ cc_library(
     deps = [
         ":headers",
         "//zircon/third_party/ulib/safemath",
-        "@com_google_googletest//:gtest_prod",
     ],
 )
 

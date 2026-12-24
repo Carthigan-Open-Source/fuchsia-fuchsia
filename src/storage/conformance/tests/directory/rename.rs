@@ -313,37 +313,25 @@ async fn rename_with_invalid_name_fails() {
     }
 
     let dir = harness.get_directory(vec![file(TEST_FILE, vec![])], harness.dir_rights.all_flags());
-    for bad_src in ["", "..", "/", "/a"] {
+    for bad_name in ["", ".", "..", "/", "/a"] {
         let status = dir
-            .rename(bad_src, zx::Event::from(get_token(&dir).await), "dest")
+            .rename(bad_name, zx::Event::from(get_token(&dir).await), "dest")
             .await
             .expect("rename fidl failed");
         assert_eq!(
             status.expect_err("rename with invalid src succeeded"),
             zx::Status::INVALID_ARGS.into_raw(),
-            "src={bad_src:?}"
+            "src={bad_name:?}"
         );
-    }
-    // TODO(https://fxbug.dev/598600665): Reconcile C++ VFS (`UNAVAILABLE`) with Rust VFS
-    // (`INVALID_ARGS`) and `fuchsia.io/Name` so `src = "."` consistently returns `INVALID_ARGS`.
-    let dot_status = dir
-        .rename(".", zx::Event::from(get_token(&dir).await), "dest")
-        .await
-        .expect("rename fidl failed")
-        .map_err(zx::Status::err_from_raw);
-    assert!(
-        matches!(dot_status, Err(zx::Status::INVALID_ARGS | zx::Status::UNAVAILABLE)),
-        "src=\".\" returned {dot_status:?}"
-    );
-    for bad_dst in ["", ".", "..", "/", "/a"] {
+
         let status = dir
-            .rename(TEST_FILE, zx::Event::from(get_token(&dir).await), bad_dst)
+            .rename(TEST_FILE, zx::Event::from(get_token(&dir).await), bad_name)
             .await
             .expect("rename fidl failed");
         assert_eq!(
             status.expect_err("rename with invalid dst succeeded"),
             zx::Status::INVALID_ARGS.into_raw(),
-            "dst={bad_dst:?}"
+            "dst={bad_name:?}"
         );
     }
 }

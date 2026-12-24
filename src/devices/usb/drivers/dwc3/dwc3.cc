@@ -880,6 +880,9 @@ zx_status_t Dwc3::CheckHwVersion() {
         || (major == 2 && minor >= 50));
     // clang-format on
 
+    // DEPCMD.CLEARPENDIN (STAR 9000614252) is supported on core versions 2.60a+.
+    supports_clear_pend_in_ = major > 2 || (major == 2 && minor >= 60);
+
     fdf::info("Detected Synopsys DWC_usb3 core version {}.{:02d}{:x}", major, minor, rev);
     return ZX_OK;
   }
@@ -889,6 +892,7 @@ zx_status_t Dwc3::CheckHwVersion() {
     auto ver_type = USB31_VER_TYPE::Get().ReadFrom(mmio);
 
     supports_gfladj_ = true;
+    supports_clear_pend_in_ = true;
 
     fdf::info("Detected Synopsys DWC_usb31 core version number 0x{:08x} type 0x{:08x}",
               ver_num.reg_value(), ver_type.reg_value());
@@ -954,6 +958,7 @@ zx_status_t Dwc3::ResetHw() {
   ConfigureCoreRegisters();
 
   for (Endpoint* ep : {&ep0_.out, &ep0_.in}) {
+    ep->ClearStallState();
     ep->stale_starts_to_end = 0;
     ep->sync_failed_start_events = 0;
     if (ep0_.shared_fifo.TotalSlots() > 0 && ep->queued_trbs > 0) {
@@ -962,6 +967,7 @@ zx_status_t Dwc3::ResetHw() {
     }
   }
   for (UserEndpoint& uep : user_endpoints_) {
+    uep.ep.ClearStallState();
     uep.ep.stale_starts_to_end = 0;
     uep.ep.stale_cancels_to_ignore = 0;
     uep.ep.sync_failed_start_events = 0;
@@ -1485,7 +1491,10 @@ void Dwc3::PowerDownCore() {
   // usb::EndpointServer::kMaxTotalPinnedBytes per endpoint) to prevent DMA use-after-unpin until
   // the next successful ResetHw() or PowerDownCore() (or BTI quarantine on
   // Stop()/ReleaseResources()).
+  ep0_.out.ClearStallState();
+  ep0_.in.ClearStallState();
   for (UserEndpoint& uep : user_endpoints_) {
+    uep.ep.ClearStallState();
     uep.ep.stale_starts_to_end = 0;
     uep.ep.stale_cancels_to_ignore = 0;
     if (core_powered_down) {
@@ -1854,7 +1863,7 @@ void Dwc3::ConfigureEndpoint(ConfigureEndpointRequest& request,
     uep->ep.type = ep_type;
     uep->ep.interval = b_interval;
     uep->ep.usb_endpoint_address = b_endpoint_address;
-    uep->ep.stalled = false;
+    uep->ep.ClearStallState();
     uep->ep.got_not_ready = false;
     // TODO(voydanoff) USB3 support
 
@@ -1886,26 +1895,45 @@ void Dwc3::DisableEndpoint(DisableEndpointRequest& request,
   uep->ep.got_not_ready = false;
   if (!power_on_) {
     uep->ep.enabled = false;
-    uep->ep.stalled = false;
+    uep->ep.ClearStallState();
     completer.Reply(zx::error(ZX_ERR_IO_NOT_PRESENT));
     return;
   }
 
   if (!disconnect_in_flight_) {
-    EpSetStall(uep->ep, false);
     EpSetConfig(uep->ep, false);
   } else {
     uep->ep.enabled = false;
+    uep->ep.ClearStallState();
   }
-  uep->ep.stalled = false;
 
   if (IsEndpointHardwareIdle(*uep)) {
+    uep->ep.ClearStallState();
     completer.Reply(zx::ok());
     return;
   }
 
   WaitForEndpointHardwareIdle(
       *uep, [async_completer = completer.ToAsync()] mutable { async_completer.Reply(zx::ok()); });
+}
+
+zx::result<Dwc3::UserEndpoint*> Dwc3::ValidateEnabledUserEndpoint(uint8_t ep_address) {
+  if (!power_on_ || disconnect_in_flight_) {
+    return zx::error(ZX_ERR_IO_NOT_PRESENT);
+  }
+
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  UserEndpoint* const uep = get_user_endpoint(ep_num);
+
+  if (uep == nullptr) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+
+  if (!uep->ep.enabled) {
+    return zx::error(ZX_ERR_BAD_STATE);
+  }
+
+  return zx::ok(uep);
 }
 
 zx_status_t Dwc3::ApplyEndpointStall(Endpoint& ep, bool stall) {
@@ -1920,86 +1948,126 @@ zx_status_t Dwc3::ApplyEndpointStall(Endpoint& ep, bool stall) {
       return status;
     }
   }
-  ep.stalled = stall;
+  if (stall) {
+    ep.stalled = true;
+    ep.deferred_clear_pend_in = false;
+  } else {
+    ep.ClearStallState();
+  }
   return ZX_OK;
-}
-
-template <typename Completer>
-void Dwc3::SetOrClearEndpointStall(uint8_t ep_address, bool stall, Completer& completer) {
-  if (!power_on_ || disconnect_in_flight_) {
-    completer.Reply(zx::error(ZX_ERR_IO_NOT_PRESENT));
-    return;
-  }
-
-  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
-  UserEndpoint* const uep = get_user_endpoint(ep_num);
-
-  if (uep == nullptr) {
-    completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
-    return;
-  }
-
-  if (!uep->ep.enabled) {
-    completer.Reply(zx::error(ZX_ERR_BAD_STATE));
-    return;
-  }
-
-  if (!stall && !uep->ep.stalled) {
-    // TODO(https://fxbug.dev/585288393): Issue DEPCSTALL to reset the hardware data toggle /
-    // sequence number even when !ep.stalled once UsbPeripheral::SetConfiguration and SetInterface
-    // no longer call EndpointClearStall after functions have already queued RX requests.
-    completer.Reply(zx::ok());
-    return;
-  }
-
-  // Per the Synopsys DWC3 Databook, if a transfer is active or starting on the endpoint, end it
-  // first (returning active requests with ZX_ERR_IO_REFUSED so function drivers can re-queue them)
-  // and wait for DEPENDXFER to finish before issuing DEPSSTALL / DEPCSTALL or completing the EP0
-  // Status stage.
-  if (!IsEndpointIdle(*uep)) {
-    if (uep->server.has_value()) {
-      uep->server->CancelAll(ZX_ERR_IO_REFUSED);
-    }
-    const uint64_t config_gen = uep->configure_generation;
-    WaitForEndpointIdle(*uep, [this, uep, stall, config_gen,
-                               async_completer = completer.ToAsync()](bool idle) mutable {
-      if (!idle || !power_on_ || disconnect_in_flight_ || uep->configure_generation != config_gen) {
-        async_completer.Reply(zx::error(ZX_ERR_IO_NOT_PRESENT));
-        return;
-      }
-      // When stalling (`stall`), setting `ep.stalled = true` inside NotifyEndpointIdle() guarantees
-      // UserEpQueueNext() will not start a new transfer while stalled. When clearing (`!stall`),
-      // HandleEpTransferEndedEvent / HandleEpTransferCompleteEvent invokes UserEpQueueNext() after
-      // all NotifyEndpointIdle() callbacks complete so subsequent callbacks still observe kIdle.
-      if (zx_status_t status = ApplyEndpointStall(uep->ep, stall); status != ZX_OK) {
-        async_completer.Reply(zx::error(status));
-        return;
-      }
-      async_completer.Reply(zx::ok());
-    });
-    return;
-  }
-
-  if (zx_status_t status = ApplyEndpointStall(uep->ep, stall); status != ZX_OK) {
-    completer.Reply(zx::error(status));
-    return;
-  }
-  if (!stall) {
-    UserEpQueueNext(*uep);
-  }
-  completer.Reply(zx::ok());
 }
 
 void Dwc3::EndpointSetStall(EndpointSetStallRequest& request,
                             EndpointSetStallCompleter::Sync& completer) {
   TRACE_DURATION("dwc3", "Dwc3::EndpointSetStall");
-  SetOrClearEndpointStall(request.ep_address(), /*stall=*/true, completer);
+  zx::result<UserEndpoint*> uep_res = ValidateEnabledUserEndpoint(request.ep_address());
+  if (uep_res.is_error()) {
+    completer.Reply(zx::error(uep_res.error_value()));
+    return;
+  }
+  UserEndpoint* const uep = *uep_res;
+
+  // Per the Synopsys DWC3 Databook and the UsbDci contract, DEPSSTALL takes effect
+  // immediately without ending active transfers: in-flight TRBs remain held while stalled and new
+  // QueueRequests calls park in queued_reqs until EndpointClearStall. UsbDci does not distinguish
+  // host SET_FEATURE(ENDPOINT_HALT) from function-initiated UsbFunction::EndpointSetStall, so busy
+  // endpoints are stalled immediately for both; function drivers that must flush in-flight
+  // transfers before halting wait for completion before calling EndpointSetStall. Snapshot the
+  // current queued_reqs watermark so pre-halt requests still sitting in queued_reqs (e.g., before
+  // first XferNotReady, on single-transfer/Interrupt endpoints, during kStartingOngoing, or when
+  // the TRB FIFO is full) are moved to halted_reqs and aborted on EndpointClearStall, while
+  // requests queued after EndpointSetStall stay parked. Only wait when a transfer end (DEPENDXFER)
+  // or stale-start drain is already in flight on this endpoint (such as a pipelined
+  // EndpointClearStall -> EndpointSetStall) so DEPSSTALL runs in issue order after the prior
+  // operation finishes.
+  const uint64_t halt_seq = uep->server.has_value() ? uep->server->next_queued_seq : 0;
+  auto finish_set_stall = [this, uep, halt_seq]() -> zx_status_t {
+    const bool was_stalled = uep->ep.stalled;
+    if (zx_status_t status = ApplyEndpointStall(uep->ep, /*stall=*/true); status != ZX_OK) {
+      return status;
+    }
+    if (!was_stalled && uep->server.has_value()) {
+      uep->server->HoldPreHaltRequests(halt_seq);
+    }
+    return ZX_OK;
+  };
+  const bool cancel_or_drain_in_flight =
+      !IsEndpointIdle(*uep) && (uep->ep.transfer_state == Endpoint::TransferState::kCanceling ||
+                                uep->ep.transfer_state == Endpoint::TransferState::kPendingCancel ||
+                                uep->ep.stale_starts_to_end > 0);
+  if (cancel_or_drain_in_flight) {
+    const uint64_t config_gen = uep->configure_generation;
+    WaitForEndpointIdle(*uep, [this, uep, config_gen, finish_set_stall,
+                               async_completer = completer.ToAsync()](bool idle) mutable {
+      if (!idle || !power_on_ || disconnect_in_flight_ || uep->configure_generation != config_gen) {
+        async_completer.Reply(zx::error(ZX_ERR_IO_NOT_PRESENT));
+        return;
+      }
+      // Setting ep.stalled = true inside NotifyEndpointIdle() guarantees UserEpQueueNext() will
+      // not start a new transfer once all on_idle_callbacks complete.
+      async_completer.Reply(zx::make_result(finish_set_stall()));
+    });
+    return;
+  }
+
+  completer.Reply(zx::make_result(finish_set_stall()));
 }
 
 void Dwc3::EndpointClearStall(EndpointClearStallRequest& request,
                               EndpointClearStallCompleter::Sync& completer) {
   TRACE_DURATION("dwc3", "Dwc3::EndpointClearStall");
-  SetOrClearEndpointStall(request.ep_address(), /*stall=*/false, completer);
+  zx::result<UserEndpoint*> uep_res = ValidateEnabledUserEndpoint(request.ep_address());
+  if (uep_res.is_error()) {
+    completer.Reply(zx::error(uep_res.error_value()));
+    return;
+  }
+  UserEndpoint* const uep = *uep_res;
+
+  // Per USB 2.0 §9.4.5 and the Synopsys DWC3 Databook, always issue DEPCSTALL (even when
+  // !ep.stalled) to reset the hardware data toggle / sequence number to 0. If a transfer is active
+  // or starting on the endpoint, end only the active hardware transfer (completing active_reqs
+  // with ZX_ERR_IO_REFUSED while preserving requests parked in queued_reqs) and wait for
+  // DEPENDXFER to finish before issuing DEPCSTALL and completing any held pre-halt queued
+  // requests (halted_reqs).
+  auto finish_clear_stall = [this, uep]() -> zx_status_t {
+    if (uep->ep.dma_quiesce_uncertain) {
+      fdf::warn(
+          "Dwc3::EndpointClearStall ep {}: skipping DEPCSTALL because DMA quiescence is uncertain",
+          uep->ep.ep_num);
+      return ZX_ERR_IO;
+    }
+    if (zx_status_t status = ApplyEndpointStall(uep->ep, /*stall=*/false); status != ZX_OK) {
+      return status;
+    }
+    if (uep->server.has_value()) {
+      uep->server->AbortPreHaltRequests(ZX_ERR_IO_REFUSED);
+    }
+    return ZX_OK;
+  };
+  if (!IsEndpointIdle(*uep)) {
+    if (uep->server.has_value()) {
+      uep->server->CancelActive(ZX_ERR_IO_REFUSED);
+    }
+    const uint64_t config_gen = uep->configure_generation;
+    WaitForEndpointIdle(*uep, [this, uep, config_gen, finish_clear_stall,
+                               async_completer = completer.ToAsync()](bool idle) mutable {
+      if (!idle || !power_on_ || disconnect_in_flight_ || uep->configure_generation != config_gen) {
+        async_completer.Reply(zx::error(ZX_ERR_IO_NOT_PRESENT));
+        return;
+      }
+      // FinishCancelledTransfer / HandleEpTransferCompleteEvent / HandleEpTransferStartedEvent
+      // invokes UserEpQueueNext() after all NotifyEndpointIdle() callbacks complete so subsequent
+      // callbacks (such as a pipelined EndpointSetStall) still observe kIdle.
+      async_completer.Reply(zx::make_result(finish_clear_stall()));
+    });
+    return;
+  }
+
+  const zx_status_t status = finish_clear_stall();
+  if (status == ZX_OK) {
+    UserEpQueueNext(*uep);
+  }
+  completer.Reply(zx::make_result(status));
 }
 
 void Dwc3::CancelAll(CancelAllRequest& request, CancelAllCompleter::Sync& completer) {
@@ -2112,7 +2180,7 @@ void Dwc3::EpServer::QueueRequests(QueueRequestsRequest& request,
       }
     }
 
-    queued_reqs.emplace(std::move(freq));
+    queued_reqs.push(QueuedRequest{.request = std::move(freq), .seq = next_queued_seq++});
   }
 
   if (rejected) {
@@ -2136,11 +2204,14 @@ void Dwc3::EpServer::CancelAll(CancelAllCompleter::Sync& completer) {
 void Dwc3::EpReset(Endpoint& ep) {
   TRACE_DURATION("dwc3", "Dwc3::EpReset", "ep_num", ep.ep_num);
   if (power_on_) {
-    EpSetStall(ep, false);
     EpSetConfig(ep, false);
+    if (ep.ep_num <= kEp0In || disconnect_in_flight_ || !ep.HasTransferDrainInFlight()) {
+      ep.ClearStallState();
+    }
+  } else {
+    ep.ClearStallState();
   }
   ep.enabled = false;
-  ep.stalled = false;
   ep.got_not_ready = false;
 }
 
@@ -2179,8 +2250,8 @@ void Dwc3::Ep0ResetToSetup() {
   ep0_.cur_speed = fdescriptor::wire::UsbSpeed::kUndefined;
   ep0_.test_mode = 0;
   // DWC3 hardware clears control endpoint stalls automatically on bus reset / next SETUP.
-  ep0_.out.stalled = false;
-  ep0_.in.stalled = false;
+  ep0_.out.ClearStallState();
+  ep0_.in.ClearStallState();
   ep0_.out.got_not_ready = false;
   ep0_.in.got_not_ready = false;
 

@@ -15,6 +15,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -23,6 +25,7 @@
 #include <gtest/gtest.h>
 #include <linux/magic.h>
 
+#include "src/lib/files/file.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 #include "third_party/android/platform/bionic/libc/kernel/uapi/linux/dma-buf.h"
@@ -277,6 +280,61 @@ TEST_F(DmaHeapTest, SetNameValidatesName) {
   EXPECT_THAT(ioctl(buf.get(), DMA_BUF_SET_NAME_B, long_name.c_str()),
               SyscallFailsWithErrno(EINVAL));
   EXPECT_THAT(ioctl(buf.get(), DMA_BUF_SET_NAME_B, nullptr), SyscallFailsWithErrno(EFAULT));
+}
+
+// Returns the value of `key` in `/proc/self/fdinfo/<fd>`, or nullopt if absent.
+std::optional<std::string> FdInfoValue(int fd, std::string_view key) {
+  std::string info;
+  if (!files::ReadFileToString("/proc/self/fdinfo/" + std::to_string(fd), &info)) {
+    ADD_FAILURE() << "failed to read fdinfo for fd " << fd;
+    return std::nullopt;
+  }
+  const std::string prefix = std::string(key) + ":\t";
+  std::istringstream lines(info);
+  for (std::string line; std::getline(lines, line);) {
+    if (line.starts_with(prefix)) {
+      return line.substr(prefix.size());
+    }
+  }
+  return std::nullopt;
+}
+
+TEST_F(DmaHeapTest, FdInfoReportsBufferDetails) {
+  fbl::unique_fd buf = AllocBuffer(100, O_RDWR | O_CLOEXEC);
+  ASSERT_TRUE(buf.is_valid());
+  EXPECT_EQ(FdInfoValue(buf.get(), "size"), std::to_string(page_size()));
+  EXPECT_EQ(FdInfoValue(buf.get(), "exp_name"), "system");
+  EXPECT_EQ(FdInfoValue(buf.get(), "name"), std::nullopt);
+
+  ASSERT_THAT(ioctl(buf.get(), DMA_BUF_SET_NAME_B, "cam_buf"), SyscallSucceeds());
+  EXPECT_EQ(FdInfoValue(buf.get(), "name"), "cam_buf");
+  // A failed rename keeps the previous name.
+  const std::string long_name(DMA_BUF_NAME_LEN, 'x');
+  ASSERT_THAT(ioctl(buf.get(), DMA_BUF_SET_NAME_B, long_name.c_str()),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_EQ(FdInfoValue(buf.get(), "name"), "cam_buf");
+  ASSERT_THAT(ioctl(buf.get(), DMA_BUF_SET_NAME_B, ""), SyscallSucceeds());
+  EXPECT_EQ(FdInfoValue(buf.get(), "name"), "");
+}
+
+TEST_F(DmaHeapTest, FdInfoCountTracksDescriptorsAndMappings) {
+  fbl::unique_fd buf = AllocBuffer(page_size(), O_RDWR | O_CLOEXEC);
+  ASSERT_TRUE(buf.is_valid());
+  // Only the descriptor: the reference held while the kernel shows fdinfo is left out.
+  EXPECT_EQ(FdInfoValue(buf.get(), "count"), "1");
+
+  fbl::unique_fd dup_fd(dup(buf.get()));
+  ASSERT_TRUE(dup_fd.is_valid());
+  EXPECT_EQ(FdInfoValue(buf.get(), "count"), "2");
+  dup_fd.reset();
+  EXPECT_EQ(FdInfoValue(buf.get(), "count"), "1");
+
+  {
+    auto mapping = Map(buf, page_size(), PROT_READ);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    EXPECT_EQ(FdInfoValue(buf.get(), "count"), "2");
+  }
+  EXPECT_EQ(FdInfoValue(buf.get(), "count"), "1");
 }
 
 }  // namespace

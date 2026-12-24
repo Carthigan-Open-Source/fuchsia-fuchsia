@@ -269,7 +269,9 @@ void DisplayCompositor::RetirePendingConfigsForDisplay(
     // frame-presented callbacks cannot steal flow attachment from subsequent entries in a
     // coalesced latch.
     for (auto it = pending_apply_configs_.begin(); it != retire_end; ++it) {
-      TRACE_FLOW_END("gfx", "render_frame_to_vsync", it->trace_flow_id);
+      if (it->trace_flow_id) {
+        TRACE_FLOW_END("gfx", "render_frame_to_vsync", it->trace_flow_id);
+      }
     }
   }
   for (auto it = pending_apply_configs_.begin(); it != retire_end; ++it) {
@@ -622,8 +624,10 @@ DisplayCompositor::RenderFrameResult DisplayCompositor::RenderFrame(
   }
   last_frame_number_ = frame_number;
 
-  const uint64_t trace_flow_id = TRACE_NONCE();
-  TRACE_FLOW_BEGIN("gfx", "render_frame_to_vsync", trace_flow_id);
+  const uint64_t trace_flow_id = TRACE_CATEGORY_ENABLED("gfx") ? TRACE_NONCE() : 0;
+  if (trace_flow_id) {
+    TRACE_FLOW_BEGIN("gfx", "render_frame_to_vsync", trace_flow_id);
+  }
 
   // Drop layers whose image was released by `ReleaseImageImmediately2()` before choosing between
   // direct-to-display and GPU composition so a released image neither forces GPU fallback nor
@@ -768,7 +772,9 @@ DisplayCompositor::RenderFrameResult DisplayCompositor::RenderFrame(
     TRACE_COUNTER("gfx", "Scenic GPU images", display_id, "count", TA_INT32(0));
   }
 
-  TRACE_FLOW_END("gfx", "render_frame_to_vsync", trace_flow_id);
+  if (trace_flow_id) {
+    TRACE_FLOW_END("gfx", "render_frame_to_vsync", trace_flow_id);
+  }
   TRACE_FLOW_END("gfx", "scenic_frame", frame_number);
   return RenderFrameResult::kFailure;
 }
@@ -1195,7 +1201,9 @@ void DisplayCompositor::RemoveDisplay(display::DisplayId display_id) {
       display_engine_data_map_, [](const auto& entry) { return !entry.second.is_dark; });
   if (!any_active_display) {
     for (const auto& entry : pending_apply_configs_) {
-      TRACE_FLOW_END("gfx", "render_frame_to_vsync", entry.trace_flow_id);
+      if (entry.trace_flow_id) {
+        TRACE_FLOW_END("gfx", "render_frame_to_vsync", entry.trace_flow_id);
+      }
     }
     pending_apply_configs_.clear();
     release_fence_manager_.MarkAllFramesPresented(now);
@@ -1293,7 +1301,9 @@ zx_status_t DisplayCompositor::SetDisplayPowerMode(
   if (all_displays_dark) {
     // All displays are now dark: these configs will never be acknowledged by a vsync.
     for (const auto& entry : pending_apply_configs_) {
-      TRACE_FLOW_END("gfx", "render_frame_to_vsync", entry.trace_flow_id);
+      if (entry.trace_flow_id) {
+        TRACE_FLOW_END("gfx", "render_frame_to_vsync", entry.trace_flow_id);
+      }
     }
     pending_apply_configs_.clear();
   } else {

@@ -27,8 +27,8 @@ use starnix_uapi::file_mode::mode;
 use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
-    SO_DOMAIN, SO_PROTOCOL, SO_RCVTIMEO, SO_SNDTIMEO, SO_TYPE, SOL_SOCKET, errno, error, socklen_t,
-    uapi,
+    SO_DOMAIN, SO_PEERCRED, SO_PROTOCOL, SO_RCVTIMEO, SO_SNDTIMEO, SO_TYPE, SOL_SOCKET, errno,
+    error, gid_t, socklen_t, uapi, ucred, uid_t,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -213,6 +213,11 @@ pub trait SocketOps: Send + Sync + AsAny {
         _optlen: u32,
     ) -> Result<Vec<u8>, Errno> {
         error!(ENOPROTOOPT)
+    }
+
+    /// Returns the `SO_PEERCRED` credentials recorded on this socket, if any.
+    fn peer_cred(&self) -> Option<ucred> {
+        None
     }
 
     /// Implements ioctl.
@@ -541,6 +546,7 @@ impl Socket {
         match (level, optname) {
             (SOL_SOCKET, SO_RCVTIMEO) => self.state.lock().receive_timeout = read_timeval()?,
             (SOL_SOCKET, SO_SNDTIMEO) => self.state.lock().send_timeout = read_timeval()?,
+            (SOL_SOCKET, SO_PEERCRED) => return error!(ENOPROTOOPT),
             _ => self.ops.setsockopt(self, current_task, level, optname, optval)?,
         }
         Ok(())
@@ -562,6 +568,12 @@ impl Socket {
                     domain.to_ne_bytes().to_vec()
                 }
                 SO_PROTOCOL => self.protocol.as_raw().to_ne_bytes().to_vec(),
+                SO_PEERCRED => self
+                    .ops
+                    .peer_cred()
+                    .unwrap_or(ucred { pid: 0, uid: uid_t::MAX, gid: gid_t::MAX })
+                    .as_bytes()
+                    .to_vec(),
                 SO_RCVTIMEO => {
                     let duration = self.receive_timeout().unwrap_or_default();
                     timeval_from_duration(duration).as_bytes().to_vec()

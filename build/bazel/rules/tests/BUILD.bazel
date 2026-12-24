@@ -257,11 +257,13 @@ filegroup(
 
         # FIDL golden file verification and host binding compile checks.
         "//src/devices/tools/fidlgen_banjo/tests/parser:tests",
+        "//tools/fidl/fidlc/testdata:verify_files_exist",
         "//tools/fidl/fidldoc:fidldoc_golden_tests",
         "//tools/fidl/fidlgen_cpp:fidlgen_cpp_golden_tests",
         "//tools/fidl/fidlgen_cpp:goldens",
         "//tools/fidl/fidlgen_hlcpp:fidlgen_hlcpp_golden_tests",
         "//tools/fidl/fidlgen_hlcpp:goldens",
+        "//tools/fidl/fidlgen_python:bindings_example",
         "//tools/fidl/fidlgen_rust:fidlgen_rust_golden_tests",
         "//tools/fidl/fidlgen_rust:goldens",
         "//tools/fidl/fidlgen_rust_next:fidlgen_rust_next_golden_tests",
@@ -270,7 +272,13 @@ filegroup(
         "//tools/fidl/fidlgen_syzkaller:fidlgen_syzkaller_golden_tests",
         "//tools/fidl/gidl:gidl_golden_tests",
         "//tools/fidl/lib/fidlgen/testing:roundtrip_tests",
-    ],
+    ] + select({
+        # fidlgen_python goldens require the linux-x64-only black prebuilt.
+        "//build/bazel/platforms:is_linux_x64": [
+            "//tools/fidl/fidlgen_python:fidlgen_python_golden_tests",
+        ],
+        "//conditions:default": [],
+    }),
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 

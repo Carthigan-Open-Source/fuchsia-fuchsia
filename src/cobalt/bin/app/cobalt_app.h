@@ -31,6 +31,7 @@
 #include "src/cobalt/bin/utils/clock.h"
 #include "src/cobalt/bin/utils/fuchsia_http_client.h"
 #include "src/public/lib/statusor/statusor.h"
+#include "third_party/cobalt/src/logger/logger_interface.h"
 #include "third_party/cobalt/src/public/cobalt_config.h"
 #include "third_party/cobalt/src/public/cobalt_service_interface.h"
 
@@ -100,6 +101,7 @@ class CobaltApp {
       const std::string& version);
 
  private:
+  friend class CobaltAppKeyFetchTelemetryTest;
   friend class CobaltAppTest;
   friend class CreateCobaltConfigTest;
 
@@ -121,6 +123,13 @@ class CobaltApp {
       std::unique_ptr<lib::HTTPClient> http_client, util::SystemClockInterface* encryption_clock,
       DiagnosticsImpl* diagnostics, std::string key_cache_dir, std::string public_keys_url);
 
+  // Creates a cobalt_internal/metrics logger for recording `key_fetch_status`
+  // self-telemetry with internal LoggerCalled tracking paused.
+  // |cobalt_service| must be non-null. Returns nullptr if the registry omits
+  // cobalt_internal/metrics.
+  static std::unique_ptr<logger::LoggerInterface> CreateKeyFetchLogger(
+      CobaltServiceInterface* cobalt_service);
+
   CobaltApp(std::unique_ptr<sys::ComponentContext> context, async_dispatcher_t* dispatcher,
             fidl::InterfaceRequest<fuchsia::process::lifecycle::Lifecycle> lifecycle_handle,
             fit::callback<void()> shutdown, inspect::Node inspect_node,
@@ -130,7 +139,12 @@ class CobaltApp {
             bool start_event_aggregator_worker, bool test_dont_backfill_empty_reports,
             bool watch_for_user_consent,
             std::unique_ptr<util::SystemClockInterface> encryption_clock,
-            std::unique_ptr<KeyFetcher> key_fetcher);
+            std::unique_ptr<KeyFetcher> key_fetcher,
+            std::unique_ptr<logger::LoggerInterface> key_fetch_logger);
+
+  // Logs `status` to `cobalt_internal/metrics` `key_fetch_status`. No-op after
+  // shutdown, when no logger was created, or for `KeyFetchStatus::kUninitialized`.
+  void LogKeyFetchStatus(KeyFetchStatus status);
 
   static encoder::ClientSecret getClientSecret();
 
@@ -145,14 +159,21 @@ class CobaltApp {
   // C++ destroys member variables in reverse declaration order:
   // - validated_clock_ and encryption_clock_ must be declared before cobalt_service_
   //   so they outlive cobalt_service_ and its DynamicEncryptedMessageMaker instances.
-  // - cobalt_service_ owns the DiagnosticsImpl and the DynamicEncryptedMessageMakers
-  //   referenced by key_fetcher_ and its status observer.
+  // - cobalt_service_ owns LocalAggregation, ObservationWriter, SystemData,
+  //   and InternalMetrics referenced by key_fetch_logger_, as well as
+  //   DiagnosticsImpl and the DynamicEncryptedMessageMakers referenced by
+  //   key_fetcher_ and its Inspect observer.
+  // - key_fetch_logger_ must be declared after cobalt_service_ and before
+  //   key_fetcher_ so key_fetcher_ stops invoking its status observers before
+  //   key_fetch_logger_ is destroyed, and key_fetch_logger_ is destroyed before
+  //   cobalt_service_ is torn down.
   // - key_fetcher_ must be declared after cobalt_service_ so key_fetcher_ is destroyed
   //   first, canceling scheduled key updates before cobalt_service_ is torn down.
   // - network_reachability_watcher_ must be declared after key_fetcher_ so
   //   network_reachability_watcher_ is destroyed first, stopping reachability watch
   //   callbacks before key_fetcher_ is torn down.
   std::unique_ptr<CobaltServiceInterface> cobalt_service_;
+  std::unique_ptr<logger::LoggerInterface> key_fetch_logger_;
   std::unique_ptr<KeyFetcher> key_fetcher_;
   std::unique_ptr<NetworkReachabilityWatcher> network_reachability_watcher_;
 

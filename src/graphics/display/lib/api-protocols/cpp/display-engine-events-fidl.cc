@@ -133,6 +133,47 @@ void DisplayEngineEventsFidl::OnDisplayVsync(display::DisplayId display_id,
   }
 }
 
+void DisplayEngineEventsFidl::OnDisplayVsync2(display::DisplayId display_id,
+                                              zx::time_monotonic timestamp) {
+  std::lock_guard lock_guard(fidl_client_mutex_);
+
+  if (!fidl_client_.is_valid()) {
+    fdf::warn("OnDisplayVsync2() emitted with invalid event listener; event dropped");
+    return;
+  }
+
+  // TODO(https://fxbug.dev/430058446): Eliminate the per-call dynamic memory
+  // allocation caused by fdf::Arena creation.
+  fdf::Arena arena(kArenaTag);
+  fidl::OneWayStatus fidl_transport_status =
+      fidl_client_.buffer(arena)->OnDisplayVsync2(display_id.ToFidl(), timestamp);
+  if (!fidl_transport_status.ok()) {
+    fdf::error("FIDL error calling OnDisplayVsync2: {}",
+               fidl_transport_status.error().FormatDescription());
+  }
+}
+
+void DisplayEngineEventsFidl::OnDisplayConfigLatched(display::DisplayId display_id,
+                                                     zx::time_monotonic timestamp,
+                                                     display::DriverConfigStamp config_stamp) {
+  std::lock_guard lock_guard(fidl_client_mutex_);
+
+  if (!fidl_client_.is_valid()) {
+    fdf::warn("OnDisplayConfigLatched() emitted with invalid event listener; event dropped");
+    return;
+  }
+
+  // TODO(https://fxbug.dev/430058446): Eliminate the per-call dynamic memory
+  // allocation caused by fdf::Arena creation.
+  fdf::Arena arena(kArenaTag);
+  fidl::OneWayStatus fidl_transport_status = fidl_client_.buffer(arena)->OnDisplayConfigLatched(
+      display_id.ToFidl(), timestamp, config_stamp.ToFidl());
+  if (!fidl_transport_status.ok()) {
+    fdf::error("FIDL error calling OnDisplayConfigLatched: {}",
+               fidl_transport_status.error().FormatDescription());
+  }
+}
+
 void DisplayEngineEventsFidl::OnCaptureComplete() {
   std::lock_guard lock_guard(fidl_client_mutex_);
 

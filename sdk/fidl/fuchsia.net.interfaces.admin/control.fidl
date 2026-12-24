@@ -175,6 +175,30 @@ type Configuration = table {
                 /// [RFC 4861 Section 6.3.7]: https://datatracker.ietf.org/doc/html/rfc4861#section-6.3.7
                 1: max uint8;
             };
+            /// Controls optimistic duplicate address detection.
+            ///
+            /// If set to true, the interface will perform optimistic duplicate
+            /// address detection as described in [RFC 4429]. This setting is
+            /// only applied to future address assignments; it does not affect
+            /// addresses that are already assigned or currently undergoing
+            /// duplicate address detection. When DAD is disabled (for example,
+            /// [`DadConfiguration.transmits`] is 0), addresses transition
+            /// directly to
+            /// [`fuchsia.net.interfaces/AddressAssignmentState.ASSIGNED`].
+            ///
+            /// During IPv6 source address selection, optimistic addresses are
+            /// treated as deprecated (as described in [RFC 4429 Section 2.1]):
+            /// preferred non-optimistic addresses are chosen ahead of them,
+            /// while optimistic addresses remain usable as a last resort when
+            /// no better non-optimistic source address exists. Neighbor
+            /// Discovery solicitations (NS and RS) and MLD messages avoid
+            /// selecting optimistic addresses as their source address (see
+            /// [RFC 4429 Section 3.2]).
+            ///
+            /// [RFC 4429]: https://datatracker.ietf.org/doc/html/rfc4429
+            /// [RFC 4429 Section 2.1]: https://datatracker.ietf.org/doc/html/rfc4429#section-2.1
+            /// [RFC 4429 Section 3.2]: https://datatracker.ietf.org/doc/html/rfc4429#section-3.2
+            6: optimistic_dad bool;
         };
         /// Controls whether or not IPv6 is enabled on the interface.
         ///

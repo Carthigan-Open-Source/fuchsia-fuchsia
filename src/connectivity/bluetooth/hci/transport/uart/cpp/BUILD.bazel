@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
@@ -40,14 +39,6 @@ fuchsia_structured_config_cpp_elf_lib(
     cm_label = ":uart-dml_manifest",
 )
 
-# Allow dependents to #include transitive public_deps headers without
-# declaring direct dependencies on them.
-# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
-# Includes headers from
-# //sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp_generate, which
-# is not visible to this target.
-# @bazel2gn:raw_attribute:check_includes_strict = false
-# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_library(
     name = "common",
     srcs = ["bt_transport_uart.cc"],
@@ -91,22 +82,10 @@ driver_component(
     name = "bt-transport-uart",
     component_name = "bt-transport-uart",
     dml = ":uart-dml",
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
     deps = [
         ":bt-transport-uart-driver",
         ":bt_transport_uart_bind",
     ],
-)
-
-# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
-# @bazel2gn:skip
-fuchsia_prebuilt_package(
-    name = "uart",
-    archive = "@gn_targets//src/connectivity/bluetooth/hci/transport/uart/cpp:uart",
-    drivers = [
-        "meta/bt-transport-uart.cm",
-    ],
-    visibility = ["//vendor/google:__subpackages__"],
 )
 
 fx_package(
@@ -116,14 +95,13 @@ fx_package(
     package_repository_name = "fuchsia.com",
     visibility = [
         "//bundles/assembly:__subpackages__",
-        "//vendor/google:__subpackages__",
+        "//vendor/google/boards:__subpackages__",
     ],
 )
 
 fx_cc_test_binary(
     name = "tests_executable",
     srcs = ["bt_transport_uart_unittest.cc"],
-    gn_output_name = "bt-transport-uart-tests",
     tags = ["manual"],
     deps = [
         ":bt-transport-uart-config",

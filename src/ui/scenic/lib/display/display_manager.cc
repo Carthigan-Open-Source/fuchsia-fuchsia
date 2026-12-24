@@ -76,7 +76,6 @@ void DisplayManager::BindDefaultDisplayCoordinator(
 
   display_coordinator_listener_ = std::make_shared<display::DisplayCoordinatorListener>(
       std::move(coordinator_listener), fit::bind_member<&DisplayManager::OnDisplaysChanged>(this),
-      fit::bind_member<&DisplayManager::OnLegacyVsync>(this),
       fit::bind_member<&DisplayManager::OnClientOwnershipChange>(this),
       fit::bind_member<&DisplayManager::OnVsync2>(this),
       fit::bind_member<&DisplayManager::OnConfigLatched>(this));
@@ -169,9 +168,9 @@ void DisplayManager::OnDisplaysChanged(fidl::VectorView<WireDisplayInfo> added,
     displays_.emplace(display_id, display);
     UpdateDisplayOwnershipEvent();
 
-    // Opt into split-event mode before anything else can `CommitConfig()` on this channel.
-    // Coordinator processes requests in FIFO order, so no Scenic config stamp can ever be
-    // reported via legacy `OnVsync`.
+    // Hook demand-driven `SetVsyncEnabled` requests and send the initial demand state (`true` for
+    // fixed-rate displays in `kContinuous` mode, `false` for VRR displays in `kOnDemand` mode)
+    // before display callbacks run.
     ConnectVsyncEnabledRequester(*display);
 
     if (display_available_cb_) {
@@ -264,18 +263,6 @@ void DisplayManager::AcknowledgeVsyncIfNeeded(WireDisplayId display_id, WireVsyn
                        << display_id.value << "  cookie=" << cookie.value;
   [[maybe_unused]] fidl::OneWayStatus acknowledge_vsync_result =
       coordinator_proxy_->raw()->AcknowledgeVsync(cookie.value);
-}
-
-void DisplayManager::OnLegacyVsync(WireDisplayId display_id, zx::time_monotonic timestamp,
-                                   WireConfigStamp displayed_config_stamp,
-                                   WireVsyncAckCookie cookie) {
-  // Legacy `OnVsync` can arrive only before the connection's first `SetVsyncEnabled` takes effect,
-  // including when no display is ever attached (for example when `i_can_haz_display_id` filters
-  // out every display). Neither can carry a Scenic stamp. Ignore it, but still ack so the
-  // connection is never throttled.
-  AcknowledgeVsyncIfNeeded(display_id, cookie);
-  TRACE_INSTANT("gfx", "DisplayManager::OnVsync[legacy-ignored]", TRACE_SCOPE_PROCESS, "display_id",
-                display_id.value, "stamp", displayed_config_stamp.value);
 }
 
 void DisplayManager::OnVsync2(WireDisplayId display_id, zx::time_monotonic timestamp,

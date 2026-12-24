@@ -18,6 +18,7 @@
 #include "src/cobalt/bin/app/aggregate_and_upload_impl.h"
 #include "src/cobalt/bin/app/current_channel_provider.h"
 #include "src/cobalt/bin/app/diagnostics_impl.h"
+#include "src/cobalt/bin/app/internal_metrics_registry.cb.h"
 #include "src/cobalt/bin/app/metric_event_logger_factory_impl.h"
 #include "src/cobalt/bin/app/utils.h"
 #include "src/cobalt/bin/utils/fuchsia_http_client.h"
@@ -110,6 +111,26 @@ std::unique_ptr<CobaltRegistry> ReadRegistry(const std::string& global_metrics_r
       << "Unable to parse global metrics registry at: " << global_metrics_registry_path;
 
   return cobalt_registry;
+}
+
+std::optional<cobalt_internal_registry::KeyFetchStatusMetricDimensionResult>
+KeyFetchStatusToMetricDimension(KeyFetchStatus status) {
+  using Result = cobalt_internal_registry::KeyFetchStatusMetricDimensionResult;
+  switch (status) {
+    case KeyFetchStatus::kUninitialized:
+      return std::nullopt;
+    case KeyFetchStatus::kSuccess:
+      return Result::Success;
+    case KeyFetchStatus::kNetworkError:
+      return Result::NetworkError;
+    case KeyFetchStatus::kParseError:
+      return Result::ParseError;
+    case KeyFetchStatus::kInvalidTinkKeyset:
+      return Result::InvalidTinkKeyset;
+    case KeyFetchStatus::kExpiredKey:
+      return Result::ExpiredKey;
+  }
+  return std::nullopt;
 }
 
 }  // namespace
@@ -226,6 +247,23 @@ std::unique_ptr<KeyFetcher> CobaltApp::ConfigureKeyRotation(
   return key_fetcher;
 }
 
+std::unique_ptr<logger::LoggerInterface> CobaltApp::CreateKeyFetchLogger(
+    CobaltServiceInterface* cobalt_service) {
+  FX_CHECK(cobalt_service != nullptr);
+  std::unique_ptr<logger::LoggerInterface> logger = cobalt_service->NewLogger(
+      cobalt_internal_registry::kCustomerId, cobalt_internal_registry::kProjectId);
+  if (logger == nullptr) {
+    FX_LOGS(WARNING) << "Global metrics registry does not include cobalt_internal/metrics; "
+                        "key_fetch_status self-telemetry disabled.";
+    return nullptr;
+  }
+  // Pause internal LoggerCalled tracking on this logger so Cobalt's own
+  // key_fetch_status events do not inflate logger_calls_made_migrated or
+  // core/internal_metrics/logger_calls Inspect counters.
+  logger->PauseInternalLogging();
+  return logger;
+}
+
 lib::statusor::StatusOr<std::unique_ptr<CobaltApp>> CobaltApp::CreateCobaltApp(
     std::unique_ptr<sys::ComponentContext> context, async_dispatcher_t* dispatcher,
     fidl::InterfaceRequest<fuchsia::process::lifecycle::Lifecycle> lifecycle_handle,
@@ -273,12 +311,15 @@ lib::statusor::StatusOr<std::unique_ptr<CobaltApp>> CobaltApp::CreateCobaltApp(
 
   cobalt_service->SetDataCollectionPolicy(configuration_data.GetDataCollectionPolicy());
 
+  std::unique_ptr<logger::LoggerInterface> key_fetch_logger =
+      (key_fetcher != nullptr) ? CreateKeyFetchLogger(cobalt_service.get()) : nullptr;
+
   return std::unique_ptr<CobaltApp>(new CobaltApp(
       std::move(context), dispatcher, std::move(lifecycle_handle), std::move(shutdown),
       std::move(inspect_node), std::move(inspect_config_node), std::move(cobalt_service),
       std::move(validated_clock), start_event_aggregator_worker, test_dont_backfill_empty_reports,
       configuration_data.GetWatchForUserConsent(), std::move(encryption_clock),
-      std::move(key_fetcher)));
+      std::move(key_fetcher), std::move(key_fetch_logger)));
 }
 
 CobaltApp::CobaltApp(
@@ -289,17 +330,25 @@ CobaltApp::CobaltApp(
     std::unique_ptr<FuchsiaSystemClockInterface> validated_clock,
     bool start_event_aggregator_worker, bool test_dont_backfill_empty_reports,
     bool watch_for_user_consent, std::unique_ptr<util::SystemClockInterface> encryption_clock,
-    std::unique_ptr<KeyFetcher> key_fetcher)
+    std::unique_ptr<KeyFetcher> key_fetcher,
+    std::unique_ptr<logger::LoggerInterface> key_fetch_logger)
     : context_(std::move(context)),
       inspect_node_(std::move(inspect_node)),
       inspect_config_node_(std::move(inspect_config_node)),
       encryption_clock_(std::move(encryption_clock)),
       validated_clock_(std::move(validated_clock)),
       cobalt_service_(std::move(cobalt_service)),
+      key_fetch_logger_(std::move(key_fetch_logger)),
       key_fetcher_(std::move(key_fetcher)),
       current_channel_provider_(
           CreateCurrentChannelProvider(dispatcher, inspect_node_.CreateChild("system_data"),
                                        cobalt_service_->system_data()->channel())) {
+  if (key_fetcher_ != nullptr && key_fetch_logger_ != nullptr) {
+    key_fetcher_->AddStatusObserver(
+        [this](KeyFetchStatus status, uint32_t /*consecutive_failures*/,
+               int64_t /*attempt_time_secs*/) { LogKeyFetchStatus(status); });
+  }
+
   validated_clock_->AwaitExternalSource([this, start_event_aggregator_worker]() {
     // Now that the clock is accurate, notify CobaltService and trigger initial key fetch.
     cobalt_service_->SystemClockIsAccurate(std::make_unique<util::SystemClock>(),
@@ -325,7 +374,13 @@ CobaltApp::CobaltApp(
   if (lifecycle_handle.is_valid()) {
     // Bind the ProcessLifecycle service to the provided handle.
     process_lifecycle_impl_ = std::make_unique<ProcessLifecycle>(
-        cobalt_service_.get(), metric_event_logger_factory_impl_.get(), std::move(shutdown),
+        cobalt_service_.get(), metric_event_logger_factory_impl_.get(),
+        [this, shutdown = std::move(shutdown)]() mutable {
+          // Release the internal logger on shutdown so no subsequent KeyFetcher
+          // callback can log after cobalt_service_->ShutDown().
+          key_fetch_logger_.reset();
+          shutdown();
+        },
         std::move(lifecycle_handle), dispatcher);
   }
 
@@ -352,9 +407,28 @@ CobaltApp::CobaltApp(
 
   // Create AggregateAndUpload protocol implementation and start serving it.
   aggregate_and_upload_impl_ = std::make_unique<AggregateAndUploadImpl>(
-      cobalt_service_.get(), metric_event_logger_factory_impl_.get());
+      cobalt_service_.get(), metric_event_logger_factory_impl_.get(),
+      [this] { key_fetch_logger_.reset(); });
   context_->outgoing()->AddPublicService(
       aggregate_and_upload_bindings_.GetHandler(aggregate_and_upload_impl_.get()));
+}
+
+void CobaltApp::LogKeyFetchStatus(KeyFetchStatus status) {
+  if (key_fetch_logger_ == nullptr) {
+    return;
+  }
+  const std::optional<cobalt_internal_registry::KeyFetchStatusMetricDimensionResult> result =
+      KeyFetchStatusToMetricDimension(status);
+  if (!result.has_value()) {
+    return;
+  }
+  const Status log_status =
+      key_fetch_logger_->LogOccurrence(cobalt_internal_registry::kKeyFetchStatusMetricId,
+                                       /*count=*/1, {static_cast<uint32_t>(*result)});
+  if (!log_status.ok()) {
+    FX_LOGS(WARNING) << "Failed to log key_fetch_status metric (" << KeyFetchStatusToString(status)
+                     << "): " << log_status;
+  }
 }
 
 ClientSecret CobaltApp::getClientSecret() {

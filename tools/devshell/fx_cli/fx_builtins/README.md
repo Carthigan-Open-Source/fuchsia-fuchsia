@@ -41,6 +41,14 @@ and [`../AGENTS.md`](../AGENTS.md) for package-wide engineering constraints.
     collected-info output, `status`/`enable`/`disable`, and `--log=<file>`.
     Named `metrics_cmd.py` to avoid shadowing sibling `../metrics.py`. Imports
     `.common`, `metadata`, `metrics`.
+-   [`set_cmd.py`](set_cmd.py): Thin `fx set` built-in entrypoint (`run_set`).
+    Lazily imports Layer 0/1 helpers ([`../set_args.py`](../set_args.py),
+    [`../set_prewarm.py`](../set_prewarm.py), [`../set_rbe.py`](../set_rbe.py))
+    and `tools.integration.fint.{common,set_lib}` (plus generated
+    `*_pb2` protos) inside `run_set` after `--help` and host checks so
+    unrelated `fx` commands and `fx set --help` incur zero startup overhead.
+    Handles `--main-pb` two-pass resolution, `--no-change-env`, in-process
+    `use`, and `rbe preflight`.
 -   [`use.py`](use.py): Implements `fx use` (`run_use`), validating and
     switching `.fx-build-dir`, invoking `build/regenerator`, updating symlinks,
     checking default target warnings, and supporting interactive TUI selection.
@@ -58,10 +66,12 @@ and [`../AGENTS.md`](../AGENTS.md) for package-wide engineering constraints.
     `.common`, `metadata`, `registry`.
 -   **Inbound callers**: [`../main.py`](../main.py),
     [`../suggestions.py`](../suggestions.py), `../fx_builtins_test.py`,
-    `../main_test.py`, and `../suggestions_test.py`.
+    `../main_test.py`, `../set_cmd_test.py`, and `../suggestions_test.py`.
 -   **Allowed dependencies**: Submodules may depend on `.common` and Layer 0/1
-    modules (`metadata`, `registry`, `locator`, `builder`, `metrics`), never on
-    Layer 3 modules (`main`, `suggestions`) or sibling built-in submodules.
+    modules (`metadata`, `registry`, `locator`, `builder`, `metrics`,
+    `set_args`, `set_prewarm`, `set_rbe`), plus lazy `tools.integration.fint`
+    imports inside `set_cmd.py`, never on Layer 3 modules (`main`,
+    `suggestions`) or sibling built-in submodules.
 
 ## Component Internals & Concerns
 
@@ -118,6 +128,7 @@ needed.
     fx bazel test --config=host \
       //tools/devshell/fx_cli:fx_builtins_test \
       //tools/devshell/fx_cli:main_test \
+      //tools/devshell/fx_cli:set_cmd_test \
       //tools/devshell/fx_cli:suggestions_test
     ```
 

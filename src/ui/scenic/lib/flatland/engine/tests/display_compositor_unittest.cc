@@ -168,6 +168,7 @@ class FakeFrameScheduler : public scheduling::FrameScheduler {
       zx::duration requested_prediction_span) override {
     return {};
   }
+  void SetSessionSkipsOnFramePresented(scheduling::SessionId session_id) override {}
   void RemoveSession(scheduling::SessionId session_id) override {}
 };
 

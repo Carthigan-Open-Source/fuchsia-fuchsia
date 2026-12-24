@@ -12,7 +12,7 @@ use crate::object_store::object_record::{
     ObjectAttributes, ObjectKey, ObjectKeyData, ObjectKind, ObjectValue, Timestamp,
 };
 use crate::object_store::transaction::{Mutation, Transaction};
-use crate::object_store::{AttributeId, ObjectStore};
+use crate::object_store::{AttributeId, ObjectStore, ReservedId};
 use anyhow::{Context, Error, anyhow, bail};
 use fuchsia_async::{self as fasync};
 use fuchsia_sync::Mutex;
@@ -76,12 +76,21 @@ impl Graveyard {
         store: &ObjectStore,
     ) -> Result<u64, Error> {
         let reserved_object_id = store.get_next_object_id(transaction).await?;
-        let object_id = reserved_object_id.get();
+        Ok(Self::create_with_id(transaction, store, reserved_object_id))
+    }
+
+    /// Creates a graveyard object in `store` with a pre-allocated object ID.
+    pub fn create_with_id(
+        transaction: &mut Transaction<'_>,
+        store: &ObjectStore,
+        reserved_object_id: ReservedId<'_>,
+    ) -> u64 {
+        let object_id = reserved_object_id.release().get();
         let now = Timestamp::now();
         transaction.add(
             store.store_object_id,
             Mutation::insert_object(
-                ObjectKey::object(reserved_object_id.release().get()),
+                ObjectKey::object(object_id),
                 ObjectValue::Object {
                     kind: ObjectKind::Graveyard,
                     attributes: ObjectAttributes {
@@ -93,7 +102,7 @@ impl Graveyard {
                 },
             ),
         );
-        Ok(object_id)
+        object_id
     }
 
     /// Starts an asynchronous task to reap the graveyard for all entries older than

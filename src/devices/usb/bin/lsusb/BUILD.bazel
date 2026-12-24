@@ -43,7 +43,6 @@ rustc_library(
         "//sdk/rust/zx-status",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
-        "//src/lib/fuchsia-sync",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:argh",
         "//third_party/rust_crates/vendor:futures",
@@ -94,7 +93,6 @@ fx_packaged_binary(
 fx_cc_test_binary(
     name = "lsusb-test-bin",
     srcs = ["test.cc"],
-    gn_output_name = "lsusb-test",
     deps = [
         "//sdk/lib/fdio",
         "//zircon/system/ulib/zx",
@@ -127,6 +125,7 @@ fx_component_manifest(
 fx_test_component(
     name = "lsusb-test_component",
     compiled_manifest = ":lsusb-test_manifest",
+    test_type = "device",
     deps = [
         ":lsusb-test-bin_packaged",
         ":lsusb_packaged",

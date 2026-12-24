@@ -1,0 +1,12 @@
+Name: serde_json
+URL: https://github.com/serde-rs/json
+Version: 1.0.157
+Revision: fb0e0849a5f39efdf2847519d762fd130ec9f290
+Security Critical: yes
+
+License: Apache-2.0, MIT
+License File: LICENSE-APACHE
+License File: LICENSE-MIT
+
+Description:
+  A JSON serialization file format

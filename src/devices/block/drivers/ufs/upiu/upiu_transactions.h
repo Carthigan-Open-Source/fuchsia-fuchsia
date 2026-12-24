@@ -121,6 +121,10 @@ class AbstractUpiu {
   T* GetData() {
     return reinterpret_cast<T*>(data_ptr_);
   }
+  template <typename T = void>
+  const T* GetData() const {
+    return reinterpret_cast<const T*>(data_ptr_);
+  }
   UpiuHeader& GetHeader() {
     ZX_ASSERT(GetData());
     return GetData<Data>()->header;
@@ -296,6 +300,21 @@ class CommandUpiu : public AbstractRequestUpiu<CommandUpiuData, ResponseUpiuData
   explicit CommandUpiu(const CommandUpiuData& data) : AbstractRequestUpiu(data) {}
 
   ~CommandUpiu() override = default;
+
+  DataDirection GetDataDirection() const override {
+    const CommandUpiuData* data = GetData<CommandUpiuData>();
+    ZX_ASSERT(data != nullptr);
+    const bool is_read = data->header_flags_r() != 0;
+    const bool is_write = data->header_flags_w() != 0;
+    ZX_DEBUG_ASSERT(!(is_read && is_write));
+    if (is_read && !is_write) {
+      return DataDirection::kDeviceToHost;
+    }
+    if (is_write && !is_read) {
+      return DataDirection::kHostToDevice;
+    }
+    return DataDirection::kNone;
+  }
 
   void SetExpectedDataTransferLength(uint32_t length) {
     GetData<CommandUpiuData>()->expected_data_transfer_length = htobe32(length);

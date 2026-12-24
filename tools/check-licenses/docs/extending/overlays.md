@@ -41,8 +41,9 @@ instead of duplicating `docs/ontology.md` or `docs/architecture.md`.
     are silently skipped so open-source checkouts without vendor repositories
     assemble cleanly.
 2.  **JSON config union & upsert**: Every `.json` file under an included
-    overlay (except `template.json`, `config.json`, and files inside
-    `patterns/`) is parsed recursively into `ConfigFile`:
+    overlay's `configs/` subtree (excluding `template.json` and `config.json`)
+    is strictly decoded into `ConfigFile` (rejecting unknown JSON fields and
+    trailing tokens; `.json` files outside `configs/` are ignored):
     -   `skips`, `barriers`, `target_extensions`, `copyright_extensions`: merged
         by set union.
     -   `allowed_licenses` and `policy_exceptions`: normalized paths merged by

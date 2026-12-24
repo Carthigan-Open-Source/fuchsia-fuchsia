@@ -27,8 +27,7 @@ var tcpHighperfV6Expectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseN
 	{3, 18}: Pass,
 	{3, 19}: Pass,
 	{3, 20}: Pass,
-	// TODO(https://fxbug.dev/438960357): Use timestamps for RTT/RTO.
-	{3, 21}: Flaky,
+	{3, 21}: Pass,
 	{3, 22}: Pass,
 	{3, 23}: Pass,
 	{3, 24}: Pass,
@@ -36,8 +35,7 @@ var tcpHighperfV6Expectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseN
 	{3, 26}: Pass,
 	{3, 27}: Pass,
 	{3, 28}: Pass,
-	// TODO(https://fxbug.dev/438960357): Use timestamps for RTT/RTO.
-	{3, 29}: Flaky,
+	{3, 29}: Pass,
 	// This test is incompatible with Netstack3's quick ack implementation to
 	// accelerate slow start. See https://fxbug.dev/450061853.
 	{3, 30}: Fail,

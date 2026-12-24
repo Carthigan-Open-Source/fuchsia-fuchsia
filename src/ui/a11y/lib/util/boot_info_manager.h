@@ -5,7 +5,7 @@
 #ifndef SRC_UI_A11Y_LIB_UTIL_BOOT_INFO_MANAGER_H_
 #define SRC_UI_A11Y_LIB_UTIL_BOOT_INFO_MANAGER_H_
 
-#include <fuchsia/feedback/cpp/fidl.h>
+#include <fidl/fuchsia.feedback/cpp/fidl.h>
 #include <lib/sys/cpp/component_context.h>
 
 namespace a11y {
@@ -22,7 +22,7 @@ class BootInfoManager {
   virtual bool LastRebootWasUserInitiated();
 
  private:
-  fuchsia::feedback::LastRebootInfoProviderSyncPtr last_reboot_info_provider_;
+  fidl::SyncClient<fuchsia_feedback::LastRebootInfoProvider> last_reboot_info_provider_;
 };
 
 }  // namespace a11y

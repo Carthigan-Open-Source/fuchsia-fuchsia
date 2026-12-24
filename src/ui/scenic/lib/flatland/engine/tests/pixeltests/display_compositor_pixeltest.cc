@@ -61,6 +61,10 @@ namespace test {
 
 namespace {
 
+// The amlogic capture IP block can sometimes be flaky.
+// If the captured and expected images do not match, retry a single time.
+constexpr int kNumCaptureTries = 2;
+
 // Configures the geometric range and offset of the captured image against the
 // golden image.
 //
@@ -972,11 +976,7 @@ VK_TEST_P(DisplayCompositorParameterizedPixelTest, FullscreenRectangleTest) {
                                   [](const scheduling::Timestamps&) {});
 
   bool images_are_same = [&]() -> bool {
-    // The amlogic capture IP block can sometimes be flaky.
-    // If the images aren't the same, retry a single time.
-    static constexpr int kNumTries = 2;
-
-    for (int i = 0; i < kNumTries; i++) {
+    for (int i = 0; i < kNumCaptureTries; i++) {
       // Grab the capture vmo data.
       std::vector<uint8_t> read_values;
       // We do not release the capture image as it's used in future attempts.
@@ -1939,11 +1939,7 @@ VK_TEST_P(DisplayCompositorParameterizedTest, MultipleParentPixelTest) {
         const uint32_t display_width_including_padding = display_bytes_per_row / 4;
 
         bool images_are_same = [&]() -> bool {
-          // The amlogic capture IP block can sometimes be flaky.
-          // If the images aren't the same, retry a single time.
-          static constexpr int kNumTries = 2;
-
-          for (int i = 0; i < kNumTries; i++) {
+          for (int i = 0; i < kNumCaptureTries; i++) {
             // Grab the capture vmo data.
             std::vector<uint8_t> read_values;
             // We do not release the capture image as it's used in future attempts.
@@ -2582,6 +2578,9 @@ VK_TEST_F(DisplayCompositorPixelTest, PartialDamageMultiBufferTransformedAndSkip
   auto capture_collection = std::move(capture_collection_result.value());
   auto release_capture_collection = fit::defer(
       [this, kCaptureCollectionId] { ReleaseCaptureBufferCollection(kCaptureCollectionId); });
+  auto release_capture_image = fit::defer([&display_compositor, capture_image_id] {
+    display_compositor->GetDisplayCoordinatorForTest()->ReleaseImage(capture_image_id);
+  });
 
   // Use a 256x256 BGRA texture mapped 1:1 with `kRotateCcw90`, with three well-separated 32x32
   // patches (>= 160 px apart so even coarse GPU tile granularity keeps them disjoint):
@@ -2713,6 +2712,30 @@ VK_TEST_F(DisplayCompositorPixelTest, PartialDamageMultiBufferTransformedAndSkip
     return bgra;
   };
 
+  auto capture_and_compare = [&](uint32_t vmo_index) -> bool {
+    bool images_are_same = false;
+    MapHostPointer(
+        render_target_info, vmo_index, HostPointerAccessMode::kReadOnly,
+        [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+          std::vector<uint8_t> read_values;
+          for (int i = 0; i < kNumCaptureTries; ++i) {
+            read_values.clear();
+            CaptureDisplayOutput(*display_compositor->GetDisplayCoordinatorForTest(), capture_info,
+                                 capture_image_id, &read_values,
+                                 /*release_capture_image=*/false);
+            if (HasFatalFailure()) {
+              return;
+            }
+            if (CaptureCompare(read_values, cpp20::span(vmo_host, num_bytes), rt_pixel_format,
+                               display->height_in_px(), display->width_in_px())) {
+              images_are_same = true;
+              return;
+            }
+          }
+        });
+    return images_are_same;
+  };
+
   auto wait_gpu_done = [&]() {
     renderer->WaitIdle();
     ASSERT_TRUE(RunLoopWithTimeoutOrUntil(
@@ -2800,16 +2823,7 @@ VK_TEST_F(DisplayCompositorPixelTest, PartialDamageMultiBufferTransformedAndSkip
     EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/0, 224, 32), kBlueBgra);
     EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/0, 128, 128), kBlueBgra);
 
-    MapHostPointer(
-        render_target_info, /*vmo_index=*/0, HostPointerAccessMode::kReadOnly,
-        [&](const uint8_t* vmo_host, uint32_t num_bytes) {
-          std::vector<uint8_t> read_values;
-          CaptureDisplayOutput(*display_compositor->GetDisplayCoordinatorForTest(), capture_info,
-                               capture_image_id, &read_values,
-                               /*release_capture_image=*/false);
-          EXPECT_TRUE(CaptureCompare(read_values, cpp20::span(vmo_host, num_bytes), rt_pixel_format,
-                                     display->height_in_px(), display->width_in_px()));
-        });
+    EXPECT_TRUE(capture_and_compare(/*vmo_index=*/0));
   }
 
   // Frame 4 (`[{0, 0, 0, 0}]` skip): Rebind to all-magenta texture with no-damage sentinel.
@@ -2840,16 +2854,7 @@ VK_TEST_F(DisplayCompositorPixelTest, PartialDamageMultiBufferTransformedAndSkip
     EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/1, 32, 224), kRedBgra);
     EXPECT_HEX_EQ(read_rt_bgra(/*vmo_index=*/1, 32, 32), kBlueBgra);
 
-    MapHostPointer(
-        render_target_info, /*vmo_index=*/0, HostPointerAccessMode::kReadOnly,
-        [&](const uint8_t* vmo_host, uint32_t num_bytes) {
-          std::vector<uint8_t> read_values;
-          CaptureDisplayOutput(*display_compositor->GetDisplayCoordinatorForTest(), capture_info,
-                               capture_image_id, &read_values,
-                               /*release_capture_image=*/true);
-          EXPECT_TRUE(CaptureCompare(read_values, cpp20::span(vmo_host, num_bytes), rt_pixel_format,
-                                     display->height_in_px(), display->width_in_px()));
-        });
+    EXPECT_TRUE(capture_and_compare(/*vmo_index=*/0));
   }
 }
 

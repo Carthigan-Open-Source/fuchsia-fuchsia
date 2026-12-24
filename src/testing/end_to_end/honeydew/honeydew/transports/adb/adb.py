@@ -19,6 +19,7 @@ import threading
 import time
 import types
 from collections.abc import Callable
+from datetime import timedelta
 from importlib import resources
 from pathlib import Path
 from typing import Literal
@@ -33,6 +34,11 @@ from honeydew.transports.adb.adb_server import (
 from honeydew.transports.adb.adb_server import is_tcp_serial as is_tcp_serial
 from honeydew.transports.ffx import ffx
 from honeydew.utils import common, host_shell
+from honeydew.utils.deadline import (
+    Deadline,
+    deadline_from_timeout,
+    step_timeout,
+)
 
 _ADB_PATH_ENV_VAR = "HONEYDEW_ADB_OVERRIDE"
 
@@ -314,7 +320,8 @@ class _AdbRootContextManager(
     def __enter__(self) -> None:
         with self._adb._root_lock:
             if self._adb._root_ref_count == 0:
-                start_time: float = time.time()
+                deadline = deadline_from_timeout(self._timeout)
+                verify_err: adb_errors.AdbCommandError | None = None
                 # Query the device directly; `_is_root` is only a best-effort
                 # cache and can be stale if adbd restarted without root.
                 try:
@@ -332,13 +339,15 @@ class _AdbRootContextManager(
                         self._adb._device_name,
                         err,
                     )
+                    verify_err = err
                     self._adb._rooted_by_context = True
                 if self._adb._rooted_by_context:
                     self._adb.root(
-                        timeout=self._adb._get_remaining_timeout(
-                            start_time=start_time,
-                            timeout=self._timeout,
-                            operation="use_adb_root",
+                        timeout=self._adb._step_timeout(
+                            deadline,
+                            "use_adb_root",
+                            self._timeout,
+                            cause=verify_err,
                         ),
                         attempts=self._attempts,
                     )
@@ -394,6 +403,8 @@ class Adb(transport.Transport):
             Defaults to "all"; pass "" or "off" to disable ADB server tracing.
 
     Raises:
+        AdbTimeoutError: If `DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS` expires
+            while starting the isolated ADB server.
         NotSupportedError: If ADB transport is not supported on the device.
         AdbInitializationError: If ADB binary is not found or isolated ADB server fails to start.
         AdbConnectionError: If ADB fails to connect to the device.
@@ -447,6 +458,9 @@ class Adb(transport.Transport):
 
             self._adb_binary: str = _get_adb_binary()
 
+            deadline = deadline_from_timeout(
+                DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+            )
             if self._run_isolated_server:
                 try:
                     _LOGGER.info(
@@ -459,20 +473,35 @@ class Adb(transport.Transport):
                         vendor_keys_path=self._vendor_keys_path,
                         adb_trace=self._adb_trace,
                     )
-                    self._adb_server.start()
+                    self._adb_server.start(
+                        timeout=DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+                    )
+                except adb_errors.AdbTimeoutError:
+                    raise
                 except errors.HoneydewError as err:
                     raise adb_errors.AdbInitializationError(
                         f"Failed to start isolated ADB server for {self._device_name}: {err}"
                     ) from err
+                check_timeout = step_timeout(
+                    deadline,
+                    message=(
+                        f"Timed out after "
+                        f"{DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS}s starting "
+                        f"isolated ADB server for {self._device_name}"
+                    ),
+                    exception_type=adb_errors.AdbTimeoutError,
+                )
+            else:
+                check_timeout = DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
 
             # For TCP targets, `check_connection()` invokes `_connect_tcp()`
             # before running `wait-for-device` (both during `__init__` and
             # after device reboots in `on_device_boot()`). Android may still
             # be booting, so only check that ADB connects.
-            self.check_connection(timeout=DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS)
+            self.check_connection(timeout=check_timeout)
             # Cache the remote adbd PID upon initial connection so FFX can kill
             # a wedged adbd out-of-band if ADB later becomes unresponsive.
-            self._cache_adbd_pid()
+            self._cache_adbd_pid(timeout=deadline.remaining_seconds())
             atexit.register(self.close)
         except BaseException:
             self.close()
@@ -549,9 +578,9 @@ class Adb(transport.Transport):
                 `_CACHE_ADBD_PID_TIMEOUT_SECS`). Defaults to
                 `DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS`. If None or positive
                 infinity, no time limit is applied. Must be positive and not
-                NaN. Note that `usb.before_disconnect()`, stopping/starting
-                the host server process, and `usb.after_connect()` are not
-                individually bounded by this timeout.
+                NaN. Note that `usb.before_disconnect()` and
+                `usb.after_connect()` are not individually bounded by this
+                timeout.
 
         Raises:
             ValueError: If `timeout` is NaN or `<= 0`.
@@ -564,7 +593,7 @@ class Adb(transport.Transport):
             UsbError: If re-establishing the device connection fails after
                 the restart.
         """
-        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
+        deadline = deadline_from_timeout(timeout)
         if self._adb_server is None:
             _LOGGER.info(
                 "No isolated ADB server was started for %s during "
@@ -573,24 +602,18 @@ class Adb(transport.Transport):
                 self._device_name,
             )
             return
-        deadline = (
-            None
-            if resolved_timeout is None
-            else time.monotonic() + resolved_timeout
-        )
         _LOGGER.info("Restarting isolated ADB server for %s", self._device_name)
         if self._usb is not None:
             self._usb.before_disconnect()
         self._adb_server.reset_restart_count()
-        self._adb_server.restart()
-        remaining_timeout = (
-            None if deadline is None else deadline - time.monotonic()
-        )
-        if remaining_timeout is not None and remaining_timeout <= 0:
-            raise adb_errors.AdbTimeoutError(
-                f"Timed out after {resolved_timeout}s restarting isolated ADB "
-                f"server for {self._device_name}"
+        self._adb_server.restart(
+            timeout=self._step_timeout(
+                deadline, "Restarting the isolated ADB server", timeout
             )
+        )
+        remaining_timeout = self._step_timeout(
+            deadline, "Restarting the isolated ADB server", timeout
+        )
         # Same as `__init__()`: for TCP targets, `check_connection()` also
         # reconnects over TCP before running `wait-for-device`. A single
         # attempt, since a retry in `run()` would call `_recover_adb_server()`,
@@ -598,8 +621,7 @@ class Adb(transport.Transport):
         self.check_connection(timeout=remaining_timeout, attempts=1)
         # Re-cache the remote adbd PID so FFX can still kill a wedged adbd
         # out-of-band if ADB later becomes unresponsive.
-        pid_timeout = None if deadline is None else deadline - time.monotonic()
-        self._cache_adbd_pid(timeout=pid_timeout)
+        self._cache_adbd_pid(timeout=deadline.remaining_seconds())
         # Re-open the other host transports in case the USB stack was reset.
         # Only done on success so a failure here never masks a restart error.
         if self._usb is not None:
@@ -692,9 +714,8 @@ class Adb(transport.Transport):
         if cmd_timeout <= 0:
             _LOGGER.debug(
                 "Skipping best-effort remote adbd PID cache for %s "
-                "(remaining timeout=%.3fs).",
+                "(no time left).",
                 self._device_name,
-                cmd_timeout,
             )
             return
         try:
@@ -845,47 +866,42 @@ class Adb(transport.Transport):
                 ADB connections.
             adb_errors.AdbConnectionError: If connecting fails or times out.
         """
-        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
+        deadline = deadline_from_timeout(timeout)
         _LOGGER.info(
             "Connecting ADB over TCP to %s (%s)...",
             self._device_name,
             self._serial_number,
         )
         self._last_tcp_connect_error = None
-        deadline = (
-            None
-            if resolved_timeout is None
-            else time.monotonic() + resolved_timeout
-        )
-        probe_timeout = (
-            _DEFAULT_TCP_CONNECT_TIMEOUT_SECS
-            if resolved_timeout is None
-            else min(resolved_timeout, _DEFAULT_TCP_CONNECT_TIMEOUT_SECS)
+        timeout_msg = (
+            f"Timed out after {timeout}s connecting ADB over TCP to "
+            f"{self._device_name} ({self._serial_number})"
         )
         while True:
+            try:
+                probe_timeout = step_timeout(
+                    deadline,
+                    _DEFAULT_TCP_CONNECT_TIMEOUT_SECS,
+                    message=timeout_msg,
+                    exception_type=adb_errors.AdbConnectionError,
+                )
+            except adb_errors.AdbConnectionError:
+                # Out of time: raise below with the last connect error.
+                break
             if self._connect_tcp_once(timeout=probe_timeout):
                 return
-            if deadline is None:
-                time.sleep(poll_interval)
-                continue
-            remaining = deadline - time.monotonic()
-            if remaining <= max(0.0, poll_interval):
+            if deadline.is_due_before(
+                timedelta(seconds=max(0.0, poll_interval))
+            ):
                 break
             time.sleep(poll_interval)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            probe_timeout = min(remaining, _DEFAULT_TCP_CONNECT_TIMEOUT_SECS)
 
         last_err_suffix = (
             f" (last error: {self._last_tcp_connect_error})"
             if self._last_tcp_connect_error
             else ""
         )
-        raise adb_errors.AdbConnectionError(
-            f"Timed out after {resolved_timeout}s connecting ADB over TCP to "
-            f"{self._device_name} ({self._serial_number}){last_err_suffix}"
-        )
+        raise adb_errors.AdbConnectionError(f"{timeout_msg}{last_err_suffix}")
 
     def _reconnect_offline(self) -> None:
         """Runs `adb reconnect offline` to recover an offline ADB connection."""
@@ -940,7 +956,10 @@ class Adb(transport.Transport):
             if self._usb is not None:
                 self._usb.before_disconnect()
             self._restart_adbd()
-            self._adb_server.restart()
+            # Bound server restart until recovery shares the caller's deadline.
+            self._adb_server.restart(
+                timeout=DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+            )
             time.sleep(10)
             if is_tcp_serial(self._serial_number):
                 self._connect_tcp(timeout=_TCP_RECONNECT_TIMEOUT_SECS)
@@ -1058,39 +1077,44 @@ class Adb(transport.Transport):
                 f"ADB transport is not supported on {self._device_name}"
             )
 
-    def _get_remaining_timeout(
+    def _step_timeout(
         self,
-        start_time: float,
+        deadline: Deadline,
+        operation: str,
         timeout: float | None,
-        operation: str | None = None,
+        step_cap: float | None = None,
+        cause: BaseException | None = None,
     ) -> float | None:
-        """Calculates the remaining timeout after an operation.
+        """Returns how long the next step of `operation` may take, in seconds.
 
         Args:
-            start_time: The start time (from `time.time()`) of the operation.
-            timeout: The original total timeout in seconds, or None.
-            operation: Name of the operation being performed.
+            deadline: Deadline of the operation, from `deadline_from_timeout()`.
+            operation: Name of the operation, for the error message.
+            timeout: The operation's configured timeout, for the error message.
+            step_cap: Optional limit in seconds for this step alone.
+            cause: Error that led to this step (e.g. before a retry), chained
+                to the timeout error.
 
         Returns:
-            The remaining timeout in seconds, or None if `timeout` is None.
+            A positive number of seconds, or None if there is no limit.
 
         Raises:
-            AdbTimeoutError: If the timeout has already expired.
+            AdbTimeoutError: If no time is left.
         """
-        if timeout is None:
-            return None
-        if math.isnan(timeout):
-            raise ValueError(f"timeout must not be NaN, got {timeout}")
-        if math.isinf(timeout) and timeout > 0:
-            return None
-        elapsed: float = time.time() - start_time
-        remaining_timeout: float = timeout - elapsed
-        if remaining_timeout <= 0:
-            op_desc = f" during '{operation}'" if operation else ""
-            raise adb_errors.AdbTimeoutError(
-                f"Timed out after {timeout}s{op_desc} on {self._device_name}"
+        try:
+            return step_timeout(
+                deadline,
+                step_cap,
+                message=(
+                    f"{operation} on {self._device_name} timed out after "
+                    f"{timeout}s"
+                ),
+                exception_type=adb_errors.AdbTimeoutError,
             )
-        return remaining_timeout
+        except adb_errors.AdbTimeoutError as err:
+            if cause is None:
+                raise
+            raise err from cause
 
     def _get_device_state_from_adb_devices(self, devices_output: str) -> str:
         """Returns this device's state from `adb devices -l` output.
@@ -1233,7 +1257,7 @@ class Adb(transport.Transport):
             AdbUnauthorizedError: If the device is unauthorized for ADB connections.
             AdbConnectionError: If ADB fails to connect to the device.
         """
-        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
+        deadline = deadline_from_timeout(timeout)
         # When called from inside `_recover_adb_server()` (via
         # `self._usb.after_connect()` -> `health_check()` -> `check_connection()`),
         # force a single attempt so a failed `wait-for-device` does not
@@ -1247,17 +1271,14 @@ class Adb(transport.Transport):
                 "Checking ADB connection from host to %s...",
                 self._device_name,
             )
-            start_time: float = time.time()
-            remaining_timeout: float | None = resolved_timeout
+            remaining_timeout: float | None = timeout
             # Establish or re-establish the TCP ADB connection before running
             # `wait-for-device` (needed both during `__init__` and after a
             # device reboot in `on_device_boot()`, which drops the TCP socket).
             if is_tcp_serial(self._serial_number):
                 self._connect_tcp(timeout=remaining_timeout)
-                remaining_timeout = self._get_remaining_timeout(
-                    start_time=start_time,
-                    timeout=resolved_timeout,
-                    operation="connect_tcp",
+                remaining_timeout = self._step_timeout(
+                    deadline, "connect_tcp", timeout
                 )
             # Host `adb devices -l` is logged below for any failure, so don't
             # also log it from `run()`.
@@ -1351,13 +1372,8 @@ class Adb(transport.Transport):
             AdbConnectionError: If ADB fails to connect to the device.
             AdbTimeoutError: If Android is not ready within `timeout`.
         """
-        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
-        deadline: float | None = (
-            None
-            if resolved_timeout is None
-            else time.monotonic() + resolved_timeout
-        )
-        self._wait_for_device(timeout=resolved_timeout, attempts=attempts)
+        deadline = deadline_from_timeout(timeout)
+        self._wait_for_device(timeout=timeout, attempts=attempts)
 
         steps: tuple[tuple[str, Callable[..., bool]], ...] = (
             ("sys.boot_completed != '1'", self._is_boot_completed),
@@ -1367,28 +1383,24 @@ class Adb(transport.Transport):
         self._last_ready_error = None
         for step_desc, state_fn in steps:
             while True:
-                remaining = (
-                    None if deadline is None else deadline - time.monotonic()
-                )
-                if remaining is not None and remaining <= 0:
+                try:
+                    cmd_timeout = self._step_timeout(
+                        deadline,
+                        "Waiting for Android to be ready",
+                        timeout,
+                        _ANDROID_READY_CMD_TIMEOUT_SECS,
+                    )
+                except adb_errors.AdbTimeoutError:
                     raise self._android_ready_not_ready_error(
-                        resolved_timeout, step_desc, self._last_ready_error
+                        timeout, step_desc, self._last_ready_error
                     ) from self._last_ready_error
-                cmd_timeout = (
-                    _ANDROID_READY_CMD_TIMEOUT_SECS
-                    if remaining is None
-                    else min(_ANDROID_READY_CMD_TIMEOUT_SECS, remaining)
-                )
                 self._last_ready_error = None
                 if state_fn(timeout=cmd_timeout):
                     self._last_ready_error = None
                     break
-                if (
-                    deadline is not None
-                    and time.monotonic() + poll_interval >= deadline
-                ):
+                if deadline.is_due_before(timedelta(seconds=poll_interval)):
                     raise self._android_ready_not_ready_error(
-                        resolved_timeout, step_desc, self._last_ready_error
+                        timeout, step_desc, self._last_ready_error
                     ) from self._last_ready_error
                 time.sleep(poll_interval)
 
@@ -1444,7 +1456,7 @@ class Adb(transport.Transport):
             adb_errors.AdbUnauthorizedError: If the device is unauthorized for
                 ADB connections.
         """
-        start_time: float = time.monotonic()
+        deadline = deadline_from_timeout(timeout)
         try:
             if (
                 self.getprop(
@@ -1455,8 +1467,10 @@ class Adb(transport.Transport):
                 == "true"
             ):
                 return True
-            remaining: float = timeout - (time.monotonic() - start_time)
-            if remaining <= 0:
+            # Read the clock once so an expiry here returns False instead of
+            # raising a timeout error.
+            remaining = deadline.remaining_seconds()
+            if remaining is not None and remaining <= 0:
                 return False
             out: str = self.run(
                 ["shell", "dumpsys", "user"],
@@ -1728,7 +1742,7 @@ class Adb(transport.Transport):
             AdbTimeoutError: If the check times out.
         """
         cmd = ["shell", "id", "-u"]
-        start_time: float = time.time()
+        deadline = deadline_from_timeout(timeout)
         try:
             self._is_root = _parse_is_root_uid(
                 self._device_name,
@@ -1746,10 +1760,8 @@ class Adb(transport.Transport):
                 self._device_name,
                 err,
             )
-            remaining_timeout = self._get_remaining_timeout(
-                start_time=start_time,
-                timeout=timeout,
-                operation="verify_root",
+            remaining_timeout = self._step_timeout(
+                deadline, "verify_root", timeout, cause=err
             )
             if (
                 remaining_timeout is not None
@@ -1762,10 +1774,8 @@ class Adb(transport.Transport):
                 self._device_name,
                 self.run(
                     cmd,
-                    timeout=self._get_remaining_timeout(
-                        start_time=start_time,
-                        timeout=timeout,
-                        operation="verify_root",
+                    timeout=self._step_timeout(
+                        deadline, "verify_root", timeout, cause=err
                     ),
                     attempts=1,
                 ),
@@ -1778,7 +1788,7 @@ class Adb(transport.Transport):
     def _run_root_or_unroot(
         self,
         action: Literal["root", "unroot"],
-        start_time: float,
+        deadline: Deadline,
         timeout: float | None,
         attempts: int,
     ) -> str:
@@ -1793,8 +1803,9 @@ class Adb(transport.Transport):
 
         Args:
             action: "root" or "unroot".
-            start_time: The start time (from `time.time()`) of the caller.
-            timeout: The caller's total timeout in seconds, or None.
+            deadline: The caller's deadline.
+            timeout: The caller's total timeout in seconds, or None, for error
+                messages.
             attempts: Maximum number of times to run the command.
 
         Returns:
@@ -1809,25 +1820,25 @@ class Adb(transport.Transport):
         attempts = max(1, attempts)
         attempt = 1
         retry_delay = _ROOT_CMD_INITIAL_RETRY_DELAY_SECS
+        last_err: Exception | None = None
         while True:
-            attempt_timeout = self._get_remaining_timeout(
-                start_time=start_time, timeout=timeout, operation=action
+            # Chain the previous attempt's error if the retry sleep used up the
+            # time left.
+            attempt_timeout = self._step_timeout(
+                deadline,
+                action,
+                timeout,
+                _ROOT_CMD_ATTEMPT_TIMEOUT_SECS,
+                cause=last_err,
             )
-            if (
-                attempt_timeout is None
-                or attempt_timeout > _ROOT_CMD_ATTEMPT_TIMEOUT_SECS
-            ):
-                attempt_timeout = _ROOT_CMD_ATTEMPT_TIMEOUT_SECS
             try:
-                run_timeout: float | None = attempt_timeout
+                run_timeout = attempt_timeout
                 if attempt > 1 and is_tcp_serial(self._serial_number):
                     # The reconnect and the command share one attempt's budget.
-                    attempt_start_time = time.time()
+                    attempt_deadline = deadline_from_timeout(attempt_timeout)
                     self._connect_tcp(timeout=attempt_timeout)
-                    run_timeout = self._get_remaining_timeout(
-                        start_time=attempt_start_time,
-                        timeout=attempt_timeout,
-                        operation=action,
+                    run_timeout = self._step_timeout(
+                        attempt_deadline, action, attempt_timeout
                     )
                 output = self.run(
                     [action], timeout=run_timeout, attempts=1
@@ -1842,8 +1853,9 @@ class Adb(transport.Transport):
             ) as err:
                 if attempt >= attempts:
                     raise
-                remaining_timeout = self._get_remaining_timeout(
-                    start_time=start_time, timeout=timeout, operation=action
+                last_err = err
+                remaining_timeout = self._step_timeout(
+                    deadline, action, timeout, cause=err
                 )
                 if (
                     remaining_timeout is not None
@@ -1870,18 +1882,14 @@ class Adb(transport.Transport):
             # reports "already connected"; the host ADB server then reconnects
             # on its own once adbd is back.
             self._connect_tcp(
-                timeout=self._get_remaining_timeout(
-                    start_time=start_time, timeout=timeout, operation=action
-                )
+                timeout=self._step_timeout(deadline, action, timeout)
             )
         # Wait once with the whole remaining timeout: `wait-for-device` already
         # blocks until the device is back, and a retry would make `run()` call
         # `_recover_adb_server()`, which kills the restarting adbd.
         self.run(
             ["wait-for-device"],
-            timeout=self._get_remaining_timeout(
-                start_time=start_time, timeout=timeout, operation=action
-            ),
+            timeout=self._step_timeout(deadline, action, timeout),
             attempts=1,
             log_devices_on_failure=True,
         )
@@ -1915,9 +1923,8 @@ class Adb(transport.Transport):
                 root afterwards (e.g. on a production build).
             AdbConnectionError: If reconnecting to a TCP target fails.
         """
-        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
+        deadline = deadline_from_timeout(timeout)
         _LOGGER.info("Enabling root-privileges on %s.", self._device_name)
-        start_time: float = time.time()
         # `adb root` restarts the on-device adbd, which closes its FunctionFS
         # endpoints and makes the device re-enumerate on the host. Notify the
         # USB affordance so FFX treats the drop as intentional.
@@ -1925,31 +1932,20 @@ class Adb(transport.Transport):
             self._usb.before_disconnect()
         root_output = self._run_root_or_unroot(
             "root",
-            start_time=start_time,
-            timeout=resolved_timeout,
+            deadline=deadline,
+            timeout=timeout,
             attempts=self._attempts if attempts is None else attempts,
         )
         # `adb root` can exit successfully without granting root (e.g. "adbd
         # cannot run as root in production builds"), so check the device.
         if not self.verify_root(
-            timeout=self._get_remaining_timeout(
-                start_time=start_time,
-                timeout=resolved_timeout,
-                operation="root",
-            )
+            timeout=self._step_timeout(deadline, "root", timeout)
         ):
             reason = "adbd is still not root although the build is debuggable"
             try:
-                check_timeout = self._get_remaining_timeout(
-                    start_time=start_time,
-                    timeout=resolved_timeout,
-                    operation="root",
+                check_timeout = self._step_timeout(
+                    deadline, "root", timeout, _ROOT_CHECK_TIMEOUT_SECS
                 )
-                if (
-                    check_timeout is None
-                    or check_timeout > _ROOT_CHECK_TIMEOUT_SECS
-                ):
-                    check_timeout = _ROOT_CHECK_TIMEOUT_SECS
                 if not self.is_rootable(timeout=check_timeout):
                     reason = (
                         "`ro.debuggable` is not 1 (e.g. a production build)"
@@ -1966,12 +1962,7 @@ class Adb(transport.Transport):
         # `adb root` terminates the running adbd process and spawns a new adbd
         # process as root (UID 0) with a new PID; update the cached PID.
         self._cached_adbd_pid = None
-        pid_timeout = (
-            None
-            if resolved_timeout is None
-            else resolved_timeout - (time.time() - start_time)
-        )
-        self._cache_adbd_pid(timeout=pid_timeout)
+        self._cache_adbd_pid(timeout=deadline.remaining_seconds())
         # Re-open the other host transports on the re-enumerated device. Only
         # done on success so a failure here never masks the `adb root` error.
         if self._usb is not None:
@@ -2005,9 +1996,8 @@ class Adb(transport.Transport):
                 afterwards.
             AdbConnectionError: If reconnecting to a TCP target fails.
         """
-        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
+        deadline = deadline_from_timeout(timeout)
         _LOGGER.info("Disabling root-privileges on %s.", self._device_name)
-        start_time: float = time.time()
         # `adb unroot` restarts the on-device adbd, which closes its FunctionFS
         # endpoints and makes the device re-enumerate on the host. Notify the
         # USB affordance so FFX treats the drop as intentional.
@@ -2015,18 +2005,14 @@ class Adb(transport.Transport):
             self._usb.before_disconnect()
         unroot_output = self._run_root_or_unroot(
             "unroot",
-            start_time=start_time,
-            timeout=resolved_timeout,
+            deadline=deadline,
+            timeout=timeout,
             attempts=self._attempts if attempts is None else attempts,
         )
         # On builds where adbd always runs as root (e.g. `ro.secure=0`),
         # `adb unroot` can exit successfully without dropping it.
         if self.verify_root(
-            timeout=self._get_remaining_timeout(
-                start_time=start_time,
-                timeout=resolved_timeout,
-                operation="unroot",
-            )
+            timeout=self._step_timeout(deadline, "unroot", timeout)
         ):
             raise adb_errors.AdbCommandError(
                 f"`adb unroot` did not make adbd run as the shell user on "
@@ -2038,12 +2024,7 @@ class Adb(transport.Transport):
         # `adb unroot` terminates the running adbd process and spawns a new adbd
         # process as shell (UID 2000) with a new PID; update the cached PID.
         self._cached_adbd_pid = None
-        pid_timeout = (
-            None
-            if resolved_timeout is None
-            else resolved_timeout - (time.time() - start_time)
-        )
-        self._cache_adbd_pid(timeout=pid_timeout)
+        self._cache_adbd_pid(timeout=deadline.remaining_seconds())
         # Re-open the other host transports on the re-enumerated device. Only
         # done on success so a failure here never masks the `adb unroot` error.
         if self._usb is not None:

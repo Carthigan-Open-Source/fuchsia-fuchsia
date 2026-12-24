@@ -1,0 +1,17 @@
+Name: memchr
+URL: https://github.com/BurntSushi/memchr
+Version: 2.8.4
+Revision: 9a179612d1a534ccd33546b9b21b44cc4ab3dfa6
+Security Critical: yes
+
+License: Dual_Unlicense_MIT, MIT, Unlicense
+License File: COPYING
+License File: LICENSE-MIT
+License File: UNLICENSE
+
+Description:
+  Provides extremely fast (uses SIMD on x86_64, aarch64 and wasm32) routines for
+  1, 2 or 3 byte search and single substring search.
+
+  Dual-licensed under Unlicense OR MIT; placed in ask2patch/ per Google's
+  upstream patching policy.

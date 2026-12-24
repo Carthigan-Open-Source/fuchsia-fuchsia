@@ -921,6 +921,9 @@ def _execute_delayed_actions(
             except ValueError as e:
                 raise bazel_action_impl.BazelActionError(str(e)) from e
 
+            # Cache os.path.relpath() across owners in this batch since targets
+            # share most source paths (e.g. ~39k unique across >2M entries).
+            rebased_source_cache: dict[str, str] = {}
             for owner, sources in sources_by_owner.items():
                 # An action succeeded only if Bazel reported every one of its
                 # targets as built. Bazel doesn't report targets that it never
@@ -969,6 +972,7 @@ def _execute_delayed_actions(
                     depfile.add_output(output)
 
                 # And all the sources for the target.
+                rebased_sources: list[str] = []
                 for source in sources:
                     # Don't include our @gn_targets generated BUILD.bazel files as
                     # inputs for the depfile, because they're created on the fly.
@@ -978,7 +982,12 @@ def _execute_delayed_actions(
                         )
                         and source.endswith("BUILD.bazel")
                     ):
-                        depfile.add_input(source)
+                        rebased = rebased_source_cache.get(source)
+                        if rebased is None:
+                            rebased = os.path.relpath(source)
+                            rebased_source_cache[source] = rebased
+                        rebased_sources.append(rebased)
+                depfile.deps.update(rebased_sources)
 
                 # The file listing extra command line targets is written by
                 # `regenerator.py`, so it can't be one of the action's GN

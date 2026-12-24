@@ -34,6 +34,9 @@ class MockFrameScheduler : public FrameScheduler {
       zx::duration requested_prediction_span) override;
 
   // |FrameScheduler|
+  void SetSessionSkipsOnFramePresented(SessionId session_id) override;
+
+  // |FrameScheduler|
   void RemoveSession(SessionId session_id) override;
 
   // Testing only. Used for mock method callbacks.
@@ -44,6 +47,7 @@ class MockFrameScheduler : public FrameScheduler {
       std::function<void(SessionId, zx::time, zx::duration, bool)>;
   using OnGetFuturePresentationInfosCallback =
       std::function<std::vector<scheduling::FuturePresentationInfo>(zx::duration)>;
+  using OnSetSessionSkipsOnFramePresentedCallback = std::function<void(SessionId)>;
   using RemoveSessionCallback = std::function<void(SessionId session_id)>;
 
   // Testing only. Sets mock method callback.
@@ -67,6 +71,12 @@ class MockFrameScheduler : public FrameScheduler {
   }
 
   // Testing only. Sets mock method callback.
+  void set_set_session_skips_on_frame_presented_callback(
+      OnSetSessionSkipsOnFramePresentedCallback callback) {
+    set_session_skips_on_frame_presented_callback_ = std::move(callback);
+  }
+
+  // Testing only. Sets mock method callback.
   void set_remove_session_callback(RemoveSessionCallback callback) {
     remove_session_callback_ = callback;
   }
@@ -79,6 +89,7 @@ class MockFrameScheduler : public FrameScheduler {
   OnScheduleUpdateForSessionCallback schedule_update_for_session_callback_;
   OnNotifyExpectedPresentCallback notify_expected_present_callback_;
   OnGetFuturePresentationInfosCallback get_future_presentation_infos_callback_;
+  OnSetSessionSkipsOnFramePresentedCallback set_session_skips_on_frame_presented_callback_;
   RemoveSessionCallback remove_session_callback_;
 
   PresentId next_present_id_;

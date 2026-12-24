@@ -26,6 +26,7 @@ group("tests") {
     "buddy_allocator:tests",
     "buffer:tests",
     "dm_verity:tests",
+    "f2fs_compression:tests",
     "fs_management:tests",
     "fscrypt:tests",
     "fsverity-merkle:tests",

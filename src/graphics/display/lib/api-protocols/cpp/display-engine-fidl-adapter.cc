@@ -276,6 +276,12 @@ void DisplayEngineFidlAdapter::NotifyExpectedPresent(
                                 zx::duration(request->frame_interval));
 }
 
+void DisplayEngineFidlAdapter::SetVsyncEnabled(
+    fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request, fdf::Arena& arena,
+    SetVsyncEnabledCompleter::Sync& completer) {
+  engine_.SetVsyncEnabled(display::DisplayId(request->display_id), request->enabled);
+}
+
 void DisplayEngineFidlAdapter::handle_unknown_method(
     fidl::UnknownMethodMetadata<fuchsia_hardware_display_engine::Engine> metadata,
     fidl::UnknownMethodCompleter::Sync& completer) {

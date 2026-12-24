@@ -799,6 +799,7 @@ class FindAffectedTestsTest(unittest.TestCase):
                         "build_not_affected": False,
                     }
                 ),
+                stderr="",
             )
 
         mock_run.side_effect = fake_run
@@ -826,14 +827,48 @@ class FindAffectedTestsTest(unittest.TestCase):
                 ],
             )
             self.assertEqual(cmd[-1], "--format=json")
+            self.assertTrue(mock_run.call_args.kwargs.get("capture_output"))
+            self.assertTrue(mock_run.call_args.kwargs.get("text"))
+            self.assertEqual(mock_run.call_args.kwargs.get("encoding"), "utf-8")
+            self.assertEqual(mock_run.call_args.kwargs.get("errors"), "replace")
             # The temporary changed files list should be cleaned up.
             self.assertEqual(list((temp_path / "artifact").iterdir()), [])
+
+    @mock.patch.object(subprocess, "run")
+    def test_success_forwards_stderr_without_printing_stdout(
+        self, mock_run: MagicMock
+    ) -> None:
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "test_targets": [{"label": "//src/foo:foo_test"}],
+                    "build_not_affected": False,
+                }
+            ),
+            stderr="WARNING: diagnostic on stderr\n",
+        )
+        fake_out = io.StringIO()
+        fake_err = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            contextlib.redirect_stdout(fake_out),
+            contextlib.redirect_stderr(fake_err),
+        ):
+            ctx = self._make_ctx(pathlib.Path(temp_dir), ["src/foo/foo.cc"])
+            result = build_lib.BuildExecution(command=["ninja"])
+            ctx._find_affected_tests(result)
+
+        self.assertEqual(result.affected_tests, ["foo_test"])
+        self.assertEqual(fake_err.getvalue(), "WARNING: diagnostic on stderr\n")
+        self.assertNotIn("test_targets", fake_out.getvalue())
 
     @mock.patch.object(subprocess, "run")
     def test_build_not_affected(self, mock_run: MagicMock) -> None:
         mock_run.return_value = MagicMock(
             returncode=0,
             stdout=json.dumps({"test_targets": [], "build_not_affected": True}),
+            stderr="",
         )
         with tempfile.TemporaryDirectory() as temp_dir:
             ctx = self._make_ctx(pathlib.Path(temp_dir), ["README.md"])
@@ -854,12 +889,122 @@ class FindAffectedTestsTest(unittest.TestCase):
 
     @mock.patch.object(subprocess, "run")
     def test_tool_failure(self, mock_run: MagicMock) -> None:
-        mock_run.return_value = MagicMock(returncode=1, stdout="")
+        mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="")
         with tempfile.TemporaryDirectory() as temp_dir:
             ctx = self._make_ctx(pathlib.Path(temp_dir), ["src/foo/foo.cc"])
             result = build_lib.BuildExecution(command=["ninja"])
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(RuntimeError) as err_ctx:
                 ctx._find_affected_tests(result)
+        self.assertEqual(
+            str(err_ctx.exception), "affected_tests failed with exit code 1"
+        )
+
+    @mock.patch.object(subprocess, "run")
+    def test_tool_failure_includes_and_forwards_stderr(
+        self, mock_run: MagicMock
+    ) -> None:
+        stderr_text = (
+            "Traceback (most recent call last):\n"
+            "RuntimeError: bazel query timed out after 300s\n"
+        )
+        mock_run.return_value = MagicMock(
+            returncode=2,
+            stdout="",
+            stderr=stderr_text,
+        )
+        fake_err = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            contextlib.redirect_stderr(fake_err),
+        ):
+            ctx = self._make_ctx(pathlib.Path(temp_dir), ["src/foo/foo.cc"])
+            result = build_lib.BuildExecution(command=["ninja"])
+            with self.assertRaises(RuntimeError) as err_ctx:
+                ctx._find_affected_tests(result)
+
+        self.assertEqual(fake_err.getvalue(), stderr_text)
+        self.assertEqual(
+            str(err_ctx.exception),
+            "affected_tests failed with exit code 2:\n"
+            "Traceback (most recent call last):\n"
+            "RuntimeError: bazel query timed out after 300s",
+        )
+
+    @mock.patch.object(subprocess, "run")
+    def test_tool_failure_omits_stdout_from_error_but_forwards_to_stderr(
+        self, mock_run: MagicMock
+    ) -> None:
+        for stdout_text in (
+            "unexpected stdout output\n",
+            "unexpected stdout output",
+        ):
+            with self.subTest(stdout=stdout_text):
+                mock_run.return_value = MagicMock(
+                    returncode=1,
+                    stdout=stdout_text,
+                    stderr="",
+                )
+                fake_err = io.StringIO()
+                with (
+                    tempfile.TemporaryDirectory() as temp_dir,
+                    contextlib.redirect_stderr(fake_err),
+                ):
+                    ctx = self._make_ctx(
+                        pathlib.Path(temp_dir), ["src/foo/foo.cc"]
+                    )
+                    result = build_lib.BuildExecution(command=["ninja"])
+                    with self.assertRaises(RuntimeError) as err_ctx:
+                        ctx._find_affected_tests(result)
+
+                self.assertEqual(
+                    fake_err.getvalue(), "unexpected stdout output\n"
+                )
+                self.assertEqual(
+                    str(err_ctx.exception),
+                    "affected_tests failed with exit code 1",
+                )
+
+    @mock.patch.object(subprocess, "run")
+    @mock.patch.object(build_lib, "check_ninja_noop", return_value=(0, None))
+    @mock.patch.object(build_lib, "run_gn_check", return_value=(0, None))
+    def test_post_ninja_checks_propagates_affected_tests_stderr(
+        self,
+        mock_gn_check: MagicMock,
+        mock_noop: MagicMock,
+        mock_run: MagicMock,
+    ) -> None:
+        # Omit trailing newline to verify newline termination when forwarding.
+        mock_run.return_value = MagicMock(
+            returncode=1,
+            stdout="",
+            stderr="RuntimeError: bazel query failed with returncode 2",
+        )
+        fake_err = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            contextlib.redirect_stderr(fake_err),
+        ):
+            temp_path = pathlib.Path(temp_dir)
+            ctx = self._make_ctx(temp_path, ["src/foo/foo.cc"])
+            result = build_lib.BuildExecution(command=["ninja"])
+            with mock.patch.object(
+                build_lib.BuildContext, "_export_debug_symbols"
+            ):
+                ctx._run_post_ninja_checks(
+                    result, ["default"], temp_path / "build" / "stamp"
+                )
+        self.assertEqual(
+            fake_err.getvalue(),
+            "RuntimeError: bazel query failed with returncode 2\n"
+            "[fint_build.py] Error: affected_tests failed with exit code 1\n",
+        )
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(
+            result.failure_summary,
+            "Failed to find affected tests: "
+            "affected_tests failed with exit code 1:\n"
+            "RuntimeError: bazel query failed with returncode 2",
+        )
 
     @mock.patch.object(build_lib, "check_ninja_noop", return_value=(0, None))
     @mock.patch.object(build_lib, "run_gn_check", return_value=(0, None))
@@ -979,10 +1124,7 @@ class ExportDebugSymbolsTest(unittest.TestCase):
                 static_spec, context_spec, host, verbose=False
             )
 
-            # Mock subprocess run to simulate successful execution
-            mock_proc = mock.Mock()
-            mock_proc.returncode = 0
-            mock_run.return_value = mock_proc
+            mock_run.return_value = MagicMock(returncode=0, stderr="")
 
             ctx._export_debug_symbols(targets=["default"])
 
@@ -994,9 +1136,47 @@ class ExportDebugSymbolsTest(unittest.TestCase):
                     "export_last_build_debug_symbols",
                     f"--output-dir={build_dir / 'debug_symbols'}",
                     "--with-breakpad-symbols",
-                ]
+                ],
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertTrue((build_dir / "debug_symbols").is_dir())
+
+    @mock.patch.object(subprocess, "run")
+    def test_export_debug_symbols_success_forwards_stderr(
+        self, mock_run: mock.Mock
+    ) -> None:
+        """Verifies stderr diagnostics are forwarded even when export succeeds."""
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stderr="WARNING: Ignoring breakpad symbol generation.\n",
+        )
+        fake_err = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            contextlib.redirect_stderr(fake_err),
+        ):
+            temp_path = pathlib.Path(temp_dir)
+            build_dir = temp_path / "build"
+            checkout_dir = temp_path / "checkout"
+            build_dir.mkdir()
+            checkout_dir.mkdir()
+            ctx = build_lib.BuildContext(
+                static_pb2.Static(),
+                context_pb2.Context(
+                    build_dir=str(build_dir),
+                    checkout_dir=str(checkout_dir),
+                ),
+                build_lib.HostProperties(os="linux", cpu="x64"),
+            )
+            ctx._export_debug_symbols(targets=["default"])
+
+        self.assertEqual(
+            fake_err.getvalue(),
+            "WARNING: Ignoring breakpad symbol generation.\n",
+        )
 
     @mock.patch.object(subprocess, "run")
     def test_export_debug_symbols_empty_targets(
@@ -1030,6 +1210,126 @@ class ExportDebugSymbolsTest(unittest.TestCase):
             self.assertEqual(
                 (debug_dir / "debug_symbols.json").read_text(), "[]\n"
             )
+
+    @mock.patch.object(subprocess, "run")
+    def test_export_debug_symbols_failure_includes_and_forwards_stderr(
+        self, mock_run: mock.Mock
+    ) -> None:
+        """Verifies full stderr output is forwarded and appended to RuntimeError on failure."""
+        stderr_text = (
+            "ERROR: Missing debug symbols for assembled ELF binaries:\n"
+            "  - build_id=abcdef path=obj/foo (source-built ELF)\n"
+        )
+        mock_run.return_value = MagicMock(returncode=1, stderr=stderr_text)
+        fake_err = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            contextlib.redirect_stderr(fake_err),
+        ):
+            temp_path = pathlib.Path(temp_dir)
+            build_dir = temp_path / "build"
+            checkout_dir = temp_path / "checkout"
+            build_dir.mkdir()
+            checkout_dir.mkdir()
+            ctx = build_lib.BuildContext(
+                static_pb2.Static(),
+                context_pb2.Context(
+                    build_dir=str(build_dir),
+                    checkout_dir=str(checkout_dir),
+                ),
+                build_lib.HostProperties(os="linux", cpu="x64"),
+            )
+            with self.assertRaises(RuntimeError) as err_ctx:
+                ctx._export_debug_symbols(targets=["default"])
+
+        self.assertEqual(fake_err.getvalue(), stderr_text)
+        self.assertEqual(
+            str(err_ctx.exception),
+            "export_last_build_debug_symbols failed with exit code 1:\n"
+            "ERROR: Missing debug symbols for assembled ELF binaries:\n"
+            "  - build_id=abcdef path=obj/foo (source-built ELF)",
+        )
+
+    @mock.patch.object(subprocess, "run")
+    def test_export_debug_symbols_failure_without_stderr(
+        self, mock_run: mock.Mock
+    ) -> None:
+        """Verifies exit-code-only RuntimeError when stderr is empty or whitespace."""
+        mock_run.return_value = MagicMock(returncode=1, stderr="   \n")
+        fake_err = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            contextlib.redirect_stderr(fake_err),
+        ):
+            temp_path = pathlib.Path(temp_dir)
+            build_dir = temp_path / "build"
+            checkout_dir = temp_path / "checkout"
+            build_dir.mkdir()
+            checkout_dir.mkdir()
+            ctx = build_lib.BuildContext(
+                static_pb2.Static(),
+                context_pb2.Context(
+                    build_dir=str(build_dir),
+                    checkout_dir=str(checkout_dir),
+                ),
+                build_lib.HostProperties(os="linux", cpu="x64"),
+            )
+            with self.assertRaises(RuntimeError) as err_ctx:
+                ctx._export_debug_symbols(targets=["default"])
+
+        self.assertEqual(
+            str(err_ctx.exception),
+            "export_last_build_debug_symbols failed with exit code 1",
+        )
+
+    @mock.patch.object(subprocess, "run")
+    @mock.patch.object(build_lib, "check_ninja_noop", return_value=(0, None))
+    @mock.patch.object(build_lib, "run_gn_check", return_value=(0, None))
+    def test_post_ninja_checks_propagates_export_debug_symbols_stderr(
+        self,
+        mock_gn_check: MagicMock,
+        mock_noop: MagicMock,
+        mock_run: MagicMock,
+    ) -> None:
+        """Verifies stderr is forwarded once and propagated in full to failure_summary."""
+        # Omit trailing newline to verify newline termination when forwarding.
+        mock_run.return_value = MagicMock(
+            returncode=1,
+            stderr="ERROR: Missing debug symbols for foo.elf",
+        )
+        fake_err = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            contextlib.redirect_stderr(fake_err),
+        ):
+            temp_path = pathlib.Path(temp_dir)
+            build_dir = temp_path / "build"
+            checkout_dir = temp_path / "checkout"
+            build_dir.mkdir()
+            checkout_dir.mkdir()
+            ctx = build_lib.BuildContext(
+                static_pb2.Static(),
+                context_pb2.Context(
+                    build_dir=str(build_dir),
+                    checkout_dir=str(checkout_dir),
+                ),
+                build_lib.HostProperties(os="linux", cpu="x64"),
+            )
+            result = build_lib.BuildExecution(command=["ninja"])
+            ctx._run_post_ninja_checks(result, ["default"], build_dir / "stamp")
+
+        self.assertEqual(
+            fake_err.getvalue(),
+            "ERROR: Missing debug symbols for foo.elf\n"
+            "[fint_build.py] Error: export_last_build_debug_symbols failed with exit code 1\n",
+        )
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(
+            result.failure_summary,
+            "Failed to export debug symbols: "
+            "export_last_build_debug_symbols failed with exit code 1:\n"
+            "ERROR: Missing debug symbols for foo.elf",
+        )
 
 
 class RunGnCheckTest(unittest.TestCase):

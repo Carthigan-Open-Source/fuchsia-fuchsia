@@ -78,7 +78,7 @@ rust_library(
     }),
     version = "0.2.2",
     deps = [
-        "//third_party/rust_crates/vendor/getrandom-0.4.3:getrandom",
+        "//third_party/rust_crates/vendor/getrandom-0.4.4:getrandom",
         "//third_party/rust_crates/vendor/hybrid-array-0.4.15:hybrid_array",
         "//third_party/rust_crates/vendor/rand_core-0.10.1:rand_core",
     ],

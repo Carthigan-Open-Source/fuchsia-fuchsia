@@ -96,6 +96,9 @@ class DeviceInterface : public fidl::WireServer<netdev::Device>,
                             UpdateRxBufferParamsCompleter::Sync& completer) override;
   void RequestRxSpace(netdriver::wire::NetworkDeviceIfcRequestRxSpaceRequest* request,
                       fdf::Arena& arena, RequestRxSpaceCompleter::Sync& completer) override;
+  void AttachInterfaceManagementConnector(
+      netdriver::wire::NetworkDeviceIfcAttachInterfaceManagementConnectorRequest* request,
+      fdf::Arena& arena, AttachInterfaceManagementConnectorCompleter::Sync& completer) override;
 
   uint16_t rx_fifo_depth() const;
   uint16_t tx_fifo_depth() const;

@@ -56,8 +56,13 @@ _DEFAULT_IPERF3_PORT: int = 9001
 _DEFAULT_IPERF3_PARALLEL_STREAMS: int = 1
 _DEFAULT_RECONNECT_BETWEEN_EPOCHS: bool = False
 _DEFAULT_VERIFY_NO_IRQ_STORM: bool = True
-_DEFAULT_MAX_DISPATCHER_REQUEST_RATE_HZ: float = 20_000.0
-_DEFAULT_MAX_HW_IRQ_RATE_HZ: float = 10_000.0
+# Active concurrent CDC/ADB traffic reaches ~20.2k-25.6k req/s (see
+# b/523421422), while real spin-loops hit 50k-300k+ req/s (see b/585317021).
+_DEFAULT_MAX_DISPATCHER_REQUEST_RATE_HZ: float = 50_000.0
+# Active concurrent CDC/ADB traffic reaches ~7.9k-10.6k irq/s (see
+# b/523421422), while unmasked GIC hardware IRQ storms fire at 60k-500k irq/s
+# (see usb_lib/irq_storm.py).
+_DEFAULT_MAX_HW_IRQ_RATE_HZ: float = 20_000.0
 _DEFAULT_MAX_DWC3_UNHANDLED_IRQ_DELTA: int = 100
 
 # Operational timeouts and device paths.
@@ -600,9 +605,9 @@ class Usb1TbConcurrentStressTest(fuchsia_base_test.FuchsiaBaseTest):
         verify_no_irq_storm (bool): Whether to check driver dispatcher and
             DWC3/kernel IRQ storm invariants each epoch. Defaults to True.
         max_dispatcher_request_rate_hz (float): Maximum allowed Driver Runtime
-            dispatcher request rate in Hz. Defaults to 20000.0.
+            dispatcher request rate in Hz. Defaults to 50000.0.
         max_hw_irq_rate_hz (float): Maximum allowed kernel hardware IRQ rate in
-            Hz. Defaults to 10000.0.
+            Hz. Defaults to 20000.0.
         max_dwc3_unhandled_irq_delta (int): Maximum allowed DWC3 unhandled IRQ
             counter delta per epoch. Defaults to 100.
     """

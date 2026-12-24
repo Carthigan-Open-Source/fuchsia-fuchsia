@@ -14,15 +14,16 @@ console command execution.
 
 Public headers group DAP request records and handlers into these areas:
 
-- Target attach, launch, and process queries (`request_attach.h`,
-  `request_launch.h`, `request_process.h`, `request_terminate.h`,
-  `request_zxdb_detach.h`): `dap::AttachRequestZxdb`,
+- Target attach, launch, and process queries (`request_aspace.h`,
+  `request_attach.h`, `request_launch.h`, `request_process.h`,
+  `request_terminate.h`, `request_zxdb_detach.h`): `dap::AttachRequestZxdb`,
   `zxdb::OnRequestAttach(DebugAdapterContext*, const dap::AttachRequestZxdb&)`,
   `dap::LaunchRequestZxdb`, `zxdb::SplitDapCommand(const dap::string&,
   dap::array<dap::string>&)`, `zxdb::OnRequestLaunch(DebugAdapterContext*, const
-  dap::LaunchRequestZxdb&)`, `dap::ZxdbProcessInfo`, `dap::ZxdbProcessRequest`,
-  `dap::ZxdbProcessResponse`, and
-  `zxdb::OnRequestZxdbProcess(DebugAdapterContext*, const
+  dap::LaunchRequestZxdb&)`, `dap::ZxdbAddressRegion`, `dap::ZxdbAspaceRequest`,
+  `dap::ZxdbAspaceResponse`, `zxdb::OnRequestZxdbAspace`,
+  `dap::ZxdbProcessInfo`, `dap::ZxdbProcessRequest`, `dap::ZxdbProcessResponse`,
+  and `zxdb::OnRequestZxdbProcess(DebugAdapterContext*, const
   dap::ZxdbProcessRequest&)`.
 - Execution control and thread stepping (`request_continue.h`,
   `request_pause.h`, `request_next.h`, `request_step_in.h`,
@@ -80,6 +81,8 @@ Handler implementations must preserve these invariants:
   `process->AllThreadsStopped()` to return `true`.
 - `OnRequestPause` rejects requests that set both `processId` and `threadId`,
   and requires `processId > 0` when present.
+- `OnRequestZxdbAspace` requires `req.processId > 0`, and requires
+  `req.address >= 0` when present.
 - `OnRequestZxdbProcess` requires `req.pid > 0` when present.
 - `OnRequestZxdbConsoleCommand` validates `req.frameId` via
   `DebugAdapterContext::FrameforId` when present, and returns a DAP error if
@@ -119,8 +122,9 @@ Executing DAP request handlers produces these session and IPC side effects:
   `RunInTerminal` support.
 - Updates `ConsoleContext` active selections and runs console commands via
   `Console::ProcessInputLine` during `OnRequestZxdbConsoleCommand` calls.
-- Triggers asynchronous stack syncing (`Stack::EnsureFrames`), async task tree
-  syncing (`AsyncTaskTree::Sync`), and expression evaluation (`EvalExpression`,
+- Triggers asynchronous address space queries (`Process::GetAspace`), stack
+  syncing (`Stack::EnsureFrames`), async task tree syncing
+  (`AsyncTaskTree::Sync`), and expression evaluation (`EvalExpression`,
   `FillFormatNodeValue`, `FillFormatNodeDescription`).
 
 ## Verification

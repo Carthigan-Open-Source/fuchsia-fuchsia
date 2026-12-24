@@ -73,8 +73,6 @@ fx_component_manifest(
     manifest = "meta/display-tool.cml",
 )
 
-# Only packaged by fx_package("display-tool"); GN consumers use the package directly.
-# @bazel2gn:skip
 fx_component(
     name = "display_tool_component",
     compiled_manifest = ":display_tool_manifest",

@@ -33,7 +33,6 @@ group("tests") {
   testonly = true
   deps = [
     ":display-fuzzers",
-    "bin/display-tool:tests",
     "drivers:tests",
     "lib:tests",
     "testing/fake-display-stack-host:tests",

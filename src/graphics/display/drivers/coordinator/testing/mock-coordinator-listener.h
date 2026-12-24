@@ -24,9 +24,6 @@ class MockCoordinatorListener
       fit::function<void(std::span<const fuchsia_hardware_display::wire::Info> added_displays,
                          std::span<const display::DisplayId> removed_display_ids)>;
   using OnClientOwnershipChangeCallback = fit::function<void(bool has_ownership)>;
-  using OnVsyncCallback = fit::function<void(
-      display::DisplayId display_id, zx::time_monotonic timestamp,
-      display::ConfigStamp displayed_config_stamp, display::VsyncAckCookie cookie)>;
   using OnVsync2Callback = fit::function<void(
       display::DisplayId display_id, zx::time_monotonic timestamp, display::VsyncAckCookie cookie)>;
   using OnConfigLatchedCallback =
@@ -34,7 +31,6 @@ class MockCoordinatorListener
                          display::ConfigStamp latched_config_stamp)>;
 
   MockCoordinatorListener(OnDisplaysChangedCallback on_displays_changed_callback,
-                          OnVsyncCallback on_vsync_callback,
                           OnClientOwnershipChangeCallback on_client_ownership_change_callback,
                           OnVsync2Callback on_vsync2_callback = nullptr,
                           OnConfigLatchedCallback on_config_latched_callback = nullptr);
@@ -49,7 +45,6 @@ class MockCoordinatorListener
   // [`fuchsia.hardware.display/CoordinatorListener`]:
   void OnDisplaysChanged(OnDisplaysChangedRequestView request,
                          OnDisplaysChangedCompleter::Sync& completer) override;
-  void OnVsync(OnVsyncRequestView request, OnVsyncCompleter::Sync& completer) override;
   void OnVsync2(OnVsync2RequestView request, OnVsync2Completer::Sync& completer) override;
   void OnConfigLatched(OnConfigLatchedRequestView request,
                        OnConfigLatchedCompleter::Sync& completer) override;
@@ -61,7 +56,6 @@ class MockCoordinatorListener
 
  private:
   const OnDisplaysChangedCallback on_displays_changed_callback_;
-  const OnVsyncCallback on_vsync_callback_;
   const OnClientOwnershipChangeCallback on_client_ownership_change_callback_;
   const OnVsync2Callback on_vsync2_callback_;
   const OnConfigLatchedCallback on_config_latched_callback_;

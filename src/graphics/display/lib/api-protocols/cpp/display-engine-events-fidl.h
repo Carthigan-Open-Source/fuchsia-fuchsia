@@ -56,6 +56,9 @@ class DisplayEngineEventsFidl final : public DisplayEngineEventsInterface {
   void OnDisplayRemoved(display::DisplayId display_id) override;
   void OnDisplayVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
                       display::DriverConfigStamp config_stamp) override;
+  void OnDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp) override;
+  void OnDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
+                              display::DriverConfigStamp config_stamp) override;
   void OnCaptureComplete() override;
 
  private:

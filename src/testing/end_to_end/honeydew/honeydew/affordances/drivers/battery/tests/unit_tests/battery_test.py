@@ -320,8 +320,11 @@ class BatteryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(BatteryStatus(level_percent=100.0).soc_percent, 100)
 
 
+_FAKE_CLOCK_START = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+
+
 class _FakeClock:
-    """Fake wall clock patching Honeydew deadlines and async sleeps."""
+    """Fake clock patching Honeydew deadlines and async sleeps."""
 
     def __init__(self, start: datetime.datetime) -> None:
         self.now = start
@@ -334,6 +337,9 @@ class _FakeClock:
             return self.now.replace(tzinfo=None)
         return self.now.astimezone(tz)
 
+    def monotonic(self) -> float:
+        return (self.now - _FAKE_CLOCK_START).total_seconds()
+
     async def sleep_until(self, target_deadline: deadline.Deadline) -> None:
         remaining = target_deadline.remaining_duration()
         assert remaining is not None
@@ -344,13 +350,12 @@ class _FakeClock:
 
 @contextlib.contextmanager
 def _fake_clock() -> Iterator[_FakeClock]:
-    clock = _FakeClock(
-        datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
-    )
+    clock = _FakeClock(_FAKE_CLOCK_START)
     with (
         mock.patch.object(
             deadline, "datetime", wraps=datetime.datetime
         ) as mock_datetime,
+        mock.patch.object(deadline, "time") as mock_time,
         mock.patch.object(
             control_flows,
             "sleep_until_deadline",
@@ -359,6 +364,7 @@ def _fake_clock() -> Iterator[_FakeClock]:
         ),
     ):
         mock_datetime.now.side_effect = clock.current_time
+        mock_time.monotonic.side_effect = clock.monotonic
         yield clock
 
 

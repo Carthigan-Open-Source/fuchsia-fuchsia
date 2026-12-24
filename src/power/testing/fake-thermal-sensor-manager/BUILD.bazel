@@ -41,7 +41,6 @@ rustc_binary(
     ],
 )
 
-# @bazel2gn:raw_attribute:output_name = "fake_thermal_sensor_manager_bin_test"
 rustc_test(
     name = "bin_test",
     crate = ":bin",

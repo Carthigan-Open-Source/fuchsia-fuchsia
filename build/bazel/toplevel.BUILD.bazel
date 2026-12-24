@@ -50,6 +50,7 @@ exports_files(
     visibility = [
         "//build/bazel/aspects:__pkg__",
         "//build/bazel/rules/fidl:__pkg__",
+        "//tools/fidl/fidlgen_python:__pkg__",
     ],
 )
 
@@ -196,7 +197,10 @@ filegroup(
 
 filegroup(
     name = "cobalt_config_files",
-    srcs = glob(["third_party/cobalt_config/**"]),
+    srcs = glob(
+        ["third_party/cobalt_config/**"],
+        exclude = ["third_party/cobalt_config/.git/**"],
+    ),
     visibility = ["//visibility:public"],
 )
 

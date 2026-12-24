@@ -83,6 +83,12 @@ class DisplayInfo : public IdMappable<std::unique_ptr<DisplayInfo>, display::Dis
   }
   void SetLatestLatchedDriverConfigStamp(display::DriverConfigStamp stamp);
 
+  // Caches the last state sent to the engine via `Engine.SetVsyncEnabled()`.
+  // Remains `false` when the engine reports `is_split_vsync_supported == false`
+  // (in which case legacy `OnDisplayVsync` is always active).
+  bool engine_vsync_enabled() const { return engine_vsync_enabled_; }
+  void SetEngineVsyncEnabled(bool enabled);
+
   fbl::Vector<display::ModeAndId> preferred_modes;
   fbl::Vector<fuchsia_hardware_display_types::VrrConfig> mode_vrr_configs;
 
@@ -150,6 +156,9 @@ class DisplayInfo : public IdMappable<std::unique_ptr<DisplayInfo>, display::Dis
   display::DriverConfigStamp latest_latched_driver_config_stamp_ =
       display::kInvalidDriverConfigStamp;
   inspect::UintProperty latest_latched_driver_config_stamp_property_;
+
+  bool engine_vsync_enabled_ = false;
+  inspect::BoolProperty engine_vsync_enabled_property_;
 
   inspect::Node node;
   inspect::ValueList properties;

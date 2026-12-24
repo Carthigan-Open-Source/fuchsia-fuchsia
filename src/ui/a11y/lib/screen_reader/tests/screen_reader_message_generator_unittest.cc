@@ -12,7 +12,7 @@
 #include "src/ui/a11y/lib/screen_reader/i18n/tests/mocks/mock_message_formatter.h"
 
 // This header file has been generated from the strings library fuchsia.intl.l10n.
-#include "fuchsia/intl/l10n/cpp/fidl.h"
+#include <fidl/fuchsia.intl.l10n/cpp/fidl.h>
 
 namespace accessibility_test {
 namespace {
@@ -21,7 +21,7 @@ using fuchsia::accessibility::semantics::Action;
 using fuchsia::accessibility::semantics::Node;
 using fuchsia::accessibility::semantics::Role;
 using fuchsia::accessibility::semantics::States;
-using fuchsia::intl::l10n::MessageIds;
+using fuchsia_intl_l10n::MessageIds;
 
 class ScreenReaderMessageGeneratorTest : public gtest::RealLoopFixture {
  public:
@@ -56,7 +56,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeButton) {
   Node node;
   node.mutable_attributes()->set_label("foo");
   node.set_role(Role::BUTTON);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_BUTTON),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleButton),
                                                "button");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -69,7 +69,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeButton) {
 TEST_F(ScreenReaderMessageGeneratorTest, NodeButtonNoLabel) {
   Node node;
   node.set_role(Role::BUTTON);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_BUTTON),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleButton),
                                                "button");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 1u);
@@ -83,12 +83,12 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeButtonHybridSemantics) {
   node.set_role(Role::BUTTON);
   node.mutable_states()->set_selected(true);
   node.mutable_states()->set_toggled_state(fuchsia::accessibility::semantics::ToggledState::OFF);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ELEMENT_SELECTED),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kElementSelected),
                                                "selected");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_BUTTON),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleButton),
                                                "button");
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::ELEMENT_TOGGLED_OFF), "switch off");
+      static_cast<uint64_t>(MessageIds::kElementToggledOff), "switch off");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 4u);
   ASSERT_TRUE(result[0].utterance.has_message());
@@ -107,9 +107,9 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeButtonDisabled) {
   node.set_role(Role::BUTTON);
   node.mutable_states()->set_enabled_state(
       fuchsia::accessibility::semantics::EnabledState::DISABLED);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_BUTTON),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleButton),
                                                "button");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ELEMENT_DISABLED),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kElementDisabled),
                                                "disabled");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 3u);
@@ -125,7 +125,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeHeader) {
   Node node;
   node.mutable_attributes()->set_label("foo");
   node.set_role(Role::HEADER);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_HEADER),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleHeader),
                                                "header");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -139,7 +139,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeImage) {
   Node node;
   node.mutable_attributes()->set_label("foo");
   node.set_role(Role::IMAGE);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_IMAGE),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleImage),
                                                "image");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -155,7 +155,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeSliderWithRangeValue) {
   node.set_role(Role::SLIDER);
   node.set_states(States());
   node.mutable_states()->set_range_value(10.0);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_SLIDER),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleSlider),
                                                "slider");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -171,7 +171,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeSliderWithValue) {
   node.set_role(Role::SLIDER);
   node.set_states(States());
   node.mutable_states()->set_value("10%");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_SLIDER),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleSlider),
                                                "slider");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -186,7 +186,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeSliderNoRangeValue) {
   node.mutable_attributes()->set_label("foo");
   node.set_role(Role::SLIDER);
   node.set_states(States());
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_SLIDER),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleSlider),
                                                "slider");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -201,7 +201,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeRangeValueNoSliderRole) {
   node.mutable_attributes()->set_label("foo");
   node.set_states(States());
   node.mutable_states()->set_range_value(10.0);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_SLIDER),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleSlider),
                                                "slider");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 1u);
@@ -214,7 +214,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeSliderNoLabel) {
   node.set_role(Role::SLIDER);
   node.set_states(States());
   node.mutable_states()->set_range_value(10.0);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_SLIDER),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleSlider),
                                                "slider");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -231,9 +231,9 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeSliderDisabled) {
   node.mutable_states()->set_range_value(10.0);
   node.mutable_states()->set_enabled_state(
       fuchsia::accessibility::semantics::EnabledState::DISABLED);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_SLIDER),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleSlider),
                                                "slider");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ELEMENT_DISABLED),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kElementDisabled),
                                                "disabled");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 3u);
@@ -246,10 +246,10 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeSliderDisabled) {
 }
 
 TEST_F(ScreenReaderMessageGeneratorTest, GenerateByMessageId) {
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_SLIDER),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleSlider),
                                                "slider");
   auto result =
-      screen_reader_message_generator_->GenerateUtteranceByMessageId(MessageIds::ROLE_SLIDER);
+      screen_reader_message_generator_->GenerateUtteranceByMessageId(MessageIds::kRoleSlider);
   ASSERT_TRUE(result.utterance.has_message());
   ASSERT_EQ(result.utterance.message(), "slider");
 }
@@ -259,9 +259,9 @@ TEST_F(ScreenReaderMessageGeneratorTest, ClickableNode) {
   node.mutable_attributes()->set_label("foo");
   node.mutable_actions()->push_back(fuchsia::accessibility::semantics::Action::DEFAULT);
   node.set_role(Role::BUTTON);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_BUTTON),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleButton),
                                                "button");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::DOUBLE_TAP_HINT),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kDoubleTapHint),
                                                "double tap to activate");
 
   auto result = screen_reader_message_generator_->DescribeNode(&node);
@@ -280,7 +280,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeRadioButtonSelected) {
   node.set_role(Role::RADIO_BUTTON);
   node.mutable_states()->set_selected(true);
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::RADIO_BUTTON_SELECTED), "foo radio button selected");
+      static_cast<uint64_t>(MessageIds::kRadioButtonSelected), "foo radio button selected");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 1u);
   ASSERT_TRUE(result[0].utterance.has_message());
@@ -293,7 +293,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeRadioButtonUnselected) {
   node.set_role(Role::RADIO_BUTTON);
   node.mutable_states()->set_selected(false);
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::RADIO_BUTTON_UNSELECTED), "foo radio button unselected");
+      static_cast<uint64_t>(MessageIds::kRadioButtonUnselected), "foo radio button unselected");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 1u);
   ASSERT_TRUE(result[0].utterance.has_message());
@@ -306,7 +306,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeRadioButtonEmptyLabel) {
   node.set_role(Role::RADIO_BUTTON);
   node.mutable_states()->set_selected(false);
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::RADIO_BUTTON_UNSELECTED), "radio button unselected");
+      static_cast<uint64_t>(MessageIds::kRadioButtonUnselected), "radio button unselected");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 1u);
   ASSERT_TRUE(result[0].utterance.has_message());
@@ -331,8 +331,8 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeRadioButtonDisabled) {
   node.mutable_states()->set_enabled_state(
       fuchsia::accessibility::semantics::EnabledState::DISABLED);
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::RADIO_BUTTON_UNSELECTED), "radio button unselected");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ELEMENT_DISABLED),
+      static_cast<uint64_t>(MessageIds::kRadioButtonUnselected), "radio button unselected");
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kElementDisabled),
                                                "disabled");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -346,7 +346,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeLink) {
   Node node;
   node.mutable_attributes()->set_label("foo");
   node.set_role(Role::LINK);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_LINK),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleLink),
                                                "link");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -360,7 +360,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeLinkEmptyLabel) {
   Node node;
   node.mutable_attributes()->set_label("");
   node.set_role(Role::LINK);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_LINK),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleLink),
                                                "link");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 1u);
@@ -372,7 +372,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeCheckBoxWithoutStates) {
   Node node;
   node.mutable_attributes()->set_label("foo");
   node.set_role(Role::CHECK_BOX);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_CHECKBOX),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleCheckbox),
                                                "check box");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -386,14 +386,14 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeCheckBoxWithStates) {
   Node node;
   node.mutable_attributes()->set_label("foo");
   node.set_role(Role::CHECK_BOX);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_CHECKBOX),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleCheckbox),
                                                "check box");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ELEMENT_CHECKED),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kElementChecked),
                                                "checked");
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::ELEMENT_NOT_CHECKED), "not checked");
+      static_cast<uint64_t>(MessageIds::kElementNotChecked), "not checked");
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::ELEMENT_PARTIALLY_CHECKED), "partially checked");
+      static_cast<uint64_t>(MessageIds::kElementPartiallyChecked), "partially checked");
   node.mutable_states()->set_checked_state(
       fuchsia::accessibility::semantics::CheckedState::CHECKED);
 
@@ -445,9 +445,9 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeCheckboxDisabled) {
   node.set_role(Role::CHECK_BOX);
   node.mutable_states()->set_enabled_state(
       fuchsia::accessibility::semantics::EnabledState::DISABLED);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ELEMENT_DISABLED),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kElementDisabled),
                                                "disabled");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_CHECKBOX),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleCheckbox),
                                                "check box");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 3u);
@@ -464,8 +464,8 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeToggleSwitchOn) {
   node.mutable_attributes()->set_label("foo");
   node.set_role(Role::TOGGLE_SWITCH);
   node.mutable_states()->set_toggled_state(fuchsia::accessibility::semantics::ToggledState::ON);
-  mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::ELEMENT_TOGGLED_ON), "switch on");
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kElementToggledOn),
+                                               "switch on");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
   ASSERT_TRUE(result[0].utterance.has_message());
@@ -480,7 +480,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeToggleSwitchOff) {
   node.set_role(Role::TOGGLE_SWITCH);
   node.mutable_states()->set_toggled_state(fuchsia::accessibility::semantics::ToggledState::OFF);
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::ELEMENT_TOGGLED_OFF), "switch off");
+      static_cast<uint64_t>(MessageIds::kElementToggledOff), "switch off");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
   ASSERT_TRUE(result[0].utterance.has_message());
@@ -496,7 +496,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeToggleSwitchIndeterminate) {
   node.mutable_states()->set_toggled_state(
       fuchsia::accessibility::semantics::ToggledState::INDETERMINATE);
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::ELEMENT_TOGGLED_OFF), "switch off");
+      static_cast<uint64_t>(MessageIds::kElementToggledOff), "switch off");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
   ASSERT_TRUE(result[0].utterance.has_message());
@@ -512,7 +512,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeToggleSwitchEmptyLabel) {
   node.mutable_states()->set_toggled_state(
       fuchsia::accessibility::semantics::ToggledState::INDETERMINATE);
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::ELEMENT_TOGGLED_OFF), "switch off");
+      static_cast<uint64_t>(MessageIds::kElementToggledOff), "switch off");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 1u);
   ASSERT_TRUE(result[0].utterance.has_message());
@@ -538,10 +538,10 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeToggleSwitchDisabled) {
       fuchsia::accessibility::semantics::ToggledState::INDETERMINATE);
   node.mutable_states()->set_enabled_state(
       fuchsia::accessibility::semantics::EnabledState::DISABLED);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ELEMENT_DISABLED),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kElementDisabled),
                                                "disabled");
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::ELEMENT_TOGGLED_OFF), "switch off");
+      static_cast<uint64_t>(MessageIds::kElementToggledOff), "switch off");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
   ASSERT_TRUE(result[0].utterance.has_message());
@@ -551,8 +551,8 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeToggleSwitchDisabled) {
 }
 
 TEST_F(ScreenReaderMessageGeneratorTest, DescribeCharacterForSpelling) {
-  mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::PERIOD_SYMBOL_NAME), "dot");
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kPeriodSymbolName),
+                                               "dot");
   auto result = screen_reader_message_generator_->DescribeCharacterForSpelling(".");
   ASSERT_TRUE(result.utterance.has_message());
   ASSERT_EQ(result.utterance.message(), "dot");
@@ -564,7 +564,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, DescribeCharacterForSpelling) {
 
   // Sends a letter that is capitalized and should be read as such.
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::CAPITALIZED_LETTER), "capital A");
+      static_cast<uint64_t>(MessageIds::kCapitalizedLetter), "capital A");
   auto result3 = screen_reader_message_generator_->DescribeCharacterForSpelling("A");
   ASSERT_TRUE(result3.utterance.has_message());
   ASSERT_EQ(result3.utterance.message(), "capital A");
@@ -574,8 +574,8 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeListElementMarkerPreprocessesSymbol
   Node node;
   node.mutable_attributes()->set_label("•");
   node.set_role(Role::LIST_ELEMENT_MARKER);
-  mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::BULLET_SYMBOL_NAME), "bullet");
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kBulletSymbolName),
+                                               "bullet");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 1u);
   ASSERT_TRUE(result[0].utterance.has_message());
@@ -586,8 +586,8 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeListElementMarkerStripsWhitespace) 
   Node node;
   node.mutable_attributes()->set_label(" \t• ");
   node.set_role(Role::LIST_ELEMENT_MARKER);
-  mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::BULLET_SYMBOL_NAME), "bullet");
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kBulletSymbolName),
+                                               "bullet");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 1u);
   ASSERT_TRUE(result[0].utterance.has_message());
@@ -598,8 +598,8 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeListElementMarkerOnlyProcessesSingl
   Node node;
   node.mutable_attributes()->set_label("••");
   node.set_role(Role::LIST_ELEMENT_MARKER);
-  mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::BULLET_SYMBOL_NAME), "bullet");
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kBulletSymbolName),
+                                               "bullet");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 1u);
   ASSERT_TRUE(result[0].utterance.has_message());
@@ -611,7 +611,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeTextField) {
   Node node;
   node.mutable_attributes()->set_label("foo");
   node.set_role(Role::TEXT_FIELD);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_TEXT_FIELD),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleTextField),
                                                "text field");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -625,7 +625,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeSearchBox) {
   Node node;
   node.mutable_attributes()->set_label("foo");
   node.set_role(Role::SEARCH_BOX);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_SEARCH_BOX),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleSearchBox),
                                                "search box");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -644,14 +644,14 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeTableRowHeader) {
   node.mutable_attributes()->mutable_table_cell_attributes()->set_row_index(3);
   node.set_role(Role::ROW_HEADER);
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::ROLE_TABLE_ROW_HEADER), "row header");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROW_SPAN),
+      static_cast<uint64_t>(MessageIds::kRoleTableRowHeader), "row header");
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRowSpan),
                                                "row span");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::COLUMN_SPAN),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kColumnSpan),
                                                "column span");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROW_SUMMARY),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRowSummary),
                                                "row summary");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::COLUMN_SUMMARY),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kColumnSummary),
                                                "column summary");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 4u);
@@ -666,7 +666,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeTableRowHeader) {
 
   {
     const auto& args =
-        mock_message_formatter_ptr_->GetArgsForId(static_cast<uint64_t>(MessageIds::COLUMN_SPAN));
+        mock_message_formatter_ptr_->GetArgsForId(static_cast<uint64_t>(MessageIds::kColumnSpan));
     ASSERT_EQ(args.size(), 1u);
     EXPECT_EQ(args[0].first, "column_span");
     EXPECT_EQ(std::get<std::string>(args[0].second), "2");
@@ -674,7 +674,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeTableRowHeader) {
 
   {
     const auto& args =
-        mock_message_formatter_ptr_->GetArgsForId(static_cast<uint64_t>(MessageIds::ROW_SUMMARY));
+        mock_message_formatter_ptr_->GetArgsForId(static_cast<uint64_t>(MessageIds::kRowSummary));
     ASSERT_EQ(args.size(), 1u);
     EXPECT_EQ(args[0].first, "row_index");
     EXPECT_EQ(std::get<std::string>(args[0].second), "4");  // 1-indexed
@@ -690,14 +690,14 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeTableColumnHeader) {
   node.mutable_attributes()->mutable_table_cell_attributes()->set_column_index(3);
   node.set_role(Role::COLUMN_HEADER);
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::ROLE_TABLE_COLUMN_HEADER), "column header");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROW_SPAN),
+      static_cast<uint64_t>(MessageIds::kRoleTableColumnHeader), "column header");
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRowSpan),
                                                "row span");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::COLUMN_SPAN),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kColumnSpan),
                                                "column span");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROW_SUMMARY),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRowSummary),
                                                "row summary");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::COLUMN_SUMMARY),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kColumnSummary),
                                                "column summary");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 4u);
@@ -712,7 +712,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeTableColumnHeader) {
 
   {
     const auto& args =
-        mock_message_formatter_ptr_->GetArgsForId(static_cast<uint64_t>(MessageIds::ROW_SPAN));
+        mock_message_formatter_ptr_->GetArgsForId(static_cast<uint64_t>(MessageIds::kRowSpan));
     ASSERT_EQ(args.size(), 1u);
     EXPECT_EQ(args[0].first, "row_span");
     EXPECT_EQ(std::get<std::string>(args[0].second), "2");
@@ -720,7 +720,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeTableColumnHeader) {
 
   {
     const auto& args = mock_message_formatter_ptr_->GetArgsForId(
-        static_cast<uint64_t>(MessageIds::COLUMN_SUMMARY));
+        static_cast<uint64_t>(MessageIds::kColumnSummary));
     ASSERT_EQ(args.size(), 1u);
     EXPECT_EQ(args[0].first, "column_index");
     EXPECT_EQ(std::get<std::string>(args[0].second), "4");  // 1-indexed
@@ -740,13 +740,13 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeTableCellWithAllAttributes) {
   cell_context.column_header = "column header";
   context.changed_table_cell_context.emplace(cell_context);
   node.set_role(Role::CELL);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_TABLE_CELL),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleTableCell),
                                                "table cell");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROW_SPAN),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRowSpan),
                                                "row span");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::COLUMN_SPAN),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kColumnSpan),
                                                "column span");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::CELL_SUMMARY),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kCellSummary),
                                                "cell summary");
   auto result = screen_reader_message_generator_->DescribeNode(&node, std::move(context));
   ASSERT_EQ(result.size(), 5u);
@@ -763,7 +763,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeTableCellWithAllAttributes) {
 
   {
     const auto& args =
-        mock_message_formatter_ptr_->GetArgsForId(static_cast<uint64_t>(MessageIds::ROW_SPAN));
+        mock_message_formatter_ptr_->GetArgsForId(static_cast<uint64_t>(MessageIds::kRowSpan));
     ASSERT_EQ(args.size(), 1u);
     EXPECT_EQ(args[0].first, "row_span");
     EXPECT_EQ(std::get<std::string>(args[0].second), "2");
@@ -771,7 +771,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeTableCellWithAllAttributes) {
 
   {
     const auto& args =
-        mock_message_formatter_ptr_->GetArgsForId(static_cast<uint64_t>(MessageIds::COLUMN_SPAN));
+        mock_message_formatter_ptr_->GetArgsForId(static_cast<uint64_t>(MessageIds::kColumnSpan));
     ASSERT_EQ(args.size(), 1u);
     EXPECT_EQ(args[0].first, "column_span");
     EXPECT_EQ(std::get<std::string>(args[0].second), "3");
@@ -779,7 +779,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeTableCellWithAllAttributes) {
 
   {
     const auto& args =
-        mock_message_formatter_ptr_->GetArgsForId(static_cast<uint64_t>(MessageIds::CELL_SUMMARY));
+        mock_message_formatter_ptr_->GetArgsForId(static_cast<uint64_t>(MessageIds::kCellSummary));
     ASSERT_EQ(args.size(), 2u);
     EXPECT_EQ(args[0].first, "row_index");
     EXPECT_EQ(std::get<std::string>(args[0].second), "5");  // 1-indexed
@@ -794,13 +794,13 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeTableCellWithLabelOnly) {
   node.mutable_attributes()->set_label("label");
   // Add unused messages to avoid confounding variable of unavailable message
   // string.
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_TABLE_CELL),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleTableCell),
                                                "table cell");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROW_SPAN),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRowSpan),
                                                "row span");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::COLUMN_SPAN),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kColumnSpan),
                                                "column span");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::CELL_SUMMARY),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kCellSummary),
                                                "cell summary");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -815,13 +815,13 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeTableCellWithNoAttributes) {
   node.set_role(Role::CELL);
   // Add unused messages to avoid confounding variable of unavailable message
   // string.
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROLE_TABLE_CELL),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRoleTableCell),
                                                "table cell");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ROW_SPAN),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kRowSpan),
                                                "row span");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::COLUMN_SPAN),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kColumnSpan),
                                                "column span");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::CELL_SUMMARY),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kCellSummary),
                                                "cell summary");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 1u);
@@ -844,9 +844,9 @@ TEST_F(ScreenReaderMessageGeneratorTest, EnteredTable) {
   table.Clone(&table_copy);
   message_context.entered_containers.push_back(std::move(table_copy));
 
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ENTERED_TABLE),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kEnteredTable),
                                                "entered table");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::TABLE_DIMENSIONS),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kTableDimensions),
                                                "dimensions");
   auto result = screen_reader_message_generator_->DescribeNode(&node, std::move(message_context));
   ASSERT_EQ(result.size(), 4u);
@@ -872,7 +872,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, ExitedTable) {
   table.Clone(&table_copy);
   message_context.exited_containers.push_back(std::move(table_copy));
 
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::EXITED_TABLE),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kExitedTable),
                                                "exited table");
   auto result = screen_reader_message_generator_->DescribeNode(&node, std::move(message_context));
   ASSERT_EQ(result.size(), 2u);
@@ -899,7 +899,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, ExitedNestedTables) {
   message_context.exited_containers.push_back(std::move(table_copy));
   message_context.exited_containers.push_back(std::move(table_copy_2));
 
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::EXITED_TABLE),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kExitedTable),
                                                "exited table");
   auto result = screen_reader_message_generator_->DescribeNode(&node, std::move(message_context));
   ASSERT_EQ(result.size(), 3u);
@@ -924,7 +924,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, EnteredList) {
   list.Clone(&list_copy);
   message_context.entered_containers.push_back(std::move(list_copy));
 
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ENTERED_LIST),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kEnteredList),
                                                "entered list");
   auto result = screen_reader_message_generator_->DescribeNode(&node, std::move(message_context));
   ASSERT_EQ(result.size(), 3u);
@@ -951,7 +951,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, EnteredListWithNumberOfItems) {
   message_context.entered_containers.push_back(std::move(list_copy));
 
   mock_message_formatter_ptr_->SetMessageForId(
-      static_cast<uint64_t>(MessageIds::ENTERED_LIST_DETAIL), "entered list with N items");
+      static_cast<uint64_t>(MessageIds::kEnteredListDetail), "entered list with N items");
   auto result = screen_reader_message_generator_->DescribeNode(&node, std::move(message_context));
   ASSERT_EQ(result.size(), 3u);
   ASSERT_TRUE(result[0].utterance.has_message());
@@ -963,7 +963,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, EnteredListWithNumberOfItems) {
 
   {
     const auto& args = mock_message_formatter_ptr_->GetArgsForId(
-        static_cast<uint64_t>(MessageIds::ENTERED_LIST_DETAIL));
+        static_cast<uint64_t>(MessageIds::kEnteredListDetail));
     ASSERT_EQ(args.size(), 1u);
     EXPECT_EQ(args[0].first, "num_items");
     EXPECT_EQ(std::get<int64_t>(args[0].second), 3);
@@ -984,7 +984,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, ExitedList) {
   list.Clone(&list_copy);
   message_context.exited_containers.push_back(std::move(list_copy));
 
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::EXITED_LIST),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kExitedList),
                                                "exited list");
   auto result = screen_reader_message_generator_->DescribeNode(&node, std::move(message_context));
   ASSERT_EQ(result.size(), 2u);
@@ -1014,13 +1014,13 @@ TEST_F(ScreenReaderMessageGeneratorTest, EnterAndExitListsAndTables) {
   message_context.entered_containers.push_back(std::move(entered_list));
   message_context.entered_containers.push_back(std::move(entered_table));
 
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ENTERED_LIST),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kEnteredList),
                                                "entered list");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::EXITED_LIST),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kExitedList),
                                                "exited list");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ENTERED_TABLE),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kEnteredTable),
                                                "entered table");
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::EXITED_TABLE),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kExitedTable),
                                                "exited table");
   auto result = screen_reader_message_generator_->DescribeNode(&node, std::move(message_context));
   ASSERT_EQ(result.size(), 5u);
@@ -1041,7 +1041,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeSelectedUnknown) {
   node.mutable_attributes()->set_label("foo");
   node.set_role(Role::UNKNOWN);
   node.mutable_states()->set_selected(true);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ELEMENT_SELECTED),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kElementSelected),
                                                "selected");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);
@@ -1056,7 +1056,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeUnselectedUnknown) {
   node.mutable_attributes()->set_label("foo");
   node.set_role(Role::UNKNOWN);
   node.mutable_states()->set_selected(false);
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::ELEMENT_SELECTED),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kElementSelected),
                                                "selected");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 1u);
@@ -1069,7 +1069,7 @@ TEST_F(ScreenReaderMessageGeneratorTest, NodeClickableUnknown) {
   node.mutable_attributes()->set_label("foo");
   node.set_role(Role::UNKNOWN);
   node.set_actions({Action::DEFAULT});
-  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::DOUBLE_TAP_HINT),
+  mock_message_formatter_ptr_->SetMessageForId(static_cast<uint64_t>(MessageIds::kDoubleTapHint),
                                                "double tap to activate");
   auto result = screen_reader_message_generator_->DescribeNode(&node);
   ASSERT_EQ(result.size(), 2u);

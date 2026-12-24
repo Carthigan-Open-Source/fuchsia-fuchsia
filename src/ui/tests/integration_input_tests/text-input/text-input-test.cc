@@ -5,6 +5,7 @@
 #include <fidl/fuchsia.accessibility.semantics/cpp/fidl.h>
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <fidl/fuchsia.ui.input3/cpp/fidl.h>
+#include <fidl/fuchsia.web/cpp/fidl.h>
 #include <lib/async/cpp/task.h>
 #include <lib/stdcompat/string_view.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
@@ -152,9 +153,9 @@ class ChromiumInputTest : public ui_testing::PortableUITest {
 
   void ExtendRealm() override {
     ui_testing::WebViewClient::AddToRealm(realm_builder().root(), dispatcher(), &web_client_,
-                                          fuchsia::web::ContextFeatureFlags::VULKAN |
-                                              fuchsia::web::ContextFeatureFlags::NETWORK |
-                                              fuchsia::web::ContextFeatureFlags::KEYBOARD);
+                                          fuchsia_web::ContextFeatureFlags::kVulkan |
+                                              fuchsia_web::ContextFeatureFlags::kNetwork |
+                                              fuchsia_web::ContextFeatureFlags::kKeyboard);
     realm_builder().AddRoute(
         {.capabilities = {
              Protocol{

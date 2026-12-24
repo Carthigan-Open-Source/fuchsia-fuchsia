@@ -61,42 +61,22 @@ group("bins") {
 
 group("tests") {
   testonly = true
-  deps = []
 
-  # Tools whose unit tests have been migrated to Bazel (in
-  # //src/developer/ffx:tests).
-  _bazel_tested_tools = [
-    "//src/developer/ffx/plugins/assembly",
-    "//src/developer/ffx/plugins/coverage",
-    "//src/developer/ffx/plugins/forward",
-    "//src/developer/ffx/plugins/fuzz",
-    "//src/developer/ffx/plugins/inspect",
-    "//src/developer/ffx/plugins/process",
-    "//src/developer/ffx/plugins/product",
-    "//src/developer/ffx/plugins/session",
-    "//src/developer/ffx/plugins/setui",
-    "//src/developer/ffx/plugins/test",
-    "//src/developer/ffx/plugins/trace",
-    "//src/developer/ffx/plugins/wlan",
-    "agent",
-    "driver",
-    "echo",
-    "efi",
-    "gce",
-    "monitor",
-    "profiler",
-    "speedtest",
-    "starnix",
-    "storage",
-    "triage",
-    "uart",
-    "uart_driver",
-    "usb_driver",
-    "verify-ssh-keys",
+  # Tools whose unit tests still run in GN (Bazel tests are discovered by
+  # //src/developer:bazel_tests).
+  deps = [
+    "bluetooth:tests",
+    "usb:tests",
+    "wm:tests",
+    "//src/developer/ffx/plugins/audio:tests",
+    "//src/developer/ffx/plugins/component:tests",
+    "//src/developer/ffx/plugins/debug:tests",
+    "//src/developer/ffx/plugins/emulator:tests",
+    "//src/developer/ffx/plugins/log:tests",
+    "//src/developer/ffx/plugins/product_bundle:tests",
+    "//src/developer/ffx/plugins/repository:tests",
+    "//src/developer/ffx/plugins/scrutiny:tests",
   ]
-  foreach(tool, _tools - _bazel_tested_tools) {
-    deps += [ "$tool:tests" ]
-  }
 }
 
 group("host_tests") {

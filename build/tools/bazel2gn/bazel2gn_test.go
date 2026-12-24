@@ -2039,6 +2039,154 @@ rustc_library(
 		"//third_party/rust_crates:anyhow",
 	]
 }`,
+		}, {
+			name: "rustc build_flags and disable_build_flags",
+			bazel: `
+rustc_library(
+	name = "foo_lib",
+	srcs = ["src/lib.rs"],
+	build_flags = [
+		"//build/config:optimize_speed",
+		":extra_flags",
+	],
+	disable_build_flags = ["//build/config:default_optimize"],
+)
+
+rustc_binary(
+	name = "foo_bin",
+	srcs = ["src/main.rs"],
+	build_flags = ["//build/config/rust:bootfs"],
+	disable_build_flags = ["//build/config:werror"],
+)
+
+rustc_library(
+	name = "foo_conditional_disable",
+	srcs = ["src/lib.rs"],
+	disable_build_flags = [] if is_debug else ["//build/config:default_optimize"],
+)`,
+			wantGN: `rustc_library("foo_lib") {
+	sources = [
+		"src/lib.rs",
+	]
+	configs += [
+		"//build/config:optimize_speed",
+		":extra_flags",
+	]
+	configs -= [
+		"//build/config:default_optimize",
+	]
+}
+rustc_binary("foo_bin") {
+	sources = [
+		"src/main.rs",
+	]
+	configs += [
+		"//build/config/rust:bootfs",
+	]
+	configs -= [
+		"//build/config:werror",
+	]
+}
+rustc_library("foo_conditional_disable") {
+	sources = [
+		"src/lib.rs",
+	]
+	if (is_debug) {
+		configs -= [
+		]
+	} else {
+		configs -= [
+			"//build/config:default_optimize",
+		]
+	}
+}`,
+		}, {
+			name: "disable_build_flags with branching list concatenation",
+			bazel: `
+_EXTRA_DISABLED = [":extra"]
+
+rustc_library(
+	name = "foo_lib",
+	srcs = ["src/lib.rs"],
+	disable_build_flags = ["//build/config:werror"] + ([] if is_debug else ["//build/config:default_optimize"]),
+)
+
+rustc_binary(
+	name = "foo_bin",
+	srcs = ["src/main.rs"],
+	disable_build_flags = [] if is_debug else (["//build/config:werror"] + ([] if is_host else ["//build/config:default_optimize"])),
+)
+
+fx_cc_binary(
+	name = "foo_cc",
+	srcs = ["main.cc"],
+	disable_build_flags = _EXTRA_DISABLED + ["//build/config:werror"] + select({
+		"@platforms//os:fuchsia": ["//build/config:default_optimize"],
+		"//conditions:default": [],
+	}),
+)`,
+			wantGN: `_EXTRA_DISABLED = [
+	":extra",
+]
+
+# To avoid "Assignment had no effect" from GN.
+# It's possible this variable is only used in if conditions (e.g. is_host).
+not_needed([ "_EXTRA_DISABLED" ])
+
+rustc_library("foo_lib") {
+	sources = [
+		"src/lib.rs",
+	]
+	configs -= [
+		"//build/config:werror",
+	]
+	if (is_debug) {
+		configs -= [
+		]
+	} else {
+		configs -= [
+			"//build/config:default_optimize",
+		]
+	}
+}
+rustc_binary("foo_bin") {
+	sources = [
+		"src/main.rs",
+	]
+	if (is_debug) {
+		configs -= [
+		]
+	} else {
+		configs -= [
+			"//build/config:werror",
+		]
+		if (is_host) {
+			configs -= [
+			]
+		} else {
+			configs -= [
+				"//build/config:default_optimize",
+			]
+		}
+	}
+}
+executable("foo_cc") {
+	sources = [
+		"main.cc",
+	]
+	configs -= _EXTRA_DISABLED
+	configs -= [
+		"//build/config:werror",
+	]
+	if (is_fuchsia) {
+		configs -= [
+			"//build/config:default_optimize",
+		]
+	} else {
+		configs -= [
+		]
+	}
+}`,
 		},
 	} {
 		f := toSyntaxFile(t, tc.bazel)

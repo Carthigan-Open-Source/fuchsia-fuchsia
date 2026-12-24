@@ -812,10 +812,6 @@ impl ViewStrategy for DisplayDirectViewStrategy {
                         .expect("unbounded_send");
                 }
             }
-            CoordinatorListenerRequest::OnVsync { cookie, .. } => {
-                // Remains only to acknowledge pre-switch buffered legacy `OnVsync` cookies.
-                self.acknowledge_vsync(cookie);
-            }
             CoordinatorListenerRequest::OnDisplaysChanged { .. } => {
                 eprintln!("Carnelian ignoring CoordinatorListenerRequest::OnDisplaysChanged");
             }
@@ -883,8 +879,8 @@ mod tests {
     };
     use fidl_fuchsia_hardware_display_types::{Mode, ModeFlags};
     use fidl_fuchsia_math::SizeU;
+    use futures::StreamExt;
     use futures::channel::mpsc::{UnboundedReceiver, unbounded};
-    use futures::{FutureExt, StreamExt};
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -1439,51 +1435,6 @@ mod tests {
         drop(server_channel);
         assert_eq!(result, Err(Status::INTERNAL));
         assert_eq!(strategy.power_mode, PowerMode::On);
-        assert!(app_receiver.try_recv().is_err());
-    }
-
-    #[fasync::run_singlethreaded(test)]
-    async fn test_legacy_on_vsync_only_acknowledges_nonzero_cookies() {
-        let (mut strategy, mut coordinator_stream, mut app_receiver) = make_test_strategy();
-        strategy.display_resources().busy_images.push_back(BusyImage {
-            stamp: ConfigStamp { value: 1 },
-            view_key: TEST_VIEW_KEY,
-            image_id: DisplayImageId(TEST_IMAGE_ID),
-            collection_id: TEST_COLLECTION_ID,
-        });
-
-        let (_listener_proxy, listener_stream) =
-            create_proxy_and_stream::<CoordinatorListenerMarker>();
-
-        // Non-zero cookie: acknowledges cookie, but neither frees busy_images nor schedules Render.
-        strategy
-            .handle_display_coordinator_listener_request(CoordinatorListenerRequest::OnVsync {
-                display_id: TEST_DISPLAY_ID.into(),
-                timestamp: MonotonicInstant::from_nanos(1_000_000),
-                displayed_config_stamp: ConfigStamp { value: 2 },
-                cookie: VsyncAckCookie { value: TEST_VSYNC_COOKIE },
-                control_handle: listener_stream.control_handle(),
-            })
-            .await;
-        assert!(matches!(
-            coordinator_stream.next().await,
-            Some(Ok(CoordinatorRequest::AcknowledgeVsync { cookie: TEST_VSYNC_COOKIE, .. }))
-        ));
-        assert_eq!(strategy.display_resources().busy_images.len(), 1);
-        assert!(app_receiver.try_recv().is_err());
-
-        // `INVALID_DISP_ID` (0) cookie: sends no `AcknowledgeVsync`, leaves state untouched.
-        strategy
-            .handle_display_coordinator_listener_request(CoordinatorListenerRequest::OnVsync {
-                display_id: TEST_DISPLAY_ID.into(),
-                timestamp: MonotonicInstant::from_nanos(2_000_000),
-                displayed_config_stamp: ConfigStamp { value: 3 },
-                cookie: VsyncAckCookie { value: INVALID_DISP_ID },
-                control_handle: listener_stream.control_handle(),
-            })
-            .await;
-        assert!(coordinator_stream.next().now_or_never().is_none());
-        assert_eq!(strategy.display_resources().busy_images.len(), 1);
         assert!(app_receiver.try_recv().is_err());
     }
 }

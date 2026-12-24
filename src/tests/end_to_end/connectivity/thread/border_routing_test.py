@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import ipaddress
+from collections.abc import Collection
+
 import thread_border_router_base_test
 from honeydew.affordances.connectivity.netstack import types as netstack_types
 from honeydew.affordances.connectivity.thread import types as thread_types
-from honeydew.utils import control_flows
 from mobly import asserts, test_runner
 
 
@@ -53,27 +55,23 @@ class BorderRoutingTest(
         favored_omr = omr_prefixes.favored
         assert favored_omr is not None
 
-        # TODO(https://fxbug.dev/598394512): Replace snapshot polling with a
-        # fuchsia.net.interfaces/Watcher hanging get.
-        # Netstack3 omits tentative addresses from list_interfaces() until DAD
-        # completes on lowpan0, so poll for the BR's OMR address to be assigned.
-        async def _check_lowpan_omr() -> None:
-            interfaces = await self.dut.netstack.list_interfaces()
-            lowpan_addrs = [
-                addr
-                for iface in interfaces
-                if iface.port_class == netstack_types.PortClass.LOWPAN
-                for addr in iface.ipv6_addresses
-            ]
-            if not any(addr in favored_omr for addr in lowpan_addrs):
-                raise RuntimeError(
-                    f"Expected lowpan0 IPv6 address in {favored_omr}, got: {lowpan_addrs}"
-                )
+        # Netstack3 omits tentative addresses from Watcher events until DAD
+        # completes on lowpan0, so wait for the BR's OMR address to be assigned.
+        def _find_lowpan_omr(
+            interfaces: Collection[netstack_types.InterfaceProperties],
+        ) -> ipaddress.IPv6Address | None:
+            for iface in interfaces:
+                if iface.port_class is not netstack_types.PortClass.LOWPAN:
+                    continue
+                for addr in iface.ipv6_addresses:
+                    if addr in favored_omr:
+                        return addr
+            return None
 
-        await control_flows.retry_for_duration(
-            _check_lowpan_omr,
-            duration=thread_border_router_base_test.CONVERGENCE_TIMEOUT,
-            retry_delay=thread_border_router_base_test.POLL_INTERVAL,
+        await self.dut.netstack.wait_for_interfaces(
+            _find_lowpan_omr,
+            timeout=thread_border_router_base_test.CONVERGENCE_TIMEOUT,
+            description=f"a lowpan0 IPv6 address in {favored_omr}",
         )
 
         dut_wlan_ula = await self.wait_for_dut_wlan_ipv6_in_prefix(

@@ -74,7 +74,7 @@ rust_library(
     }),
     version = "0.7.2",
     deps = [
-        "//third_party/rust_crates/vendor/crypto-bigint-0.7.11:crypto_bigint",
+        "//third_party/rust_crates/vendor/crypto-bigint-0.7.12:crypto_bigint",
         "//third_party/rust_crates/vendor/rand_core-0.10.1:rand_core",
     ],
 )

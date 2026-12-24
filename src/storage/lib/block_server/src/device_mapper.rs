@@ -208,7 +208,9 @@ async fn serve_device_mapper(device: Arc<dyn Device>, mut stream: fblock::Mapper
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mapping::{DELIVERY_VMO_SIZE, Extent, Extents, MappingCommand, RawMappingCommand};
+    use mapping::{
+        DELIVERY_VMO_SIZE, Extent, Extents, ExtentsRef, MappingPayload, RawMappingCommand,
+    };
     use storage_device::fake_device::FakeDevice;
     use vmo_fifo::{Alignment, SyncSender};
 
@@ -250,23 +252,14 @@ mod tests {
         let encoded_extents = Extents::try_new(&extents, 0).expect("Extents::try_new failed");
         let mut sender = SyncSender::<RawMappingCommand>::new(mapping_vmo, Alignment::SIZE_8B, 256)
             .expect("SyncSender::new failed");
-        let mut payload = sender.reserve_payload(8).expect("reserve_payload failed");
-        for (mut chunk, val) in
-            payload.data().chunks_mut(8).zip(Extents::encode_extents(&encoded_extents))
-        {
-            chunk.copy_from_slice(&val.to_le_bytes());
-        }
-        let cmd = MappingCommand::Mappings {
-            key,
-            offset: payload.offset() as u32,
+        MappingPayload::Blob {
             stored_size: 8192,
             uncompressed_size: 8192,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: 1,
-            encrypted: false,
-        };
-        payload.commit(cmd.into()).expect("payload commit failed");
+            data_extents: encoded_extents.as_ref(),
+            metadata_extents: ExtentsRef::EMPTY,
+        }
+        .send_sync(&mut sender, key)
+        .expect("send_sync failed");
 
         let mut read_buf = vec![0u8; 8192];
         let read_buf = fasync::unblock(move || {
@@ -329,33 +322,25 @@ mod tests {
         let encoded_extents = Extents::try_new(&extents, 0).expect("Extents::try_new failed");
         let mut sender = SyncSender::<RawMappingCommand>::new(mapping_vmo, Alignment::SIZE_8B, 256)
             .expect("SyncSender::new failed");
-        let mappings = |key, offset| MappingCommand::Mappings {
-            key,
-            offset,
+
+        // The server must reject commands whose payload range is out of bounds or corrupt without
+        // crashing, fail the affected keys so readers do not hang, and keep processing subsequent
+        // commands.
+        sender
+            .push(RawMappingCommand::payload(oob_key, u32::MAX - 7, 16))
+            .expect("push out-of-bounds command failed");
+        sender
+            .push(RawMappingCommand::payload(misaligned_key, 0, 0))
+            .expect("push empty-payload command failed");
+
+        MappingPayload::Blob {
             stored_size: 8192,
             uncompressed_size: 8192,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: 1,
-            encrypted: false,
-        };
-
-        // The server must reject commands whose payload offset is out of bounds or misaligned
-        // without crashing, fail the affected keys so readers do not hang, and keep processing
-        // subsequent commands.
-        sender
-            .push(mappings(oob_key, u32::MAX - 7).into())
-            .expect("push out-of-bounds command failed");
-        sender.push(mappings(misaligned_key, 4).into()).expect("push misaligned command failed");
-
-        let mut payload = sender.reserve_payload(8).expect("reserve_payload failed");
-        for (mut chunk, val) in
-            payload.data().chunks_mut(8).zip(Extents::encode_extents(&encoded_extents))
-        {
-            chunk.copy_from_slice(&val.to_le_bytes());
+            data_extents: encoded_extents.as_ref(),
+            metadata_extents: ExtentsRef::EMPTY,
         }
-        let offset = payload.offset() as u32;
-        payload.commit(mappings(key, offset).into()).expect("payload commit failed");
+        .send_sync(&mut sender, key)
+        .expect("send_sync failed");
 
         let mut read_buf = vec![0u8; 8192];
         let read_buf = fasync::unblock(move || {
@@ -546,23 +531,14 @@ mod tests {
         let encoded_extents = Extents::try_new(&extents, 0).expect("Extents::try_new failed");
         let mut sender = SyncSender::<RawMappingCommand>::new(mapping_vmo, Alignment::SIZE_8B, 256)
             .expect("SyncSender::new failed");
-        let mut payload = sender.reserve_payload(8).expect("reserve_payload failed");
-        for (mut chunk, val) in
-            payload.data().chunks_mut(8).zip(Extents::encode_extents(&encoded_extents))
-        {
-            chunk.copy_from_slice(&val.to_le_bytes());
-        }
-        let cmd = MappingCommand::Mappings {
-            key,
-            offset: payload.offset() as u32,
+        MappingPayload::Blob {
             stored_size: 8192,
             uncompressed_size: 8192,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: 1,
-            encrypted: false,
-        };
-        payload.commit(cmd.into()).expect("payload commit failed");
+            data_extents: encoded_extents.as_ref(),
+            metadata_extents: ExtentsRef::EMPTY,
+        }
+        .send_sync(&mut sender, key)
+        .expect("send_sync failed");
 
         // Reading synchronously on the test's single-threaded executor must not deadlock because
         // `DeviceMapper` serves reads on a dedicated executor thread.

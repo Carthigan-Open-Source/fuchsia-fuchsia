@@ -4,6 +4,7 @@
 
 use super::{
     BASE_ADDR, BinderProcessFixture, VMO_LENGTH, register_binder_object, send_two_way_transaction,
+    set_task_selinux_context,
 };
 use crate::binder::{BinderDevice, IntoResolvedSourceFiles, OperationContext, StagedSwap};
 use crate::fs::BinderFs;
@@ -31,21 +32,23 @@ use starnix_core::vfs::{
 use starnix_types::ownership::{Releasable, release_after};
 use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::device_id::DeviceId;
-use starnix_uapi::errors::{EFAULT, EINVAL, ENOMEM, EPROTO};
+use starnix_uapi::errors::{EFAULT, EINVAL, ENOMEM, EPERM, EPROTO};
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::mount_flags::MountpointFlags;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::union::struct_with_union_into_bytes;
 use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::{
-    BINDER_TYPE_FD, binder_driver_return_protocol_BR_DEAD_REPLY,
+    BINDER_TYPE_BINDER, BINDER_TYPE_FD, BINDER_TYPE_FDA, BINDER_TYPE_HANDLE, BINDER_TYPE_PTR,
+    binder_buffer_object, binder_driver_return_protocol_BR_DEAD_REPLY,
     binder_driver_return_protocol_BR_FAILED_REPLY, binder_driver_return_protocol_BR_OK,
-    binder_extended_error, binder_fd_object, binder_transaction_data,
-    binder_transaction_data__bindgen_ty_1, binder_transaction_data__bindgen_ty_2,
-    binder_transaction_data__bindgen_ty_2__bindgen_ty_1, binder_transaction_data_sg,
-    binder_uintptr_t, binder_write_read, errno, transaction_flags_TF_DEFER_COMPLETE,
-    transaction_flags_TF_ONE_WAY, uapi,
+    binder_extended_error, binder_fd_array_object, binder_fd_object, binder_object_header,
+    binder_transaction_data, binder_transaction_data__bindgen_ty_1,
+    binder_transaction_data__bindgen_ty_2, binder_transaction_data__bindgen_ty_2__bindgen_ty_1,
+    binder_transaction_data_sg, binder_uintptr_t, binder_write_read, errno, flat_binder_object,
+    transaction_flags_TF_DEFER_COMPLETE, transaction_flags_TF_ONE_WAY, uapi,
 };
+use std::ffi::CStr;
 use std::sync::Arc;
 use zerocopy::IntoBytes;
 
@@ -75,6 +78,13 @@ async fn transaction_error_dispatch() {
             proc.thread.lock().command_queue.pop_front(),
             Some(QueuedCommand { command: Command::DeadReply, .. })
         );
+
+        // `From<Errno>` preserves non-SELinux `EACCES` and `EPERM` distinctly.
+        assert_eq!(
+            TransactionError::from(errno!(EACCES)),
+            TransactionError::Failure(errno!(EACCES))
+        );
+        assert_eq!(TransactionError::from(errno!(EPERM)), TransactionError::Failure(errno!(EPERM)));
     })
     .await;
 }
@@ -2596,6 +2606,398 @@ async fn test_deferred_reply_swap_staging_and_flush() {
             Some(Command::Reply(data)) if data.code == 88
         );
         let _ = sender.thread.lock().transactions.pop();
+    })
+    .await;
+}
+
+const SELINUX_UNCONFINED_CTX: &CStr = c"system_u:unconfined_r:unconfined_t:s0";
+const SELINUX_DENIED_CTX: &CStr = c"source_u:source_r:source_t:s0";
+
+fn load_enforcing_minimal_policy(current_task: &CurrentTask) {
+    let security_server = security::testing::security_server(&current_task.kernel().security_state)
+        .expect("SELinux must be enabled");
+    security_server.set_enforcing(true);
+    security::selinuxfs_load_policy(current_task, selinux_test_policies::MINIMAL_POLICY.to_vec())
+        .expect("load minimal policy");
+}
+
+fn assert_failed_eperm_transaction(
+    device: &BinderDevice,
+    sender: &BinderProcessFixture,
+    current_task: &CurrentTask,
+    transaction: binder_transaction_data_sg,
+) {
+    let err = device
+        .handle_transaction(&sender.context(current_task), &mut Vec::new(), transaction)
+        .expect_err("expected Failure(EPERM)");
+    assert_eq!(err, TransactionError::Failure(errno!(EPERM)));
+
+    err.dispatch(&sender.thread).expect("dispatch");
+    assert_matches!(
+        sender.thread.lock().command_queue.pop_front(),
+        Some(QueuedCommand { command: Command::FailedReply, .. })
+    );
+    let ee = sender.thread.lock().take_extended_error().expect("extended error");
+    assert_eq!(ee.command, binder_driver_return_protocol_BR_FAILED_REPLY);
+    assert_eq!(ee.param, -(EPERM.error_code() as i32));
+}
+
+fn make_object_tx_sg(
+    task: &CurrentTask,
+    target_handle: Handle,
+    code: u32,
+    data_bytes: &[u8],
+    offsets: &[binder_uintptr_t],
+    buffers_size: u64,
+) -> binder_transaction_data_sg {
+    let data_addr = map_memory(task, UserAddress::default(), *PAGE_SIZE);
+    let offsets_addr = (data_addr
+        + task.write_memory(data_addr, data_bytes).expect("write transaction data"))
+    .unwrap();
+    task.write_memory(offsets_addr, offsets.as_bytes()).expect("write transaction offsets");
+    binder_transaction_data_sg {
+        transaction_data: binder_transaction_data {
+            code,
+            target: binder_transaction_data__bindgen_ty_1 { handle: target_handle.into() },
+            data_size: data_bytes.len() as u64,
+            offsets_size: std::mem::size_of_val(offsets) as u64,
+            data: binder_transaction_data__bindgen_ty_2 {
+                ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
+                    buffer: data_addr.ptr() as u64,
+                    offsets: offsets_addr.ptr() as u64,
+                },
+            },
+            ..binder_transaction_data::default()
+        },
+        buffers_size,
+    }
+}
+
+fn make_fd_array_tx_sg(
+    task: &CurrentTask,
+    target_handle: Handle,
+    code: u32,
+    fd: FdNumber,
+) -> binder_transaction_data_sg {
+    let parent_buf_addr = map_memory(task, UserAddress::default(), *PAGE_SIZE);
+    let raw_fd = fd.raw() as u32;
+    task.write_object(UserRef::new(parent_buf_addr), &raw_fd).expect("write fd array entry");
+
+    let mut data_bytes = Vec::new();
+    let ptr_offset = data_bytes.len() as binder_uintptr_t;
+    data_bytes.extend(
+        binder_buffer_object {
+            hdr: binder_object_header { type_: BINDER_TYPE_PTR },
+            flags: 0,
+            buffer: parent_buf_addr.ptr() as u64,
+            length: std::mem::size_of::<u32>() as u64,
+            parent: 0,
+            parent_offset: 0,
+        }
+        .as_bytes(),
+    );
+    let fda_offset = data_bytes.len() as binder_uintptr_t;
+    data_bytes.extend(
+        binder_fd_array_object {
+            hdr: binder_object_header { type_: BINDER_TYPE_FDA },
+            pad: 0,
+            num_fds: 1,
+            parent: 0,
+            parent_offset: 0,
+        }
+        .as_bytes(),
+    );
+    make_object_tx_sg(
+        task,
+        target_handle,
+        code,
+        &data_bytes,
+        &[ptr_offset, fda_offset],
+        std::mem::size_of::<binder_uintptr_t>() as u64,
+    )
+}
+
+#[fuchsia::test]
+async fn selinux_set_context_mgr_denial_preserves_eacces() {
+    spawn_kernel_with_selinux_and_run(async |current_task, _security_server| {
+        load_enforcing_minimal_policy(current_task);
+
+        let device = BinderDevice::default();
+        let denied_mgr = BinderProcessFixture::new_with_selinux_context(
+            current_task,
+            &device,
+            SELINUX_DENIED_CTX,
+        );
+        let err = device
+            .ioctl(
+                denied_mgr.task(),
+                &denied_mgr.proc,
+                None,
+                uapi::BINDER_SET_CONTEXT_MGR,
+                UserAddress::NULL.into(),
+                Vec::new(),
+            )
+            .expect_err("BINDER_SET_CONTEXT_MGR without set_context_mgr must fail");
+        assert_eq!(err, errno!(EACCES));
+
+        let allowed_mgr = BinderProcessFixture::new_with_selinux_context(
+            current_task,
+            &device,
+            SELINUX_UNCONFINED_CTX,
+        );
+        device
+            .ioctl(
+                allowed_mgr.task(),
+                &allowed_mgr.proc,
+                None,
+                uapi::BINDER_SET_CONTEXT_MGR,
+                UserAddress::NULL.into(),
+                Vec::new(),
+            )
+            .expect("BINDER_SET_CONTEXT_MGR with set_context_mgr must succeed");
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn selinux_transaction_call_and_impersonate_denials_report_eperm() {
+    spawn_kernel_with_selinux_and_run(async |current_task, _security_server| {
+        load_enforcing_minimal_policy(current_task);
+
+        let device = BinderDevice::default();
+        let receiver = BinderProcessFixture::new_with_selinux_context(
+            current_task,
+            &device,
+            SELINUX_UNCONFINED_CTX,
+        );
+
+        // 1. `binder { call }` denied on two-way and one-way `BC_TRANSACTION`: reports
+        // `BR_FAILED_REPLY` with `ee.param == -EPERM`.
+        let denied_caller = BinderProcessFixture::new_with_selinux_context(
+            current_task,
+            &device,
+            SELINUX_DENIED_CTX,
+        );
+        let call_handle = register_handle_for_test(&denied_caller, &receiver);
+
+        for flags in [0, transaction_flags_TF_ONE_WAY] {
+            let mut tx = make_empty_tx_sg(call_handle, 10);
+            tx.transaction_data.flags = flags;
+            assert_failed_eperm_transaction(&device, &denied_caller, current_task, tx);
+        }
+
+        // 2. `binder { impersonate }` denied when the calling task transitions away from the
+        // open-time `binder_proc` domain: reports `BR_FAILED_REPLY` with `ee.param == -EPERM`.
+        let imp_caller = BinderProcessFixture::new_with_selinux_context(
+            current_task,
+            &device,
+            SELINUX_UNCONFINED_CTX,
+        );
+        const IMP_OBJ_ADDR: UserAddress = UserAddress::const_from(0x03);
+        let (_, imp_guard) =
+            register_binder_object(&receiver.proc, IMP_OBJ_ADDR, (IMP_OBJ_ADDR + 1u64).unwrap());
+        let imp_handle = imp_caller
+            .proc
+            .lock()
+            .handles
+            .insert_for_transaction(imp_guard, &mut RefCountActions::default_released());
+        set_task_selinux_context(imp_caller.task(), SELINUX_DENIED_CTX);
+
+        assert_failed_eperm_transaction(
+            &device,
+            &imp_caller,
+            current_task,
+            make_empty_tx_sg(imp_handle, 11),
+        );
+
+        // Restoring the open-time domain removes the impersonation check so the same transaction
+        // succeeds.
+        set_task_selinux_context(imp_caller.task(), SELINUX_UNCONFINED_CTX);
+        device
+            .handle_transaction(
+                &imp_caller.context(current_task),
+                &mut Vec::new(),
+                make_empty_tx_sg(imp_handle, 12),
+            )
+            .expect("transaction in matching open-time domain must succeed");
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn selinux_transaction_transfer_file_denials_report_eperm() {
+    spawn_kernel_with_selinux_and_run(async |current_task, _security_server| {
+        load_enforcing_minimal_policy(current_task);
+
+        let device = BinderDevice::default();
+        // Both endpoints are `unconfined_t`, so `binder { call }` succeeds.
+        let sender = BinderProcessFixture::new_with_selinux_context(
+            current_task,
+            &device,
+            SELINUX_UNCONFINED_CTX,
+        );
+        let receiver = BinderProcessFixture::new_with_selinux_context(
+            current_task,
+            &device,
+            SELINUX_UNCONFINED_CTX,
+        );
+        let target_handle = register_handle_for_test(&sender, &receiver);
+
+        // Allocate a file under `source_t` so `unconfined_t` lacks `fd { use }` on it.
+        let file_creator = create_task_with_security_context(
+            current_task.kernel(),
+            "file_creator",
+            &SELINUX_DENIED_CTX.to_owned(),
+        );
+        let file = PanickingFile::new_file(&file_creator);
+        file_creator.write().set_exiting(ExitStatus::Exit(0));
+        let sender_fd = sender.task().add_file(file, FdFlags::CLOEXEC).expect("add file");
+
+        // 1. `BINDER_TYPE_FD` denied by `fd { use }` reports `-EPERM`.
+        let fd_bytes = struct_with_union_into_bytes!(binder_fd_object {
+            hdr.type_: BINDER_TYPE_FD,
+            pad_flags: 0,
+            cookie: 0,
+            __bindgen_anon_1.fd: sender_fd.raw() as u32,
+        });
+        let fd_tx = make_object_tx_sg(current_task, target_handle, 20, &fd_bytes, &[0], 0);
+        assert_failed_eperm_transaction(&device, &sender, current_task, fd_tx);
+
+        // 2. `BINDER_TYPE_FDA` denied by `fd { use }` reports `-EPERM`.
+        let fda_tx = make_fd_array_tx_sg(current_task, target_handle, 21, sender_fd);
+        assert_failed_eperm_transaction(&device, &sender, current_task, fda_tx);
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn selinux_reply_transfer_binder_and_file_denials_report_eperm() {
+    spawn_kernel_with_selinux_and_run(async |current_task, _security_server| {
+        load_enforcing_minimal_policy(current_task);
+
+        let device = BinderDevice::default();
+
+        let push_pending_pair = |caller: &BinderProcessFixture, replier: &BinderProcessFixture| {
+            let trace_id = fuchsia_trace::Id::new();
+            caller.thread.lock().reset_extended_error();
+            caller.thread.lock().transactions.push(TransactionRole::Sender(TransactionSender {
+                target_proc: replier.proc.identifier(),
+                target_thread: Some(replier.thread.tid.clone()),
+                is_alive: true,
+                target_thread_handle: Some(replier.thread.thread.clone()),
+                trace_id,
+            }));
+            replier.thread.lock().transactions.push(TransactionRole::Receiver {
+                peer: WeakBinderPeer::new(&caller.proc, &caller.thread),
+                trace_id,
+            });
+        };
+
+        let assert_reply_denied_with_eperm =
+            |caller: &BinderProcessFixture, replier: &BinderProcessFixture| {
+                // Replier receives `BR_TRANSACTION_COMPLETE` with no recorded extended error
+                // (`BR_OK`), and its incoming transaction frame is popped.
+                assert_matches!(
+                    replier.thread.lock().command_queue.pop_front(),
+                    Some(QueuedCommand { command: Command::TransactionComplete, .. })
+                );
+                assert!(replier.thread.lock().transactions.is_empty());
+                assert!(replier.thread.lock().take_extended_error().is_none());
+
+                // Caller receives `BR_FAILED_REPLY` with `ee.param == -EPERM`.
+                assert_matches!(
+                    caller.thread.lock().command_queue.pop_front(),
+                    Some(QueuedCommand { command: Command::FailedReply, .. })
+                );
+                assert!(caller.thread.lock().transactions.is_empty());
+                let caller_ee = caller.thread.lock().take_extended_error().expect("extended error");
+                assert_eq!(caller_ee.command, binder_driver_return_protocol_BR_FAILED_REPLY);
+                assert_eq!(caller_ee.param, -(EPERM.error_code() as i32));
+            };
+
+        // 1. `binder { transfer }` denied on `BC_REPLY` carrying `BINDER_TYPE_BINDER` and
+        // `BINDER_TYPE_HANDLE` (`source_t` lacks `transfer` to `unconfined_t`).
+        let unconfined_caller = BinderProcessFixture::new_with_selinux_context(
+            current_task,
+            &device,
+            SELINUX_UNCONFINED_CTX,
+        );
+        let denied_replier = BinderProcessFixture::new_with_selinux_context(
+            current_task,
+            &device,
+            SELINUX_DENIED_CTX,
+        );
+        let handle_owner = BinderProcessFixture::new_with_selinux_context(
+            current_task,
+            &device,
+            SELINUX_UNCONFINED_CTX,
+        );
+        let registered_handle = register_handle_for_test(&denied_replier, &handle_owner);
+
+        let binder_obj_bytes = struct_with_union_into_bytes!(flat_binder_object {
+            hdr.type_: BINDER_TYPE_BINDER,
+            flags: 0,
+            cookie: 0x100,
+            __bindgen_anon_1.binder: 0x10,
+        });
+        let binder_reply =
+            make_object_tx_sg(current_task, Handle::ContextManager, 30, &binder_obj_bytes, &[0], 0);
+        push_pending_pair(&unconfined_caller, &denied_replier);
+        device
+            .handle_reply(&denied_replier.context(current_task), &mut Vec::new(), binder_reply)
+            .expect("handle_reply delivers failed reply to caller");
+        assert_reply_denied_with_eperm(&unconfined_caller, &denied_replier);
+
+        let handle_obj_bytes = struct_with_union_into_bytes!(flat_binder_object {
+            hdr.type_: BINDER_TYPE_HANDLE,
+            flags: 0,
+            cookie: 0,
+            __bindgen_anon_1.handle: registered_handle.into(),
+        });
+        let handle_reply =
+            make_object_tx_sg(current_task, Handle::ContextManager, 31, &handle_obj_bytes, &[0], 0);
+        push_pending_pair(&unconfined_caller, &denied_replier);
+        device
+            .handle_reply(&denied_replier.context(current_task), &mut Vec::new(), handle_reply)
+            .expect("handle_reply delivers failed reply to caller");
+        assert_reply_denied_with_eperm(&unconfined_caller, &denied_replier);
+
+        // 2. `fd { use }` denied on `BC_REPLY` carrying `BINDER_TYPE_FD` and `BINDER_TYPE_FDA`
+        // (`source_t` caller lacks `fd { use }` on file allocated by `unconfined_t` replier).
+        let denied_caller = BinderProcessFixture::new_with_selinux_context(
+            current_task,
+            &device,
+            SELINUX_DENIED_CTX,
+        );
+        let unconfined_replier = BinderProcessFixture::new_with_selinux_context(
+            current_task,
+            &device,
+            SELINUX_UNCONFINED_CTX,
+        );
+        let file = PanickingFile::new_file(unconfined_replier.task());
+        let replier_fd =
+            unconfined_replier.task().add_file(file, FdFlags::CLOEXEC).expect("add file");
+
+        let fd_obj_bytes = struct_with_union_into_bytes!(binder_fd_object {
+            hdr.type_: BINDER_TYPE_FD,
+            pad_flags: 0,
+            cookie: 0,
+            __bindgen_anon_1.fd: replier_fd.raw() as u32,
+        });
+        let fd_reply =
+            make_object_tx_sg(current_task, Handle::ContextManager, 32, &fd_obj_bytes, &[0], 0);
+        push_pending_pair(&denied_caller, &unconfined_replier);
+        device
+            .handle_reply(&unconfined_replier.context(current_task), &mut Vec::new(), fd_reply)
+            .expect("handle_reply delivers failed reply to caller");
+        assert_reply_denied_with_eperm(&denied_caller, &unconfined_replier);
+
+        let fda_reply = make_fd_array_tx_sg(current_task, Handle::ContextManager, 33, replier_fd);
+        push_pending_pair(&denied_caller, &unconfined_replier);
+        device
+            .handle_reply(&unconfined_replier.context(current_task), &mut Vec::new(), fda_reply)
+            .expect("handle_reply delivers failed reply to caller");
+        assert_reply_denied_with_eperm(&denied_caller, &unconfined_replier);
     })
     .await;
 }

@@ -16,32 +16,40 @@ ScreenCaptureManager::ScreenCaptureManager(
     std::shared_ptr<flatland::FlatlandManager> flatland_manager,
     std::shared_ptr<ScreenCaptureBufferCollectionImporter>
         screen_capture_buffer_collection_importer)
-    : engine_(engine),
-      renderer_(renderer),
-      flatland_manager_(flatland_manager),
+    : ScreenCaptureManager(
+          std::move(renderer), std::move(screen_capture_buffer_collection_importer),
+          [engine = std::move(engine), flatland_manager = std::move(flatland_manager)]() {
+            FX_DCHECK(flatland_manager);
+            FX_DCHECK(engine);
+
+            auto display = flatland_manager->GetPrimaryFlatlandDisplayForRendering();
+            if (!display) {
+              FX_LOGS(WARNING)
+                  << "No FlatlandDisplay attached at root. Returning an empty screenshot.";
+              return flatland::Renderables();
+            }
+
+            return engine->PrepareRenderablesForGpuComposition(*display);
+          }) {}
+
+ScreenCaptureManager::ScreenCaptureManager(std::shared_ptr<flatland::Renderer> renderer,
+                                           std::shared_ptr<ScreenCaptureBufferCollectionImporter>
+                                               screen_capture_buffer_collection_importer,
+                                           GetRenderables get_renderables)
+    : renderer_(std::move(renderer)),
       screen_capture_buffer_collection_importer_(
-          std::move(screen_capture_buffer_collection_importer)) {
-  FX_DCHECK(engine_);
+          std::move(screen_capture_buffer_collection_importer)),
+      get_renderables_(std::move(get_renderables)) {
   FX_DCHECK(renderer_);
-  FX_DCHECK(flatland_manager_);
   FX_DCHECK(screen_capture_buffer_collection_importer_);
+  FX_DCHECK(get_renderables_);
 }
 
 void ScreenCaptureManager::CreateClient(
     fidl::ServerEnd<fuchsia_ui_composition::ScreenCapture> request) {
   auto impl = std::make_unique<screen_capture::ScreenCapture>(
-      screen_capture_buffer_collection_importer_, renderer_, [this]() {
-        FX_DCHECK(flatland_manager_);
-        FX_DCHECK(engine_);
-
-        auto display = flatland_manager_->GetPrimaryFlatlandDisplayForRendering();
-        if (!display) {
-          FX_LOGS(WARNING) << "No FlatlandDisplay attached at root. Returning an empty screenshot.";
-          return flatland::Renderables();
-        }
-
-        return engine_->PrepareRenderablesForGpuComposition(*display);
-      });
+      screen_capture_buffer_collection_importer_, renderer_,
+      [this]() { return get_renderables_(); }, &pending_frame_waits_);
   screen_capture::ScreenCapture* impl_ptr = impl.get();
   auto close_handler = [impl = std::move(impl)](fidl::UnbindInfo info) {
     // Let |impl| fall out of scope.

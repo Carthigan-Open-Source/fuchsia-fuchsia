@@ -789,7 +789,7 @@ mod tests {
     use futures::channel::mpsc as futures_mpsc;
     use mapping::testing::serialize_fsverity_metadata;
     use mapping::{
-        DELIVERY_VMO_SIZE, DeliveryCommand, Extent, Extents, MappingCommand,
+        DELIVERY_VMO_SIZE, DeliveryCommand, Extent, Extents, ExtentsRef, MappingPayload,
         PENDING_DELIVERY_COMMANDS_CAPACITY, RawDeliveryCommand, TARGET_READ_AHEAD_SIZE,
     };
     use std::sync::atomic::AtomicUsize;
@@ -1196,24 +1196,14 @@ mod tests {
             .expect("data Extents::try_new failed");
         let meta_extents = Extents::try_new([Extent::new(0..4096, Some(4096))], 0)
             .expect("meta Extents::try_new failed");
-        let words: Vec<u64> = Extents::encode_extents(&data_extents)
-            .chain(Extents::encode_extents(&meta_extents))
-            .collect();
-        let mut payload = sender.reserve_payload(words.len() * 8).expect("reserve_payload failed");
-        for (mut chunk, word) in payload.data().chunks_mut(8).zip(words) {
-            chunk.copy_from_slice(&word.to_le_bytes());
-        }
-        let cmd = MappingCommand::Mappings {
-            key,
-            offset: payload.offset() as u32,
+        MappingPayload::Blob {
             stored_size: 4096,
             uncompressed_size: 4096,
-            device_offset: 0,
-            metadata_count: 1,
-            extent_count: 1,
-            encrypted: false,
-        };
-        payload.commit(cmd.into()).expect("commit mapping failed");
+            data_extents: data_extents.as_ref(),
+            metadata_extents: meta_extents.as_ref(),
+        }
+        .send_sync(&mut sender, key)
+        .expect("commit mapping failed");
 
         let msg = receiver.claim().expect("claim mapping failed");
         process_mapping_command(msg, &receiver, &files).expect("process_mapping_command failed");
@@ -1269,23 +1259,14 @@ mod tests {
         let encoded_extents = Extents::try_new(&extents, 0).unwrap();
         let mut sender =
             SyncSender::<RawMappingCommand>::new(mapping_vmo, Alignment::SIZE_8B, 256).unwrap();
-        let mut payload = sender.reserve_payload(8).unwrap();
-        for (mut chunk, val) in
-            payload.data().chunks_mut(8).zip(Extents::encode_extents(&encoded_extents))
-        {
-            chunk.copy_from_slice(&val.to_le_bytes());
-        }
-        let cmd = MappingCommand::Mappings {
-            key,
-            offset: payload.offset() as u32,
+        MappingPayload::Blob {
             stored_size: 8192,
             uncompressed_size: 8192,
-            device_offset: 0,
-            metadata_count: 0,
-            extent_count: 1,
-            encrypted: false,
-        };
-        payload.commit(cmd.into()).unwrap();
+            data_extents: encoded_extents.as_ref(),
+            metadata_extents: ExtentsRef::EMPTY,
+        }
+        .send_sync(&mut sender, key)
+        .unwrap();
 
         let mut read_buf = vec![0u8; 8192];
         let read_buf = fasync::unblock(move || {
@@ -1329,23 +1310,14 @@ mod tests {
             let extents =
                 vec![Extent::try_new(0..file_size, Some(0)).expect("Extent::try_new failed")];
             let encoded_extents = Extents::try_new(&extents, 0).expect("Extents::try_new failed");
-            let mut payload = sender.reserve_payload(8).expect("reserve_payload failed");
-            for (mut chunk, val) in
-                payload.data().chunks_mut(8).zip(Extents::encode_extents(&encoded_extents))
-            {
-                chunk.copy_from_slice(&val.to_le_bytes());
-            }
-            let cmd = MappingCommand::Mappings {
-                key,
-                offset: payload.offset() as u32,
+            MappingPayload::Blob {
                 stored_size: file_size,
                 uncompressed_size: file_size,
-                device_offset: 0,
-                metadata_count: 0,
-                extent_count: 1,
-                encrypted: false,
-            };
-            payload.commit(cmd.into()).expect("payload commit failed");
+                data_extents: encoded_extents.as_ref(),
+                metadata_extents: ExtentsRef::EMPTY,
+            }
+            .send_sync(&mut sender, key)
+            .expect("payload commit failed");
         };
 
         let (key1, vmo1) = proxy
@@ -1445,20 +1417,9 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_open_child_session_multi_parent() {
-        fn commit_single_extent(
-            sender: &mut SyncSender<RawMappingCommand>,
-            len: u64,
-            dev_offset: u64,
-            make_cmd: impl FnOnce(u32) -> MappingCommand,
-        ) {
+        fn encode_single_extent(len: u64, dev_offset: u64) -> Extents {
             let extents = vec![Extent::try_new(0..len, Some(dev_offset)).expect("Extent")];
-            let encoded = Extents::try_new(&extents, 0).expect("Extents::try_new");
-            let mut payload = sender.reserve_payload(8).expect("reserve_payload");
-            for (elem, val) in payload.data().iter_as_mut::<u64>().zip(encoded.encode()) {
-                elem.write(val.to_le());
-            }
-            let offset = payload.offset();
-            payload.commit(make_cmd(offset).into()).expect("commit mapping");
+            Extents::try_new(&extents, 0).expect("Extents::try_new")
         }
 
         let count_threads_named = |expected_name: &str| {
@@ -1507,16 +1468,14 @@ mod tests {
                 .expect("SyncSender");
         let write_root_mapping =
             |sender: &mut SyncSender<RawMappingCommand>, key: u64, len: u64, dev_offset: u64| {
-                commit_single_extent(sender, len, dev_offset, |offset| MappingCommand::Mappings {
-                    key,
-                    offset,
+                MappingPayload::Blob {
                     stored_size: len,
                     uncompressed_size: len,
-                    device_offset: 0,
-                    metadata_count: 0,
-                    extent_count: 1,
-                    encrypted: false,
-                });
+                    data_extents: encode_single_extent(len, dev_offset),
+                    metadata_extents: Extents::default(),
+                }
+                .send_sync(sender, key)
+                .expect("commit root mapping");
             };
 
         let parent_key_1 = 1u64;
@@ -1552,13 +1511,13 @@ mod tests {
                 .expect("SyncSender");
         let write_child_mapping =
             |sender: &mut SyncSender<RawMappingCommand>, key: u64, parent_key: u64, len: u64| {
-                commit_single_extent(sender, len, 0, |offset| MappingCommand::ChildMappings {
-                    key,
+                MappingPayload::Child {
                     parent_key,
-                    offset,
                     stored_size: len,
-                    extent_count: 1,
-                });
+                    data_extents: encode_single_extent(len, 0),
+                }
+                .send_sync(sender, key)
+                .expect("commit child mapping");
             };
 
         // Push both child mappings before `parent_key_2` has been mapped in `root_sender` to
@@ -1754,26 +1713,14 @@ mod tests {
                 .expect("SyncSender");
         let extents = vec![Extent::try_new(0..4096, Some(0)).expect("Extent")];
         let encoded = Extents::try_new(&extents, 0).expect("Extents::try_new");
-        let mut payload = root_sender.reserve_payload(8).expect("reserve_payload");
-        for (elem, val) in payload.data().iter_as_mut::<u64>().zip(encoded.encode()) {
-            elem.write(val.to_le());
+        MappingPayload::Blob {
+            stored_size: 4096,
+            uncompressed_size: 4096,
+            data_extents: encoded.as_ref(),
+            metadata_extents: ExtentsRef::EMPTY,
         }
-        let offset = payload.offset();
-        payload
-            .commit(
-                MappingCommand::Mappings {
-                    key: 1,
-                    offset,
-                    stored_size: 4096,
-                    uncompressed_size: 4096,
-                    device_offset: 0,
-                    metadata_count: 0,
-                    extent_count: 1,
-                    encrypted: false,
-                }
-                .into(),
-            )
-            .expect("commit root mapping");
+        .send_sync(&mut root_sender, 1)
+        .expect("commit root mapping");
 
         // Open a valid multi-parent child session and verify nested `OpenChildSession` returns
         // `NOT_SUPPORTED`.
@@ -1866,7 +1813,7 @@ mod tests {
             Err(zx::Status::NOT_SUPPORTED.into_raw())
         );
         fasync::Task::spawn(async {}).await;
-        root_sender.push(MappingCommand::CloseBlob { key: 999 }.into()).expect("push CloseBlob");
+        root_sender.push(RawMappingCommand::close(999)).expect("push CloseBlob");
         expect_epitaph(unmapped_proxy, zx::Status::NOT_FOUND).await;
 
         root_proxy.close().await.expect("close root fidl").expect("close root");
@@ -1956,23 +1903,14 @@ mod tests {
                 0,
             )
             .unwrap();
-            let mut payload = sender.reserve_payload(16).expect("reserve_payload failed");
-            for (mut chunk, val) in payload.data().chunks_mut(8).zip(
-                Extents::encode_extents(&data_extents)
-                    .chain(Extents::encode_extents(&meta_extents)),
-            ) {
-                chunk.copy_from_slice(&val.to_le_bytes());
-            }
-            let cmd = MappingCommand::FsverityMappings {
-                key,
-                offset: payload.offset() as u32,
+            MappingPayload::Fsverity {
                 stored_size: file_size,
-                device_offset: 0,
-                metadata_count: 1,
-                extent_count: 1,
-                encrypted: false,
-            };
-            payload.commit(cmd.into()).expect("payload commit failed");
+                data_extents: data_extents.as_ref(),
+                metadata_extents: meta_extents.as_ref(),
+                raw_key: None,
+            }
+            .send_sync(&mut sender, key)
+            .expect("payload commit failed");
         };
 
         // 1. Valid fsverity file: VMO read succeeds with verified contents.
@@ -2424,25 +2362,14 @@ mod tests {
                     Extents::try_new([Extent::try_new(0..4096, Some(0)).unwrap()], 0).unwrap();
                 let meta =
                     Extents::try_new([Extent::try_new(0..4096, Some(4096)).unwrap()], 0).unwrap();
-                let mut payload = sender.reserve_payload(16).unwrap();
-                for (mut chunk, val) in payload
-                    .data()
-                    .chunks_mut(8)
-                    .zip(Extents::encode_extents(&data).chain(Extents::encode_extents(&meta)))
-                {
-                    chunk.copy_from_slice(&val.to_le_bytes());
-                }
-                let cmd = MappingCommand::Mappings {
-                    key,
-                    offset: payload.offset() as u32,
+                MappingPayload::Blob {
                     stored_size: 4096,
                     uncompressed_size: 4096,
-                    device_offset: 0,
-                    metadata_count: 1,
-                    extent_count: 1,
-                    encrypted: false,
-                };
-                payload.commit(cmd.into()).unwrap();
+                    data_extents: data.as_ref(),
+                    metadata_extents: meta.as_ref(),
+                }
+                .send_sync(&mut sender, key)
+                .unwrap();
             }
 
             // Wait until keys 1 and 2 have in-flight reads and key 3 is blocked in allocation.

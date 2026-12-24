@@ -136,8 +136,13 @@ class Renderer {
 
   // Optional arguments passed to Renderer::Render().
   struct RenderArgs {
-    // Fences that will be signaled once rendering has completed. Clients can use these fences to
-    // coordinate with other work that cannot be executed until rendering is completed.
+    // Fences that will be signaled once rendering has completed. Each fence must be a valid
+    // `zx::event` with `ZX_DEFAULT_EVENT_RIGHTS` (invalid or rights-attenuated fences are logged
+    // and skipped by `VkRenderer`). Each fence must not be pending from an earlier render, and no
+    // other holder with `ZX_RIGHT_SIGNAL` may signal or clear it until rendering completes; callers
+    // accepting untrusted events must pass a private fence and forward completion.
+    // `ZX_EVENT_SIGNALED` is cleared before submission, and callers may close their fence handles
+    // immediately after `Render()` returns.
     std::span<zx::event> release_fences;
 
     // If true, instructs the renderer to apply color conversion using the values specified by

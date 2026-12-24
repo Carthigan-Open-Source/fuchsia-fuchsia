@@ -259,6 +259,12 @@ open protocol EngineListener {
     });
 
     /// Called when a display finished showing a configuration.
+    ///
+    /// Engine drivers that set [`EngineInfo.is_split_vsync_supported`] to true
+    /// must not emit this event. They emit [`EngineListener.OnDisplayVsync2`]
+    /// and [`EngineListener.OnDisplayConfigLatched`] instead.
+    // TODO(https://fxbug.dev/589034720): Remove after all engine drivers are
+    // migrated.
     flexible OnDisplayVsync(struct {
         /// Must be a valid ID reported by a previous call to
         /// [`EngineListener.OnDisplayAdded`].
@@ -274,6 +280,57 @@ open protocol EngineListener {
         /// Must be valid. Engine drivers must not send VSync notifications for
         /// displays that haven't received a configuration via
         /// [`Engine.SubmitConfiguration`], as that would waste system resources.
+        config_stamp ConfigStamp;
+    });
+
+    /// Called on a hardware VSync (VBlank / TE) edge while VSync delivery is
+    /// enabled for `display_id` via [`Engine.SetVsyncEnabled`].
+    ///
+    /// Only emitted when [`EngineInfo.is_split_vsync_supported`] is true. May
+    /// be emitted before the first [`Engine.SubmitConfiguration`] call for the
+    /// display. Does not imply that any configuration was latched.
+    ///
+    /// When a configuration latch and a VSync edge are observed in the same
+    /// interrupt, [`EngineListener.OnDisplayConfigLatched`] must be emitted
+    /// before [`EngineListener.OnDisplayVsync2`].
+    // TODO(https://fxbug.dev/589034720): Rename to `OnDisplayVsync` once the
+    // legacy event is removed.
+    flexible OnDisplayVsync2(struct {
+        /// Must be a valid ID reported by a previous call to
+        /// [`EngineListener.OnDisplayAdded`].
+        display_id fuchsia.hardware.display.types.DisplayId;
+
+        /// The time when the engine driver learned about the VSync edge.
+        timestamp zx.InstantMono;
+    });
+
+    /// Called when the configuration identified by `config_stamp` transitions
+    /// from `queued` to `latched` on `display_id`.
+    ///
+    /// Only emitted when [`EngineInfo.is_split_vsync_supported`] is true.
+    ///
+    /// All configurations submitted for `display_id` before `config_stamp` are
+    /// retired when this event is emitted. The engine will not access their
+    /// images for `display_id` again, unless they are also used by the
+    /// configuration identified by `config_stamp`.
+    ///
+    /// Emitted at most once per `config_stamp`. Successive events for the same
+    /// display carry strictly increasing `config_stamp` values. Not gated by
+    /// [`Engine.SetVsyncEnabled`].
+    ///
+    /// When a configuration latch and a VSync edge are observed in the same
+    /// interrupt, the engine must emit `OnDisplayConfigLatched` before
+    /// [`EngineListener.OnDisplayVsync2`].
+    flexible OnDisplayConfigLatched(struct {
+        /// Must be a valid ID reported by a previous call to
+        /// [`EngineListener.OnDisplayAdded`].
+        display_id fuchsia.hardware.display.types.DisplayId;
+
+        /// The time when the engine driver learned about the latch.
+        timestamp zx.InstantMono;
+
+        /// Must be valid, and must have been passed to a previous
+        /// [`Engine.SubmitConfiguration`] call for `display_id`.
         config_stamp ConfigStamp;
     });
 
@@ -336,6 +393,14 @@ type EngineInfo = struct {
 
     /// True if the driver and hardware implement display capture.
     is_capture_supported bool;
+
+    /// True if the driver implements [`Engine.SetVsyncEnabled`] and emits
+    /// [`EngineListener.OnDisplayVsync2`] and
+    /// [`EngineListener.OnDisplayConfigLatched`] instead of legacy
+    /// [`EngineListener.OnDisplayVsync`].
+    // TODO(https://fxbug.dev/589034720): Remove after all engine drivers are
+    // migrated.
+    is_split_vsync_supported bool;
 };
 
 /// This protocol is `open` while under development.
@@ -654,6 +719,40 @@ open protocol Engine {
         display_id fuchsia.hardware.display.types.DisplayId;
         expected_present_time zx.InstantMono;
         frame_interval zx.DurationMono;
+    });
+
+    /// Enables or disables [`EngineListener.OnDisplayVsync2`] for `display_id`
+    /// on a best-effort basis.
+    ///
+    /// Only called when [`EngineInfo.is_split_vsync_supported`] is true.
+    ///
+    /// This method is idempotent, including calling `SetVsyncEnabled` with
+    /// `false` immediately after [`EngineListener.OnDisplayAdded`]. Because
+    /// this call is asynchronous and best-effort, in-flight
+    /// [`EngineListener.OnDisplayVsync2`] events emitted before disabling takes
+    /// effect are permitted.
+    ///
+    /// VSync delivery is disabled (`false`) when a display is added, until
+    /// `SetVsyncEnabled(display_id, true)` is called. Does not affect
+    /// [`EngineListener.OnDisplayConfigLatched`]. Engines may mask VSync / TE
+    /// interrupts while delivery is disabled and no configuration change is
+    /// pending.
+    ///
+    /// While the display is in
+    /// [`fuchsia.hardware.display.types.PowerMode.OFF`],
+    /// [`EngineListener.OnDisplayVsync2`] remains suppressed even if VSync
+    /// delivery is enabled. Calling `SetVsyncEnabled` updates the persisted
+    /// state for when the display powers back on.
+    ///
+    /// The enabled state persists across [`Engine.SetDisplayPowerMode`]
+    /// transitions: when a display powers back on, the engine must restore
+    /// VSync / TE interrupt gating according to the current enabled state
+    /// without waiting for another `SetVsyncEnabled` call.
+    ///
+    /// Ignored if `display_id` does not refer to a connected display.
+    flexible SetVsyncEnabled(struct {
+        display_id fuchsia.hardware.display.types.DisplayId;
+        enabled bool;
     });
 };
 

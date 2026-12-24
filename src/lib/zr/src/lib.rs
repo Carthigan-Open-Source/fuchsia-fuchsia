@@ -14,6 +14,7 @@ mod inline_fn;
 mod lossy_utf8;
 mod opaque;
 mod opaque_bytes;
+mod parse_int;
 mod pin_init;
 mod ptr;
 mod static_assert;
@@ -34,6 +35,7 @@ pub use inline_fn::{
 pub use lossy_utf8::from_utf8_lossy;
 pub use opaque::{Opaque, OpaqueFacade};
 pub use opaque_bytes::OpaqueBytes;
+pub use parse_int::ParseInt;
 pub use ptr::{AtomicConstPtr, ToMutPtr, slice_from_raw_parts, slice_from_raw_parts_mut};
 pub use string::{parse_usize, to_array};
 #[doc(hidden)]

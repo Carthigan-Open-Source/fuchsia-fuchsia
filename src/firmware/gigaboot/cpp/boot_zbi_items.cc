@@ -11,10 +11,10 @@
 #include <lib/zbi-format/memory.h>
 #include <lib/zbi-format/zbi.h>
 #include <lib/zbi/zbi.h>
-#include <lib/zircon_boot/zbi_utils.h>
 #include <lib/zx/result.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <zircon/errors.h>
 #include <zircon/limits.h>
 
@@ -323,6 +323,58 @@ bool AddPlatformId(zbi_header_t* image, size_t capacity) {
 
   return zbi_create_entry_with_payload(image, capacity, ZBI_TYPE_PLATFORM_ID, 0, 0, &platform_id,
                                        sizeof(platform_id)) == ZBI_RESULT_OK;
+}
+
+zbi_result_t AppendCurrentSlotZbiItem(zbi_header_t* zbi, size_t capacity, AbrSlotIndex slot) {
+  char buffer[] = "zvb.current_slot=__";
+  const char* suffix = AbrGetSlotSuffix(slot);
+  if (suffix == nullptr || strlen(suffix) != 2) {
+    printf("unexpected suffix format %s\n", suffix ? suffix : "(null)");
+    return ZBI_RESULT_ERROR;
+  }
+  buffer[sizeof(buffer) - 2] = suffix[1];
+  return zbi_create_entry_with_payload(zbi, capacity, ZBI_TYPE_CMDLINE, 0, 0, buffer,
+                                       sizeof(buffer));
+}
+
+zbi_result_t AppendZbiFile(zbi_header_t* zbi, size_t capacity, const char* name,
+                           const void* file_data, size_t file_data_size) {
+  if (name == nullptr || (file_data_size > 0 && file_data == nullptr)) {
+    return ZBI_RESULT_ERROR;
+  }
+  const size_t name_len = strlen(name);
+  if (name_len > 0xFFU) {
+    printf("ZBI filename too long\n");
+    return ZBI_RESULT_ERROR;
+  }
+
+  if (file_data_size > SIZE_MAX - 1 - name_len) {
+    printf("ZBI file data too large\n");
+    return ZBI_RESULT_TOO_BIG;
+  }
+  const size_t payload_length = 1 + name_len + file_data_size;
+  if (payload_length > UINT32_MAX) {
+    printf("ZBI file data too large\n");
+    return ZBI_RESULT_TOO_BIG;
+  }
+
+  void* raw_payload = nullptr;
+  zbi_result_t result = zbi_create_entry(zbi, capacity, ZBI_TYPE_BOOTLOADER_FILE, 0, 0,
+                                         static_cast<uint32_t>(payload_length), &raw_payload);
+  if (result != ZBI_RESULT_OK) {
+    printf("Failed to create ZBI file entry: %d\n", result);
+    return result;
+  }
+  auto* payload = static_cast<uint8_t*>(raw_payload);
+  payload[0] = static_cast<uint8_t>(name_len);
+  if (name_len > 0) {
+    memcpy(&payload[1], name, name_len);
+  }
+  if (file_data_size > 0) {
+    memcpy(&payload[1 + name_len], file_data, file_data_size);
+  }
+
+  return ZBI_RESULT_OK;
 }
 
 // Bootloader file item for ssh key provisioning

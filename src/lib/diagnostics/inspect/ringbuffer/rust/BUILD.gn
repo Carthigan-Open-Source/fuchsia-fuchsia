@@ -4,13 +4,17 @@
 
 group("inspect-ringbuffer-host-tests") {
   testonly = true
-  deps = [ ":inspect_ringbuffer_test($host_toolchain)" ]
+  deps = [
+    ":inspect_ringbuffer_integration_test($host_toolchain)",
+    ":inspect_ringbuffer_test($host_toolchain)",
+  ]
 }
 
 group("tests") {
   testonly = true
   deps = [
     ":inspect-ringbuffer-host-tests",
+    ":inspect-ringbuffer-integration-tests",
     ":inspect-ringbuffer-tests",
   ]
 }
@@ -55,13 +59,8 @@ group("rust") {
 
 rustc_library("inspect-ringbuffer") {
   sources = [
-    "src/circular/circular_slice.rs",
-    "src/circular/circular_slice_mut.rs",
-    "src/circular/mod.rs",
     "src/error.rs",
-    "src/format.rs",
     "src/lib.rs",
-    "src/varint.rs",
     "src/writer.rs",
   ]
   crate_name = "inspect_ringbuffer"
@@ -70,32 +69,27 @@ rustc_library("inspect-ringbuffer") {
   version = "0.1.0"
   visibility = [ ":*" ]
   deps = [
+    "//src/lib/diagnostics/inspect/ringbuffer/format/rust",
     "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
     "//third_party/rust_crates:thiserror",
-    "//third_party/rust_crates:zerocopy",
   ]
 }
 
 rustc_test("inspect_ringbuffer_test") {
   sources = [
-    "src/circular/circular_slice.rs",
-    "src/circular/circular_slice_mut.rs",
-    "src/circular/mod.rs",
     "src/error.rs",
-    "src/format.rs",
     "src/lib.rs",
-    "src/varint.rs",
     "src/writer.rs",
   ]
   edition = "2024"
   deps = [
+           "//src/lib/diagnostics/inspect/ringbuffer/format/rust",
            "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
            "//third_party/rust_crates:thiserror",
-           "//third_party/rust_crates:zerocopy",
          ] +
          [
+           "//src/lib/diagnostics/inspect/ringbuffer/reader/rust",
            "//src/lib/fuchsia",
-           "//third_party/rust_crates:assert_matches",
            "//third_party/rust_crates:rand",
            "//third_party/rust_crates:rand_xorshift",
          ]
@@ -106,4 +100,35 @@ fuchsia_unittest_package("inspect-ringbuffer-tests") {
   package_name = "inspect-ringbuffer-tests-gn"
   component_name = "inspect-ringbuffer-tests"
   deps = [ ":inspect_ringbuffer_test" ]
+}
+
+rustc_test("inspect_ringbuffer_integration_test") {
+  sources = [
+    "tests/helpers.rs",
+    "tests/integration.rs",
+    "tests/lib.rs",
+    "tests/stress.rs",
+  ]
+  source_root = "tests/lib.rs"
+  edition = "2024"
+  lint_config = "//build/config/rust/lints:clippy_warn_all"
+  deps = []
+  deps += [
+    ":inspect-ringbuffer",
+    "//src/lib/diagnostics/inspect/ringbuffer/reader/rust",
+    "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
+    "//src/lib/fuchsia",
+    "//third_party/rust_crates:assert_matches",
+    "//third_party/rust_crates:rand",
+    "//third_party/rust_crates:rand_xorshift",
+  ]
+  if (is_fuchsia) {
+    deps += [ "//sdk/rust/zx" ]
+  }
+}
+
+fuchsia_unittest_package("inspect-ringbuffer-integration-tests") {
+  package_name = "inspect-ringbuffer-integration-tests-gn"
+  component_name = "inspect-ringbuffer-integration-tests"
+  deps = [ ":inspect_ringbuffer_integration_test" ]
 }

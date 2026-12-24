@@ -4,7 +4,16 @@
 
 """Built-in fx subcommands implemented in Python."""
 
-from . import common, help, host_tool, metrics_cmd, use, vendor, workspace
+from . import (
+    common,
+    help,
+    host_tool,
+    metrics_cmd,
+    set_cmd,
+    use,
+    vendor,
+    workspace,
+)
 
 BUILTINS = common.BUILTINS
 BuiltinCommand = common.BuiltinCommand
@@ -31,6 +40,7 @@ run_list_boards = workspace.run_list_boards
 run_list_products = workspace.run_list_products
 run_metrics = metrics_cmd.run_metrics
 run_registry = workspace.run_registry
+run_set = set_cmd.run_set
 run_subprocess = common.run_subprocess
 run_use = use.run_use
 run_vendor = vendor.run_vendor

@@ -4026,6 +4026,7 @@ pub fn receive_ipv4_packet<
         frame_dst,
         &packet_metadata.marks,
         max_fragment_len,
+        packet_metadata.gso_info,
     );
     match action {
         ReceivePacketAction::MulticastForward { targets, address_status, dst_ip } => {
@@ -4531,6 +4532,7 @@ pub fn receive_ipv6_packet<
         frame_dst,
         &packet_metadata.marks,
         max_fragment_len,
+        packet_metadata.gso_info,
     ) {
         ReceivePacketAction::MulticastForward { targets, address_status, dst_ip } => {
             // Multicast forwarding replicates a single flow across multiple
@@ -4826,6 +4828,7 @@ pub fn receive_ipv4_packet_action<BC, CC, B>(
     frame_dst: Option<LocalFrameDestination>,
     marks: &Marks,
     max_fragment_len: Option<usize>,
+    gso_info: Option<GsoInfo>,
 ) -> ReceivePacketAction<Ipv4, CC::DeviceId>
 where
     BC: IpLayerBindingsContext<Ipv4, CC::DeviceId>,
@@ -4889,6 +4892,7 @@ where
                 frame_dst,
                 *marks,
                 max_fragment_len,
+                gso_info,
             )
         }
         Some(
@@ -4910,6 +4914,7 @@ where
             frame_dst,
             marks,
             max_fragment_len,
+            gso_info,
         ),
     }
 }
@@ -4923,6 +4928,7 @@ pub fn receive_ipv6_packet_action<BC, CC, B>(
     frame_dst: Option<LocalFrameDestination>,
     marks: &Marks,
     max_fragment_len: Option<usize>,
+    gso_info: Option<GsoInfo>,
 ) -> ReceivePacketAction<Ipv6, CC::DeviceId>
 where
     BC: IpLayerBindingsContext<Ipv6, CC::DeviceId>,
@@ -4966,6 +4972,7 @@ where
                 frame_dst,
                 *marks,
                 max_fragment_len,
+                gso_info,
             )
         }
         Some(address_status @ Ipv6PresentAddressStatus::UnicastAssigned) => {
@@ -5018,6 +5025,7 @@ where
             frame_dst,
             marks,
             max_fragment_len,
+            gso_info,
         ),
     }
 }
@@ -5039,6 +5047,7 @@ fn receive_ip_multicast_packet_action<
     frame_dst: Option<LocalFrameDestination>,
     marks: Marks,
     max_fragment_len: Option<usize>,
+    gso_info: Option<GsoInfo>,
 ) -> ReceivePacketAction<I, CC::DeviceId> {
     let targets = multicast_forwarding::lookup_multicast_route_or_stash_packet(
         core_ctx,
@@ -5048,6 +5057,7 @@ fn receive_ip_multicast_packet_action<
         frame_dst,
         max_fragment_len,
         marks,
+        gso_info,
     );
     match (targets, address_status) {
         (Some(targets), address_status) => {
@@ -5096,6 +5106,7 @@ fn receive_ip_packet_action_common<
     frame_dst: Option<LocalFrameDestination>,
     marks: &Marks,
     max_fragment_len: Option<usize>,
+    gso_info: Option<GsoInfo>,
 ) -> ReceivePacketAction<I, CC::DeviceId> {
     if dst_ip.is_multicast() {
         return receive_ip_multicast_packet_action(
@@ -5108,6 +5119,7 @@ fn receive_ip_packet_action_common<
             frame_dst,
             *marks,
             max_fragment_len,
+            gso_info,
         );
     }
 

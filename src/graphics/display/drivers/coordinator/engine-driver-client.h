@@ -115,6 +115,7 @@ class EngineDriverClient {
   virtual void NotifyExpectedPresent(display::DisplayId display_id,
                                      zx::time_monotonic expected_present_time,
                                      zx::duration frame_interval) = 0;
+  virtual void SetVsyncEnabled(display::DisplayId display_id, bool enabled) = 0;
 };
 
 }  // namespace display_coordinator

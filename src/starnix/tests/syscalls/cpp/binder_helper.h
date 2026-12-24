@@ -7,12 +7,15 @@
 
 #include <fcntl.h>
 #include <lib/fit/function.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <fbl/unique_fd.h>
@@ -69,7 +72,40 @@ struct __attribute__((packed)) ReplyWriteBuffer {
   const struct binder_transaction_data data;
 };
 
-void EnterLooper(const fbl::unique_fd& binder_fd);
+struct __attribute__((packed)) SgReplyWriteBuffer {
+  binder_driver_command_protocol command = BC_REPLY_SG;
+  struct binder_transaction_data_sg sg_data = {};
+};
+
+struct __attribute__((packed)) FreeBufferWriteBuffer {
+  binder_driver_command_protocol command = BC_FREE_BUFFER;
+  binder_uintptr_t buffer = 0;
+};
+
+struct BinderExtendedError {
+  __u32 id;
+  __u32 command;
+  __s32 param;
+};
+
+constexpr auto kBinderGetExtendedError = _IOWR('b', 17, BinderExtendedError);
+
+void EnterLooper(int binder_fd);
+inline void EnterLooper(const fbl::unique_fd& binder_fd) { EnterLooper(binder_fd.get()); }
+
+// Returns whether `binder_dir` advertises `/features/extended_error`, asserting that it is always
+// present on Starnix.
+bool HasExtendedErrorFeature(const std::string& binder_dir);
+
+// When `has_extended_error` is true, issues `BINDER_GET_EXTENDED_ERROR` on `binder_fd` and asserts
+// that the returned command and param match `expected_command` and `expected_param`.
+void ExpectExtendedError(int binder_fd, bool has_extended_error,
+                         binder_driver_return_protocol expected_command, __s32 expected_param);
+inline void ExpectExtendedError(const fbl::unique_fd& binder, bool has_extended_error,
+                                binder_driver_return_protocol expected_command,
+                                __s32 expected_param) {
+  ExpectExtendedError(binder.get(), has_extended_error, expected_command, expected_param);
+}
 
 // Helper to prepare a transaction that sends a single file descriptor.
 struct FdTransaction {
@@ -83,30 +119,57 @@ struct FdTransaction {
 };
 
 // Commands returned by binder reads, excluding `BR_NOOP`, and the payloads of returned
-// `BR_TRANSACTION` and `BR_REPLY` commands.
+// `BR_TRANSACTION`, `BR_REPLY`, and `BR_TRANSACTION_SEC_CTX` commands.
 struct BinderReadResult {
   std::vector<binder_driver_return_protocol> commands;
   std::vector<binder_transaction_data> transactions;
+  std::vector<binder_transaction_data_secctx> secctx_transactions;
 
   bool Contains(binder_driver_return_protocol command) const {
     return std::ranges::find(commands, command) != commands.end();
   }
 };
 
-// Writes `write_size` bytes from `write_buffer` to `binder` without reading from it.
-void Write(const fbl::unique_fd& binder, const void* write_buffer, size_t write_size);
+// Writes `write_size` bytes from `write_buffer` to `binder_fd` without reading from it.
+void Write(int binder_fd, const void* write_buffer, size_t write_size);
+inline void Write(const fbl::unique_fd& binder, const void* write_buffer, size_t write_size) {
+  Write(binder.get(), write_buffer, write_size);
+}
 
-// Writes `write_size` bytes from `write_buffer` to `binder` and reads from it in a single
+// Writes `write_size` bytes from `write_buffer` to `binder_fd` and reads from it in a single
 // `BINDER_WRITE_READ` ioctl.
-BinderReadResult WriteRead(const fbl::unique_fd& binder, const void* write_buffer,
-                           size_t write_size);
+BinderReadResult WriteRead(int binder_fd, const void* write_buffer, size_t write_size);
+inline BinderReadResult WriteRead(const fbl::unique_fd& binder, const void* write_buffer,
+                                  size_t write_size) {
+  return WriteRead(binder.get(), write_buffer, write_size);
+}
 
-// Reads from `binder` until `command` or a transaction failure has been returned, returning all
+// Reads from `binder_fd` until `command` or a transaction failure has been returned, returning all
 // accumulated commands starting with `result`.
-BinderReadResult ReadUntil(const fbl::unique_fd& binder, BinderReadResult result,
+BinderReadResult ReadUntil(int binder_fd, BinderReadResult result,
                            binder_driver_return_protocol command);
+inline BinderReadResult ReadUntil(const fbl::unique_fd& binder, BinderReadResult result,
+                                  binder_driver_return_protocol command) {
+  return ReadUntil(binder.get(), std::move(result), command);
+}
 
-BinderReadResult ReadUntil(const fbl::unique_fd& binder, binder_driver_return_protocol command);
+BinderReadResult ReadUntil(int binder_fd, binder_driver_return_protocol command);
+inline BinderReadResult ReadUntil(const fbl::unique_fd& binder,
+                                  binder_driver_return_protocol command) {
+  return ReadUntil(binder.get(), command);
+}
+
+// Frees a received binder transaction buffer via `BC_FREE_BUFFER`.
+void FreeBinderBuffer(int binder_fd, binder_uintptr_t buffer);
+inline void FreeBinderBuffer(const fbl::unique_fd& binder, binder_uintptr_t buffer) {
+  FreeBinderBuffer(binder.get(), buffer);
+}
+
+// Acquires a strong reference to `handle` via `BC_ACQUIRE`.
+void AcquireBinderHandle(int binder_fd, uint32_t handle);
+inline void AcquireBinderHandle(const fbl::unique_fd& binder, uint32_t handle) {
+  AcquireBinderHandle(binder.get(), handle);
+}
 
 // Sends a two-way transaction without data to `handle` and returns the commands read afterwards.
 BinderReadResult SendTwoWayTransaction(const fbl::unique_fd& binder, uint32_t handle);

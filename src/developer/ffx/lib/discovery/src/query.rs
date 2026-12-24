@@ -10,6 +10,13 @@ use std::net::SocketAddr;
 pub enum TargetInfoQuery {
     /// Attempts to match the nodename, falling back to ID (in that order).
     NodenameOrId(String),
+    /// Matches the target nodename only (from `name:<nodename>`), never serial numbers.
+    ///
+    /// In `ffx --strict`, this resolves exclusively from the target registry
+    /// (`target.registered_targets`, defaulting to `$SHARED_DATA/targets.json`) and never
+    /// triggers active discovery, failing immediately when the registry is missing or
+    /// unconfigured.
+    Nodename(String),
     Id(String),
     Addr(SocketAddr),
     /// Match a target which has a VSock address with the given CID.
@@ -43,18 +50,10 @@ fn address_matcher(ours: &SocketAddr, theirs: &mut SocketAddr, ssh_port: u16) ->
 }
 
 impl TargetInfoQuery {
-    pub fn is_query_on_identity(&self) -> bool {
-        matches!(self, TargetInfoQuery::NodenameOrId(..) | TargetInfoQuery::First)
-    }
-
-    pub fn is_query_on_address(&self) -> bool {
-        matches!(self, TargetInfoQuery::Addr(..))
-    }
-
     /// If the query already resolves to an address, return that TargetAddr
     pub fn get_target_addr(&self) -> Option<TargetAddr> {
         match self {
-            Self::NodenameOrId(_) | Self::Id(_) | Self::First => None,
+            Self::NodenameOrId(_) | Self::Nodename(_) | Self::Id(_) | Self::First => None,
             Self::Addr(socket_addr) => Some(TargetAddr::Net(*socket_addr)),
             Self::VSock(id) => Some(TargetAddr::VSockCtx(*id)),
             Self::Usb(id) => Some(TargetAddr::UsbCtx(*id)),
@@ -78,6 +77,7 @@ impl TargetInfoQuery {
                 }
                 false
             }
+            Self::Nodename(arg) => !arg.is_empty() && t.nodename.as_deref() == Some(arg.as_str()),
             Self::Id(arg) => {
                 if let Some(ref serial) = t.serial {
                     if serial == arg {
@@ -172,6 +172,9 @@ impl TryFrom<String> for TargetInfoQuery {
         if let Some(rest) = s.strip_prefix("serial:") {
             return Ok(Self::Id(rest.to_string()));
         }
+        if let Some(rest) = s.strip_prefix("name:") {
+            return Ok(Self::Nodename(rest.to_string()));
+        }
         match s.parse::<TargetAddr>() {
             Ok(addr) => Ok(Self::from(addr)),
             Err(TargetAddrParseError::Net(_)) => {
@@ -208,6 +211,9 @@ impl From<&TargetInfoQuery> for String {
             }
             TargetInfoQuery::Id(s) => {
                 format!("id:{}", s)
+            }
+            TargetInfoQuery::Nodename(s) => {
+                format!("name:{s}")
             }
             TargetInfoQuery::Usb(cid) => {
                 format!("usb:cid:{}", cid)
@@ -570,5 +576,40 @@ mod test {
     #[test]
     fn test_empty_uart_query_is_err() {
         assert!(TargetInfoQuery::try_from("uart:").is_err());
+    }
+
+    #[fuchsia::test]
+    fn test_name_query_parse_and_format() {
+        let q = TargetInfoQuery::try_from("name:fuchsia-5254-0063-5e7a").unwrap();
+        assert_eq!(q, TargetInfoQuery::Nodename("fuchsia-5254-0063-5e7a".to_string()));
+        assert_eq!(String::from(&q), "name:fuchsia-5254-0063-5e7a");
+        assert_eq!(Option::<String>::from(q.clone()), Some("name:fuchsia-5254-0063-5e7a".into()));
+        assert_eq!(q.get_target_addr(), None);
+
+        // Empty `name:` matches the `id:`/`serial:` convention in `try_from`.
+        assert_eq!(
+            TargetInfoQuery::try_from("name:").unwrap(),
+            TargetInfoQuery::Nodename("".into())
+        );
+        assert_eq!(TargetInfoQuery::try_from("id:").unwrap(), TargetInfoQuery::Id("".into()));
+        assert_eq!(TargetInfoQuery::try_from("serial:").unwrap(), TargetInfoQuery::Id("".into()));
+    }
+
+    #[fuchsia::test]
+    fn test_name_query_matches_nodename_only() {
+        let desc = Description {
+            nodename: Some("my-node".to_string()),
+            serial: Some("SER123".to_string()),
+            ..Default::default()
+        };
+        assert!(TargetInfoQuery::Nodename("my-node".into()).match_description(&desc));
+        assert!(!TargetInfoQuery::Nodename("SER123".into()).match_description(&desc));
+        assert!(!TargetInfoQuery::Nodename("other-node".into()).match_description(&desc));
+
+        let serial_only = Description { serial: Some("my-node".to_string()), ..Default::default() };
+        assert!(!TargetInfoQuery::Nodename("my-node".into()).match_description(&serial_only));
+
+        let empty_name = Description { nodename: Some(String::new()), ..Default::default() };
+        assert!(!TargetInfoQuery::Nodename(String::new()).match_description(&empty_name));
     }
 }

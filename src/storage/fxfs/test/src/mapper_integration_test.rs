@@ -246,18 +246,20 @@ impl TestPartitionEnv {
             .map_err(zx::Status::err_from_raw)
             .context("Failed to open blob in mapping session")?;
         let msg = receiver.peek().context("Failed to peek Mappings command")?;
-        let cmd = mapping::MappingCommand::try_from(*msg).context("Invalid MappingCommand")?;
-        let (offset, extent_count) = match cmd {
-            mapping::MappingCommand::Mappings { offset, extent_count, .. } => {
-                (offset, extent_count)
-            }
-            other => bail!("Expected Mappings command, got {other:?}"),
+        let cmd = mapping::MappingCommand::decode(&msg).context("Invalid MappingCommand")?;
+        let data_extents = match cmd {
+            mapping::MappingCommand::Payload {
+                payload: mapping::MappingPayload::Blob { data_extents, .. },
+                ..
+            } => data_extents,
+            other => bail!("Expected Blob payload command, got {other:?}"),
         };
-        ensure!(extent_count == 1, "Expected 1 contiguous data extent, got {extent_count}");
-        let extents =
-            mapping::Extents::from_encoded(msg.payload_slice(offset, 8).iter_as::<u64>(), 0)
-                .ok_or_else(|| anyhow!("Failed to decode data extents"))?;
-        let mut iter = extents.iter_extents(0);
+        ensure!(
+            data_extents.len() == 1,
+            "Expected 1 contiguous data extent, got {}",
+            data_extents.len()
+        );
+        let mut iter = data_extents.iter_extents(0);
         let first_extent = iter.next().ok_or_else(|| anyhow!("Expected 1 decoded data extent"))?;
         ensure!(iter.next().is_none(), "Expected a single decoded data extent");
         let device_offset = first_extent
@@ -479,18 +481,23 @@ async fn test_mapper_with_verification_corrupted_block_on_gpt_partition() -> Res
     )
     .context("Failed to create receiver for temp mapping vmo")?;
     let msg = receiver.peek().context("Failed to peek temp mapping message")?;
-    let cmd = mapping::MappingCommand::try_from(*msg)
+    let cmd = mapping::MappingCommand::decode(&msg)
         .map_err(|e| anyhow!("Invalid mapping command: {e:?}"))?;
-    let (offset, extent_count) = match cmd {
-        mapping::MappingCommand::Mappings { offset, extent_count, .. } => (offset, extent_count),
-        other => bail!("Expected Mappings command, got {other:?}"),
+    let data_extents = match cmd {
+        mapping::MappingCommand::Payload {
+            payload: mapping::MappingPayload::Blob { data_extents, .. },
+            ..
+        } => data_extents,
+        other => bail!("Expected Blob payload command, got {other:?}"),
     };
-    ensure!(extent_count > 0, "Expected at least one extent for test blob");
-    let payload_slice = msg.payload_slice(offset, 8);
-    let mut packed_bytes = [0u8; 8];
-    payload_slice.copy_to_slice(&mut packed_bytes);
-    let packed_extent = u64::from_le_bytes(packed_bytes);
-    let device_block_offset = packed_extent & 0xffff_ffff;
+    let first_extent = data_extents
+        .iter_extents(0)
+        .next()
+        .ok_or_else(|| anyhow!("Expected at least one extent for test blob"))?;
+    let device_block_offset = first_extent
+        .device_offset()
+        .ok_or_else(|| anyhow!("Expected non-sparse extent for test blob"))?
+        / mapping::BLOCK_SIZE;
     drop(msg);
     drop(receiver);
     temp_session
@@ -999,26 +1006,15 @@ async fn test_corrupted_blob_metadata_fails_and_recovers_on_overwrite() -> Resul
             .map_err(zx::Status::err_from_raw)
             .context("Failed to open blob in temporary mapping session")?;
         let msg = receiver.peek().context("Failed to peek Mappings command")?;
-        let cmd = mapping::MappingCommand::try_from(*msg).context("Invalid MappingCommand")?;
-        let (offset, extent_count, metadata_count, device_offset) = match cmd {
-            mapping::MappingCommand::Mappings {
-                offset,
-                extent_count,
-                metadata_count,
-                device_offset,
+        let cmd = mapping::MappingCommand::decode(&msg).context("Invalid MappingCommand")?;
+        let metadata_extents = match cmd {
+            mapping::MappingCommand::Payload {
+                payload: mapping::MappingPayload::Blob { metadata_extents, .. },
                 ..
-            } => (offset, extent_count, metadata_count, device_offset),
-            other => bail!("Expected Mappings command, got {other:?}"),
+            } => metadata_extents,
+            other => bail!("Expected Blob payload command, got {other:?}"),
         };
-        ensure!(metadata_count > 0, "Expected metadata extents for compressed blob");
-        let extent_bytes_len = (extent_count as usize) * std::mem::size_of::<u64>();
-        let metadata_bytes_len = (metadata_count as usize) * std::mem::size_of::<u64>();
-        let payload = msg.payload_slice(offset, (extent_bytes_len + metadata_bytes_len) as u32);
-        let metadata_bytes =
-            payload.subslice(extent_bytes_len..extent_bytes_len + metadata_bytes_len);
-        let metadata_extents =
-            mapping::Extents::from_encoded(metadata_bytes.iter_as::<u64>(), device_offset)
-                .ok_or_else(|| anyhow!("Failed to decode metadata extents"))?;
+        ensure!(!metadata_extents.is_empty(), "Expected metadata extents for compressed blob");
         let first_meta = metadata_extents
             .iter_extents(0)
             .next()

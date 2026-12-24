@@ -34,7 +34,6 @@ fidl("fuchsia.hardware.usb.composite") {
   enable_rust_next = false
   visibility = [
     ":*",
-    "//src/connectivity/bluetooth/hci/transport/usb:*",
     "//src/connectivity/ethernet/drivers/*",
     "//src/devices/usb/*",
     "//src/media/audio/drivers/usb-audio:*",

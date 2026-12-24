@@ -434,14 +434,13 @@ impl Inner {
     }
 }
 
-/// Encodes partition `offset_map` into raw extent bytes for the mapping VMO FIFO.
+/// Encodes partition `offset_map` into validated [`mapping::Extents`] for the mapping VMO FIFO.
 ///
-/// Returns the encoded payload bytes, total uncompressed size, extent count, and base device
-/// offset.
+/// Returns the extents and total uncompressed size.
 fn offset_map_to_extents(
     offset_map: &OffsetMap,
     block_size: u32,
-) -> Result<(Vec<u8>, u64, u32, u64), Error> {
+) -> Result<(mapping::Extents, u64), Error> {
     let mappings = offset_map.mappings();
     let block_size = block_size as u64;
     let base_device_offset =
@@ -474,13 +473,7 @@ fn offset_map_to_extents(
         extents.push(extent);
     }
     let extents = mapping::Extents::try_new(extents, base_device_offset)?;
-    let mut payload_bytes = Vec::with_capacity(mappings.len() * std::mem::size_of::<u64>());
-    let mut extent_count = 0u32;
-    for w in mapping::Extents::encode_extents_with_base_offset(&extents) {
-        payload_bytes.extend_from_slice(&w.to_le_bytes());
-        extent_count += 1;
-    }
-    Ok((payload_bytes, running_logical, extent_count, base_device_offset))
+    Ok((extents, running_logical))
 }
 
 struct MapperSessionState {
@@ -655,21 +648,15 @@ impl GptManager {
         let state = self.mapper_state().await;
         let mut sender = state.sender.lock().await;
 
-        let (payload_bytes, stored_size, extent_count, device_offset) =
-            offset_map_to_extents(offset_map, self.block_size)?;
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).await?;
-        let cmd = mapping::RawMappingCommand {
-            opcode: mapping::MAPPINGS_COMMAND,
-            offset: payload_buf.offset(),
-            key,
+        let (data_extents, stored_size) = offset_map_to_extents(offset_map, self.block_size)?;
+        mapping::MappingPayload::Blob {
             stored_size,
             uncompressed_size: stored_size,
-            device_offset,
-            metadata_count: 0,
-            extent_count,
-        };
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        payload_buf.commit(cmd).await?;
+            data_extents: data_extents.as_ref(),
+            metadata_extents: mapping::ExtentsRef::EMPTY,
+        }
+        .send_async(&mut sender, key)
+        .await?;
         Ok(())
     }
 
@@ -2851,12 +2838,8 @@ mod tests {
                     )
                     .unwrap();
                     while let Ok(msg) = receiver.peek() {
-                        let cmd = *msg;
-                        let payload_len = cmd.extent_count as u32 * 8;
-                        let payload_slice = msg.payload_slice(cmd.offset, payload_len);
-                        let mut payload = vec![0u8; payload_len as usize];
-                        payload_slice.copy_to_slice(&mut payload);
-                        commands_tx.unbounded_send((cmd, payload)).unwrap();
+                        let cmd = mapping::MappingCommand::decode(&msg).unwrap();
+                        commands_tx.unbounded_send(cmd).unwrap();
                         let _ = msg.pop();
                     }
                 });
@@ -2882,20 +2865,37 @@ mod tests {
         runner.register_mappings(1, &offset_map1).await.expect("register 1 failed");
         runner.register_mappings(2, &offset_map2).await.expect("register 2 failed");
 
-        let (cmd1, payload1) = commands_rx.next().await.expect("expected first command");
-        let (cmd2, payload2) = commands_rx.next().await.expect("expected second command");
+        let cmd1 = commands_rx.next().await.expect("expected first command");
+        let cmd2 = commands_rx.next().await.expect("expected second command");
 
-        assert_eq!(cmd1.key, 1);
-        assert_eq!(cmd2.key, 2);
-
-        let (expected_payload1, _, _, expected_device_offset1) =
+        let (expected_extents1, expected_len1) =
             super::offset_map_to_extents(&offset_map1, runner.block_size()).unwrap();
-        let (expected_payload2, _, _, expected_device_offset2) =
+        let (expected_extents2, expected_len2) =
             super::offset_map_to_extents(&offset_map2, runner.block_size()).unwrap();
-        assert_eq!(cmd1.device_offset, expected_device_offset1);
-        assert_eq!(cmd2.device_offset, expected_device_offset2);
-        assert_eq!(payload1, expected_payload1);
-        assert_eq!(payload2, expected_payload2);
+        assert_eq!(
+            cmd1,
+            mapping::MappingCommand::Payload {
+                key: 1,
+                payload: mapping::MappingPayload::Blob {
+                    stored_size: expected_len1,
+                    uncompressed_size: expected_len1,
+                    data_extents: expected_extents1,
+                    metadata_extents: mapping::Extents::default(),
+                },
+            }
+        );
+        assert_eq!(
+            cmd2,
+            mapping::MappingCommand::Payload {
+                key: 2,
+                payload: mapping::MappingPayload::Blob {
+                    stored_size: expected_len2,
+                    uncompressed_size: expected_len2,
+                    data_extents: expected_extents2,
+                    metadata_extents: mapping::Extents::default(),
+                },
+            }
+        );
 
         runner.shutdown().await;
     }
@@ -2908,14 +2908,12 @@ mod tests {
         }])
         .unwrap();
 
-        let (payload, logical_len, count, base_offset) =
-            super::offset_map_to_extents(&offset_map, 512).unwrap();
+        let (extents, logical_len) = super::offset_map_to_extents(&offset_map, 512).unwrap();
 
-        assert_eq!(base_offset, 34 * 512);
+        assert_eq!(extents.base_device_offset(), 34 * 512);
         // 114654 * 512 = 58702848 bytes, rounded down to nearest 4KB is 58699776 bytes.
         assert_eq!(logical_len, 58699776);
-        assert_eq!(count, 1);
-        assert_eq!(payload.len(), 8);
+        assert_eq!(extents.len(), 1);
     }
 
     #[fuchsia::test]
@@ -2929,13 +2927,11 @@ mod tests {
         ])
         .unwrap();
 
-        let (payload, logical_len, count, base_offset) =
-            super::offset_map_to_extents(&offset_map, 512).unwrap();
+        let (extents, logical_len) = super::offset_map_to_extents(&offset_map, 512).unwrap();
 
-        assert_eq!(base_offset, 34 * 512);
+        assert_eq!(extents.base_device_offset(), 34 * 512);
         assert_eq!(logical_len, 8192);
-        assert_eq!(count, 2);
-        assert_eq!(payload.len(), 16);
+        assert_eq!(extents.len(), 2);
     }
 
     #[fuchsia::test]
@@ -2962,13 +2958,11 @@ mod tests {
         ])
         .unwrap();
 
-        let (payload, logical_len, count, base_offset) =
-            super::offset_map_to_extents(&offset_map, 512).unwrap();
+        let (extents, logical_len) = super::offset_map_to_extents(&offset_map, 512).unwrap();
 
-        assert_eq!(base_offset, 34 * 512);
+        assert_eq!(extents.base_device_offset(), 34 * 512);
         assert_eq!(logical_len, 8192);
-        assert_eq!(count, 2);
-        assert_eq!(payload.len(), 16);
+        assert_eq!(extents.len(), 2);
     }
 
     #[fuchsia::test]

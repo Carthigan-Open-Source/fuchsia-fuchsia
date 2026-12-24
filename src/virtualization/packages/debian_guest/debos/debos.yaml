@@ -12,6 +12,8 @@
 {{ $output_rootfs := or .output_rootfs "rootfs.tar.gz" -}}
 {{ $use_rootfs := or .use_rootfs "" -}}
 {{ $kernel := or .kernel "" -}}
+{{ $kernel_sha256 := or .kernel_sha256 "" -}}
+{{ $kernel_suite := or .kernel_suite "bookworm" -}}
 
 architecture: {{ $arch }}
 
@@ -32,14 +34,18 @@ actions:
   - action: apt
     recommends: false
     packages:
-        # Packages required for basic system setup.
+        # Packages required for basic system setup and verified kernel install.
         - adduser
+        - ca-certificates
+        - debian-archive-keyring
+        - gpgv
         - linux-image-{{ $arch }}
         - login
         - procps
         - socat
         - sudo
         - wget
+        - xz-utils
         - zstd
         # Packages for network and automatic tests of network.
         - iproute2
@@ -73,7 +79,7 @@ actions:
   - action: run
     description: Optional injection of specific kernel image
     chroot: true
-    script: sideload_kernel.sh {{ $kernel }}
+    script: sideload_kernel.sh '{{ $kernel }}' '{{ $kernel_sha256 }}' '{{ $kernel_suite }}'
   {{ end }}
 
   # Run customization actions inside the image.

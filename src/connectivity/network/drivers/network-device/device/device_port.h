@@ -90,6 +90,9 @@ class DevicePort : public fidl::WireServer<netdev::Port>,
                       GetDiagnosticsCompleter::Sync& _completer) override;
   void GetIdentity(GetIdentityCompleter::Sync& completer) override;
   void GetPowerDependencyToken(GetPowerDependencyTokenCompleter::Sync& completer) override;
+  void GetInterfaceManagementWatcher(
+      GetInterfaceManagementWatcherRequestView request,
+      GetInterfaceManagementWatcherCompleter::Sync& _completer) override;
 
   Counters& counters() { return counters_; }
 

@@ -10,6 +10,7 @@ pub use self::tcp::*;
 mod udp;
 pub use self::udp::*;
 
+use fuchsia_sync::Mutex;
 use futures::io::{self, AsyncRead, AsyncWrite};
 use futures::ready;
 use futures::task::{AtomicWaker, Context};
@@ -18,6 +19,7 @@ use std::convert::{AsMut, AsRef};
 use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::pin::Pin;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 use std::{fmt, mem};
@@ -30,21 +32,32 @@ const WRITABLE: usize = libc::EPOLLOUT as usize;
 const ERROR: usize = libc::EPOLLERR as usize;
 const HUP: usize = libc::EPOLLHUP as usize;
 
-// Unsafe to use. `receive_packet` must not be called after
-// `fdio` is invalidated.
+#[derive(Clone, Copy)]
+struct FdioPtr(NonNull<syscall::fdio_t>);
+
+impl FdioPtr {
+    fn as_ptr(self) -> *const syscall::fdio_t {
+        self.0.as_ptr().cast_const()
+    }
+}
+
+// SAFETY: `fdio_t` is thread-safe for concurrent `fdio_unsafe_wait_begin` and
+// `fdio_unsafe_wait_end` calls, and `fdio_unsafe_release` may be called from any
+// thread once no other uses of the pointer remain.
+unsafe impl Send for FdioPtr {}
+unsafe impl Sync for FdioPtr {}
+
 pub(crate) struct EventedFdPacketReceiver {
-    fdio: *const syscall::fdio_t,
+    // Holds the `fdio_t` pointer while the owning `EventedFd` is alive.
+    // `EventedFd::drop` takes this under the lock before calling
+    // `fdio_unsafe_release`, synchronizing with any in-flight `receive_packet`
+    // call (which may still be running after `ReceiverRegistration::drop`
+    // returns until the current epoch completes).
+    fdio: Mutex<Option<FdioPtr>>,
     signals: AtomicUsize,
     read_task: AtomicWaker,
     write_task: AtomicWaker,
 }
-
-// Needed because of the fdio pointer.
-// It is safe to send because the `EventedFdPacketReceiver` must be
-// deregistered (and therefore `receive_packet` never called again)
-// before `fdio_unsafe_release` is called.
-unsafe impl Send for EventedFdPacketReceiver {}
-unsafe impl Sync for EventedFdPacketReceiver {}
 
 impl PacketReceiver for EventedFdPacketReceiver {
     fn receive_packet(&self, packet: zx::Packet) {
@@ -55,8 +68,18 @@ impl PacketReceiver for EventedFdPacketReceiver {
         };
 
         let mut events: u32 = 0;
-        unsafe {
-            syscall::fdio_unsafe_wait_end(self.fdio, observed_signals.bits(), &mut events);
+        {
+            let fdio = self.fdio.lock();
+            let Some(fdio) = *fdio else {
+                // `EventedFd` is being dropped, so `fdio` is no longer valid
+                // and no task can poll this `EventedFd` anymore.
+                return;
+            };
+            // SAFETY: Holding `self.fdio` guarantees `EventedFd::drop` has not
+            // yet called `fdio_unsafe_release` or dropped `inner`.
+            unsafe {
+                syscall::fdio_unsafe_wait_end(fdio.as_ptr(), observed_signals.bits(), &mut events);
+            }
         }
         let events = events as usize;
 
@@ -76,29 +99,30 @@ impl PacketReceiver for EventedFdPacketReceiver {
 
 /// A type which can be used for receiving IO events for a file descriptor.
 pub struct EventedFd<T> {
+    // Valid `fdio_t` reference acquired from `fdio_unsafe_fd_to_io` and released
+    // in `Drop` after clearing `signal_receiver`'s copy.
+    fdio: FdioPtr,
+    // Declared before `inner` so the receiver is deregistered before the fd
+    // closes when fields are dropped after `EventedFd::drop`.
+    signal_receiver: ReceiverRegistration<EventedFdPacketReceiver>,
     inner: T,
-    // Must be valid, acquired from `fdio_unsafe_fd_to_io`
-    fdio: *const syscall::fdio_t,
-    // Must be dropped before `fdio_unsafe_release` is called
-    signal_receiver: mem::ManuallyDrop<ReceiverRegistration<EventedFdPacketReceiver>>,
 }
-
-unsafe impl<T> Send for EventedFd<T> where T: Send {}
-unsafe impl<T> Sync for EventedFd<T> where T: Sync {}
 
 impl<T> Unpin for EventedFd<T> {}
 
 impl<T> Drop for EventedFd<T> {
     fn drop(&mut self) {
+        // Clear `fdio` under the lock so any in-flight `receive_packet` finishes
+        // `fdio_unsafe_wait_end` before we release `fdio` and drop `inner`, and
+        // any later `receive_packet` returns early without touching `fdio`.
+        let _ = self.signal_receiver.receiver().fdio.lock().take();
+
+        // SAFETY: `self.fdio` is no longer reachable from `EventedFdPacketReceiver`
+        // and will not be used again. `signal_receiver` is then dropped before
+        // `inner`, deregistering the receiver before the fd closes.
         unsafe {
-            // Drop the receiver so `packet_receive` may not be called again.
-            mem::ManuallyDrop::drop(&mut self.signal_receiver);
-
-            // Release the fdio
-            syscall::fdio_unsafe_release(self.fdio);
+            syscall::fdio_unsafe_release(self.fdio.as_ptr());
         }
-
-        // Then `inner` gets dropped
     }
 }
 
@@ -142,9 +166,13 @@ where
     /// The raw file descriptor returned from `inner.as_raw_fd()` must not be
     /// closed until the returned `EventedFd` is dropped.
     pub unsafe fn new(inner: T) -> io::Result<Self> {
+        let ehandle = EHandle::local();
         let fdio = unsafe { syscall::fdio_unsafe_fd_to_io(inner.as_raw_fd()) };
-        let signal_receiver = EHandle::local().register_receiver(EventedFdPacketReceiver {
-            fdio,
+        let fdio = NonNull::new(fdio.cast_mut())
+            .map(FdioPtr)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+        let signal_receiver = ehandle.register_receiver(EventedFdPacketReceiver {
+            fdio: Mutex::new(Some(fdio)),
             // Optimistically assume that the fd is readable and writable.
             // Reads and writes will be attempted before queueing a packet.
             // This makes fds slightly faster to read/write the first time
@@ -156,8 +184,7 @@ where
             write_task: AtomicWaker::new(),
         });
 
-        let evented_fd =
-            EventedFd { inner, fdio, signal_receiver: mem::ManuallyDrop::new(signal_receiver) };
+        let evented_fd = EventedFd { fdio, signal_receiver, inner };
 
         // Make sure a packet is delivered if an error or closure occurs.
         evented_fd.schedule_packet(ERROR | HUP);
@@ -225,7 +252,7 @@ where
         unsafe {
             let (mut raw_handle, mut raw_signals) = (0, 0);
             syscall::fdio_unsafe_wait_begin(
-                self.fdio,
+                self.fdio.as_ptr(),
                 signals as u32,
                 &mut raw_handle,
                 &mut raw_signals,
@@ -380,5 +407,115 @@ mod syscall {
         );
 
         pub fn fdio_unsafe_wait_end(io: *const fdio_t, signals: zx_signals_t, events_out: &mut u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LocalExecutor, SendExecutorBuilder};
+    use futures::channel::oneshot;
+    use std::os::fd::OwnedFd;
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
+
+    const DROP_RACE_EXECUTOR_THREADS: u8 = 4;
+    const DROP_RACE_ITERATIONS: usize = 2000;
+    const WAKER_DROP_EXECUTOR_THREADS: u8 = 2;
+
+    #[test]
+    fn new_invalid_fd_returns_ebadf() {
+        #[derive(Debug)]
+        struct InvalidFd;
+
+        impl AsRawFd for InvalidFd {
+            fn as_raw_fd(&self) -> RawFd {
+                -1
+            }
+        }
+
+        let _exec = LocalExecutor::default();
+        // SAFETY: `-1` is never closed, and `fdio_unsafe_fd_to_io` returns null for invalid fds.
+        let err = unsafe { EventedFd::new(InvalidFd) }.unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[test]
+    fn drop_racing_with_packet_delivery() {
+        let mut exec = SendExecutorBuilder::new().num_threads(DROP_RACE_EXECUTOR_THREADS).build();
+        exec.run(async {
+            for _ in 0..DROP_RACE_ITERATIONS {
+                let (sock0, mut sock1) =
+                    socket2::Socket::pair(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+                        .expect("Socket::pair failed");
+                sock1.write_all(&[0u8]).expect("write_all failed");
+
+                // SAFETY: The `OwnedFd` is owned by `evented` and stays open until `evented` is
+                // dropped.
+                let evented =
+                    unsafe { EventedFd::new(OwnedFd::from(sock0)) }.expect("EventedFd::new failed");
+                evented.schedule_packet(READABLE);
+                evented.schedule_packet(WRITABLE);
+                drop(evented);
+                drop(sock1);
+            }
+        });
+    }
+
+    #[test]
+    fn drop_inside_waker_does_not_deadlock() {
+        fn assert_send_sync_unpin<T: Send + Sync + Unpin>() {}
+        assert_send_sync_unpin::<EventedFd<OwnedFd>>();
+
+        struct DropOnWake {
+            evented: Mutex<Option<EventedFd<OwnedFd>>>,
+            notify: Mutex<Option<oneshot::Sender<()>>>,
+        }
+
+        impl Wake for DropOnWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                let evented = self.evented.lock().take();
+                drop(evented);
+                if let Some(tx) = self.notify.lock().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let mut exec = SendExecutorBuilder::new().num_threads(WAKER_DROP_EXECUTOR_THREADS).build();
+        exec.run(async {
+            let (sock0, mut sock1) =
+                socket2::Socket::pair(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+                    .expect("Socket::pair failed");
+
+            // SAFETY: The `OwnedFd` is owned by `evented` and stays open until `evented` is
+            // dropped.
+            let evented =
+                unsafe { EventedFd::new(OwnedFd::from(sock0)) }.expect("EventedFd::new failed");
+
+            let (tx, rx) = oneshot::channel();
+            let state = Arc::new(DropOnWake {
+                evented: Mutex::new(Some(evented)),
+                notify: Mutex::new(Some(tx)),
+            });
+
+            {
+                let waker = Waker::from(Arc::clone(&state));
+                let mut cx = Context::from_waker(&waker);
+                let guard = state.evented.lock();
+                guard.as_ref().unwrap().need_read(&mut cx);
+            }
+
+            sock1.write_all(&[0u8]).expect("write_all failed");
+
+            rx.await.expect("oneshot sender dropped before waking");
+
+            assert!(state.evented.lock().is_none());
+            drop(sock1);
+        });
     }
 }

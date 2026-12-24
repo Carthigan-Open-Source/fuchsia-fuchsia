@@ -12,7 +12,10 @@
 #include <lib/syslog/cpp/log_level.h>
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
+#include <lib/trace/event.h>
 
+#include <algorithm>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <string>
@@ -20,6 +23,7 @@
 #include <vector>
 
 #include <gmock/gmock.h>
+#include <trace-test-utils/fixture.h>
 
 #include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 #include "src/ui/scenic/lib/scheduling/constant_frame_predictor.h"
@@ -86,6 +90,17 @@ class FrameSchedulerTest : public ::gtest::TestLoopFixture {
   void FireFramePresentedCallback(std::optional<Timestamps> timestamps = std::nullopt) {
     frame_presented_callback_.value()(timestamps.value_or(CreateTimestamps()));
     frame_presented_callback_.reset();
+  }
+
+  void ScheduleRenderAndPresent(std::initializer_list<SessionId> sessions,
+                                std::optional<Timestamps> timestamps = std::nullopt) {
+    for (SessionId session_id : sessions) {
+      ScheduleUpdate(session_id, zx::time(0));
+    }
+    RunLoopFor(vsync_timing_->vsync_interval());
+    ASSERT_TRUE(frame_presented_callback_.has_value());
+    FireFramePresentedCallback(timestamps);
+    RunLoopUntilIdle();
   }
 
   // This function runs a single frame through the `scheduler_`, updater, and renderer. It performs
@@ -5073,6 +5088,163 @@ TEST_F(FrameSchedulerTest, ReportsLazyInspectProperties) {
     ASSERT_TRUE(full.has_value());
     EXPECT_EQ(full->GetByPath({"FrameScheduler"}), nullptr);
   }
+}
+
+class ScopedGfxTracing {
+ public:
+  ScopedGfxTracing() {
+    fixture_set_up_with_categories(kNoAttachToThread, TRACE_BUFFERING_MODE_ONESHOT,
+                                   /*buffer_size=*/size_t{256} * 1024, {"gfx"});
+    fixture_initialize_and_start_tracing();
+  }
+
+  ~ScopedGfxTracing() {
+    Stop();
+    fixture_tear_down();
+  }
+
+  void Stop() {
+    if (!stopped_) {
+      fixture_stop_and_terminate_tracing();
+      stopped_ = true;
+    }
+  }
+
+ private:
+  bool stopped_ = false;
+};
+
+bool HasFramePresentedFlowStep(const fbl::Vector<trace::Record>& records, SessionId session_id,
+                               PresentId present_id) {
+  const trace_flow_id_t expected_id = SESSION_TRACE_ID(session_id, present_id);
+  return std::ranges::any_of(records, [expected_id](const trace::Record& record) {
+    if (record.type() != trace::RecordType::kEvent) {
+      return false;
+    }
+    const trace::Record::Event& event = record.GetEvent();
+    return event.type() == trace::EventType::kFlowStep && event.category == "gfx" &&
+           event.name == "scenic_session_present/frame_presented" &&
+           event.data.GetFlowStep().id == expected_id;
+  });
+}
+
+TEST_F(FrameSchedulerTest, SkippedOnlyFrameDoesNotInvokeOnFramePresented) {
+  constexpr SessionId kSkippedSession = 1;
+  scheduler_.SetSessionSkipsOnFramePresented(kSkippedSession);
+
+  ASSERT_NO_FATAL_FAILURE(ScheduleRenderAndPresent({kSkippedSession}));
+  EXPECT_EQ(last_sessions_to_update_.count(kSkippedSession), 1u);
+  EXPECT_EQ(on_frame_presented_call_count_, 0u);
+  EXPECT_EQ(scheduler_.GetPresentCountForTest(kSkippedSession), 0u);
+}
+
+TEST_F(FrameSchedulerTest, MixedFrameReportsOnlyNotifiedSession) {
+  constexpr SessionId kSkippedSession = 1;
+  constexpr SessionId kNotifiedSession = 2;
+  scheduler_.SetSessionSkipsOnFramePresented(kSkippedSession);
+
+  ASSERT_NO_FATAL_FAILURE(ScheduleRenderAndPresent({kSkippedSession, kNotifiedSession}));
+  EXPECT_EQ(on_frame_presented_call_count_, 1u);
+  EXPECT_EQ(last_latched_times_.size(), 1u);
+  EXPECT_EQ(last_latched_times_.count(kSkippedSession), 0u);
+  ASSERT_EQ(last_latched_times_.count(kNotifiedSession), 1u);
+  EXPECT_EQ(last_latched_times_.at(kNotifiedSession).size(), 1u);
+  EXPECT_EQ(scheduler_.GetPresentCountForTest(kSkippedSession), 0u);
+  EXPECT_EQ(scheduler_.GetPresentCountForTest(kNotifiedSession), 0u);
+}
+
+TEST_F(FrameSchedulerTest, RemoveSessionClearsSkipFlag) {
+  constexpr SessionId kSkippedSession = 1;
+  scheduler_.SetSessionSkipsOnFramePresented(kSkippedSession);
+
+  // `FlatlandPresenterImpl::RemoveSession()` schedules a teardown cleanup present under the removed
+  // session ID right after `FrameScheduler::RemoveSession()`. Clearing the flag ensures that
+  // cleanup present is no longer treated as skipped and keeps
+  // `sessions_skipping_on_frame_presented_` bounded.
+  scheduler_.RemoveSession(kSkippedSession);
+  ASSERT_NO_FATAL_FAILURE(ScheduleRenderAndPresent({kSkippedSession}));
+  EXPECT_EQ(on_frame_presented_call_count_, 1u);
+  EXPECT_EQ(last_latched_times_.size(), 1u);
+  ASSERT_EQ(last_latched_times_.count(kSkippedSession), 1u);
+  EXPECT_EQ(last_latched_times_.at(kSkippedSession).size(), 1u);
+}
+
+TEST_F(FrameSchedulerTest, SkippedOnlyFrameWithGfxTracingEmitsFlowStepWithoutOnFramePresented) {
+  ScopedGfxTracing tracing;
+  ASSERT_TRUE(TRACE_CATEGORY_ENABLED("gfx"));
+
+  constexpr SessionId kSkippedSession = 1;
+  scheduler_.SetSessionSkipsOnFramePresented(kSkippedSession);
+
+  ASSERT_NO_FATAL_FAILURE(ScheduleRenderAndPresent({kSkippedSession}));
+  ASSERT_EQ(last_sessions_to_update_.count(kSkippedSession), 1u);
+  const PresentId skipped_present_id = last_sessions_to_update_.at(kSkippedSession);
+  EXPECT_EQ(on_frame_presented_call_count_, 0u);
+  EXPECT_EQ(scheduler_.GetPresentCountForTest(kSkippedSession), 0u);
+
+  tracing.Stop();
+  fbl::Vector<trace::Record> records;
+  ASSERT_TRUE(fixture_read_records(&records));
+  EXPECT_TRUE(HasFramePresentedFlowStep(records, kSkippedSession, skipped_present_id));
+}
+
+TEST_F(FrameSchedulerTest, MixedFrameWithGfxTracingReportsOnlyNotifiedSessionAndEmitsFlowSteps) {
+  ScopedGfxTracing tracing;
+  ASSERT_TRUE(TRACE_CATEGORY_ENABLED("gfx"));
+
+  constexpr SessionId kSkippedSession = 1;
+  constexpr SessionId kNotifiedSession = 2;
+  scheduler_.SetSessionSkipsOnFramePresented(kSkippedSession);
+
+  ASSERT_NO_FATAL_FAILURE(ScheduleRenderAndPresent({kSkippedSession, kNotifiedSession}));
+  ASSERT_EQ(last_sessions_to_update_.count(kSkippedSession), 1u);
+  ASSERT_EQ(last_sessions_to_update_.count(kNotifiedSession), 1u);
+  const PresentId skipped_present_id = last_sessions_to_update_.at(kSkippedSession);
+  const PresentId notified_present_id = last_sessions_to_update_.at(kNotifiedSession);
+
+  EXPECT_EQ(on_frame_presented_call_count_, 1u);
+  EXPECT_EQ(last_latched_times_.size(), 1u);
+  EXPECT_EQ(last_latched_times_.count(kSkippedSession), 0u);
+  ASSERT_EQ(last_latched_times_.count(kNotifiedSession), 1u);
+  EXPECT_EQ(last_latched_times_.at(kNotifiedSession).size(), 1u);
+  EXPECT_EQ(scheduler_.GetPresentCountForTest(kSkippedSession), 0u);
+  EXPECT_EQ(scheduler_.GetPresentCountForTest(kNotifiedSession), 0u);
+
+  tracing.Stop();
+  fbl::Vector<trace::Record> records;
+  ASSERT_TRUE(fixture_read_records(&records));
+  EXPECT_TRUE(HasFramePresentedFlowStep(records, kSkippedSession, skipped_present_id));
+  EXPECT_TRUE(HasFramePresentedFlowStep(records, kNotifiedSession, notified_present_id));
+}
+
+TEST_F(FrameSchedulerTest,
+       SignalPresentedUpToDrainsDroppedAndPresentedFramesAndClearsScratchBuffer) {
+  constexpr SessionId kSession1 = 1;
+  constexpr SessionId kSession2 = 2;
+
+  // Frame 1: both sessions update, frame is dropped so `latched_updates_` retains it.
+  ASSERT_NO_FATAL_FAILURE(ScheduleRenderAndPresent(
+      {kSession1, kSession2},
+      Timestamps{.render_done_time = kTimeDropped, .actual_presentation_time = kTimeDropped}));
+  EXPECT_EQ(on_frame_presented_call_count_, 0u);
+
+  // Frame 2: both sessions update again, frame is presented so one `SignalPresentedUpTo()` call
+  // drains both frames and updates the scratch buffer in place.
+  ASSERT_NO_FATAL_FAILURE(ScheduleRenderAndPresent({kSession1, kSession2}));
+  EXPECT_EQ(on_frame_presented_call_count_, 1u);
+  EXPECT_EQ(last_latched_times_.size(), 2u);
+  ASSERT_EQ(last_latched_times_.count(kSession1), 1u);
+  EXPECT_EQ(last_latched_times_.at(kSession1).size(), 2u);
+  ASSERT_EQ(last_latched_times_.count(kSession2), 1u);
+  EXPECT_EQ(last_latched_times_.at(kSession2).size(), 2u);
+
+  // Frame 3: only session 1 updates; the cleared scratch buffer must not report session 2 or
+  // overwrite session 1 with a stale entry.
+  ASSERT_NO_FATAL_FAILURE(ScheduleRenderAndPresent({kSession1}));
+  EXPECT_EQ(on_frame_presented_call_count_, 2u);
+  EXPECT_EQ(last_latched_times_.size(), 1u);
+  ASSERT_EQ(last_latched_times_.count(kSession1), 1u);
+  EXPECT_EQ(last_latched_times_.at(kSession1).size(), 1u);
 }
 
 }  // namespace

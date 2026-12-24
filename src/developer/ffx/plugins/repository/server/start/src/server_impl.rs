@@ -169,14 +169,21 @@ pub enum ServerValidationErrorKind {
     TargetNotFound(String),
 
     #[user]
+    #[error("{0}")]
+    NoTargetRegistry(String),
+
+    #[user]
     #[error(
         "ffx strict requires that the target be explicitly specified unless --no-device is passed. Specify `--target <target>`."
     )]
     MissingTargetInStrictMode,
 
+    // Keep in sync with `VALID_STRICT_PREFIXES` and `StrictCheckErrorEnum` in `ffx_command`.
+    // `name:<nodename>` is allowed here only because strict mode resolves it exclusively from the
+    // target registry (`target.registered_targets`) and never runs active discovery.
     #[user]
     #[error(
-        "ffx strict requires that the Target be specified by address or have the prefix \"id:<serial-number>\", \"usb:cid:\", \"vsock:cid:\", or \"uart:\". Actually passed: \"{0}\""
+        "ffx strict requires that the Target be specified by address or have the prefix \"id:<serial-number>\", \"name:<nodename>\", \"usb:cid:\", \"vsock:cid:\", or \"uart:\". Actually passed: \"{0}\""
     )]
     InvalidTargetInStrictMode(String),
 
@@ -333,16 +340,26 @@ pub async fn serve_impl_validate_args(
                 if let Some(FfxTargetError::OpenTargetError { err, .. }) =
                     user_err.source().and_then(|s| s.downcast_ref::<FfxTargetError>())
                 {
-                    if err == &target_errors::OpenTargetError::QueryAmbiguous {
-                        return Err(ServerValidationErrorKind::TargetAmbiguous(
-                            user_err.to_string(),
-                        )
-                        .into());
-                    } else if err == &target_errors::OpenTargetError::TargetNotFound {
-                        return Err(ServerValidationErrorKind::TargetNotFound(
-                            user_err.to_string(),
-                        )
-                        .into());
+                    match err {
+                        target_errors::OpenTargetError::QueryAmbiguous => {
+                            return Err(ServerValidationErrorKind::TargetAmbiguous(
+                                user_err.to_string(),
+                            )
+                            .into());
+                        }
+                        target_errors::OpenTargetError::TargetNotFound => {
+                            return Err(ServerValidationErrorKind::TargetNotFound(
+                                user_err.to_string(),
+                            )
+                            .into());
+                        }
+                        target_errors::OpenTargetError::NoTargetRegistry => {
+                            return Err(ServerValidationErrorKind::NoTargetRegistry(
+                                user_err.to_string(),
+                            )
+                            .into());
+                        }
+                        target_errors::OpenTargetError::FailedDiscovery => {}
                     }
                 }
             }
@@ -1109,9 +1126,7 @@ mod test {
     }
 
     fn get_test_env_builder() -> ffx_config::environment::TestEnvBuilder {
-        ffx_config::test_env()
-            .runtime_config("connectivity.direct", false)
-            .runtime_config("connectivity.enable_network", false)
+        ffx_config::test_env().runtime_config("connectivity.enable_network", false)
     }
 
     fn make_target_connector(client: Arc<fdomain_client::Client>) -> TargetConnector {
@@ -1685,11 +1700,15 @@ mod test {
 
         // Non-address / malformed specifiers via `-c target.default=...` must be rejected with the
         // same strict syntax rules as `--target`.
-        for invalid in ["my-nodename", "   ", "id:"] {
+        for invalid in ["my-nodename", "   ", "id:", "name:", "nodename:foo", "usb:123"] {
             let invalid_ctx = make_strict_ctx(Some(invalid));
             let err = serve_impl_validate_args(&cmd, &rcs_proxy_connector, &invalid_ctx)
                 .await
                 .expect_err("expected invalid target error in strict mode");
+            assert!(
+                err.to_string().contains("\"name:<nodename>\""),
+                "expected error message to mention name:<nodename>, got: {err}"
+            );
             assert_matches!(
                 *err.kind,
                 ServerValidationErrorKind::InvalidTargetInStrictMode(ref got) if got == invalid
@@ -1697,7 +1716,7 @@ mod test {
         }
 
         // With an explicit valid strict target configured, validation succeeds.
-        for valid in ["127.0.0.1:8022", "id:EM-1234"] {
+        for valid in ["127.0.0.1:8022", "id:EM-1234", "name:my-nodename"] {
             let with_target_ctx = make_strict_ctx(Some(valid));
             let fake_connector = make_fake_rcs_proxy_connector(&with_target_ctx).await;
             let result = serve_impl_validate_args(&cmd, &fake_connector, &with_target_ctx).await;
@@ -1706,6 +1725,58 @@ mod test {
                 "expected strict mode with explicit target {valid:?} to succeed, got: {result:?}"
             );
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_serve_impl_validate_args_no_target_registry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let instance_root = tmp.path().join("repo_instances");
+        fs::create_dir_all(&instance_root).expect("instance root dir");
+        let repo_path = tmp.path().join("repo_path");
+        fs::create_dir_all(&repo_path).expect("repo path dir");
+
+        let runtime_args = ffx_config::runtime::populate_runtime(
+            &[
+                format!("repository.process_dir={}", instance_root.display()),
+                r#"{"target":{"default":"name:my-nodename"}}"#.to_string(),
+            ],
+            None,
+        )
+        .unwrap();
+        let strict_ctx =
+            EnvironmentContext::strict(ffx_config::environment::ExecutableKind::Test, runtime_args)
+                .unwrap();
+        let fho_env = FhoEnvironment::new_with_args(&strict_ctx, &["some", "repo", "start"]);
+        let rcs_proxy_connector = RetryConnector::try_from_env(&fho_env).await.unwrap();
+
+        let cmd = StartCommand {
+            repository: Some("some_repo".into()),
+            trusted_root: None,
+            address: Some((REPO_LOCALHOST_IPV4_ADDR, 8888).into()),
+            repo_path: Some(Utf8PathBuf::from_path_buf(repo_path).expect("utf8 repo_path")),
+            product_bundle: None,
+            alias: vec![],
+            storage_type: None,
+            alias_conflict_mode: RepositoryRegistrationAliasConflictMode::ErrorOut,
+            port_path: None,
+            tunnel_addr: None,
+            no_device: false,
+            refresh_metadata: false,
+            auto_publish: None,
+            background: false,
+            foreground: true,
+            disconnected: false,
+        };
+
+        let err = serve_impl_validate_args(&cmd, &rcs_proxy_connector, &strict_ctx)
+            .await
+            .expect_err("expected missing target registry validation error");
+        assert_matches!(
+            *err.kind,
+            ServerValidationErrorKind::NoTargetRegistry(ref msg)
+                if msg.contains("no target registry")
+        );
+        assert!(matches!(ffx_command_error::Error::from(err), ffx_command_error::Error::User(_)));
     }
 
     #[fuchsia::test]

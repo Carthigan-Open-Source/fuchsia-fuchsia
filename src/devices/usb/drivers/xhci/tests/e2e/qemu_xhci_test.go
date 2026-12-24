@@ -34,6 +34,16 @@ func TestQemuXhciBootEnumeration(t *testing.T) {
 		{vidPID: vidPIDHub, speed: "FULL"}:  1,
 	})
 
+	// Verify `lsusb -t` places all four root-port devices at depth 0 and the
+	// hub-attached CCID reader at depth 1 under the hub.
+	s.waitForUsbTree(t, map[usbTreeNodeKey]int{
+		{vidPID: vidPIDCCID, speed: "FULL", depth: 0, parentVidPID: ""}:        1,
+		{vidPID: vidPIDKbd, speed: "FULL", depth: 0, parentVidPID: ""}:         1,
+		{vidPID: vidPIDKbd, speed: "HIGH", depth: 0, parentVidPID: ""}:         1,
+		{vidPID: vidPIDHub, speed: "FULL", depth: 0, parentVidPID: ""}:         1,
+		{vidPID: vidPIDCCID, speed: "FULL", depth: 1, parentVidPID: vidPIDHub}: 1,
+	})
+
 	// Confirm both the root-port and hub-attached Full-Speed CCID devices
 	// enumerated with bMaxPacketSize0 = 64, and that both keyboards report
 	// their expected EP0 max packet sizes and serial strings.

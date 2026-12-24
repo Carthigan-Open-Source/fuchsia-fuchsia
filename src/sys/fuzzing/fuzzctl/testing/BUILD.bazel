@@ -6,8 +6,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Convert shared source file paths for GN targets.
-# @bazel2gn:transformer=file_paths
 _TESTING_SRCS = [
     "src/controller.rs",
     "src/diagnostics.rs",
@@ -26,9 +24,6 @@ rustc_library(
     srcs = _TESTING_SRCS,
     crate_name = "fuchsia_fuzzctl_test",
     edition = "2024",
-    # Matches GN's testonly = true lint defaults.
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     visibility = ["//src/sys/fuzzing/fuzzctl:__pkg__"],
     deps = [
         "//sdk/rust/zx-status",
@@ -51,9 +46,6 @@ rustc_library(
     crate_features = ["fdomain"],
     crate_name = "fuchsia_fuzzctl_test_fdomain",
     edition = "2024",
-    # Matches GN's testonly = true lint defaults.
-    # @bazel2gn:skip
-    lint_config = "//build/config/rust/lints:clippy_warn_default",
     visibility = [
         "//src/developer/ffx/plugins/fuzz:__pkg__",
         "//src/sys/fuzzing/fuzzctl:__pkg__",

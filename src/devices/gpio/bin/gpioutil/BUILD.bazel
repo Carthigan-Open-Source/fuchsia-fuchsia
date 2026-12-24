@@ -12,10 +12,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# //src/lib/ddk remains GN-only (TODO(b/572590277)) and is not used by gpioutil.
-# Binaries do not export public headers in GN.
-# @bazel2gn:raw_attribute:deps += [ "//src/lib/ddk" ]
-# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "gpioutil",
     srcs = [
@@ -23,7 +19,6 @@ fx_cc_binary(
         "gpioutil.h",
         "main.cc",
     ],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
         "//sdk/fidl/fuchsia.hardware.pin:fuchsia.hardware.pin_cpp",
@@ -41,12 +36,7 @@ fx_packaged_binary(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
-# //src/lib/ddk remains GN-only (TODO(b/572590277)) and is not used by gpioutil.
 # test/gpioutil-test.cc includes "gpioutil.h" from the package root.
-# Binaries do not export public headers in GN.
-# @bazel2gn:raw_attribute:deps += [ "//src/lib/ddk" ]
-# @bazel2gn:raw_attribute:include_dirs = [ "." ]
-# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "gpioutil-test-bin",
     srcs = [
@@ -54,11 +44,6 @@ fx_cc_test_binary(
         "gpioutil.h",
         "test/gpioutil-test.cc",
     ],
-    gn_output_name = "gpioutil-test",
-    # bazel2gn does not translate `includes` on `fx_cc_test_binary`; GN uses
-    # `include_dirs = [ "." ]` via `@bazel2gn:raw_attribute` above.
-    # TODO(https://fxbug.dev/570694755): Support `includes` on `fx_cc_test_binary` in bazel2gn.
-    # @bazel2gn:skip
     includes = ["."],
     deps = [
         "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",

@@ -281,6 +281,12 @@ class NetworkDeviceTests : public testing::Test, public fdf::WireServer<netdev::
               (netdev::wire::NetworkDeviceIfcRequestRxSpaceRequest * request, fdf::Arena& arena,
                RequestRxSpaceCompleter::Sync& completer),
               (override));
+  void AttachInterfaceManagementConnector(
+      netdev::wire::NetworkDeviceIfcAttachInterfaceManagementConnectorRequest* request,
+      fdf::Arena& arena, AttachInterfaceManagementConnectorCompleter::Sync& completer) override {
+    ADD_FAILURE() << "AttachInterfaceManagementConnector should never be called";
+    completer.buffer(arena).Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
 
   void WithDevice(fit::callback<void(NetworkDevice&)> callback) {
     driver_test_.RunInDriverContext([&](VirtioNetDriver& driver) {

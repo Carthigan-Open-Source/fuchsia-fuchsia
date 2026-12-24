@@ -1348,6 +1348,7 @@ void UsbCdcEcm::WriteComplete(std::vector<fendpoint::Completion> completions) {
   bool saw_terminal = false;
   bool saw_non_retryable = false;
   zx_status_t abort_status = ZX_OK;
+  zx_status_t transient_status = ZX_OK;
 
   for (fendpoint::Completion& completion : completions) {
     auto& req_opt = completion.request();
@@ -1377,12 +1378,15 @@ void UsbCdcEcm::WriteComplete(std::vector<fendpoint::Completion> completions) {
       if (abort_status == ZX_OK) {
         abort_status = response_status;
       }
+    } else if (response_status != ZX_OK && transient_status == ZX_OK) {
+      transient_status = response_status;
     }
   }
 
   bool needs_reset = false;
   bool log_tx_abort = false;
   std::optional<uint64_t> last_new_delay;
+  eth::BorrowedOperationQueue<> transient_aborted_ops;
   {
     fbl::AutoLock tx_lock(&mutex_);
     if (saw_terminal || saw_non_retryable) {
@@ -1390,21 +1394,30 @@ void UsbCdcEcm::WriteComplete(std::vector<fendpoint::Completion> completions) {
       tx_aborted_ = true;
       log_tx_abort =
           !was_tx_aborted && !unbound_ && (saw_non_retryable || abort_status == ZX_ERR_BAD_STATE);
-      for (usb::FidlRequest& req : returned_reqs) {
-        tx_ep_.PutRequest(std::move(req));
-      }
-      returned_reqs.clear();
-    } else if (!unbound_ && !endpoints_unbound_ && !tx_aborted_ &&
-               (saw_io_refused || io_invalid_count > 0)) {
-      for (size_t i = 0; i < io_invalid_count; ++i) {
-        if (std::optional<uint64_t> new_delay = IncrementDelayCapped(
-                tx_endpoint_delay_, kEthernetTransmitDelay, kEthernetMaxTransmitDelay)) {
-          last_new_delay = new_delay;
+    } else if (!unbound_ && !endpoints_unbound_ && !tx_aborted_) {
+      if (transient_status != ZX_OK) {
+        // Drop pre-batch queued TX frames on unclassified non-ZX_OK errors
+        // (e.g., xHCI ZX_ERR_IO / ZX_ERR_NO_MEMORY), including mixed reset
+        // batches, to avoid draining a backlog into a desynced ring or
+        // exhausted allocator; leave tx_aborted_ clear so later
+        // EthernetImplQueueTx() calls can recover.
+        transient_aborted_ops = std::move(pending_tx_queue_);
+        if (!transient_aborted_ops.is_empty()) {
+          tx_completions_in_progress_++;
         }
       }
-      tx_reset_in_progress_ = true;
-      needs_reset = true;
-    } else {
+      if (saw_io_refused || io_invalid_count > 0) {
+        for (size_t i = 0; i < io_invalid_count; ++i) {
+          if (std::optional<uint64_t> new_delay = IncrementDelayCapped(
+                  tx_endpoint_delay_, kEthernetTransmitDelay, kEthernetMaxTransmitDelay)) {
+            last_new_delay = new_delay;
+          }
+        }
+        tx_reset_in_progress_ = true;
+        needs_reset = true;
+      }
+    }
+    if (!needs_reset) {
       for (usb::FidlRequest& req : returned_reqs) {
         tx_ep_.PutRequest(std::move(req));
       }
@@ -1414,6 +1427,17 @@ void UsbCdcEcm::WriteComplete(std::vector<fendpoint::Completion> completions) {
 
   if (last_new_delay.has_value()) {
     fdf::debug("Slowing down TX requests to {} usec", *last_new_delay);
+  }
+
+  if (!transient_aborted_ops.is_empty()) {
+    fdf::warn("Transient TX error ({}); aborting queued TX frames",
+              zx_status_get_string(transient_status));
+    transient_aborted_ops.CompleteAll(ZX_ERR_UNAVAILABLE);
+    fbl::AutoLock tx_lock(&mutex_);
+    ZX_DEBUG_ASSERT(tx_completions_in_progress_ > 0);
+    if (--tx_completions_in_progress_ == 0) {
+      tx_completions_done_.Broadcast();
+    }
   }
 
   if (needs_reset) {

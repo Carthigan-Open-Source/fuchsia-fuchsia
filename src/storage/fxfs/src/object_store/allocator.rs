@@ -127,7 +127,7 @@ use fxfs_macros::SerializeKey;
 use merge::{filter_marked_for_deletion, filter_tombstones, merge};
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::num::{NonZero, Saturating};
@@ -496,11 +496,6 @@ struct ByteTracking {
 
     /// This value is the number of bytes allocated to reservations.
     reserved_bytes: u64,
-
-    /// Committed deallocations that we cannot use until they are flushed to the device.  Each entry
-    /// in this list is the log file offset at which it was committed and an array of deallocations
-    /// that occurred at that time.
-    committed_deallocated_bytes: u64,
 }
 
 impl ByteTracking {
@@ -510,14 +505,10 @@ impl ByteTracking {
         self.allocated_bytes + Saturating(self.uncommitted_allocated_bytes + self.reserved_bytes)
     }
 
-    // Returns the amount that is not available to be allocated, which includes actually allocated
-    // bytes, bytes that have been allocated for a transaction but the transaction hasn't committed
-    // yet, and bytes that have been deallocated, but the device hasn't been flushed yet so we can't
-    // reuse those bytes yet.
+    // Returns the amount for this owner that is not available to be allocated (allocated bytes
+    // plus bytes allocated for an uncommitted transaction).
     fn unavailable_bytes(&self) -> Saturating<u64> {
-        self.allocated_bytes
-            + Saturating(self.uncommitted_allocated_bytes)
-            + Saturating(self.committed_deallocated_bytes)
+        self.allocated_bytes + Saturating(self.uncommitted_allocated_bytes)
     }
 }
 
@@ -527,8 +518,6 @@ struct CommittedDeallocation {
     log_file_offset: u64,
     // The device range being deallocated.
     range: Range<u64>,
-    // The owning object id which originally allocated it.
-    owner_object_id: u64,
 }
 
 struct Inner {
@@ -581,6 +570,9 @@ struct Inner {
     /// Committed deallocations that we cannot use until they are flushed to the device.
     committed_deallocated: VecDeque<CommittedDeallocation>,
 
+    /// Total bytes across all entries currently in `committed_deallocated`.
+    committed_deallocated_bytes: u64,
+
     /// Bytes which are currently being trimmed.  These can still be allocated from, but the
     /// allocation will block until the current batch of trimming is finished.
     trim_reserved_bytes: u64,
@@ -603,8 +595,9 @@ struct Inner {
     /// to this) and are removed after a major compaction.
     marked_for_deletion: HashSet<u64>,
 
-    /// The set of volumes deleted that are waiting for a sync.
-    volumes_deleted_pending_sync: HashSet<u64>,
+    /// Volumes deleted that are waiting for a sync, mapped to their `allocated_bytes` at the time
+    /// of `MarkForDeletion` (disjoint from `committed_deallocated_bytes`).
+    volumes_deleted_pending_sync: HashMap<u64, Saturating<u64>>,
 }
 
 impl Inner {
@@ -638,14 +631,16 @@ impl Inner {
         (Saturating(limit) - used).0
     }
 
-    // Returns the amount that is not available to be allocated, which includes actually allocated
-    // bytes, bytes that have been allocated for a transaction but the transaction hasn't committed
-    // yet, and bytes that have been deallocated, but the device hasn't been flushed yet so we can't
-    // reuse those bytes yet.
+    // Returns the amount that is not available to be allocated: allocated bytes, uncommitted
+    // allocations, committed deallocations awaiting a device flush, and deleted volumes pending
+    // sync.
     fn unavailable_bytes(&self) -> Saturating<u64> {
-        let mut total = Saturating(0);
-        for (_, bytes) in &self.owner_bytes {
+        let mut total = Saturating(self.committed_deallocated_bytes);
+        for bytes in self.owner_bytes.values() {
             total += bytes.unavailable_bytes();
+        }
+        for &bytes in self.volumes_deleted_pending_sync.values() {
+            total += bytes;
         }
         total
     }
@@ -858,13 +853,14 @@ impl Allocator {
                 owner_bytes: BTreeMap::new(),
                 unattributed_reserved_bytes: 0,
                 committed_deallocated: VecDeque::new(),
+                committed_deallocated_bytes: 0,
                 trim_reserved_bytes: 0,
                 trim_event: Event::new(),
                 strategy,
                 allocation_size_histogram: [0; 64],
                 rebuild_strategy_trigger_histogram: [0; 64],
                 marked_for_deletion: HashSet::new(),
-                volumes_deleted_pending_sync: HashSet::new(),
+                volumes_deleted_pending_sync: HashMap::new(),
             }),
             allocation_mutex: futures::lock::Mutex::new(()),
             counters: Mutex::new(AllocatorCounters::default()),
@@ -1005,6 +1001,59 @@ impl Allocator {
         }
 
         assert_eq!(std::mem::replace(&mut self.inner.lock().opened, true), false);
+        Ok(())
+    }
+
+    /// Flushes deleted volumes awaiting a device flush, promotes them into `marked_for_deletion`,
+    /// and rebuilds the in-memory free-space strategy under `allocation_mutex`.
+    ///
+    /// Snapshots `volumes_deleted_pending_sync` before syncing so volumes deleted concurrently
+    /// during the flush are never promoted before their own device flush.
+    async fn flush_deleted_volumes(self: &Arc<Self>) -> Result<(), Error> {
+        let volumes_deleted: Vec<u64> = {
+            let inner = self.inner.lock();
+            if inner.volumes_deleted_pending_sync.is_empty() {
+                return Ok(());
+            }
+            inner.volumes_deleted_pending_sync.keys().copied().collect()
+        };
+        // No locks are held here, so in theory there could be unnecessary syncs, but it should be
+        // sufficiently rare that it won't matter.
+        self.filesystem
+            .upgrade()
+            .unwrap()
+            .sync(SyncOptions {
+                flush_device: true,
+                precondition: Some(Box::new(|| {
+                    let inner = self.inner.lock();
+                    volumes_deleted
+                        .iter()
+                        .any(|id| inner.volumes_deleted_pending_sync.contains_key(id))
+                })),
+                ..Default::default()
+            })
+            .await?;
+
+        // Hold `allocation_mutex` across promoting the deleted volumes and rebuilding `strategy` so
+        // no concurrent allocator observes the dropped `unavailable_bytes` before `strategy` sees
+        // the reclaimed extents.
+        let _guard = self.allocation_mutex.lock().await;
+        let mut promoted = false;
+        {
+            let mut inner = self.inner.lock();
+            for owner_id in volumes_deleted {
+                if inner.volumes_deleted_pending_sync.remove(&owner_id).is_some() {
+                    // Every `Flusher::finish` allocation runs `flush_deleted_volumes` before
+                    // `EndFlush` clears `info.marked_for_deletion`.
+                    debug_assert!(inner.info.marked_for_deletion.contains(&owner_id));
+                    inner.marked_for_deletion.insert(owner_id);
+                    promoted = true;
+                }
+            }
+        }
+        if promoted {
+            self.rebuild_strategy().await?;
+        }
         Ok(())
     }
 
@@ -1640,48 +1689,20 @@ impl Allocator {
 
     /// Waits until an allocation of up to `len` bytes can be served from immediately usable free
     /// space: flushes pending volume deletions, syncs if all the free space is tied up with
-    /// deallocations, and waits for trimming that would cut the allocation short.  Returns the
-    /// `allocation_mutex` guard to allocate under.
+    /// deallocations or recently deleted volumes, and waits for trimming that would cut the
+    /// allocation short.  Returns the `allocation_mutex` guard to allocate under.
     async fn wait_for_free_space(
         self: &Arc<Self>,
         len: u64,
     ) -> Result<futures::lock::MutexGuard<'_, ()>, Error> {
-        // If volumes have been deleted, flush the device so that we can use any of the freed space.
-        let volumes_deleted = {
-            let inner = self.inner.lock();
-            (!inner.volumes_deleted_pending_sync.is_empty())
-                .then(|| inner.volumes_deleted_pending_sync.clone())
-        };
-
-        if let Some(volumes_deleted) = volumes_deleted {
-            // No locks are held here, so in theory, there could be unnecessary syncs, but it
-            // should be sufficiently rare that it won't matter.
-            self.filesystem
-                .upgrade()
-                .unwrap()
-                .sync(SyncOptions {
-                    flush_device: true,
-                    precondition: Some(Box::new(|| {
-                        !self.inner.lock().volumes_deleted_pending_sync.is_empty()
-                    })),
-                    ..Default::default()
-                })
-                .await?;
-
-            {
-                let mut inner = self.inner.lock();
-                for owner_id in volumes_deleted {
-                    inner.volumes_deleted_pending_sync.remove(&owner_id);
-                    inner.marked_for_deletion.insert(owner_id);
-                }
-            }
-
-            let _guard = self.allocation_mutex.lock().await;
-            self.rebuild_strategy().await?;
-        }
-
         let mut sync_attempts = 0;
         let guard = loop {
+            // If volumes have been deleted, flush the device and rebuild `strategy` so their freed
+            // space can be allocated. Running inside the loop also handles volumes deleted
+            // concurrently while waiting on trim or sync, since their withheld bytes count toward
+            // `needs_sync`.
+            self.flush_deleted_volumes().await?;
+
             let trim_listener = {
                 let guard = self.allocation_mutex.lock().await;
                 let mut inner = self.inner.lock();
@@ -1722,8 +1743,8 @@ impl Allocator {
             }
             sync_attempts += 1;
 
-            // All the free space is currently tied up with deallocations, so we need to sync
-            // and flush the device to free that up.
+            // All the free space is currently tied up with deallocations or recently deleted
+            // volumes, so we need to sync and flush the device to free that up.
             //
             // We can't hold the allocation lock whilst we sync here because the allocation lock
             // is also taken in apply_mutations, which is called when journal locks are held,
@@ -2058,27 +2079,17 @@ impl Allocator {
             .take(BATCH_SIZE)
             .take_while(|d| is_flushed(d))
             .count();
-        let mut totals = BTreeMap::<u64, u64>::new();
+        let mut total_freed = 0u64;
         for dealloc in inner.committed_deallocated.drain(..count) {
-            *(totals.entry(dealloc.owner_object_id).or_default()) +=
-                dealloc.range.length().unwrap();
+            total_freed += dealloc.range.length().unwrap();
             inner.strategy.free(dealloc.range.clone()).expect("dealloced ranges");
             self.temporary_allocations.erase(&AllocatorKey { device_range: Extent(dealloc.range) });
         }
 
-        // This *must* come after we've removed the records from reserved reservations because the
+        // This *must* come after we've removed the records from `temporary_allocations` because the
         // allocator uses this value to decide whether or not a device-flush is required and it must
         // be possible to find free space if it thinks no device-flush is required.
-        for (owner_object_id, total) in totals {
-            match inner.owner_bytes.get_mut(&owner_object_id) {
-                Some(counters) => counters.committed_deallocated_bytes -= total,
-                None => {
-                    // This should only be possible if the volume has been deleted and a sync is
-                    // pending.
-                    assert!(inner.volumes_deleted_pending_sync.contains(&owner_object_id));
-                }
-            }
-        }
+        inner.committed_deallocated_bytes -= total_freed;
 
         inner.committed_deallocated.front().is_some_and(is_flushed)
     }
@@ -2212,14 +2223,18 @@ impl JournalingObject for Allocator {
         match mutation {
             Mutation::Allocator(AllocatorMutation::MarkForDeletion(owner_object_id)) => {
                 let mut inner = self.inner.lock();
-                inner.owner_bytes.remove(&owner_object_id);
+                let withheld_bytes = inner
+                    .owner_bytes
+                    .remove(&owner_object_id)
+                    .map_or(Saturating(0), |b| b.allocated_bytes);
 
                 // We use `info.marked_for_deletion` to track the committed state and
                 // `inner.marked_for_deletion` to track volumes marked for deletion *after* we have
                 // flushed the device.  It is not safe to use extents belonging to deleted volumes
                 // until after we have flushed the device.
                 inner.info.marked_for_deletion.insert(owner_object_id);
-                inner.volumes_deleted_pending_sync.insert(owner_object_id);
+                *inner.volumes_deleted_pending_sync.entry(owner_object_id).or_default() +=
+                    withheld_bytes;
 
                 inner.info.limit_bytes.remove(&owner_object_id);
             }
@@ -2269,18 +2284,12 @@ impl JournalingObject for Allocator {
 
                 {
                     let mut inner = self.inner.lock();
-                    {
-                        let entry = inner.owner_bytes.entry(owner_object_id).or_default();
-                        entry.allocated_bytes -= len;
-                        if context.mode.is_live() {
-                            entry.committed_deallocated_bytes += len;
-                        }
-                    }
+                    inner.owner_bytes.entry(owner_object_id).or_default().allocated_bytes -= len;
                     if context.mode.is_live() {
+                        inner.committed_deallocated_bytes += len;
                         inner.committed_deallocated.push_back(CommittedDeallocation {
                             log_file_offset: context.checkpoint.file_offset,
                             range: (*item.key.device_range).clone(),
-                            owner_object_id,
                         });
                     }
                     if let Some(reservation) = reservation {
@@ -2618,6 +2627,7 @@ mod tests {
     use rand::{RngExt as _, SeedableRng as _};
     use std::cmp::{max, min};
     use std::collections::BTreeSet;
+    use std::num::Saturating;
     use std::ops::{Bound, Range};
     use std::pin::pin;
     use std::sync::Arc;
@@ -5371,6 +5381,130 @@ mod tests {
         dealloc_txn.commit().await.expect("commit deallocate");
         assert_eq!(temporary_allocation_ranges(&allocator, full_range).await, vec![taken]);
 
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_deleted_volume_accounting_during_trim_wait_and_flush() {
+        const OTHER_STORE_ID: u64 = 99;
+        let (fs, allocator) = test_fs().await;
+        let block_size = fs.block_size().get();
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume");
+        let victim = root_vol
+            .new_volume("victim", NewChildStoreOptions::default())
+            .await
+            .expect("new_volume");
+        let victim_id = victim.store_object_id();
+
+        let (dealloc_range, victim_remaining_range) = {
+            let mut txn = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction");
+            let dealloc_range =
+                allocator.allocate(&mut txn, victim_id, 4 * block_size).await.expect("allocate 1");
+            let victim_remaining_range =
+                allocator.allocate(&mut txn, victim_id, 4 * block_size).await.expect("allocate 2");
+            txn.commit().await.expect("commit");
+            (dealloc_range, victim_remaining_range)
+        };
+        let unavailable_before_delete = allocator.inner.lock().unavailable_bytes().0;
+
+        // Reserve all currently free space for trimming and park an allocation on `trim_event`
+        // inside `wait_for_free_space`'s retry loop.
+        let trimmable_extents = allocator
+            .take_for_trimming(0, u64::MAX, usize::MAX, u64::MAX)
+            .await
+            .expect("take_for_trimming");
+        assert!(!trimmable_extents.extents().is_empty());
+
+        let mut waiter_txn = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction");
+        {
+            let mut alloc_fut =
+                pin!(allocator.allocate(&mut waiter_txn, OTHER_STORE_ID, block_size));
+            assert!(
+                poll!(alloc_fut.as_mut()).is_pending(),
+                "allocate should park on trim_event when all free space is being trimmed"
+            );
+
+            // While `alloc_fut` is parked inside the loop, deallocate one extent from `victim` and
+            // mark `victim` for deletion before any device flush. Both the deallocated extent and
+            // the remaining deleted-volume extent must stay counted in `unavailable_bytes`.
+            {
+                let mut txn = fs
+                    .root_store()
+                    .new_transaction(lock_keys![], Options::default())
+                    .await
+                    .expect("new_transaction");
+                allocator
+                    .deallocate(&mut txn, victim_id, dealloc_range.clone())
+                    .await
+                    .expect("deallocate");
+                txn.commit().await.expect("commit deallocate");
+            }
+            {
+                let mut txn = fs
+                    .root_store()
+                    .new_transaction(lock_keys![], Options::default())
+                    .await
+                    .expect("new_transaction");
+                allocator.mark_for_deletion(&mut txn, victim_id);
+                txn.commit().await.expect("commit mark_for_deletion");
+            }
+            {
+                let inner = allocator.inner.lock();
+                assert_eq!(
+                    inner.volumes_deleted_pending_sync.get(&victim_id),
+                    Some(&Saturating(4 * block_size))
+                );
+                assert_eq!(inner.unavailable_bytes().0, unavailable_before_delete);
+            }
+
+            // Release the trim batch (waking `alloc_fut`) and immediately re-reserve all
+            // non-victim free space for trimming so `strategy` has 0 free bytes while `victim`'s
+            // 8 blocks remain pending sync.
+            drop(trimmable_extents);
+            let trimmable_extents2 = allocator
+                .take_for_trimming(0, u64::MAX, usize::MAX, u64::MAX)
+                .await
+                .expect("take_for_trimming 2");
+            assert!(!trimmable_extents2.extents().is_empty());
+
+            // `alloc_fut` wakes inside `wait_for_free_space`, flushes `victim` (draining both
+            // `volumes_deleted_pending_sync` and `committed_deallocated`), rebuilds `strategy`,
+            // and allocates from `victim`'s reclaimed space while `trimmable_extents2` is still
+            // held. (Without `flush_deleted_volumes` inside the retry loop, this would remain
+            // parked on `trimmable_extents2` and stall.)
+            let allocated = alloc_fut
+                .await
+                .expect("allocate parked on trim should reclaim concurrently deleted volume");
+            assert_eq!(allocated.length().unwrap(), block_size);
+            assert!(
+                (allocated.start >= dealloc_range.start && allocated.end <= dealloc_range.end)
+                    || (allocated.start >= victim_remaining_range.start
+                        && allocated.end <= victim_remaining_range.end),
+                "expected allocation {allocated:?} within reclaimed victim extents \
+                ({dealloc_range:?} or {victim_remaining_range:?})"
+            );
+            drop(trimmable_extents2);
+        }
+        waiter_txn.commit().await.expect("commit waiter_txn");
+
+        // Flush the allocator so `marked_for_deletion` is purged by major compaction, and verify
+        // all transient deletion and deallocation tracking is empty.
+        allocator.flush().await.expect("allocator flush");
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await.expect("sync");
+        {
+            let inner = allocator.inner.lock();
+            assert!(inner.volumes_deleted_pending_sync.is_empty());
+            assert!(inner.marked_for_deletion.is_empty());
+            assert_eq!(inner.committed_deallocated_bytes, 0);
+        }
         fs.close().await.expect("close failed");
     }
 }

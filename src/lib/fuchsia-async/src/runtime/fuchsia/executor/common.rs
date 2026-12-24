@@ -773,7 +773,11 @@ impl EHandle {
     }
 
     /// Registers a `PacketReceiver` with the executor and returns a registration.
-    /// The `PacketReceiver` will be deregistered when the `Registration` is dropped.
+    /// The `PacketReceiver` will be deregistered when the `ReceiverRegistration` is dropped.
+    ///
+    /// Dropping the `ReceiverRegistration` prevents future packets from being dispatched, but does
+    /// not wait for any in-flight `PacketReceiver::receive_packet` call on another thread to
+    /// complete.
     pub fn register_receiver<T: PacketReceiver>(&self, receiver: T) -> ReceiverRegistration<T> {
         self.inner().receivers.register(self.inner().clone(), receiver)
     }

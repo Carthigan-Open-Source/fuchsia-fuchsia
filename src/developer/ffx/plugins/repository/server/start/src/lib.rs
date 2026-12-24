@@ -326,9 +326,6 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_server_start_target_need_optional() {
-        assert_eq!(
-            <ServerStartTool as fho::FfxTool<RepoStartError>>::target_need(),
-            fho::TargetNeed::Optional
-        );
+        assert_eq!(<ServerStartTool as fho::FfxTool>::target_need(), fho::TargetNeed::Optional);
     }
 }

@@ -2,6 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
@@ -10,4 +16,79 @@ exports_files(
         "meta/zircon_guest_manager.core_shard.cml",
     ],
     visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_library(
+    name = "lib",
+    srcs = [
+        "guest_manager.cc",
+        "memory_pressure_handler.cc",
+    ],
+    hdrs = [
+        "guest_manager.h",
+        "memory_pressure_handler.h",
+    ],
+    implementation_deps = [
+        "//zircon/system/ulib/virtio",
+    ],
+    visibility = ["//src/virtualization:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_cpp",
+        "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_hlcpp",
+        "//sdk/fidl/fuchsia.virtualization:fuchsia.virtualization_cpp",
+        "//sdk/fidl/fuchsia.virtualization:fuchsia.virtualization_hlcpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl",
+        "//src/virtualization/lib/guest_config",
+        "//zircon/system/ulib/bitmap",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "bin",
+    srcs = ["guest_manager_main.cc"],
+    gn_output_name = "guest_manager",
+    deps = [
+        ":lib",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "guest_manager_test_bin",
+    srcs = [
+        "guest_manager_test.cc",
+        "memory_pressure_handler_test.cc",
+    ],
+    deps = [
+        ":lib",
+        "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_hlcpp",
+        "//sdk/fidl/fuchsia.virtualization.hardware:fuchsia.virtualization.hardware_hlcpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/testing/fidl:placeholders_hlcpp",
+        "//zircon/system/ulib/virtio",
+    ],
+)
+
+resource(
+    name = "test_configs",
+    srcs = [
+        "test_files/bad_schema_invalid_field.cfg",
+        "test_files/valid_guest.cfg",
+    ],
+    outputs = ["data/configs/{{source_file_part}}"],
+)
+
+fx_unittest_package(
+    name = "guest_manager_test",
+    max_log_severity = "ERROR",
+    resources = [":test_configs"],
+    unit_tests = [":guest_manager_test_bin"],
 )

@@ -424,6 +424,7 @@ fx_package(
         "//src/connectivity/policy/reachability/core:__pkg__",
         "//src/developer/adb/bin/adb-sideload:__pkg__",
         "//src/developer/remote-control:__pkg__",
+        "//src/lib/fuchsia-hyper:__pkg__",
         "//src/lib/http-sse:__pkg__",
         "//src/lib/testing/fuchsia-hyper-test-support:__pkg__",
         "//src/starnix/tests:starnix_test_subpackages_users",

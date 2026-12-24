@@ -282,7 +282,7 @@ func assignStmtToGN(stmt *syntax.AssignStmt) ([]string, error) {
 
 	var ret []string
 	if hasBranching(stmt.RHS) {
-		lc, err := listConcatWithSelectToGN(lhs[0], stmt.RHS, transformers)
+		lc, err := listConcatWithSelectToGN(lhs[0], opToGN(stmt.Op), stmt.RHS, transformers)
 		if err != nil {
 			return nil, err
 		}
@@ -1573,7 +1573,7 @@ func attrAssignmentToGNWithConfig(expr *syntax.BinaryExpr, bazelRule string, com
 	// NOTE: Currently `select`s and `if`s are only supported in list concatenation when
 	// they are used in binary expressions. Other usages will fail this call.
 	if hasBranching(rhsY) {
-		lc, err := listConcatWithSelectToGN(attrName, rhsY, transformers)
+		lc, err := listConcatWithSelectToGN(attrName, op, rhsY, transformers)
 		if err != nil {
 			return nil, err
 		}

@@ -177,18 +177,29 @@ impl LineDiscipline {
     }
 
     /// Opens a reference to the main side of the terminal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called after the main side has already closed.
     pub fn main_open(&mut self) {
-        self.main_refs.open();
+        assert!(self.main_refs.try_open(), "main side cannot be reopened after close");
+    }
+
+    /// Opens a reference to the main side of the terminal unless the last main reference has
+    /// already closed.
+    pub fn try_main_open(&mut self) -> bool {
+        self.main_refs.try_open()
     }
 
     /// Closes a reference to the main side of the terminal, flushing queued data in both
-    /// directions once the last main reference closes.
-    pub fn main_close(&mut self) {
-        self.main_refs.close();
-        if self.is_main_closed() {
+    /// directions and returning `true` when the final main reference closes.
+    pub fn main_close(&mut self) -> bool {
+        let closed = self.main_refs.close();
+        if closed {
             let _ = self.flush(TerminalSide::Replica, uapi::TCIFLUSH);
             let _ = self.flush(TerminalSide::Main, uapi::TCIFLUSH);
         }
+        closed
     }
 
     /// Returns `true` once all opened references to the main side have been closed.
@@ -252,8 +263,21 @@ impl LineDiscipline {
     }
 
     /// Opens a reference to the replica side of the terminal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called after the main side has already closed.
     pub fn replica_open(&mut self) {
+        assert!(self.try_replica_open(), "replica side cannot be opened after main close");
+    }
+
+    /// Opens a reference to the replica side unless the main side has already closed.
+    pub fn try_replica_open(&mut self) -> bool {
+        if self.is_main_closed() {
+            return false;
+        }
         self.replica_refs.open();
+        true
     }
 
     /// Closes a reference to the replica side of the terminal.
@@ -701,5 +725,56 @@ mod tests {
         assert_eq!(n, 6);
         assert!(signals.signals().is_empty());
         assert_eq!(replica_out.data, b"after\n");
+    }
+
+    #[fuchsia::test]
+    fn test_main_open_close_lifecycle() {
+        let mut ld = LineDiscipline::default();
+        assert!(!ld.main_close());
+        assert!(ld.try_main_open());
+        ld.main_open();
+        assert!(ld.try_replica_open());
+        assert!(!ld.is_main_closed());
+
+        // Write queued bytes before the non-final close and verify they remain queued until the
+        // final main reference closes.
+        let mut to_replica = TestBuffer { data: b"hi\n".to_vec() };
+        assert_eq!(ld.main_write(&mut to_replica).unwrap().0, 3);
+        let mut to_main = TestBuffer { data: b"ok".to_vec() };
+        assert_eq!(ld.replica_write(&mut to_main).unwrap(), 2);
+        let main_before = ld.get_available_read_size(TerminalSide::Main);
+        assert!(main_before >= 2);
+        assert_eq!(ld.get_available_read_size(TerminalSide::Replica), 3);
+
+        assert!(!ld.main_close());
+        assert!(!ld.is_main_closed());
+        assert_eq!(ld.get_available_read_size(TerminalSide::Replica), 3);
+        assert_eq!(ld.get_available_read_size(TerminalSide::Main), main_before);
+
+        assert!(ld.main_close());
+        assert!(ld.is_main_closed());
+        assert_eq!(ld.get_available_read_size(TerminalSide::Replica), 0);
+        assert_eq!(ld.get_available_read_size(TerminalSide::Main), 0);
+        assert!(!ld.main_close());
+        assert!(!ld.try_main_open());
+        assert!(!ld.try_replica_open());
+    }
+
+    #[fuchsia::test(logging = false)]
+    #[should_panic(expected = "main side cannot be reopened after close")]
+    fn test_main_open_after_close_panics() {
+        let mut ld = LineDiscipline::default();
+        ld.main_open();
+        assert!(ld.main_close());
+        ld.main_open();
+    }
+
+    #[fuchsia::test(logging = false)]
+    #[should_panic(expected = "replica side cannot be opened after main close")]
+    fn test_replica_open_after_close_panics() {
+        let mut ld = LineDiscipline::default();
+        ld.main_open();
+        assert!(ld.main_close());
+        ld.replica_open();
     }
 }

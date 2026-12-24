@@ -147,14 +147,6 @@ impl Coordinator {
             .into_iter()
             .map(DisplayInfo)
             .collect::<Vec<_>>();
-        // The first `SetVsyncEnabled` call switches the connection into split-event mode with
-        // VSync disabled until `add_vsync_listener()` is called. Pass the first display ID when
-        // available to avoid logging an unknown-display warning for `INVALID_DISP_ID`.
-        let opt_in_display_id = displays
-            .first()
-            .map(|d| d.0.id)
-            .unwrap_or(display_types::DisplayId { value: display_types::INVALID_DISP_ID });
-        coordinator_proxy.set_vsync_enabled(&opt_in_display_id, false)?;
         Ok(Coordinator {
             inner: Arc::new(RwLock::new(CoordinatorInner {
                 proxy: coordinator_proxy,
@@ -240,12 +232,6 @@ impl Coordinator {
                 }
                 CoordinatorListenerRequest::OnVsync2 { display_id, timestamp, cookie, .. } => {
                     inner.write().handle_vsync2(display_id.into(), timestamp, cookie)?;
-                }
-                CoordinatorListenerRequest::OnVsync { cookie, .. } => {
-                    // Remains only to acknowledge pre-switch buffered legacy `OnVsync` cookies.
-                    if cookie.value != 0 {
-                        inner.read().proxy.acknowledge_vsync(cookie.value)?;
-                    }
                 }
                 _ => continue,
             }
@@ -776,7 +762,7 @@ mod tests {
 
     #[gtest]
     #[test]
-    fn test_vsync2_and_legacy_vsync_ack_cookies() -> Result<()> {
+    fn test_vsync2_ack_cookies() -> Result<()> {
         let mut executor = TestExecutor::new();
         let (coordinator_proxy, mut coordinator_requests) =
             fidl::endpoints::create_proxy_and_stream::<display::CoordinatorMarker>();
@@ -790,30 +776,10 @@ mod tests {
             listener_requests,
         ))?;
 
-        // Initialization with no displays still opts into split mode via SetVsyncEnabled(false).
-        let init_req = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
-        assert!(
-            matches!(
-                init_req,
-                display::CoordinatorRequest::SetVsyncEnabled {
-                    display_id: display_types::DisplayId { value: display_types::INVALID_DISP_ID },
-                    enabled: false,
-                    ..
-                }
-            ),
-            "unexpected request: {init_req:?}"
-        );
-
         let fidl_server = coordinator.handle_events().fuse();
         pin_mut!(fidl_server);
 
         const DISPLAY_ID: display_types::DisplayId = display_types::DisplayId { value: 1 };
-        listener_proxy.on_vsync(
-            &DISPLAY_ID,
-            zx::MonotonicInstant::get(),
-            &display::ConfigStamp { value: 1 },
-            &display::VsyncAckCookie { value: 11 },
-        )?;
         listener_proxy.on_vsync2(
             &DISPLAY_ID,
             zx::MonotonicInstant::get(),
@@ -822,15 +788,10 @@ mod tests {
 
         let _ = executor.run_until_stalled(&mut fidl_server);
 
-        let ack1 = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
+        let ack = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
         assert!(
-            matches!(ack1, display::CoordinatorRequest::AcknowledgeVsync { cookie: 11, .. }),
-            "unexpected request: {ack1:?}"
-        );
-        let ack2 = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
-        assert!(
-            matches!(ack2, display::CoordinatorRequest::AcknowledgeVsync { cookie: 22, .. }),
-            "unexpected request: {ack2:?}"
+            matches!(ack, display::CoordinatorRequest::AcknowledgeVsync { cookie: 22, .. }),
+            "unexpected request: {ack:?}"
         );
 
         Ok(())
@@ -970,7 +931,7 @@ mod tests {
 
     #[gtest]
     #[test]
-    fn test_set_vsync_enabled_on_init_and_add_listener() -> Result<()> {
+    fn test_set_vsync_enabled_on_add_listener() -> Result<()> {
         let mut executor = TestExecutor::new();
         let (coordinator_proxy, mut coordinator_requests) =
             fidl::endpoints::create_proxy_and_stream::<display::CoordinatorMarker>();
@@ -998,19 +959,7 @@ mod tests {
             listener_requests,
         ))?;
 
-        // Init sends a single `SetVsyncEnabled(first_display_id, false)` to enter split mode.
-        let req = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
-        assert!(
-            matches!(
-                req,
-                display::CoordinatorRequest::SetVsyncEnabled {
-                    display_id: display_types::DisplayId { value: 1 },
-                    enabled: false,
-                    ..
-                }
-            ),
-            "unexpected request: {req:?}"
-        );
+        // Init leaves VSync disabled without sending a redundant `SetVsyncEnabled` request.
         assert_that!(
             executor.run_until_stalled(&mut coordinator_requests.next()),
             matchers::matches_pattern!(Poll::Pending)
@@ -1097,8 +1046,6 @@ mod tests {
             coordinator_proxy,
             listener_requests,
         ))?;
-        // Drain init `SetVsyncEnabled(1, false)`.
-        let _ = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
 
         // Register and immediately drop the only listener for `DISPLAY_ID`.
         let listener = coordinator.add_vsync_listener(Some(DisplayId(1)))?;

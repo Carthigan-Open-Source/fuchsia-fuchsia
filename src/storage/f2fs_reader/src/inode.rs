@@ -4,10 +4,13 @@
 use crate::crypto;
 use crate::dir::InlineDentry;
 use crate::reader::{BlockAddr, COMPRESS_ADDR, NEW_ADDR, NULL_ADDR, Reader};
-use crate::superblock::{BLOCK_SIZE, FEATURE_COMPRESSION, FEATURE_FLEXIBLE_INLINE_XATTR};
+use crate::superblock::{
+    BLOCK_SIZE, FEATURE_COMPRESSION, FEATURE_FLEXIBLE_INLINE_XATTR, LOG_BLOCK_SIZE,
+};
 use crate::xattr::{DEFAULT_INLINE_XATTR_SIZE, XattrEntry, XattrHeader, decode_xattr};
-use anyhow::{Error, anyhow, ensure};
+use anyhow::{Context, Error, anyhow, ensure};
 use bitflags::bitflags;
+use f2fs_compression::ClusterParams;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use storage_device::buffer::Buffer;
@@ -85,10 +88,22 @@ bitflags! {
 /// F2FS compression parameters parsed from an inode's flags and extra attributes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CompressionParams {
-    pub algorithm: u8,
-    pub log_cluster_size: u8,
-    pub flags: u16,
+    pub cluster: ClusterParams,
     pub released: bool,
+}
+
+impl CompressionParams {
+    /// Returns the number of compression blocks in a cluster.
+    pub const fn cluster_blocks(&self) -> u32 {
+        // `ClusterParams` enforces `log_cluster_size <= MAX_LOG_CLUSTER_SIZE (8)`, so this fits in
+        // `u32` losslessly.
+        self.cluster.cluster_blocks() as u32
+    }
+
+    /// Rounds a block index or slot count down to a multiple of [`Self::cluster_blocks`].
+    pub const fn align_down_cluster_blocks(&self, blocks: u32) -> u32 {
+        blocks & !(self.cluster_blocks() - 1)
+    }
 }
 
 /// A contiguous run of data blocks belonging to a compressed F2FS file, distinguishing
@@ -525,15 +540,15 @@ impl Inode {
             "Compressed inode extra_size {} too small for compression fields",
             { extra.extra_size }
         );
-        ensure!(
-            (2..=8).contains(&extra.log_cluster_size),
-            "Compressed inode log_cluster_size {} out of range (2..=8)",
-            extra.log_cluster_size
-        );
+        let cluster = ClusterParams::new(
+            extra.compression_algorithm,
+            LOG_BLOCK_SIZE,
+            extra.log_cluster_size,
+            extra.compression_flags,
+        )
+        .context("Invalid compressed inode parameters")?;
         Ok(Some(CompressionParams {
-            algorithm: extra.compression_algorithm,
-            log_cluster_size: extra.log_cluster_size,
-            flags: extra.compression_flags,
+            cluster,
             released: self.header.inline_flags.contains(InlineFlags::CompressReleased),
         }))
     }
@@ -546,8 +561,8 @@ impl Inode {
     /// count; `Inode::try_load` validates compression metadata at load time.
     pub fn addrs_per_inode(&self) -> u32 {
         let raw = self.i_addrs.len() as u32;
-        if let Some(cluster_blocks) = self.compressed_cluster_blocks() {
-            raw & !(cluster_blocks - 1)
+        if let Ok(Some(params)) = self.compression_params() {
+            params.align_down_cluster_blocks(raw)
         } else {
             raw
         }
@@ -560,16 +575,11 @@ impl Inode {
     /// Manually constructed inodes with invalid compression metadata fall back to the unaligned
     /// count; `Inode::try_load` validates compression metadata at load time.
     pub fn addrs_per_direct_block(&self) -> u32 {
-        if let Some(cluster_blocks) = self.compressed_cluster_blocks() {
-            ADDR_BLOCK_NUM_ADDR & !(cluster_blocks - 1)
+        if let Ok(Some(params)) = self.compression_params() {
+            params.align_down_cluster_blocks(ADDR_BLOCK_NUM_ADDR)
         } else {
             ADDR_BLOCK_NUM_ADDR
         }
-    }
-
-    fn compressed_cluster_blocks(&self) -> Option<u32> {
-        let params = self.compression_params().ok().flatten()?;
-        Some(1u32 << params.log_cluster_size)
     }
 
     /// Walks data blocks of a compressed file, interpreting `COMPRESS_ADDR` in cluster slot 0 and
@@ -580,7 +590,7 @@ impl Inode {
         let params = self
             .compression_params()?
             .ok_or_else(|| anyhow!("compressed_data_extents called on uncompressed inode"))?;
-        let cluster_blocks = 1u32 << params.log_cluster_size;
+        let cluster_blocks = params.cluster_blocks();
         let size = self.header.size;
         let max_size = BLOCK_SIZE as u64 * u32::MAX as u64;
         ensure!(size <= max_size, "Compressed inode size {size} exceeds F2FS block limit");
@@ -606,7 +616,7 @@ impl Inode {
         };
 
         while let Some(&(first_log, first_addr)) = iter.peek() {
-            let cluster_start = (first_log / cluster_blocks) * cluster_blocks;
+            let cluster_start = params.align_down_cluster_blocks(first_log);
             let cluster_end = cluster_start.checked_add(cluster_blocks).ok_or_else(|| {
                 anyhow!("Compressed cluster offset overflow at block {cluster_start}")
             })?;
@@ -950,6 +960,7 @@ mod test {
     use crate::reader;
     use anyhow;
     use async_trait::async_trait;
+    use f2fs_compression::{COMPRESS_ALGORITHM_LZ4, COMPRESS_FLAG_CHKSUM};
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
     use storage_units::BlockSize;
 
@@ -1292,9 +1303,9 @@ mod test {
         let mut valid_extra = InodeExtraAttr::new_zeroed();
         valid_extra.extra_size = extra_len as u16;
         valid_extra.compressed_blocks = 7;
-        valid_extra.compression_algorithm = 1; // LZ4
+        valid_extra.compression_algorithm = COMPRESS_ALGORITHM_LZ4;
         valid_extra.log_cluster_size = 2; // 4 blocks
-        valid_extra.compression_flags = 0x0001; // COMPRESS_CHKSUM
+        valid_extra.compression_flags = COMPRESS_FLAG_CHKSUM;
 
         // 1: Valid compressed regular file (with CompressReleased).
         let valid_file = make_compressed_block(
@@ -1373,15 +1384,19 @@ mod test {
             Inode::try_load(&reader, 1).await.expect("valid compressed inode loads from raw bytes");
         let extra = inode.extra.expect("extra attrs present");
         assert_eq!({ extra.compressed_blocks }, 7);
-        assert_eq!(extra.compression_algorithm, 1);
+        assert_eq!(extra.compression_algorithm, COMPRESS_ALGORITHM_LZ4);
         assert_eq!(extra.log_cluster_size, 2);
-        assert_eq!({ extra.compression_flags }, 0x0001);
+        assert_eq!({ extra.compression_flags }, COMPRESS_FLAG_CHKSUM);
         assert_eq!(
             inode.compression_params().unwrap(),
             Some(CompressionParams {
-                algorithm: 1,
-                log_cluster_size: 2,
-                flags: 0x0001,
+                cluster: ClusterParams::new(
+                    COMPRESS_ALGORITHM_LZ4,
+                    LOG_BLOCK_SIZE,
+                    2,
+                    COMPRESS_FLAG_CHKSUM,
+                )
+                .unwrap(),
                 released: true,
             })
         );
@@ -1534,6 +1549,7 @@ mod test {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use f2fs_compression::{COMPRESS_ALGORITHM_LZ4, COMPRESS_FLAG_CHKSUM};
 
     fn last_addr_block(addr: u32) -> Box<RawAddrBlock> {
         let mut addr_block = RawAddrBlock::new_zeroed();
@@ -1682,9 +1698,9 @@ mod tests {
 
         let mut extra = InodeExtraAttr::new_zeroed();
         extra.extra_size = std::mem::size_of::<InodeExtraAttr>() as u16;
-        extra.compression_algorithm = 1; // LZ4
+        extra.compression_algorithm = COMPRESS_ALGORITHM_LZ4;
         extra.log_cluster_size = 2; // 4 blocks
-        extra.compression_flags = 0x0001; // COMPRESS_CHKSUM
+        extra.compression_flags = COMPRESS_FLAG_CHKSUM;
 
         // Cluster 0 (0..4): compressed into 2 fragmented blocks (phys 50, phys 90)
         // Cluster 1 (4..8): uncompressed contiguous 4 blocks (phys 200..204)
@@ -1719,9 +1735,13 @@ mod tests {
         assert_eq!(
             inode.compression_params().unwrap(),
             Some(CompressionParams {
-                algorithm: 1,
-                log_cluster_size: 2,
-                flags: 0x0001,
+                cluster: ClusterParams::new(
+                    COMPRESS_ALGORITHM_LZ4,
+                    LOG_BLOCK_SIZE,
+                    2,
+                    COMPRESS_FLAG_CHKSUM,
+                )
+                .unwrap(),
                 released: true,
             })
         );
@@ -1793,7 +1813,7 @@ mod tests {
 
         let mut extra = InodeExtraAttr::new_zeroed();
         extra.extra_size = std::mem::size_of::<InodeExtraAttr>() as u16;
-        extra.compression_algorithm = 1; // LZ4
+        extra.compression_algorithm = COMPRESS_ALGORITHM_LZ4;
         extra.log_cluster_size = 2; // 4 blocks
 
         // Deliberately non-multiple of 4 length (869); slot 868 is unused padding in Linux F2FS.
@@ -1891,7 +1911,7 @@ mod tests {
         header.inline_flags = InlineFlags::ExtraAttr;
         let mut extra = InodeExtraAttr::new_zeroed();
         extra.extra_size = std::mem::size_of::<InodeExtraAttr>() as u16;
-        extra.compression_algorithm = 1;
+        extra.compression_algorithm = COMPRESS_ALGORITHM_LZ4;
         extra.log_cluster_size = 2;
 
         let make_inode = |header, extra: Option<InodeExtraAttr>| Inode {

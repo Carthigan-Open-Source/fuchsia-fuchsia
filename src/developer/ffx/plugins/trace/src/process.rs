@@ -315,7 +315,7 @@ impl CallState {
 }
 
 /// Determine if this flow id is for a message with a txid.
-/// See: //zircon/kernel/object/channel_dispatcher.cc
+/// See: //zircon/kernel/object/channel_dispatcher.rs
 fn is_two_way_message(flow_id: u64) -> bool {
     (flow_id >> 31) & 1 == 1
 }

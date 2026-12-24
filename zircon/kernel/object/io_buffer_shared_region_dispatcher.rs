@@ -4,14 +4,14 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::dispatcher::{DispatcherOps, define_dispatcher};
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::handle::KernelHandle;
 use crate::arch_rs::{CopyContext, UserCopyCaptureFaultsError, arch_copy_from_user_capture_faults};
 use crate::kernel::thread::soft_fault;
 use crate::kernel::types::VAddr;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::{UserInIovec, UserInPtr, UserInVector};
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::VmMapping;
@@ -27,8 +27,7 @@ use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_DEFAULT_IOB_SHARED_REGION_RIGHTS, ZX_IOB_SHARED_REGION_UPDATED,
-    ZX_OBJ_TYPE_IOB_SHARED_REGION, zx_iovec_t, zx_rights_t,
+    ZX_DEFAULT_IOB_SHARED_REGION_RIGHTS, ZX_IOB_SHARED_REGION_UPDATED, zx_iovec_t, zx_rights_t,
 };
 
 /// The header used with the mediated write ring buffer discipline.
@@ -77,21 +76,21 @@ impl PinnedDrop for IoBufferSharedRegionDispatcherState {
     }
 }
 
-define_dispatcher!(
-    pub struct IoBufferSharedRegionDispatcher,
-    IoBufferSharedRegionDispatcherState,
-    ZX_OBJ_TYPE_IOB_SHARED_REGION
-);
+pub type IoBufferSharedRegionDispatcher = TypedDispatcher<IoBufferSharedRegionDispatcherState>;
 
-impl IoBufferSharedRegionDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
+// SAFETY: `IoBufferSharedRegionDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_IOB_SHARED_REGION` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)`
+// consistently returns `&self.lock`, the single mutex exclusively guarding signal/observer state,
+// without acquiring locks or blocking.
+unsafe impl DispatcherState for IoBufferSharedRegionDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::IoBufferSharedRegion;
+    const IS_WAITABLE: bool =
         (zx_types::ZX_DEFAULT_IOB_SHARED_REGION_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+    type LockClass = IoBufferSharedRegionDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for IoBufferSharedRegionDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 }
 
@@ -137,7 +136,7 @@ impl IoBufferSharedRegionDispatcher {
             0,
             VmObjectPaged::into_vm_object(vmo.clone()),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
         )?;
         let mut unmap_guard = zr::defer(|| {
             let _ = mapping.mapping.destroy();

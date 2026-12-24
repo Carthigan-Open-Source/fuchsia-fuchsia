@@ -331,10 +331,13 @@ class BazelRbeSettings(object):
         analysis options and `ST-<hash>` output paths without requiring RBE
         credentials or network access.
         """
-        # LINT.IfChange
+        # LINT.IfChange(bazel_rbe_analysis_config)
         if self.enabled and self.exec_strategy in ("remote", "nocache"):
             return ("--config=_remote_analysis",)
-        # LINT.ThenChange(//build/bazel/templates/template.remote_services.bazelrc:bazel_remote_services_configs)
+        # LINT.ThenChange(
+        #     //build/bazel/templates/template.remote_services.bazelrc:bazel_remote_services_configs,
+        #     //tools/devshell/contrib/check-goldens.py:bazel_rbe_analysis_config,
+        # )
         return ()
 
     @staticmethod
@@ -380,7 +383,10 @@ class BazelRbeSettings(object):
             "nocache": "nocache",
             "": None,
         }
-        # LINT.ThenChange(//tools/devshell/build:bazel_rbe_exec_strategy_map)
+        # LINT.ThenChange(
+        #     //tools/devshell/build:bazel_rbe_exec_strategy_map,
+        #     //tools/devshell/contrib/check-goldens.py:bazel_rbe_exec_strategy_map,
+        # )
         if exec_strategy not in exec_strategy_lookup_map:
             raise ValueError(
                 f"'bazel_exec_strategy' was '{exec_strategy}', but must be empty or one of: {', '.join([key for key in exec_strategy_lookup_map.keys() if key != ''])}\n\n"

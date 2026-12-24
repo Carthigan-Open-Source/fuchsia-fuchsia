@@ -315,6 +315,74 @@ async fn test_bad_graveyard_value() {
 }
 
 #[fuchsia::test]
+async fn test_graveyard_entry_on_non_graveyard_object() {
+    let mut test = FsckTest::new().await;
+
+    let store_id = {
+        let fs = test.filesystem();
+        let root_store = fs.root_store();
+        let store_id = root_store.store_object_id();
+        let non_graveyard_id = root_store.root_directory_object_id();
+        assert_ne!(non_graveyard_id, root_store.graveyard_directory_object_id());
+
+        let mut transaction = root_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_entry(non_graveyard_id, 1000),
+                ObjectValue::Some,
+            ),
+        );
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_attribute_entry(non_graveyard_id, 1000, AttributeId::TEST_ID),
+                ObjectValue::Some,
+            ),
+        );
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_trim_entry(non_graveyard_id, 1000),
+                ObjectValue::Some,
+            ),
+        );
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_entry(non_graveyard_id, 1001),
+                ObjectValue::Attribute { size: 500, has_overwrite_extents: false },
+            ),
+        );
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_entry(non_graveyard_id, 1002),
+                ObjectValue::None,
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+        store_id
+    };
+
+    test.remount().await.expect("Remount failed");
+    test.run(TestOptions::default()).await.expect_err("Fsck should fail");
+    assert_matches!(
+        test.errors()[..],
+        [
+            FsckIssue::Error(FsckError::UnexpectedRecordInObjectStore(s0, _, _)),
+            FsckIssue::Error(FsckError::UnexpectedRecordInObjectStore(s1, _, _)),
+            FsckIssue::Error(FsckError::UnexpectedRecordInObjectStore(s2, _, _)),
+            FsckIssue::Error(FsckError::UnexpectedRecordInObjectStore(s3, _, _)),
+            FsckIssue::Error(FsckError::UnexpectedRecordInObjectStore(s4, _, _)),
+        ] if [s0, s1, s2, s3, s4] == [store_id; 5]
+    );
+}
+
+#[fuchsia::test]
 async fn test_extra_allocation() {
     let mut test = FsckTest::new().await;
 

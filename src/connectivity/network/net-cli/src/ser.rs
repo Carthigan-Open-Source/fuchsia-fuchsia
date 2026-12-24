@@ -45,6 +45,7 @@ impl<A: net_types::ip::IpAddress> From<net_types::ip::Subnet<A>> for Subnet<std:
 pub(crate) enum AddressAssignmentState {
     Tentative,
     Assigned,
+    Optimistic,
     Unavailable,
 }
 
@@ -53,6 +54,7 @@ impl From<flex_fuchsia_net_interfaces::AddressAssignmentState> for AddressAssign
         match value {
             flex_fuchsia_net_interfaces::AddressAssignmentState::Tentative => Self::Tentative,
             flex_fuchsia_net_interfaces::AddressAssignmentState::Assigned => Self::Assigned,
+            flex_fuchsia_net_interfaces::AddressAssignmentState::Optimistic => Self::Optimistic,
             flex_fuchsia_net_interfaces::AddressAssignmentState::Unavailable => Self::Unavailable,
         }
     }

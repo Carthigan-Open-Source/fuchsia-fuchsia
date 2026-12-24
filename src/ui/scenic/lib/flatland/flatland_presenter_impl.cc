@@ -127,6 +127,11 @@ FlatlandPresenterImpl::GetFuturePresentationInfos() {
   return frame_scheduler_.GetFuturePresentationInfos(kDefaultPredictionSpan);
 }
 
+void FlatlandPresenterImpl::SetSessionSkipsOnFramePresented(scheduling::SessionId session_id) {
+  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+  frame_scheduler_.SetSessionSkipsOnFramePresented(session_id);
+}
+
 void FlatlandPresenterImpl::RemoveSession(scheduling::SessionId session_id,
                                           std::vector<zx::event> release_fences,
                                           std::vector<zx::counter> release_counters) {

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include <gmock/gmock.h>
@@ -247,6 +248,26 @@ TEST_F(FlatlandPresenterTest, GetFuturePresentationInfosForwardsToFrameScheduler
   EXPECT_EQ(presentation_infos.size(), 1u);
   EXPECT_EQ(presentation_infos[0].latch_point, kLatchPoint);
   EXPECT_EQ(presentation_infos[0].presentation_time, kPresentationTime);
+}
+
+TEST_F(FlatlandPresenterTest, SetSessionSkipsOnFramePresentedForwardsToFrameScheduler) {
+  scheduling::test::MockFrameScheduler frame_scheduler;
+
+  size_t call_count = 0;
+  std::optional<scheduling::SessionId> skipped_session_id;
+  frame_scheduler.set_set_session_skips_on_frame_presented_callback(
+      [&call_count, &skipped_session_id](scheduling::SessionId session_id) {
+        ++call_count;
+        skipped_session_id = session_id;
+      });
+
+  auto presenter = CreateFlatlandPresenterImpl(frame_scheduler);
+
+  const scheduling::SessionId kSessionId = 42;
+  presenter->SetSessionSkipsOnFramePresented(kSessionId);
+
+  EXPECT_EQ(call_count, 1u);
+  EXPECT_EQ(skipped_session_id, kSessionId);
 }
 
 // Helper function for TakeFences test below.  Encapsulates two calls which always happen

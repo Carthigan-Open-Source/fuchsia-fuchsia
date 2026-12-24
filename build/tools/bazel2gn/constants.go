@@ -558,11 +558,15 @@ var ccLibAttrMap = mustMergeMaps(ccCommonAttrMap, map[string]string{
 })
 
 // buildFlagsAttrMap maps the `build_flags()` attributes of the `fx_cc_*()`
-// macros to GN parameter names. Bazel `build_flags()` targets use the same labels
-// as their GN `config()` counterparts, so the labels are kept as-is.
+// and `rustc_*()` macros (and other Rust rules) to GN parameter names. Bazel
+// `build_flags()` targets use the same labels as their GN `config()`
+// counterparts, so the labels are kept as-is (note that `build_flags()`
+// definitions themselves are hand-ported rather than converted by bazel2gn).
 //
-// `build_flags` is converted to `configs +=` and `disable_build_flags` to
-// `configs -=`, see `bazelAttrToGNAssignmentOps`.
+// `attrAssignmentToGNWithConfig` also checks this map to preserve `config()`
+// labels rather than running `bazelCOptToGNConfig`. `build_flags` is converted
+// to `configs +=` and `disable_build_flags` to `configs -=`, see
+// `bazelAttrToGNAssignmentOps`.
 var buildFlagsAttrMap = map[string]string{
 	"build_flags":         "configs",
 	"disable_build_flags": "configs",
@@ -641,7 +645,7 @@ var fxCcSharedLibZxAttrMap = mustMergeMaps(fxCcSharedLibAttrMap, platformDepsAtt
 
 // rustCommonAttrMap maps from attribute names common in Bazel Rust rules to GN parameter names.
 // This map only includes attributes that have different names in Bazel and GN.
-var rustCommonAttrMap = map[string]string{
+var rustCommonAttrMap = mustMergeMaps(buildFlagsAttrMap, map[string]string{
 	"compile_data":         "inputs",
 	"data":                 "non_rust_deps",
 	"crate_features":       "features",
@@ -651,13 +655,7 @@ var rustCommonAttrMap = map[string]string{
 	"rustc_flags":          "rustflags",
 	"crate_root":           "source_root",
 	"rustc_env":            "rustenv",
-	// The `build_flags` attribute on `rustc_*()` targets lists `build_flags()`
-	// target labels, which use the same labels as their corresponding GN
-	// `config()` targets (converted to `configs += [...]` in GN; note that
-	// `build_flags()` definitions themselves are hand-ported rather than
-	// converted by bazel2gn).
-	"build_flags": "configs",
-}
+})
 
 // rustBinAttrMap maps from attribute name in Bazel Rust binary and test rules to GN parameter names.
 // This map only includes attributes that have different names in Bazel and GN.

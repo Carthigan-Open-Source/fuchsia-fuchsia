@@ -119,14 +119,12 @@ class DisplayManager {
   void OnDisplaysChanged(fidl::VectorView<WireDisplayInfo> added,
                          fidl::VectorView<WireDisplayId> removed);
   void OnClientOwnershipChange(bool has_ownership);
-  void OnLegacyVsync(WireDisplayId display_id, zx::time_monotonic timestamp,
-                     WireConfigStamp displayed_config_stamp, WireVsyncAckCookie cookie);
   void OnVsync2(WireDisplayId display_id, zx::time_monotonic timestamp, WireVsyncAckCookie cookie);
   void OnConfigLatched(WireDisplayId display_id, zx::time_monotonic timestamp,
                        WireConfigStamp latched_config_stamp);
   void AcknowledgeVsyncIfNeeded(WireDisplayId display_id, WireVsyncAckCookie cookie);
-  // Hooks `display`'s demand-driven `SetVsyncEnabled` requests to `coordinator_proxy_`. Sends
-  // exactly one `SetVsyncEnabled(display_id, <current demand>)` immediately (split-mode opt-in).
+  // Hooks `display`'s demand-driven `SetVsyncEnabled` requests to `coordinator_proxy_` and sends
+  // the initial `SetVsyncEnabled(display_id, <current demand>)` state.
   void ConnectVsyncEnabledRequester(Display& display);
 
   std::shared_ptr<CoordinatorProxy> coordinator_proxy_;

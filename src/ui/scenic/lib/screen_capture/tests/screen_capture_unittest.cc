@@ -6,6 +6,9 @@
 
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async/default.h>
+#include <lib/fit/defer.h>
 #include <lib/fit/result.h>
 #include <lib/fpromise/bridge.h>
 #include <lib/sys/cpp/testing/component_context_provider.h>
@@ -29,6 +32,7 @@
 #include "src/ui/scenic/lib/flatland/buffers/util.h"
 #include "src/ui/scenic/lib/flatland/renderer/mock_renderer.h"
 #include "src/ui/scenic/lib/screen_capture/screen_capture_buffer_collection_importer.h"
+#include "src/ui/scenic/lib/screen_capture/screen_capture_manager.h"
 #include "src/ui/scenic/lib/screen_capture/tests/fallback_expectations.h"
 #include "src/ui/scenic/lib/utils/helpers.h"
 #include "src/ui/scenic/tests/utils/promise.h"
@@ -66,28 +70,34 @@ class ScreenCaptureTest : public gtest::TestLoopFixture {
 
   void TearDown() override { RunLoopUntilIdle(); }
 
-  fit::result<ScreenCaptureError, FrameInfo> CaptureScreen(screen_capture::ScreenCapture& sc) {
+  fit::result<ScreenCaptureError, FrameInfo> GetNextFrameWithEvent(
+      screen_capture::ScreenCapture& sc, zx::event event) {
     GetNextFrameArgs frame_args;
-    zx::event event;
-    zx::event::create(0, &event);
     frame_args.event(std::move(event));
 
     fit::result<ScreenCaptureError, FrameInfo> response =
         fit::error(ScreenCaptureError::kBadOperation);
-    bool alloc_result = false;
-    sc.GetNextFrame(std::move(frame_args), [&response, &alloc_result](auto result) {
+    bool callback_called = false;
+    sc.GetNextFrame(std::move(frame_args), [&response, &callback_called](auto result) {
       response = std::move(result);
-      alloc_result = true;
+      callback_called = true;
     });
-    RunLoopUntilIdle();
-    EXPECT_TRUE(alloc_result);
+    EXPECT_TRUE(callback_called);
     return response;
   }
 
-  // Configures `sc` with one buffer whose import succeeds, and returns that image's ID. Tests call
-  // this first so a later `Configure()` starts from a configured session: `GetNextFrame()` on a
-  // never-configured session already returns `kBadOperation`, which would hide a `Configure()`
-  // that fails to reset the configured state.
+  fit::result<ScreenCaptureError, FrameInfo> CaptureScreen(screen_capture::ScreenCapture& sc) {
+    zx::event event;
+    zx::event::create(0, &event);
+    auto response = GetNextFrameWithEvent(sc, std::move(event));
+    RunLoopUntilIdle();
+    return response;
+  }
+
+  // Configures `sc` with one buffer whose import succeeds, and returns that image's ID.
+  // Reconfiguration tests call this first so a later `Configure()` starts from a configured
+  // session: `GetNextFrame()` on a never-configured session already returns `kBadOperation`, which
+  // would hide a `Configure()` that fails to reset the configured state.
   allocation::GlobalImageId ConfigureOneBufferSuccessfully(screen_capture::ScreenCapture& sc) {
     allocation::cpp::BufferCollectionImportExportTokens ref_pair =
         allocation::cpp::BufferCollectionImportExportTokens::New();
@@ -938,6 +948,462 @@ TEST_F(ScreenCaptureRealImporterTest, DestroyDuringPendingFallbackImport) {
   EXPECT_TRUE(fallback_completer->was_canceled());
   RunLoopUntilIdle();
   testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+}
+
+TEST_F(ScreenCaptureTest, GetNextFrameIsolatesRendererReleaseFenceFromClientEvent) {
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, renderer_,
+                                   [this]() { return this->GetRenderables(); });
+
+  allocation::cpp::BufferCollectionImportExportTokens ref_pair =
+      allocation::cpp::BufferCollectionImportExportTokens::New();
+  ScreenCaptureConfig args;
+  args.import_token(std::move(ref_pair.import_token));
+  args.size(fuchsia_math::SizeU{1, 1});
+  args.buffer_count(2);
+
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
+      .Times(2)
+      .WillRepeatedly(ReturnPromise(fpromise::ok()));
+  std::optional<fit::result<ScreenCaptureError>> configure_result;
+  sc.Configure(std::move(args),
+               [&configure_result](auto result) { configure_result = std::move(result); });
+  RunLoopUntilIdle();
+  ASSERT_TRUE(configure_result.has_value() && configure_result->is_ok());
+
+  zx::event client_event_1;
+  ASSERT_EQ(zx::event::create(0, &client_event_1), ZX_OK);
+  zx::event client_event_1_dup;
+  ASSERT_EQ(client_event_1.duplicate(ZX_RIGHT_SAME_RIGHTS, &client_event_1_dup), ZX_OK);
+
+  zx::event client_event_2;
+  ASSERT_EQ(zx::event::create(0, &client_event_2), ZX_OK);
+  zx::event client_event_2_dup;
+  ASSERT_EQ(client_event_2.duplicate(ZX_RIGHT_SAME_RIGHTS, &client_event_2_dup), ZX_OK);
+
+  // Pre-signal `client_event_1` before calling `GetNextFrame()` to verify `GetNextFrame()` clears
+  // any pre-existing signal before starting the frame.
+  ASSERT_EQ(client_event_1_dup.signal(0, ZX_EVENT_SIGNALED), ZX_OK);
+
+  zx::event fence_1;
+  zx::event fence_2;
+  EXPECT_CALL(*renderer_, Render(_, _, _))
+      .WillOnce([&fence_1](const allocation::ImageMetadata&,
+                           std::span<const flatland::ResolvedLayer>,
+                           const flatland::Renderer::RenderArgs& render_args) {
+        ASSERT_EQ(render_args.release_fences.size(), 1u);
+        ASSERT_EQ(render_args.release_fences[0].duplicate(ZX_RIGHT_SAME_RIGHTS, &fence_1), ZX_OK);
+      })
+      .WillOnce([&fence_2](const allocation::ImageMetadata&,
+                           std::span<const flatland::ResolvedLayer>,
+                           const flatland::Renderer::RenderArgs& render_args) {
+        ASSERT_EQ(render_args.release_fences.size(), 1u);
+        ASSERT_EQ(render_args.release_fences[0].duplicate(ZX_RIGHT_SAME_RIGHTS, &fence_2), ZX_OK);
+      });
+
+  ASSERT_TRUE(GetNextFrameWithEvent(sc, std::move(client_event_1)).is_ok());
+  RunLoopUntilIdle();
+  ASSERT_TRUE(fence_1.is_valid());
+  EXPECT_EQ(sc.pending_frame_waits_for_testing(), 1u);
+
+  // The renderer must receive a private release fence distinct from the client's event handle, and
+  // the client event must have been unsignaled prior to rendering completion.
+  EXPECT_NE(fsl::GetKoid(fence_1.get()), fsl::GetKoid(client_event_1_dup.get()));
+  EXPECT_EQ(client_event_1_dup.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_ERR_TIMED_OUT);
+
+  // Signaling the client's event handle from the client side must not signal the renderer's
+  // internal release fence.
+  ASSERT_EQ(client_event_1_dup.signal(0, ZX_EVENT_SIGNALED), ZX_OK);
+  EXPECT_EQ(fence_1.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_ERR_TIMED_OUT);
+  ASSERT_EQ(client_event_1_dup.signal(ZX_EVENT_SIGNALED, 0), ZX_OK);
+
+  // Start a second frame while the first is still in flight so both waits are tracked concurrently.
+  ASSERT_TRUE(GetNextFrameWithEvent(sc, std::move(client_event_2)).is_ok());
+  ASSERT_TRUE(fence_2.is_valid());
+  EXPECT_EQ(sc.pending_frame_waits_for_testing(), 2u);
+
+  // Signal the second internal release fence before the first to verify each wait erases its own
+  // entry rather than popping the front of the list.
+  ASSERT_EQ(fence_2.signal(0, ZX_EVENT_SIGNALED), ZX_OK);
+  RunLoopUntilIdle();
+  EXPECT_EQ(client_event_2_dup.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_OK);
+  EXPECT_EQ(client_event_1_dup.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_ERR_TIMED_OUT);
+  EXPECT_EQ(sc.pending_frame_waits_for_testing(), 1u);
+
+  ASSERT_EQ(fence_1.signal(0, ZX_EVENT_SIGNALED), ZX_OK);
+  RunLoopUntilIdle();
+  EXPECT_EQ(client_event_1_dup.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_OK);
+  EXPECT_EQ(sc.pending_frame_waits_for_testing(), 0u);
+
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(2);
+}
+
+TEST_F(ScreenCaptureTest, GetNextFrameForwardsSynchronousRendererSignal) {
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, renderer_,
+                                   [this]() { return this->GetRenderables(); });
+  const allocation::GlobalImageId image_id = ConfigureOneBufferSuccessfully(sc);
+
+  zx::event client_event;
+  ASSERT_EQ(zx::event::create(0, &client_event), ZX_OK);
+  zx::event client_event_dup;
+  ASSERT_EQ(client_event.duplicate(ZX_RIGHT_SAME_RIGHTS, &client_event_dup), ZX_OK);
+
+  EXPECT_CALL(*renderer_, Render(_, _, _))
+      .WillOnce([](const allocation::ImageMetadata&, std::span<const flatland::ResolvedLayer>,
+                   const flatland::Renderer::RenderArgs& render_args) {
+        ASSERT_EQ(render_args.release_fences.size(), 1u);
+        ASSERT_EQ(render_args.release_fences[0].signal(0, ZX_EVENT_SIGNALED), ZX_OK);
+      });
+
+  GetNextFrameArgs frame_args;
+  frame_args.event(std::move(client_event));
+  bool callback_called = false;
+  sc.GetNextFrame(std::move(frame_args), [&client_event_dup, &callback_called](auto result) {
+    callback_called = true;
+    EXPECT_TRUE(result.is_ok());
+    // Synchronous completion must be forwarded to `client_event` before `callback` runs.
+    EXPECT_EQ(client_event_dup.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+              ZX_OK);
+  });
+  EXPECT_TRUE(callback_called);
+  EXPECT_EQ(sc.pending_frame_waits_for_testing(), 0u);
+
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(image_id)).Times(1);
+}
+
+TEST_F(ScreenCaptureTest, GetNextFrameRejectsUnsignalableEvent) {
+  screen_capture::ScreenCapture sc(buffer_collection_importer_, renderer_,
+                                   [this]() { return this->GetRenderables(); });
+  const allocation::GlobalImageId image_id = ConfigureOneBufferSuccessfully(sc);
+
+  zx::event event;
+  ASSERT_EQ(zx::event::create(0, &event), ZX_OK);
+  zx::event event_without_signal;
+  ASSERT_EQ(event.duplicate(ZX_DEFAULT_EVENT_RIGHTS & ~ZX_RIGHT_SIGNAL, &event_without_signal),
+            ZX_OK);
+
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(0);
+
+  // Both an event lacking `ZX_RIGHT_SIGNAL` and an invalid event handle must be rejected.
+  struct RejectedEventCase {
+    const char* name;
+    zx::event event;
+  };
+  std::vector<RejectedEventCase> rejected_cases;
+  rejected_cases.push_back({"missing_signal_right", std::move(event_without_signal)});
+  rejected_cases.push_back({"invalid_handle", zx::event()});
+  for (auto& test_case : rejected_cases) {
+    SCOPED_TRACE(test_case.name);
+    const auto response = GetNextFrameWithEvent(sc, std::move(test_case.event));
+    RunLoopUntilIdle();
+    ASSERT_TRUE(response.is_error());
+    EXPECT_EQ(response.error_value(), ScreenCaptureError::kInvalidArgs);
+  }
+
+  // Because the invalid calls were rejected before consuming a buffer, a subsequent valid call must
+  // still succeed with the single configured buffer.
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(1);
+  const auto valid_result = CaptureScreen(sc);
+  EXPECT_TRUE(valid_result.is_ok());
+
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(image_id)).Times(1);
+}
+
+TEST_F(ScreenCaptureTest, DestructionCancelsPendingFrameWaitCleanly) {
+  zx::event client_event;
+  ASSERT_EQ(zx::event::create(0, &client_event), ZX_OK);
+  zx::event client_event_dup;
+  ASSERT_EQ(client_event.duplicate(ZX_RIGHT_SAME_RIGHTS, &client_event_dup), ZX_OK);
+  zx::event captured_renderer_fence;
+
+  {
+    screen_capture::ScreenCapture sc(buffer_collection_importer_, renderer_,
+                                     [this]() { return this->GetRenderables(); });
+    const allocation::GlobalImageId image_id = ConfigureOneBufferSuccessfully(sc);
+
+    EXPECT_CALL(*renderer_, Render(_, _, _))
+        .WillOnce([&captured_renderer_fence](const allocation::ImageMetadata&,
+                                             std::span<const flatland::ResolvedLayer>,
+                                             const flatland::Renderer::RenderArgs& render_args) {
+          ASSERT_EQ(render_args.release_fences.size(), 1u);
+          ASSERT_EQ(render_args.release_fences[0].duplicate(ZX_RIGHT_SAME_RIGHTS,
+                                                            &captured_renderer_fence),
+                    ZX_OK);
+        });
+
+    const auto response = GetNextFrameWithEvent(sc, std::move(client_event));
+    ASSERT_TRUE(response.is_ok());
+    ASSERT_TRUE(captured_renderer_fence.is_valid());
+
+    EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(image_id)).Times(1);
+  }
+
+  // Signaling the renderer's release fence after `ScreenCapture` is destroyed must not cause a
+  // use-after-free or signal `client_event_dup`.
+  ASSERT_EQ(captured_renderer_fence.signal(0, ZX_EVENT_SIGNALED), ZX_OK);
+  RunLoopUntilIdle();
+  EXPECT_EQ(client_event_dup.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_ERR_TIMED_OUT);
+}
+
+TEST_F(ScreenCaptureTest, ClientDestructionPreservesSharedPendingFrameWait) {
+  screen_capture::ScreenCapture::PendingFrameWaits shared_pending_waits;
+
+  zx::event client_event;
+  ASSERT_EQ(zx::event::create(0, &client_event), ZX_OK);
+  zx::event client_event_dup;
+  ASSERT_EQ(client_event.duplicate(ZX_RIGHT_SAME_RIGHTS, &client_event_dup), ZX_OK);
+  zx::event captured_renderer_fence;
+
+  {
+    screen_capture::ScreenCapture sc(
+        buffer_collection_importer_, renderer_, [this]() { return this->GetRenderables(); },
+        &shared_pending_waits);
+    const allocation::GlobalImageId image_id = ConfigureOneBufferSuccessfully(sc);
+
+    EXPECT_CALL(*renderer_, Render(_, _, _))
+        .WillOnce([&captured_renderer_fence](const allocation::ImageMetadata&,
+                                             std::span<const flatland::ResolvedLayer>,
+                                             const flatland::Renderer::RenderArgs& render_args) {
+          ASSERT_EQ(render_args.release_fences.size(), 1u);
+          ASSERT_EQ(render_args.release_fences[0].duplicate(ZX_RIGHT_SAME_RIGHTS,
+                                                            &captured_renderer_fence),
+                    ZX_OK);
+        });
+
+    const auto response = GetNextFrameWithEvent(sc, std::move(client_event));
+    ASSERT_TRUE(response.is_ok());
+    ASSERT_TRUE(captured_renderer_fence.is_valid());
+
+    EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(image_id)).Times(1);
+  }
+
+  // Destroying a manager-created `ScreenCapture` while a wait is in flight must keep the wait alive
+  // in the shared container so one-shot clients closing their channel still receive the completion
+  // signal.
+  EXPECT_EQ(shared_pending_waits.size_for_testing(), 1u);
+  ASSERT_EQ(captured_renderer_fence.signal(0, ZX_EVENT_SIGNALED), ZX_OK);
+  RunLoopUntilIdle();
+  EXPECT_EQ(client_event_dup.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_OK);
+  EXPECT_EQ(shared_pending_waits.size_for_testing(), 0u);
+}
+
+TEST_F(ScreenCaptureTest, GetNextFrameHandlesDispatcherShutdownAndWaitBeginFailure) {
+  async::Loop temp_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  async_dispatcher_t* prev_dispatcher = async_get_default_dispatcher();
+  std::optional<screen_capture::ScreenCapture> sc;
+  {
+    async_set_default_dispatcher(temp_loop.dispatcher());
+    auto restore_dispatcher =
+        fit::defer([prev_dispatcher]() { async_set_default_dispatcher(prev_dispatcher); });
+    sc.emplace(buffer_collection_importer_, renderer_, [this]() { return this->GetRenderables(); });
+  }
+  // Restore the live test dispatcher before `temp_loop.Shutdown()` so lazy `LogSink` setup during
+  // `FX_LOGS(ERROR)` binds to a live dispatcher while `sc`'s `async::Executor` keeps using
+  // `temp_loop.dispatcher()`.
+
+  allocation::cpp::BufferCollectionImportExportTokens ref_pair =
+      allocation::cpp::BufferCollectionImportExportTokens::New();
+  ScreenCaptureConfig config_args;
+  config_args.import_token(std::move(ref_pair.import_token));
+  config_args.size(fuchsia_math::SizeU{1, 1});
+  config_args.buffer_count(2);
+
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
+      .Times(2)
+      .WillRepeatedly(ReturnPromise(fpromise::ok()));
+  std::optional<fit::result<ScreenCaptureError>> configure_result;
+  sc->Configure(std::move(config_args),
+                [&configure_result](auto result) { configure_result = std::move(result); });
+  temp_loop.RunUntilIdle();
+  ASSERT_TRUE(configure_result.has_value() && configure_result->is_ok());
+
+  zx::event client_event_1;
+  ASSERT_EQ(zx::event::create(0, &client_event_1), ZX_OK);
+  zx::event client_event_1_dup;
+  ASSERT_EQ(client_event_1.duplicate(ZX_RIGHT_SAME_RIGHTS, &client_event_1_dup), ZX_OK);
+
+  EXPECT_CALL(*renderer_, Render(_, _, _)).Times(2);
+
+  ASSERT_TRUE(GetNextFrameWithEvent(*sc, std::move(client_event_1)).is_ok());
+  EXPECT_EQ(sc->pending_frame_waits_for_testing(), 1u);
+
+  // Shutting down the dispatcher invokes the armed wait with `ZX_ERR_CANCELED`: `client_event_1`
+  // must stay unsignaled and the pending wait entry must be erased.
+  temp_loop.Shutdown();
+  EXPECT_EQ(client_event_1_dup.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_ERR_TIMED_OUT);
+  EXPECT_EQ(sc->pending_frame_waits_for_testing(), 0u);
+
+  // Calling `GetNextFrame()` after dispatcher shutdown fails `wait.Begin()`, erases the entry, and
+  // reports `kBadOperation`.
+  zx::event client_event_2;
+  ASSERT_EQ(zx::event::create(0, &client_event_2), ZX_OK);
+  const auto post_shutdown_result = GetNextFrameWithEvent(*sc, std::move(client_event_2));
+  ASSERT_TRUE(post_shutdown_result.is_error());
+  EXPECT_EQ(post_shutdown_result.error_value(), ScreenCaptureError::kBadOperation);
+  EXPECT_EQ(sc->pending_frame_waits_for_testing(), 0u);
+
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(_)).Times(2);
+}
+
+TEST_F(ScreenCaptureTest, ScreenCaptureManagerForwardsSignalAfterClientDisconnect) {
+  ScreenCaptureManager manager(renderer_, buffer_collection_importer_,
+                               [this]() { return this->GetRenderables(); });
+
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_ui_composition::ScreenCapture>::Create();
+  manager.CreateClient(std::move(server_end));
+  fidl::Client<fuchsia_ui_composition::ScreenCapture> client(std::move(client_end), dispatcher());
+
+  allocation::cpp::BufferCollectionImportExportTokens ref_pair =
+      allocation::cpp::BufferCollectionImportExportTokens::New();
+  ScreenCaptureConfig config_args;
+  config_args.import_token(std::move(ref_pair.import_token));
+  config_args.size(fuchsia_math::SizeU{1, 1});
+  config_args.buffer_count(1);
+
+  allocation::GlobalImageId image_id = allocation::kInvalidImageId;
+  EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
+      .WillOnce([&image_id](const allocation::ImageMetadata& metadata) {
+        image_id = metadata.identifier;
+        return fpromise::make_ok_promise();
+      });
+  std::optional<bool> configure_ok;
+  client->Configure(std::move(config_args)).Then([&configure_ok](auto& result) {
+    configure_ok = result.is_ok();
+  });
+  RunLoopUntilIdle();
+  ASSERT_EQ(configure_ok, std::optional<bool>(true));
+
+  zx::event client_event;
+  ASSERT_EQ(zx::event::create(0, &client_event), ZX_OK);
+  zx::event client_event_dup;
+  ASSERT_EQ(client_event.duplicate(ZX_RIGHT_SAME_RIGHTS, &client_event_dup), ZX_OK);
+  zx::event renderer_fence;
+  EXPECT_CALL(*renderer_, Render(_, _, _))
+      .WillOnce([&renderer_fence](const allocation::ImageMetadata&,
+                                  std::span<const flatland::ResolvedLayer>,
+                                  const flatland::Renderer::RenderArgs& render_args) {
+        ASSERT_EQ(render_args.release_fences.size(), 1u);
+        ASSERT_EQ(render_args.release_fences[0].duplicate(ZX_RIGHT_SAME_RIGHTS, &renderer_fence),
+                  ZX_OK);
+      });
+
+  GetNextFrameArgs frame_args;
+  frame_args.event(std::move(client_event));
+  std::optional<bool> frame_ok;
+  client->GetNextFrame(std::move(frame_args)).Then([&frame_ok](auto& result) {
+    frame_ok = result.is_ok();
+  });
+  RunLoopUntilIdle();
+  ASSERT_EQ(frame_ok, std::optional<bool>(true));
+  ASSERT_TRUE(renderer_fence.is_valid());
+  EXPECT_EQ(manager.pending_frame_waits_for_testing(), 1u);
+
+  // Close the FIDL client channel before `renderer_fence` signals: the manager's shared wait must
+  // survive `ScreenCapture` destruction and still forward the signal to `client_event_dup`.
+  EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(image_id)).Times(1);
+  client = {};
+  RunLoopUntilIdle();
+  EXPECT_EQ(manager.pending_frame_waits_for_testing(), 1u);
+
+  ASSERT_EQ(renderer_fence.signal(0, ZX_EVENT_SIGNALED), ZX_OK);
+  RunLoopUntilIdle();
+  EXPECT_EQ(client_event_dup.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_OK);
+  EXPECT_EQ(manager.pending_frame_waits_for_testing(), 0u);
+}
+
+TEST_F(ScreenCaptureTest, ScreenCaptureManagerDestructionCancelsPendingWaits) {
+  for (const bool disconnect_before_destroy : {false, true}) {
+    SCOPED_TRACE(disconnect_before_destroy ? "after_disconnect" : "while_connected");
+
+    zx::event client_event;
+    ASSERT_EQ(zx::event::create(0, &client_event), ZX_OK);
+    zx::event client_event_dup;
+    ASSERT_EQ(client_event.duplicate(ZX_RIGHT_SAME_RIGHTS, &client_event_dup), ZX_OK);
+    zx::event renderer_fence;
+    fidl::Client<fuchsia_ui_composition::ScreenCapture> client;
+    allocation::GlobalImageId image_id = allocation::kInvalidImageId;
+    std::weak_ptr<int> renderables_token_weak;
+
+    {
+      auto renderables_token = std::make_shared<int>(0);
+      renderables_token_weak = renderables_token;
+      ScreenCaptureManager manager(
+          renderer_, buffer_collection_importer_,
+          [this, token = std::move(renderables_token)]() { return this->GetRenderables(); });
+      auto [client_end, server_end] =
+          fidl::Endpoints<fuchsia_ui_composition::ScreenCapture>::Create();
+      manager.CreateClient(std::move(server_end));
+      client.Bind(std::move(client_end), dispatcher());
+
+      allocation::cpp::BufferCollectionImportExportTokens ref_pair =
+          allocation::cpp::BufferCollectionImportExportTokens::New();
+      ScreenCaptureConfig config_args;
+      config_args.import_token(std::move(ref_pair.import_token));
+      config_args.size(fuchsia_math::SizeU{1, 1});
+      config_args.buffer_count(1);
+
+      EXPECT_CALL(*buffer_collection_importer_, ImportBufferImage(_))
+          .WillOnce([&image_id](const allocation::ImageMetadata& metadata) {
+            image_id = metadata.identifier;
+            return fpromise::make_ok_promise();
+          });
+      std::optional<bool> configure_ok;
+      client->Configure(std::move(config_args)).Then([&configure_ok](auto& result) {
+        configure_ok = result.is_ok();
+      });
+      RunLoopUntilIdle();
+      ASSERT_EQ(configure_ok, std::optional<bool>(true));
+
+      EXPECT_CALL(*renderer_, Render(_, _, _))
+          .WillOnce([&renderer_fence](const allocation::ImageMetadata&,
+                                      std::span<const flatland::ResolvedLayer>,
+                                      const flatland::Renderer::RenderArgs& render_args) {
+            ASSERT_EQ(render_args.release_fences.size(), 1u);
+            ASSERT_EQ(
+                render_args.release_fences[0].duplicate(ZX_RIGHT_SAME_RIGHTS, &renderer_fence),
+                ZX_OK);
+          });
+
+      GetNextFrameArgs frame_args;
+      frame_args.event(std::move(client_event));
+      std::optional<bool> frame_ok;
+      client->GetNextFrame(std::move(frame_args)).Then([&frame_ok](auto& result) {
+        frame_ok = result.is_ok();
+      });
+      RunLoopUntilIdle();
+      ASSERT_EQ(frame_ok, std::optional<bool>(true));
+      ASSERT_TRUE(renderer_fence.is_valid());
+      EXPECT_EQ(manager.pending_frame_waits_for_testing(), 1u);
+
+      EXPECT_CALL(*buffer_collection_importer_, ReleaseBufferImage(image_id)).Times(1);
+      if (disconnect_before_destroy) {
+        client = {};
+        RunLoopUntilIdle();
+        EXPECT_EQ(manager.pending_frame_waits_for_testing(), 1u);
+      }
+    }
+
+    // `GetRenderables` captures (such as `Engine` and `FlatlandManager`) must be released
+    // synchronously when `manager` is destroyed, before asynchronous FIDL teardown runs.
+    EXPECT_TRUE(renderables_token_weak.expired());
+
+    // Drain asynchronous FIDL binding teardown (`~ScreenCapture()`) after `~ScreenCaptureManager()`
+    // has destroyed `pending_frame_waits_`, then signal `renderer_fence`: neither crashes nor
+    // signals `client_event_dup`.
+    RunLoopUntilIdle();
+    ASSERT_EQ(renderer_fence.signal(0, ZX_EVENT_SIGNALED), ZX_OK);
+    RunLoopUntilIdle();
+    EXPECT_EQ(client_event_dup.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+              ZX_ERR_TIMED_OUT);
+  }
 }
 
 }  // namespace screen_capture::test

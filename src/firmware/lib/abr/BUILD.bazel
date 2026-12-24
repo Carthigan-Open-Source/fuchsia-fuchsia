@@ -64,7 +64,7 @@ fx_cc_source_library_zx(
     # @bazel2gn:skip
     includes = ["include"],
     visibility = [
-        "//src/firmware/gigaboot/cpp/tests:__pkg__",
+        "//src/firmware/gigaboot/cpp:__subpackages__",
         "//src/firmware/lib/abr/test:__pkg__",
         "//src/firmware/lib/zircon_boot:__subpackages__",
     ],

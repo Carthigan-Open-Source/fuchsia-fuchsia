@@ -81,6 +81,12 @@ pub enum KnockError {
     Critical(KnockCriticalError),
     #[error("non-critical error: {0}")]
     NonCritical(KnockNonCriticalError),
+    /// Strict-mode registry-only resolution failed because no target registry is configured or
+    /// present. Kept separate from `Critical` so callers preserve the user-facing error and
+    /// `OpenTargetError::NoTargetRegistry` exit code instead of treating it as an unexpected bug
+    /// or an offline device.
+    #[error("{0}")]
+    NoTargetRegistry(FfxTargetError),
 }
 
 #[derive(Debug, Error)]
@@ -263,7 +269,27 @@ async fn wait_for_discovered_state(
                 }
             };
 
-            match discoverer.discover(query.clone(), env).await {
+            let registry_handles =
+                if env.is_strict() && resolve::is_strict_registry_only_query(&query) {
+                    if matches!(behavior, WaitFor::Fastboot) {
+                        return Err(ffx_command_error::Error::User(anyhow::anyhow!(
+                            "Waiting for fastboot state is not supported for {} in strict mode \
+                            because the target registry only records targets in product mode. \
+                            Specify a target address or `id:<serial>` instead.",
+                            target_string(target_spec),
+                        )));
+                    }
+                    resolve::lookup_registered_target_handles(&query, env, source.clone())
+                        .map_err(|e| FfxTargetCrateError::from(e).into_command_error())?
+                } else {
+                    None
+                };
+            let discovered = match registry_handles {
+                Some(handles) => Ok(handles),
+                None => discoverer.discover(query.clone(), env).await,
+            };
+
+            match discovered {
                 Ok(handles) => match resolve::expect_single_target(&query, handles, source.clone())
                 {
                     Ok(handle) => {
@@ -355,22 +381,21 @@ async fn wait_for_device_inner(
             };
 
             break match knocker.knock_rcs(&query, &env).await {
-                Err(e) => {
+                Err(KnockError::NoTargetRegistry(e)) => {
+                    Err(FfxTargetCrateError::from(e).into_command_error())
+                }
+                Err(e) if matches!(behavior, WaitFor::DeviceOffline) => {
                     log::debug!("unable to knock target: {e:?}");
-                    if let WaitFor::DeviceOffline = behavior {
-                        Ok(())
-                    } else {
-                        match e {
-                            KnockError::Critical(e) => {
-                                Err(ffx_command_error::Error::Unexpected(e.into()))
-                            }
-                            KnockError::NonCritical(e) => {
-                                log::debug!("received non-critical error. retrying. error: {e}");
-                                Timer::new(Duration::from_millis(DOWN_REPOLL_DELAY_MS)).await;
-                                continue;
-                            }
-                        }
-                    }
+                    Ok(())
+                }
+                Err(KnockError::Critical(e)) => {
+                    log::debug!("unable to knock target: {e:?}");
+                    Err(ffx_command_error::Error::Unexpected(e.into()))
+                }
+                Err(KnockError::NonCritical(e)) => {
+                    log::debug!("received non-critical error. retrying. error: {e}");
+                    Timer::new(Duration::from_millis(DOWN_REPOLL_DELAY_MS)).await;
+                    continue;
                 }
                 Ok(()) => {
                     ever_knocked.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -497,6 +522,9 @@ pub(crate) async fn knock_target_impl(
                 } => KnockError::NonCritical(KnockNonCriticalError::TargetNotFound {
                     target: format!("{:?}", target_spec),
                 }),
+                FfxTargetError::OpenTargetError {
+                    err: OpenTargetError::NoTargetRegistry, ..
+                } => KnockError::NoTargetRegistry(e),
                 _ => KnockError::Critical(KnockCriticalError::TargetError(format!("{:?}", e))),
             }
         })?;
@@ -1553,5 +1581,213 @@ mod test {
             err_msg.contains("invalid target specifier"),
             "expected invalid target specifier error, got: {err_msg}"
         );
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_for_discovered_state_strict_nodename_uses_registry_only() {
+        let dir = tempdir().unwrap();
+        let missing_config =
+            [("shared_data".to_owned(), serde_json::json!(dir.path()))].into_iter().collect();
+        let missing_ctx = EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            missing_config,
+        )
+        .unwrap();
+        let unconfigured_ctx = EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            ffx_config::ConfigMap::new(),
+        )
+        .unwrap();
+
+        // Missing or unconfigured registry fails immediately for `WaitFor::Product` with
+        // `NoTargetRegistry` (exit code 4) without calling discovery or waiting for the 60s
+        // timeout, and rejects `WaitFor::Fastboot` immediately even with no timeout (`--timeout 0`).
+        for ctx in [&missing_ctx, &unconfigured_ctx] {
+            let mut mock = MockTargetStateDiscoverer::new();
+            mock.expect_discover().times(0);
+            let err = wait_for_discovered_state(
+                mock,
+                Some(Duration::from_secs(60)),
+                ctx,
+                &Some("name:my-node".to_string()),
+                WaitFor::Product,
+            )
+            .await
+            .expect_err("expected immediate NoTargetRegistry failure");
+            resolve::test::assert_open_target_error(err, OpenTargetError::NoTargetRegistry);
+
+            let mut mock = MockTargetStateDiscoverer::new();
+            mock.expect_discover().times(0);
+            let err = futures_lite::FutureExt::or(
+                wait_for_discovered_state(
+                    mock,
+                    None,
+                    ctx,
+                    &Some("name:my-node".to_string()),
+                    WaitFor::Fastboot,
+                ),
+                async {
+                    Timer::new(Duration::from_secs(5)).await;
+                    panic!("strict Fastboot wait hung without a timeout");
+                },
+            )
+            .await
+            .expect_err("expected immediate user error for strict Fastboot wait");
+            assert!(matches!(err, ffx_command_error::Error::User(_)), "got: {err:?}");
+            assert!(
+                err.to_string().contains("Waiting for fastboot state is not supported"),
+                "got: {err:?}"
+            );
+        }
+
+        // With `targets.json` present, `WaitFor::Product` resolves from the registry only, and
+        // `WaitFor::Fastboot` returns a user error immediately (even with `None` / `--timeout 0`)
+        // instead of hanging or falling back to active discovery.
+        let mut info = TargetInfo::default();
+        info.nodename = Some("my-node".to_string());
+        info.target_state = info::TargetState::Product;
+        info.addresses = vec!["192.168.1.50:8022".parse::<std::net::SocketAddr>().unwrap().into()];
+        crate::registry::register_targets(&missing_ctx, &[info]).unwrap();
+
+        let mut mock = MockTargetStateDiscoverer::new();
+        mock.expect_discover().times(0);
+        wait_for_discovered_state(
+            mock,
+            Some(Duration::from_secs(5)),
+            &missing_ctx,
+            &Some("name:my-node".to_string()),
+            WaitFor::Product,
+        )
+        .await
+        .expect("expected strict Product wait to succeed from registry");
+
+        let mut mock = MockTargetStateDiscoverer::new();
+        mock.expect_discover().times(0);
+        let err = futures_lite::FutureExt::or(
+            wait_for_discovered_state(
+                mock,
+                None,
+                &missing_ctx,
+                &Some("name:my-node".to_string()),
+                WaitFor::Fastboot,
+            ),
+            async {
+                Timer::new(Duration::from_secs(5)).await;
+                panic!("strict Fastboot wait hung with existing registry and no timeout");
+            },
+        )
+        .await
+        .expect_err("expected immediate user error for strict Fastboot wait");
+        assert!(matches!(err, ffx_command_error::Error::User(_)), "got: {err:?}");
+        assert!(
+            err.to_string().contains("Waiting for fastboot state is not supported"),
+            "got: {err:?}"
+        );
+
+        // Transitional `id:` queries and explicit transport addresses keep using the discoverer.
+        for spec in ["id:SER123", "127.0.0.1:5554"] {
+            let mut mock = MockTargetStateDiscoverer::new();
+            mock.expect_discover().times(1).returning(|_, _| {
+                Box::pin(ready(Ok(vec![discovery::TargetHandle {
+                    node_name: Some("my-node".to_string()),
+                    state: discovery::TargetState::Fastboot(discovery::FastbootTargetState {
+                        serial_number: "SER123".to_string(),
+                        connection_state: discovery::FastbootConnectionState::Usb,
+                    }),
+                    manual: false,
+                }])))
+            });
+            wait_for_discovered_state(
+                mock,
+                Some(Duration::from_secs(5)),
+                &unconfigured_ctx,
+                &Some(spec.to_string()),
+                WaitFor::Fastboot,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("spec={spec} failed unexpectedly: {e:?}"));
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_for_device_strict_missing_registry_fails_immediately() {
+        let dir = tempdir().unwrap();
+        let missing_config =
+            [("shared_data".to_owned(), serde_json::json!(dir.path()))].into_iter().collect();
+        let missing_ctx = EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            missing_config,
+        )
+        .unwrap();
+        let unconfigured_ctx = EnvironmentContext::strict(
+            ffx_config::environment::ExecutableKind::Test,
+            ffx_config::ConfigMap::new(),
+        )
+        .unwrap();
+
+        for ctx in [&missing_ctx, &unconfigured_ctx] {
+            let knock_err = knock_target(&TargetInfoQuery::Nodename("my-node".into()), ctx, None)
+                .await
+                .expect_err("expected NoTargetRegistry error without target registry");
+            assert!(
+                matches!(
+                    knock_err,
+                    KnockError::NoTargetRegistry(FfxTargetError::OpenTargetError {
+                        err: OpenTargetError::NoTargetRegistry,
+                        ..
+                    })
+                ),
+                "got: {knock_err:?}"
+            );
+
+            for behavior in [WaitFor::DeviceOnline, WaitFor::DeviceOffline] {
+                let wait_err = futures_lite::FutureExt::or(
+                    wait_for_device(
+                        Some(Duration::from_secs(60)),
+                        ctx,
+                        &Some("name:my-node".to_string()),
+                        behavior,
+                    ),
+                    async {
+                        Timer::new(Duration::from_secs(5)).await;
+                        panic!("strict target wait ({behavior:?}) retried instead of failing");
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(OpenTargetError::NoTargetRegistry as i32, 4);
+                resolve::test::assert_open_target_error(
+                    wait_err,
+                    OpenTargetError::NoTargetRegistry,
+                );
+            }
+        }
+
+        // Verify `wait_for_device_inner` stops after a single knock attempt without retrying or
+        // treating `NoTargetRegistry` as offline.
+        for behavior in [WaitFor::DeviceOnline, WaitFor::DeviceOffline] {
+            let mut mock = MockRcsKnocker::new();
+            mock.expect_knock_rcs().times(1).returning(|_, _| {
+                Box::pin(ready(Err(KnockError::NoTargetRegistry(
+                    FfxTargetError::OpenTargetError {
+                        err: OpenTargetError::NoTargetRegistry,
+                        target: Some("name:my-node".to_string()),
+                        targets: vec![],
+                        target_source: None,
+                    },
+                ))))
+            });
+            let wait_err = wait_for_device_inner(
+                mock,
+                Some(Duration::from_secs(60)),
+                &unconfigured_ctx,
+                &Some("name:my-node".to_string()),
+                behavior,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .await
+            .expect_err("expected NoTargetRegistry error without retrying");
+            resolve::test::assert_open_target_error(wait_err, OpenTargetError::NoTargetRegistry);
+        }
     }
 }

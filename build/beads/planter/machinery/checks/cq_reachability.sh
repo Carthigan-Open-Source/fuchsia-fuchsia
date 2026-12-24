@@ -82,9 +82,12 @@ TEST_RULES = {
     "go_test",
     "golden_test",
     "driver_bind_bytecode_test",
+    "emulator_go_test",
+    "ffx_e2e_test",
     "host_go_test",
     "host_rustc_test",
     "python_host_test",
+    "python_mobly_test",
     "fx_unittest_package",
     "fuchsia_unittest_package",
     "fuchsia_test_package",
@@ -611,7 +614,7 @@ _bazel_test_rules_cache = {}
 
 
 def bazel_test_rule_info(pkg, t_name):
-    """(rule name, tagged "manual") of target t_name in pkg/BUILD.bazel.
+    """(rule name, tagged "manual", test_kind) of target t_name in pkg/BUILD.bazel.
 
     The rule is None for names that no call in the file declares, such as the
     `<name>_test` targets that `rustc_library(with_unit_tests = ...)` generates.
@@ -631,13 +634,22 @@ def bazel_test_rule_info(pkg, t_name):
             kws = {kw.arg: kw.value for kw in node.keywords if kw.arg}
             name_v = kws.get("name")
             if isinstance(name_v, ast.Constant) and isinstance(name_v.value, str):
+                tags_v = kws.get("tags")
                 info[name_v.value] = (
                     rule,
-                    "manual" in bazel_strings(kws.get("tags"))
+                    pcl.bazel_ast_has_tag(tags_v, "manual")
                     and skips_patterns_when_manual(rule),
+                    pcl.bazel_test_kind(rule, tags_v),
                 )
+                if rule in ("rustc_library", "rustc_binary", "rustc_proc_macro"):
+                    w_host = kws.get("with_host_unit_tests")
+                    w_ut = kws.get("with_unit_tests")
+                    if (isinstance(w_host, ast.Constant) and w_host.value is True) or (
+                        isinstance(w_ut, ast.Constant) and w_ut.value in ("host", "both")
+                    ):
+                        info.setdefault(f"{name_v.value}_test", (None, False, "host"))
         _bazel_test_rules_cache[pkg] = info
-    return _bazel_test_rules_cache[pkg].get(t_name, (None, False))
+    return _bazel_test_rules_cache[pkg].get(t_name, (None, False, None))
 
 
 def skips_patterns_when_manual(rule):
@@ -661,20 +673,25 @@ def is_pattern_discoverable_rule(rule):
     return rule is None or rule in DEVICE_TEST_RULES | HOST_TEST_RULES
 
 
-def test_pattern_selection(pkg, t_name, groups=None):
+def test_pattern_selection(pkg, t_name, groups=None, test_kind=None):
     """(selecting, excluding) GN pattern groups for the Bazel test //pkg:t_name."""
-    rule, manual = bazel_test_rule_info(pkg, t_name)
+    rule, manual, info_kind = bazel_test_rule_info(pkg, t_name)
     if not is_pattern_discoverable_rule(rule):
         return [], []
     if groups is None:
         groups = pcl.find_bazel_test_pattern_groups(workdir)
-    return pcl.bazel_test_selection(groups, f"//{pkg}:{t_name}", manual=manual)
+    effective_kind = test_kind if test_kind is not None else info_kind
+    return pcl.bazel_test_selection(
+        groups, f"//{pkg}:{t_name}", manual=manual, test_kind=effective_kind
+    )
 
 
-def test_selection_hint(td, ignore_gn_file=None):
+def test_selection_hint(td, ignore_gn_file=None, test_kind=None):
     """Remediation text for getting a new Bazel test in //td into tests.json.
 
     `ignore_gn_file` skips suites in that file, for when they are the problem.
+    `test_kind` restricts candidate suites to those whose `test_kinds` selects
+    that kind (`"bootfs"`, `"device"`, `"host"`, or `"e2e"`).
     """
     group = pcl.nearest_bazel_test_suite_for_package(
         [
@@ -683,23 +700,56 @@ def test_selection_hint(td, ignore_gn_file=None):
             if g.gn_file != ignore_gn_file
         ],
         td,
+        test_kind=test_kind,
     )
     no_wiring = "no `test_suite()` or `visibility` is needed"
     probe = f"//{td}:_"
     if group is not None and any(
         pcl.bazel_test_pattern_matches(p, probe) for p in group.tests
     ) and not any(pcl.bazel_test_pattern_matches(p, probe) for p in group.exclude_tests):
+        if test_kind == "e2e":
+            return (
+                f"the `tests` patterns of `bazel_test_suite(\"{group.name}\")` in "
+                f"'{group.gn_file}' (with `test_kinds` including `\"e2e\"`) find the "
+                f"test as long as it isn't tagged \"manual\" ({no_wiring}; parent area "
+                "suites with default `test_kinds` already skip E2E tests, so no "
+                "`exclude_tests` entry is needed there)"
+            )
         return (
             f"the `tests` patterns of `bazel_test_suite(\"{group.name}\")` in "
             f"'{group.gn_file}' find the test as long as it isn't tagged \"manual\" "
             f"({no_wiring}; to opt a test out, list it in `exclude_tests`, because "
-            "host_rustc_test, host_go_test, host_cc_test and similar macros ignore a "
-            "\"manual\" tag)"
+            "macros such as `host_cc_test` ignore a \"manual\" tag)"
         )
     if group is not None:
+        if test_kind == "bootfs":
+            return (
+                f"add the `fx_bootfs_test()` label (in sorted order) to `tests` of "
+                f"`bazel_test_suite(\"{group.name}\")` in '{group.gn_file}' "
+                f"({no_wiring}; if the area suite sets `test_kinds = [ \"device\", \"host\" ]`, "
+                "no `exclude_tests` entry is needed there)"
+            )
         return (
             f"add `\"//{td}/...\"` (in sorted order) to `tests` of "
             f"`bazel_test_suite(\"{group.name}\")` in '{group.gn_file}' ({no_wiring})"
+        )
+    if test_kind == "e2e":
+        return (
+            "area suites with default `test_kinds` (`[ \"bootfs\", \"device\", \"host\" ]`) "
+            "already skip E2E tests (`\"fuchsia:e2e\"`), so do not add the test to a parent "
+            "suite's `exclude_tests` (which fails `fx gen`); instead add a "
+            "`bazel_test_suite()` with `test_kinds = [ \"e2e\" ]` where the GN E2E tests "
+            "live (such as `:e2e_tests` or a `product_bundle_test_group()`, never under a "
+            "`no_e2e` group because `\"e2e\"` adds `//build/bazel:e2e_test_marker` in "
+            "`e2e_test_libs`)"
+        )
+    if test_kind == "bootfs":
+        return (
+            "BootFS tests only run in bringup `*_with_tests` builds: add the "
+            "`fx_bootfs_test()` label to an ancestor `bazel_test_suite()` with "
+            "`test_kinds = [ \"bootfs\" ]` wired from `//src/bringup/tests:bootfs-tests` "
+            "(and omit any `exclude_tests` entry in area suites whose `test_kinds` "
+            "already excludes `\"bootfs\"`, such as `test_kinds = [ \"device\", \"host\" ]`)"
         )
     return (
         f"don't add a `test_suite()` or guess an area directory: no "
@@ -952,7 +1002,7 @@ def check_new_test_suites():
             # A "manual" test_suite() groups tests by name without patterns selecting
             # it, which is what migration_sanity.sh suggests for named test groups.
             if any(
-                kw.arg == "tags" and "manual" in list_strings(kw.value)
+                kw.arg == "tags" and pcl.bazel_ast_has_tag(kw.value, "manual")
                 for kw in node.keywords
             ):
                 continue
@@ -5888,7 +5938,9 @@ for td in effective_target_dirs:
                 lineno = kw.lineno
         if not t_name:
             continue
-        if rule_name in TEST_RULES and "manual" not in bazel_strings(kws.get("tags")):
+        if rule_name in TEST_RULES and not pcl.bazel_ast_has_tag(
+            kws.get("tags"), "manual"
+        ):
             test_targets.append((t_name, rule_name, lineno, [call_lineno]))
         elif rule_name in RUST_TEST_OWNERS and unit_test_envs(kws) and not has_explicit_rustc_test:
             unit_t_name = t_name + "_test"
@@ -6292,7 +6344,7 @@ for td in effective_target_dirs:
                 c_nm
                 and c_rule in HOST_TEST_RULES
                 and not (
-                    "manual" in bazel_strings(c_kws.get("tags"))
+                    pcl.bazel_ast_has_tag(c_kws.get("tags"), "manual")
                     and skips_patterns_when_manual(c_rule)
                 )
             ):
@@ -6361,6 +6413,18 @@ for td in effective_target_dirs:
             )
             and (gn_tests_group_is_referenced(td) or test_targets or not has_todo_omitted_test)
         ):
+            unwired_kinds = list(
+                dict.fromkeys(
+                    bazel_test_rule_info(td, tn)[2]
+                    for tn in suite_target_names
+                    if not wired_via_bazel_test_suite(td, tn)
+                )
+            ) or [None]
+            dropped_hints = list(
+                dict.fromkeys(
+                    test_selection_hint(td, test_kind=k) for k in unwired_kinds
+                )
+            )
             msg_text = (
                 f"'{gn_rel}' defined `group(\"tests\")` in base GN, "
                 "but `group(\"tests\")` was removed during migration while callers or "
@@ -6370,7 +6434,7 @@ for td in effective_target_dirs:
                 f"Restore `group(\"tests\") {{ testonly = true deps = [ ... ] }}` "
                 f"in '{gn_rel}' (or wire the generated GN test target directly into the "
                 f"parent `BUILD.gn` `group(\"tests\")` when nothing references `//{td}:tests`). "
-                f"For the Bazel tests, {test_selection_hint(td)}."
+                f"For the Bazel tests, {'; '.join(dropped_hints)}."
             )
             findings.append({
                 "source": "cq_reachability",
@@ -6722,6 +6786,8 @@ for td in effective_target_dirs:
         # (so bazel2gn does not generate a GN copy; migration_sanity.sh validates the skip).
         no_gn_equivalents = {
             "driver_bind_bytecode_test",
+            "emulator_go_test",
+            "ffx_e2e_test",
             "fx_bootfs_test",
             "fx_test_component",
             "fx_test_component_with_expectations",
@@ -6731,6 +6797,7 @@ for td in effective_target_dirs:
             "host_py_test",
             "host_shac_test",
             "host_test",
+            "python_mobly_test",
             "wrap_host_rust_test",
         }
         is_skipped = any(has_skip_above(bazel_lines, ln) for ln in check_linenos)
@@ -6876,12 +6943,7 @@ for td in effective_target_dirs:
                 })
                 continue
         if (m_sent and rule_name not in no_gn_equivalents) or rule_name in (
-            "fx_bootfs_test",
-            "fx_test",
-            "fx_package",
-            "fx_unittest_package",
-            "host_go_test",
-            "host_rustc_test",
+            DEVICE_TEST_RULES | HOST_TEST_RULES | {"fx_package"}
         ):
             continue
         ref_patterns = [
@@ -6928,7 +6990,7 @@ for td in effective_target_dirs:
                 "remediation": (
                     f"Package ':{t_name}' in an `fx_unittest_package`/`fx_test` (device) or wrap it "
                     "in a host test rule such as `wrap_host_rust_test` (host), then "
-                    f"{test_selection_hint(td)}."
+                    f"{test_selection_hint(td, test_kind=bazel_test_rule_info(td, t_name)[2])}."
                 ),
             })
 
@@ -7033,9 +7095,9 @@ for td in effective_target_dirs:
         if not (isinstance(name_v, ast.Constant) and isinstance(name_v.value, str)):
             continue
         t_name, lineno = name_v.value, getattr(node, "lineno", 1)
-        manual = "manual" in bazel_strings(kws.get("tags")) and skips_patterns_when_manual(
-            rule_name
-        )
+        manual = pcl.bazel_ast_has_tag(
+            kws.get("tags"), "manual"
+        ) and skips_patterns_when_manual(rule_name)
         if not manual:
             if rule_name in DEVICE_TEST_RULES:
                 exportable.append((t_name, "target", rule_name, lineno))
@@ -7207,10 +7269,12 @@ for td in effective_target_dirs:
             report_line = in_tree_hits[0][2]
         if all_are_tests:
             sample_t = referenced_targets[0]
+            is_sample_e2e = bazel_test_rule_info(td, sample_t)[2] == "e2e"
+            kinds_snippet = ' test_kinds = [ "e2e" ]' if is_sample_e2e else ""
             rem_text = (
                 f"Restore '{gn_rel}' with `import(\"//build/bazel/bazel_test_suite.gni\")` "
                 f"and a forwarding `bazel_test_suite(\"{sample_t}\") "
-                f"{{ tests = [ \"//{td}:{sample_t}\" ] }}` for any target still "
+                f"{{ tests = [ \"//{td}:{sample_t}\" ]{kinds_snippet} }}` for any target still "
                 "referenced by external/vendor GN test groups (or update in-tree callers "
                 "to use the area `bazel_test_suite()` when no vendor callers remain)."
             )
@@ -7242,7 +7306,8 @@ for td in effective_target_dirs:
             s_name = m_suite.group(1)
             if s_name in base_gn_suites:
                 continue
-            entries = new_groups[s_name].tests if s_name in new_groups else []
+            suite_group = new_groups.get(s_name)
+            entries = suite_group.tests if suite_group is not None else []
             # An area root with child packages may hold the area suite; only a suite
             # that selects nothing but this one package is per-package.
             if not entries or not all(selects_only_own_package(e, td) for e in entries):
@@ -7254,6 +7319,26 @@ for td in effective_target_dirs:
                 td, s_name, gn_src, td_base_gn_src
             ):
                 continue
+            suite_kind = (
+                suite_group.test_kinds[0]
+                if suite_group is not None and len(suite_group.test_kinds) == 1
+                else None
+            )
+            # A wired nested `test_kinds = [ "e2e" ]` or `[ "bootfs" ]` suite is
+            # expected when no ancestor suite of that kind exists for `td` (default
+            # area suites exclude E2E tests and bringup excludes bootfs via test_kinds).
+            if suite_group is not None and suite_kind in ("e2e", "bootfs"):
+                anc_kind_suite = pcl.nearest_bazel_test_suite_for_package(
+                    [
+                        g
+                        for g in pcl.find_bazel_test_pattern_groups(workdir)
+                        if g.gn_file != gn_rel
+                    ],
+                    td,
+                    test_kind=suite_kind,
+                )
+                if anc_kind_suite is None and pattern_group_is_wired(suite_group):
+                    continue
             findings.append({
                 "source": "cq_reachability",
                 "category": "per_package_bazel_test_suite",
@@ -7268,11 +7353,12 @@ for td in effective_target_dirs:
                 "remediation": (
                     f"Remove `bazel_test_suite(\"{s_name}\")` (and its `group(\"tests\")` "
                     f"entry and unused import) from '{gn_rel}'. For the tests, "
-                    f"{test_selection_hint(td, ignore_gn_file=gn_rel)}. A nested suite is "
-                    "fine when its tests mustn't run with the area suite (e.g. a "
-                    "config-gated suite whose tests the area suite excludes) or when it "
-                    "preserves a pre-existing GN test target for external test bundles "
-                    "that don't include the area suite."
+                    f"{test_selection_hint(td, ignore_gn_file=gn_rel, test_kind=suite_kind)}. "
+                    "A nested suite is fine when its tests mustn't run with the area suite "
+                    "(e.g. a config-gated, E2E `test_kinds = [ \"e2e\" ]`, or BootFS "
+                    "`test_kinds = [ \"bootfs\" ]` suite with no ancestor suite of that kind) "
+                    "or when it preserves a pre-existing GN test target for external test "
+                    "bundles that don't include the area suite."
                 ),
             })
     if not exportable or not FX_TEST_AVAILABLE:
@@ -7295,10 +7381,14 @@ for td in effective_target_dirs:
             unexporting.add(t_name)
     exportable_names = {e[0] for e in exportable}
     for t_name, kind, rule_name, lineno in exportable:
-        # Pattern discovery only finds `fx_test` and `host_test` rules, so a raw host
-        # `rustc_test` needs a wrapper even when a pattern covers its package.
-        discoverable = is_pattern_discoverable_rule(bazel_test_rule_info(td, t_name)[0])
-        selecting, excluding = test_pattern_selection(td, t_name)
+        # Pattern discovery only finds `fx_test`, `fx_bootfs_test`, and `host_test`
+        # rules, so a raw host `rustc_test` needs a wrapper even when a pattern
+        # covers its package.
+        t_rule, _, t_kind = bazel_test_rule_info(td, t_name)
+        if t_kind is None and rule_name.endswith("(with_unit_tests)"):
+            t_kind = "host"
+        discoverable = is_pattern_discoverable_rule(t_rule)
+        selecting, excluding = test_pattern_selection(td, t_name, test_kind=t_kind)
         exported = bool(selecting)
         label = f"//{td}:{t_name}"
 
@@ -7446,24 +7536,38 @@ for td in effective_target_dirs:
                 msg_text = (
                     f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' is a raw "
                     f"`{rule_name}`, which `bazel_test_suite()` patterns don't find (they "
-                    "only match `fx_test` and `host_test` rules), so it is missing from "
-                    "tests.json and neither `fx test` nor infra runs it."
+                    "only match `fx_test`, `fx_bootfs_test`, and `host_test` rules), so it "
+                    "is missing from tests.json and neither `fx test` nor infra runs it."
                 )
                 rem_text = (
                     f"Wrap `:{t_name}` with `wrap_host_rust_test(name = \"{stem}_host_test\", "
                     f"binary_name = \"{t_name}\")` (or use `host_rustc_test` when `BUILD.gn` "
                     "has no unguarded `assert(is_host)` unit test), and "
-                    f"{test_selection_hint(td)}."
+                    f"{test_selection_hint(td, test_kind='host')}."
                 )
             else:
-                msg_text = (
-                    f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' isn't matched by "
-                    "the `tests` patterns of any GN `bazel_test_suite()`, so it is missing "
-                    "from tests.json: "
-                    "neither `fx test` nor infra runs it, and defining it (or running it with "
-                    "`fx bazel test`) does not change that."
-                )
-                rem_text = test_selection_hint(td)
+                if t_kind == "e2e":
+                    msg_text = (
+                        f"Bazel E2E test ':{t_name}' ({rule_name}) in '{bazel_rel}' isn't "
+                        "matched by any GN `bazel_test_suite()` whose `test_kinds` includes "
+                        "`\"e2e\"` (default `test_kinds` omits `\"e2e\"`), so it is missing "
+                        "from tests.json and neither `fx test` nor infra runs it."
+                    )
+                elif t_kind == "bootfs":
+                    msg_text = (
+                        f"Bazel BootFS test ':{t_name}' ({rule_name}) in '{bazel_rel}' isn't "
+                        "matched by any GN `bazel_test_suite()` whose `tests` and `test_kinds` "
+                        "include `\"bootfs\"`, so it is missing from tests.json."
+                    )
+                else:
+                    msg_text = (
+                        f"Bazel test ':{t_name}' ({rule_name}) in '{bazel_rel}' isn't matched by "
+                        "the `tests` patterns of any GN `bazel_test_suite()`, so it is missing "
+                        "from tests.json: "
+                        "neither `fx test` nor infra runs it, and defining it (or running it with "
+                        "`fx bazel test`) does not change that."
+                    )
+                rem_text = test_selection_hint(td, test_kind=t_kind)
                 rem_text = rem_text[:1].upper() + rem_text[1:] + "."
             findings.append({
                 "source": "cq_reachability",

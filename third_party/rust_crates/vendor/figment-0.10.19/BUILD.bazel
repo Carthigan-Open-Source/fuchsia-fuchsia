@@ -76,7 +76,7 @@ rust_library(
     version = "0.10.19",
     deps = [
         ":build_script_build",
-        "//third_party/rust_crates/vendor/serde-1.0.229:serde",
+        "//third_party/rust_crates/vendor/serde-1.0.230:serde",
         "//third_party/rust_crates/vendor/uncased-0.9.10:uncased",
     ],
 )

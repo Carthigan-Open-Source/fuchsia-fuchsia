@@ -25,16 +25,13 @@ def _idk_host_tool_atom_impl(
         category,
         api_area,
         tool,
-        output_name,
+        testonly,
         target_compatible_with,
         visibility):
     if not name.endswith("_idk"):
         fail('IDK atom `name`s must end with "_idk".')
     if target_compatible_with != HOST_OS_CONSTRAINTS:
         fail("`target_compatible_with` must be `HOST_OS_CONSTRAINTS`.")
-
-    if not output_name:
-        output_name = idk_name
 
     file_base = "tools"
     idk_path = file_base + "/$<current_cpu>/%s" % idk_name
@@ -52,13 +49,14 @@ def _idk_host_tool_atom_impl(
         type = atom_type,
         category = category,
         stable = True,
-        testonly = False,
+        testonly = testonly,
     )
 
     stripped_tool_name = name + "_stripped"
     strip_host_binary(
         name = stripped_tool_name,
         binary = tool,
+        testonly = testonly,
         target_compatible_with = target_compatible_with,
         visibility = visibility,
     )
@@ -75,19 +73,20 @@ def _idk_host_tool_atom_impl(
         files_map = {idk_path: ":" + stripped_tool_name},
         atom_build_deps = [],
         additional_prebuild_info = json_encode_dict_values(additional_prebuild_info_values),
+        testonly = testonly,
         visibility = get_atom_visibility(visibility),
         target_compatible_with = target_compatible_with,
     )
 
-_idk_host_tool_atom = macro(
-    doc = """Defines a host tool in the IDK.
+idk_host_tool_atom = macro(
+    doc = """Packages an existing host executable as an IDK host tool.
 
     `name` must end with "_idk".
     """,
     implementation = _idk_host_tool_atom_impl,
     attrs = {
         "idk_name": attr.string(
-            doc = """Name of the tool in the IDK. Usually matches `name`.
+            doc = """Name of the tool in the IDK. Usually matches `name` without "_idk".
 GN equivalent: `sdk_name`""",
             mandatory = True,
             configurable = False,
@@ -103,16 +102,16 @@ GN equivalent: `sdk_name`""",
 GN equivalent: `sdk_area`""",
             mandatory = True,
         ),
+        "testonly": attr.bool(
+            doc = "Standard meaning.",
+            default = False,
+            configurable = False,
+        ),
         "tool": attr.label(
             doc = """Label of the tool to be added to the IDK.
 GN equivalent: `deps`.""",
             mandatory = True,
             configurable = False,
-        ),
-        # TODO(https://fxbug.dev/425931839): Remove if unused after all tools are migrated.
-        "output_name": attr.string(
-            doc = """The tool's name. Defaults to `idk_name`.
-GN note: The default relationship to `idk_name` is different from GN.""",
         ),
         # TODO(https://fxbug.dev/442025401): Consider implementing this within
         # bazel2gn rather than requiring it at each call site.
@@ -160,6 +159,7 @@ def _idk_cc_binary_host_tool_impl(
         idk_name,
         category,
         api_area,
+        testonly,
         target_compatible_with,
         visibility,
         **kwargs):
@@ -172,17 +172,19 @@ def _idk_cc_binary_host_tool_impl(
 
     cc_binary_host_tool(
         name = binary_name,
+        testonly = testonly,
         target_compatible_with = HOST_OS_CONSTRAINTS,
         visibility = visibility,
         **kwargs
     )
 
-    _idk_host_tool_atom(
+    idk_host_tool_atom(
         name = name + "_idk",
         idk_name = idk_name,
         category = category,
         api_area = api_area,
         tool = binary_name,
+        testonly = testonly,
         target_compatible_with = HOST_OS_CONSTRAINTS,
         visibility = visibility,
     )
@@ -205,6 +207,7 @@ def idk_go_binary_host_tool(
         idk_name,
         category,
         api_area,
+        testonly = False,
         visibility = None,
         # TODO(https://fxbug.dev/460538634): Remove once bazel2gn is no longer
         # being used for host tools.
@@ -217,6 +220,7 @@ def idk_go_binary_host_tool(
         idk_name: The name of the tool in the IDK. Usually matches `name`.
         category: Publication level of the tool in the IDK. See _create_idk_atom().
         api_area: The API area responsible for maintaining this tool.
+        testonly: Standard meaning.
         visibility: Standard meaning.
         # TODO(https://fxbug.dev/442025401): Consider implementing this within
         # bazel2gn rather than requiring it at each call site.
@@ -236,17 +240,19 @@ def idk_go_binary_host_tool(
 
     go_binary_host_tool(
         name = binary_name,
+        testonly = testonly,
         target_compatible_with = HOST_OS_CONSTRAINTS,
         visibility = visibility,
         **kwargs
     )
 
-    _idk_host_tool_atom(
+    idk_host_tool_atom(
         name = name + "_idk",
         idk_name = idk_name,
         category = category,
         api_area = api_area,
         tool = binary_name,
+        testonly = testonly,
         target_compatible_with = HOST_OS_CONSTRAINTS,
         visibility = visibility,
     )
@@ -256,6 +262,7 @@ def _idk_rustc_binary_host_tool_impl(
         idk_name,
         category,
         api_area,
+        testonly,
         target_compatible_with,
         visibility,
         **kwargs):
@@ -268,17 +275,19 @@ def _idk_rustc_binary_host_tool_impl(
 
     rustc_binary_host_tool(
         name = binary_name,
+        testonly = testonly,
         target_compatible_with = HOST_OS_CONSTRAINTS,
         visibility = visibility,
         **kwargs
     )
 
-    _idk_host_tool_atom(
+    idk_host_tool_atom(
         name = name + "_idk",
         idk_name = idk_name,
         category = category,
         api_area = api_area,
         tool = binary_name,
+        testonly = testonly,
         target_compatible_with = HOST_OS_CONSTRAINTS,
         visibility = visibility,
     )

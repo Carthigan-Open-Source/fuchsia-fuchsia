@@ -5,11 +5,17 @@
 #ifndef SRC_DEVELOPER_DEBUG_ZXDB_CLIENT_ARCH_INFO_H_
 #define SRC_DEVELOPER_DEBUG_ZXDB_CLIENT_ARCH_INFO_H_
 
+#include <cstdint>
 #include <memory>
+#include <string>
 
 #include "src/developer/debug/shared/arch.h"
 #include "src/developer/debug/zxdb/common/err.h"
 #include "src/lib/fxl/macros.h"
+
+namespace debug_ipc {
+struct AddressRegion;
+}  // namespace debug_ipc
 
 namespace llvm {
 class MCInstrInfo;
@@ -86,6 +92,14 @@ class ArchInfo {
 
   FXL_DISALLOW_COPY_AND_ASSIGN(ArchInfo);
 };
+
+// Formats the MMU protection flags for an address region (such as "r-x" or "rw-s").
+// Set |has_shared| if the target platform supports the shared/private flag.
+std::string FormatRegionMmuFlags(const debug_ipc::AddressRegion& region, bool has_shared);
+
+// Computes the number of committed pages for an address region given the target page size.
+// Returns 0 if |page_size| is 0.
+uint64_t GetRegionCommittedPages(const debug_ipc::AddressRegion& region, uint64_t page_size);
 
 }  // namespace zxdb
 

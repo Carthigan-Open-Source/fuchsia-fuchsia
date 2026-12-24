@@ -140,6 +140,60 @@ class AsyncBacktraceUpdate(Event):
     body: AsyncBacktraceUpdateBody
 
 
+class ZxdbAddressRegion(DapBaseModel):
+    """Address region returned by `zxdb.Aspace` request.
+
+    Attributes:
+        name: Name of the mapping or VMAR.
+        base: Base address of the region.
+        size: Size of the region in bytes.
+        depth: Nesting depth of the region in the address space tree.
+        mmu_flags: Memory protection flags string (for example, "r-x").
+        vmo_koid: Kernel object ID of the mapped VMO (0 for VMARs).
+        vmo_offset: Starting byte offset within the mapped VMO.
+        committed_pages: Number of committed pages in the region.
+        committed_bytes: Number of committed bytes in the region.
+    """
+
+    name: str
+    base: int = 0
+    size: int
+    depth: int
+    mmu_flags: str
+    vmo_koid: int = 0
+    vmo_offset: int = 0
+    committed_pages: int = 0
+    committed_bytes: int = 0
+
+
+class ZxdbAspaceArguments(DapBaseModel):
+    """Arguments for `zxdb.Aspace` request.
+
+    Attributes:
+        process_id: Process ID (KOID) to query address space for.
+        address: Optional address to filter containing regions.
+    """
+
+    process_id: int
+    address: int | None = None
+
+
+class ZxdbAspaceResponseBody(DapBaseModel):
+    """Body of response to `zxdb.Aspace` request.
+
+    Attributes:
+        regions: List of address space regions.
+    """
+
+    regions: list[ZxdbAddressRegion] = Field(default_factory=list)
+
+
+class ZxdbAspaceResponse(Response):
+    """Response to `zxdb.Aspace` request."""
+
+    body: ZxdbAspaceResponseBody = Field(default_factory=ZxdbAspaceResponseBody)
+
+
 class ZxdbAsyncBacktraceArguments(DapBaseModel):
     """Arguments for `zxdb.AsyncBacktrace` request.
 

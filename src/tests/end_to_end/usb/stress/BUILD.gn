@@ -119,78 +119,9 @@ if (is_host) {
     }
   }
 
-  python_mobly_test("usb_virtual_disconnect_test") {
-    main_source = "test_usb_disconnect.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-      "//src/tests/end_to_end/usb/lib:usb_lib",
-    ]
-    test_data_deps =
-        [ "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data" ]
-    params = {
-      num_iterations = 8
-      disconnect_duration_sec = 10
-
-      # Toggle the host's USB `authorized` attribute instead of using a
-      # physical power hub at desk
-      # //src/tests/end_to_end/usb/lib/disconnect/udev.sh for host udev
-      use_virtual_usb_hub = true
-
-      # Assert the link comes back at HighSpeed after every reconnect.
-      expected_usb_link_speed = "high"
-
-      # Retry the virtual hub's USB bus ID lookup before each unplug in case
-      # the DUT is still re-enumerating after the previous reconnect.
-      bus_id_lookup_attempts = 10
-      bus_id_lookup_timeout_sec = 15
-      test_case_prefix = "test_usb_virtual_disconnect"
-    }
-
-    environments = [ iris_env ]
-    timeout_secs = 600
-    honeydew_config = _honeydew_config
-  }
-
   _virtual_usb_stress_test("usb_virtual_disconnect_stress_test") {
     test_case_prefix = "test_usb_virtual_disconnect_stress"
     dwell_ranges = _stress_dwell_ranges
-  }
-
-  python_mobly_test("usb_reset_test") {
-    main_source = "test_usb_disconnect.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-      "//src/tests/end_to_end/usb/lib:usb_lib",
-    ]
-    test_data_deps =
-        [ "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data" ]
-    params = {
-      num_iterations = 10
-
-      # Reset the DUT's USB port with the host's USBDEVFS_RESET ioctl instead
-      # of using a physical power hub at desk. A reset has no "off" phase, so
-      # there is no disconnect duration. See
-      # //src/tests/end_to_end/usb/lib/disconnect/udev.sh for the host udev
-      # rules it requires.
-      use_virtual_usb_hub = true
-      virtual_usb_hub_mode = "reset"
-      disconnect_method = "reset"
-
-      # Assert the link comes back at HighSpeed after every reset.
-      expected_usb_link_speed = "high"
-
-      # Retry the virtual hub's USB bus ID lookup before each reset in case
-      # the DUT is still re-enumerating after the previous one.
-      bus_id_lookup_attempts = 10
-      bus_id_lookup_timeout_sec = 15
-      test_case_prefix = "test_usb_reset"
-    }
-
-    environments = [ iris_env ]
-    timeout_secs = 600
-    honeydew_config = _honeydew_config
   }
 
   # A reset has no "off" phase, so omit dwell_ranges.
@@ -198,249 +129,6 @@ if (is_host) {
     virtual_usb_hub_mode = "reset"
     disconnect_method = "reset"
     test_case_prefix = "test_usb_reset_stress"
-  }
-
-  python_mobly_test("usb_disconnect_test") {
-    main_source = "test_usb_disconnect.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-      "//src/tests/end_to_end/usb/lib:usb_lib",
-    ]
-    test_data_deps =
-        [ "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data" ]
-    params = {
-      num_usb_disconnects = 5
-      verify_mdns = true
-      mdns_timeout_sec = 12
-
-      # Assert the link comes back at HighSpeed after every reconnect.
-      expected_usb_link_speed = "high"
-    }
-    local_config_source = "UsbDisconnectTestbed.yaml"
-    environments = [
-      iris_env,
-      vim3_env,
-      nuc11_env,
-      nelson_env,
-      sherlock_env,
-      sorrel_env,
-    ]
-    timeout_secs = 600
-    honeydew_config = _honeydew_config
-  }
-
-  python_mobly_test("usb_disconnect_stress_test") {
-    main_source = "test_usb_disconnect.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-      "//src/tests/end_to_end/usb/lib:usb_lib",
-    ]
-
-    # The DWC3 IRQ check reads Inspect through `ffx inspect`.
-    test_data_deps =
-        [ "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data" ]
-    params = {
-      num_usb_disconnects = 100
-      verify_mdns = true
-      mdns_timeout_sec = 12
-
-      # Vary both off-time (dwell) and connected-time (settle) across stratified
-      # buckets so 100 iterations sample short, medium, and long regimes evenly
-      # without locking into one phase of the DUT's periodic work. The seed and
-      # exact per-iteration draws are logged and recorded for replay.
-      dwell_ranges = _stress_dwell_ranges
-      settle_delay_ranges = _stress_settle_delay_ranges
-    }
-    local_config_source = "UsbDisconnectTestbed.yaml"
-    environments = [ iris_env ]
-    timeout_secs = 3900
-    honeydew_config = _honeydew_config
-  }
-
-  # Verifies that the device stays discoverable over mDNS across repeated
-  # physical cable replugs with a shorter disconnect window.
-  python_mobly_test("usb_mdns_hotplug_test") {
-    main_source = "test_usb_disconnect.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-      "//src/tests/end_to_end/usb/lib:usb_lib",
-    ]
-    test_data_deps =
-        [ "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data" ]
-    params = {
-      num_iterations = 10
-      disconnect_duration_sec = 2
-      verify_mdns = true
-      mdns_timeout_sec = 12
-
-      # Each case also checks mDNS, so don't name it test_usb_disconnect_N.
-      test_case_prefix = "test_usb_mdns_hotplug"
-    }
-    local_config_source = "UsbDisconnectTestbed.yaml"
-    environments = [
-      iris_env,
-      sorrel_env,
-    ]
-    timeout_secs = 1800
-    honeydew_config = _honeydew_config
-  }
-
-  # Verifies that CDC and ADB still carry bulk data, and that no DWC3
-  # endpoint is left stuck, after every physical cable replug. A separate
-  # target so that it can soak on FYI before verify_traffic is enabled on
-  # usb_disconnect_test.
-  python_mobly_test("usb_disconnect_traffic_test") {
-    main_source = "test_usb_disconnect.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-      "//src/tests/end_to_end/usb/lib:usb_lib",
-    ]
-    test_data_deps =
-        [ "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data" ]
-    params = {
-      num_iterations = 10
-      verify_traffic = true
-      traffic_functions = [
-        "cdc",
-        "adb",
-      ]
-      traffic_size_mb = 5
-
-      # Assert the link comes back at HighSpeed after every reconnect.
-      expected_usb_link_speed = "high"
-
-      # Each case also moves traffic, so don't name it test_usb_disconnect_N.
-      test_case_prefix = "test_usb_disconnect_traffic"
-    }
-    local_config_source = "UsbDisconnectTestbed.yaml"
-    environments = [
-      iris_env,
-      sorrel_env,
-    ]
-    timeout_secs = 1800
-    honeydew_config = _honeydew_config
-  }
-
-  # Verifies that `core/battery_manager` Inspect (and Android `dumpsys battery`
-  # when ADB is enabled) records exactly one disconnect and one reconnect
-  # charge-source transition per physical USB disconnect cycle. Kept separate
-  # while soaking on FYI (like `usb_disconnect_traffic_test`) because
-  # `usb_disconnect_test` also runs on batteryless boards and `minimal.*`
-  # products; once soaked, `check_battery_status = true` can graduate into
-  # `iris_env`-only `usb_disconnect_stress_test` or an Iris
-  # `usb_disconnect_test` variant.
-  python_mobly_test("usb_disconnect_battery_test") {
-    main_source = "test_usb_disconnect.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-      "//src/tests/end_to_end/usb/lib:usb_lib",
-    ]
-    test_data_deps =
-        [ "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data" ]
-    params = {
-      num_iterations = 5
-      check_battery_status = true
-      expected_usb_link_speed = "high"
-
-      # Each case also checks battery/charger state, so don't name it
-      # test_usb_disconnect_N.
-      test_case_prefix = "test_usb_disconnect_battery"
-    }
-    local_config_source = "UsbDisconnectTestbed.yaml"
-    environments = [ iris_env ]
-    timeout_secs = 600
-    honeydew_config = _honeydew_config
-  }
-
-  python_mobly_test("cdc_stress_test") {
-    main_source = "test_cdc_stress.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-      "//src/tests/end_to_end/usb/lib:usb_lib",
-    ]
-    params = {
-      packet_iterations = 10
-      large_transfer_iterations = 5
-      transfer_size_mb = 5
-      varying_burst_count = 50
-      toggle_iterations = 10
-      power_iterations = 2
-      disconnect_duration_sec = 5
-    }
-    local_config_source = "UsbDisconnectTestbed.yaml"
-    environments = [
-      sorrel_env,
-      iris_env,
-    ]
-    timeout_secs = 635
-    honeydew_config = _honeydew_config
-  }
-
-  python_mobly_test("cdc_10gb_streaming_test") {
-    main_source = "test_cdc_10gb_streaming.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-      "//src/tests/end_to_end/usb/lib:usb_lib",
-    ]
-    test_data_deps =
-        [ "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data" ]
-    params = {
-      transfer_size_mb = 10240
-      chunk_size_bytes = 1048576
-      probe_interval_sec = 30
-      stream_timeout_sec = 1500
-      probe_timeout_sec = 30
-      max_dwc3_unhandled_irq_delta = 100
-    }
-    environments = [ iris_env ]
-    timeout_secs = 2400
-    honeydew_config = _honeydew_config
-  }
-
-  python_mobly_test("usb_fastboot_loop_test") {
-    main_source = "test_fastboot_loop.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-      "//src/tests/end_to_end/usb/lib:usb_lib",
-    ]
-    params = {
-      num_iterations = 5
-      disconnect_duration_sec = 1
-    }
-    local_config_source = "UsbDisconnectTestbed.yaml"
-    product_bundle = "minimal.sorrel"
-    environments = [
-      iris_env,
-      sorrel_env,
-    ]
-    timeout_secs = 900
-    honeydew_config = _honeydew_config
-  }
-
-  python_mobly_test("adb_root_unroot_stress_test") {
-    main_source = "test_adb_root_unroot_stress.py"
-    libraries = [
-      "//src/testing/end_to_end/honeydew",
-      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-    ]
-    test_data_deps = [
-      "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data",
-      "//src/developer/ffx/tools/driver:ffx_driver_tool_test_data",
-    ]
-    params = {
-      num_iterations = 10
-    }
-    environments = [ iris_env ]
-    timeout_secs = 720
-    honeydew_config = _honeydew_config
   }
 
   template("_usb_soak_test") {
@@ -732,7 +420,7 @@ group("zero_function_interrupt_stress_test") {
 group("soak_tests") {
   testonly = true
   deps = [
-    ":cdc_10gb_streaming_test($host_toolchain)",
+    ":cdc_10gb_streaming_test",
     ":usb_soak_test_1h($host_toolchain)",
     ":usb_soak_test_24h($host_toolchain)",
     ":usb_soak_test_30m($host_toolchain)",
@@ -759,26 +447,26 @@ group("tests") {
   public_deps = [
     ":adb_fastboot_stress_test",
     ":adb_random_stress_test",
-    ":adb_root_unroot_stress_test($host_toolchain)",
+    ":adb_root_unroot_stress_test",
     ":adb_server_restart_stress_test",
     ":adbd_restart_stress_test",
-    ":cdc_stress_test($host_toolchain)",
+    ":cdc_stress_test",
     ":test_cdc_10gb_streaming_unit_test($host_toolchain)",
     ":test_cdc_stress_unit_test($host_toolchain)",
     ":test_usb_1tb_stress_unit_test($host_toolchain)",
     ":test_usb_soak_unit_test($host_toolchain)",
-    ":usb_disconnect_battery_test($host_toolchain)",
-    ":usb_disconnect_stress_test($host_toolchain)",
-    ":usb_disconnect_test($host_toolchain)",
-    ":usb_disconnect_traffic_test($host_toolchain)",
-    ":usb_fastboot_loop_test($host_toolchain)",
-    ":usb_mdns_hotplug_test($host_toolchain)",
+    ":usb_disconnect_battery_test",
+    ":usb_disconnect_stress_test",
+    ":usb_disconnect_test",
+    ":usb_disconnect_traffic_test",
+    ":usb_fastboot_loop_test",
+    ":usb_mdns_hotplug_test",
     ":usb_reset_stress_test($host_toolchain)",
-    ":usb_reset_test($host_toolchain)",
+    ":usb_reset_test",
     ":usb_soak_test($host_toolchain)",
     ":usb_soak_test_system_load($host_toolchain)",
     ":usb_virtual_disconnect_stress_test($host_toolchain)",
-    ":usb_virtual_disconnect_test($host_toolchain)",
+    ":usb_virtual_disconnect_test",
     "zero_function:tests($host_toolchain)",
   ]
   if (host_os == "linux") {
@@ -805,5 +493,60 @@ bazel_test_suite("adb_server_restart_stress_test") {
 
 bazel_test_suite("adbd_restart_stress_test") {
   tests = [ "//src/tests/end_to_end/usb/stress:adbd_restart_stress_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("cdc_stress_test") {
+  tests = [ "//src/tests/end_to_end/usb/stress:cdc_stress_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("usb_fastboot_loop_test") {
+  tests = [ "//src/tests/end_to_end/usb/stress:usb_fastboot_loop_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("usb_virtual_disconnect_test") {
+  tests = [ "//src/tests/end_to_end/usb/stress:usb_virtual_disconnect_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("usb_reset_test") {
+  tests = [ "//src/tests/end_to_end/usb/stress:usb_reset_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("usb_disconnect_test") {
+  tests = [ "//src/tests/end_to_end/usb/stress:usb_disconnect_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("usb_disconnect_stress_test") {
+  tests = [ "//src/tests/end_to_end/usb/stress:usb_disconnect_stress_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("usb_mdns_hotplug_test") {
+  tests = [ "//src/tests/end_to_end/usb/stress:usb_mdns_hotplug_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("usb_disconnect_traffic_test") {
+  tests = [ "//src/tests/end_to_end/usb/stress:usb_disconnect_traffic_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("usb_disconnect_battery_test") {
+  tests = [ "//src/tests/end_to_end/usb/stress:usb_disconnect_battery_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("cdc_10gb_streaming_test") {
+  tests = [ "//src/tests/end_to_end/usb/stress:cdc_10gb_streaming_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("adb_root_unroot_stress_test") {
+  tests = [ "//src/tests/end_to_end/usb/stress:adb_root_unroot_stress_test" ]
   test_kinds = [ "e2e" ]
 }

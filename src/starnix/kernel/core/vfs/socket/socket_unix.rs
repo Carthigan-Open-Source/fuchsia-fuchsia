@@ -44,9 +44,8 @@ use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
     __sk_buff, FIONREAD, SO_ACCEPTCONN, SO_ATTACH_BPF, SO_BROADCAST, SO_ERROR, SO_KEEPALIVE,
-    SO_LINGER, SO_NO_CHECK, SO_PASSCRED, SO_PASSSEC, SO_PEERCRED, SO_PEERSEC, SO_RCVBUF,
-    SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SOL_SOCKET, errno, error, gid_t, socklen_t, uapi, ucred,
-    uid_t,
+    SO_LINGER, SO_NO_CHECK, SO_PASSCRED, SO_PASSSEC, SO_PEERSEC, SO_RCVBUF, SO_REUSEADDR,
+    SO_REUSEPORT, SO_SNDBUF, SOL_SOCKET, errno, error, socklen_t, uapi, ucred, uid_t,
 };
 use std::mem::replace;
 use std::sync::Arc;
@@ -1452,6 +1451,10 @@ impl SocketOps for UnixSocket {
         Ok(())
     }
 
+    fn peer_cred(&self) -> Option<ucred> {
+        UnixSocket::peer_cred(self)
+    }
+
     fn getsockopt(
         &self,
         socket: &Socket,
@@ -1462,11 +1465,6 @@ impl SocketOps for UnixSocket {
     ) -> Result<Vec<u8>, Errno> {
         match level {
             SOL_SOCKET => match optname {
-                SO_PEERCRED => Ok(self
-                    .peer_cred()
-                    .unwrap_or(ucred { pid: 0, uid: uid_t::MAX, gid: gid_t::MAX })
-                    .as_bytes()
-                    .to_owned()),
                 // Like Linux, report peer labels only for connection-oriented Unix sockets.
                 SO_PEERSEC => match socket.socket_type {
                     SocketType::Stream | SocketType::SeqPacket => {

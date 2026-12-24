@@ -959,8 +959,12 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
         error!(EINVAL)
     }
 
-    /// Extra information that is included in the /proc/<pid>/fdfino/<fd> entry.
-    fn extra_fdinfo(&self, _file: &FileHandle, _current_task: &CurrentTask) -> Option<FsString> {
+    /// Extra information that is included in the `/proc/<pid>/fdinfo/<fd>` entry.
+    ///
+    /// The caller holds a [`FileHandle`] for the duration of the call, so
+    /// `file.weak_handle().strong_count()` counts that reference in addition to the file's
+    /// descriptors and mappings.
+    fn extra_fdinfo(&self, _file: &FileObject, _current_task: &CurrentTask) -> Option<FsString> {
         None
     }
 
@@ -1242,7 +1246,7 @@ impl<T: FileOps + CloseFreeSafe, P: Deref<Target = T> + Send + Sync + 'static> F
         self.deref().readahead(file, current_task, offset, length)
     }
 
-    fn extra_fdinfo(&self, file: &FileHandle, current_task: &CurrentTask) -> Option<FsString> {
+    fn extra_fdinfo(&self, file: &FileObject, current_task: &CurrentTask) -> Option<FsString> {
         self.deref().extra_fdinfo(file, current_task)
     }
 
@@ -3807,8 +3811,7 @@ impl FileObject {
     }
 
     pub fn extra_fdinfo(&self, current_task: &CurrentTask) -> Option<FsString> {
-        let file = self.weak_handle().upgrade()?;
-        self.ops().extra_fdinfo(&file, current_task)
+        self.ops().extra_fdinfo(self, current_task)
     }
 
     /// Register the fd number of an `EpollFileObject` that listens to events from this

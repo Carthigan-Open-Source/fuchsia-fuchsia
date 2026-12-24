@@ -397,4 +397,37 @@ TEST(Devfs, RemoveServiceInstanceOnUnpublish) {
   EXPECT_EQ(std::ranges::find(entries_after, instance_name), entries_after.end());
 }
 
+TEST(Devfs, ProtodefsPublishableEntriesAreMapped) {
+  struct ProtocolInfo {
+    std::string_view name;
+    uint32_t id;
+    uint32_t flags;
+  };
+  static constexpr ProtocolInfo kProtocolInfos[] = {
+#define DDK_PROTOCOL_DEF(tag, val, name, flags) {name, val, flags},
+#include <lib/ddk/protodefs.h>
+  };
+
+  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  std::optional<Devnode> root_slot;
+  Devfs devfs(root_slot, loop.dispatcher());
+  if (!root_slot.has_value()) {
+    FAIL("Devfs failed to initialize root node");
+  }
+
+  fbl::RefPtr<fs::Vnode> class_dir;
+  ASSERT_OK(root_slot->children().Lookup("class", &class_dir));
+
+  for (const ProtocolInfo& info : kProtocolInfos) {
+    if ((info.flags & static_cast<uint32_t>(PF_NOPUB)) != 0) {
+      continue;
+    }
+    fbl::RefPtr<fs::Vnode> entry;
+    EXPECT_OK(class_dir->Lookup(info.name, &entry),
+              "protodefs.h entry '%.*s' (id=%u) is not mapped in devfs class_names.h; "
+              "mark it PF_NOPUB in src/lib/ddk/include/lib/ddk/protodefs.h",
+              static_cast<int>(info.name.size()), info.name.data(), info.id);
+  }
+}
+
 }  // namespace

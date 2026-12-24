@@ -235,10 +235,13 @@ skip-list layer after compaction. That is not possible: if `insert_or_replace(A,
 `insert_or_replace(A, v2)`, `v1` no longer exists anywhere in memory, so the second mutation cannot
 be undone.
 
-Because `begin_flush` and `Close` must drain the FIFO while holding the drain lock (and therefore
-cannot wait on `check_journal_space()` without deadlocking compaction), Fxfs reserves extra journal
-metadata headroom for two full FIFO windows when a writable remote volume mounts (released on
-unmount), and bounds normal drain chunks by available journal space.
+Because `begin_flush` holds the compaction lock and cannot wait on `check_journal_space()`, and
+`Close` drains all remaining entries in a single unchunked batch (both committing with
+`skip_journal_checks: true`), writable mounts reserve per-window extra journal headroom for one full
+FIFO window (`capacity_slots * TRANSACTION_MAX_JOURNAL_USAGE`, 24 KiB per slot / 768 KiB per
+32-slot window, doubled inside `journal::reserved_space_with_extra` to cover both compaction
+windows and released on unmount) and bound normal drain chunks by
+`available_journal_space() / TRANSACTION_MAX_JOURNAL_USAGE`.
 
 ### Validation and Untrusted-Peer Containment
 
@@ -382,14 +385,16 @@ updates `mtime` on completion, covering racing `mmap` writes; in-bounds `Allocat
 bit without an Fxfs RPC, callers committing an explicit `mtime` (e.g., `utimensat(2)`) must drain
 `TakeModified` beforehand so earlier `zx::Stream::write` or `mmap` writes cannot clobber it later.
 
-`RemoteVolume.Sync` supports two modes:
+`RemoteVolume.Sync` supports two modes (succeeding as a no-op on read-only mounts after
+verifying `object_id` exists):
 
-* `DATA_ONLY_SYNC`: flushes dirty pager pages without syncing the journal or block device, allowing
-  client-side `auto_da_alloc` to flush file data before queuing a FIFO rename or link under
-  write-behind `close(2)`.
-* `FULL_SYNC`: flushes dirty pages and syncs the journal; on a directory (`syncfs(2)`), drains the
-  entire FIFO, makes a best-effort pass to flush all dirty cached files, syncs the journal, and
-  flushes the block device.
+* `DATA_ONLY`: flushes dirty pager pages without syncing the journal or block device (on a
+  directory, drains the entire FIFO and makes a best-effort pass to flush all dirty cached files),
+  allowing client-side `auto_da_alloc` to flush file data before queuing a FIFO rename or link
+  under write-behind `close(2)`.
+* `FULL`: flushes dirty pages and syncs the journal (on a regular file, with `defer_padding`
+  enabled and `flush_device: false`); on a directory (`syncfs(2)`), drains the entire FIFO, makes a
+  best-effort pass to flush all dirty cached files, syncs the journal, and flushes the block device.
 
 ### Semantic Divergences
 
@@ -472,6 +477,14 @@ constructs a `zx::Stream` directly on a `REFERENCE` child VMO -- leaving `Remote
 solely by `VMO_ZERO_CHILDREN` and dirty-page pinning -- and remote-only operations that do not fit
 `fuchsia.io.File` have a clean home.
 
+### Standalone `GetVerityDescriptor` RPC
+
+`GetVerityDescriptor` was kept as a standalone RPC rather than folded into `GetBackingMemory` or
+`ReadAttribute`: `open`/`stat` only inspect `VERITY_ENABLED` (answered locally from the client's
+LSM tree with zero IPCs), cold `FS_IOC_MEASURE_VERITY` queries should not add Merkle-tree I/O or
+driver-pager registration to `GetBackingMemory`, and `ReadAttribute` is capped at 64 KiB and does
+not parse `FsverityMetadata` or compute the root digest.
+
 ### Inline `Purge` over the transaction FIFO
 
 Separate FIDL `Purge` and `PurgeAsync` calls in the original design had to block in Fxfs until the
@@ -491,10 +504,11 @@ Per-object `RemoteVolume` RPCs must observe prior FIFO mutations targeting `obje
 creating a newly opened file), but draining the whole FIFO unconditionally on every RPC stalls
 unrelated data operations behind queued metadata traffic.
 
-Scanning queued FIFO entries first (`drain_batch_if_any_match`) lets RPCs targeting untouched
-objects skip draining altogether while draining bounded prefix chunks in FIFO order whenever a
-queued entry matches (until no matching pre-existing entry remains). Directory `Sync` (`syncfs`)
-still drains volume-wide.
+Scanning queued FIFO entries first (`drain_batch_if_any_match`, checking mutation key object IDs
+plus child, graveyard, and purge target object IDs) lets RPCs targeting untouched objects skip
+draining altogether while draining bounded prefix chunks in FIFO order whenever a queued entry
+matches (until no matching pre-existing entry remains). Directory `Sync` (`syncfs`) escalates to a
+volume-wide drain after confirming the target is a directory.
 
 ### Trimmed FIFO validation and hardened graveyard cleanup
 
@@ -520,10 +534,14 @@ deadlock.
 
 Instead, FIFO commits rely on client-side locking and sequential drain execution
 (`skip_lock_checks` with `LockKeys::None`). Normal drains check journal space before taking the
-drain lock and bound chunk sizes by available journal space. Full-FIFO drains during `begin_flush`
-and `Close` (plus `BORROW_METADATA` fallback on full disks) safely bypass journal checks by
-reserving extra journal metadata headroom for two full FIFO windows on mount -- covering both
-compaction windows -- and releasing it on unmount.
+drain lock and bound chunk sizes by `available_journal_space() / TRANSACTION_MAX_JOURNAL_USAGE`
+(24 KiB per slot, 768 KiB per 32-slot window). Full-FIFO drains during `begin_flush` and `Close`
+(plus `BORROW_METADATA` fallback on full disks) safely bypass journal checks by reserving per-window
+`ObjectManager::extra_journal_bytes` for one full FIFO window on mount (doubled inside
+`journal::reserved_space_with_extra` across both compaction windows, failing mount with `NoSpace` if
+unfunded; on unmount the requirement drops immediately while excess reservation bytes are returned
+to the allocator on the next compaction so replayed `M_total` stays valid, and remounts reuse any
+unreclaimed excess).
 
 ### Deferred `read_ptr` commit and bounded strong-CAS retries
 
@@ -581,15 +599,15 @@ success (leaving in-bounds `Allocate` untouched), and callers setting an explici
 (`utimensat(2)`) drain `TakeModified` beforehand so earlier stream or `mmap` writes do not later
 clobber the explicit timestamp (matching in-process `PagedObjectHandle::update_attributes`).
 
-### `SyncMode` (`DATA_ONLY_SYNC` vs. `FULL_SYNC`)
+### `SyncMode` (`DATA_ONLY` vs. `FULL`)
 
 Under write-behind `close(2)`, in-process Fxfs preserves `auto_da_alloc` crash-safety (preventing
 zero-length files after a crash on write-then-rename/link) by flushing dirty file data inside
 `rename` and `link`. Because remote-volume `rename` and `link` travel over the transaction FIFO,
 Fxfs cannot intercept them server-side.
 
-`DATA_ONLY_SYNC` lets the client trigger that data flush before queuing the FIFO mutation without
-paying full journal and block-device sync latency, while `FULL_SYNC` serves `fsync(2)` and directory
+`DATA_ONLY` lets the client trigger that data flush before queuing the FIFO mutation without
+paying full journal and block-device sync latency, while `FULL` serves `fsync(2)` and directory
 `syncfs(2)`.
 
 ### Native synchronous `LockManager` locks (`Condvar`)

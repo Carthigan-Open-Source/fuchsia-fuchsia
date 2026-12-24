@@ -2,6 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+group("tests") {
+  testonly = true
+  deps = [ ":starnix-serial-tests-package" ]
+}
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -46,4 +51,44 @@ rustc_library("serial") {
     "//src/starnix/modules/devpts",
     "//third_party/rust_crates:anyhow",
   ]
+}
+
+rustc_test("starnix_modules_serial_lib_test") {
+  sources = [ "lib.rs" ]
+  source_root = "lib.rs"
+  edition = "2024"
+  deps = [
+           "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_rust",
+           "//sdk/rust/zx",
+           "//src/lib/fidl/rust/fidl",
+           "//src/starnix/kernel/core",
+           "//src/starnix/lib/starnix_uapi",
+           "//src/starnix/modules/devpts",
+           "//third_party/rust_crates:anyhow",
+         ] + [ "//src/lib/fuchsia" ]
+  exclude_toolchain_tags = [
+    "asan",
+    "hwasan",
+  ]
+  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
+}
+
+fuchsia_component_manifest("starnix-serial-tests-manifest") {
+  testonly = true
+  component_name = "starnix-serial-tests"
+  manifest = "meta/starnix_serial_tests.cml"
+}
+
+fuchsia_test_component("starnix-serial-tests-component") {
+  cm_label = ":starnix-serial-tests-manifest"
+  test_type = "starnix"
+  deps = [
+    ":starnix_modules_serial_lib_test",
+    "//src/starnix/kernel/vdso",
+  ]
+}
+
+fuchsia_test_package("starnix-serial-tests-package") {
+  package_name = "starnix-serial-tests-gn"
+  test_components = [ ":starnix-serial-tests-component" ]
 }

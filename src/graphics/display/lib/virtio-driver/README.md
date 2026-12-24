@@ -12,7 +12,7 @@ used in the API.
 ## Testing
 
 ```posix-terminal
-fx test virtio-driver-rust-test
+fx test //src/graphics/display/lib/virtio-driver:virtio-driver-test-package
 ```
 
 ## References

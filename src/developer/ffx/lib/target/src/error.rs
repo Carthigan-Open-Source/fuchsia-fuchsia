@@ -129,10 +129,14 @@ impl FfxTargetCrateError {
             Self::AgentLock(err) => err.into_command_error(),
             Self::Resolution(
                 err @ (TargetResolutionError::IdentityMismatch { .. }
+                | TargetResolutionError::NonNetworkTarget
                 | TargetResolutionError::NetworkDisabled
                 | TargetResolutionError::UsbDisabled
                 | TargetResolutionError::VsockDisabled),
             ) => ffx_command_error::Error::User(anyhow::Error::new(err)),
+            Self::Knock(crate::KnockError::NoTargetRegistry(err)) => {
+                Self::from(err).into_command_error()
+            }
             Self::Knock(crate::KnockError::NonCritical(err)) => ffx_command_error::Error::User(
                 ffx_command_error::NonFatalError(anyhow::Error::new(Self::Knock(
                     crate::KnockError::NonCritical(err),
@@ -245,9 +249,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_into_command_error_from_other_variants() {
+    #[fuchsia::test]
+    fn test_into_command_error_from_non_network_target() {
         let crate_err = FfxTargetCrateError::Resolution(TargetResolutionError::NonNetworkTarget);
+        let cmd_err = crate_err.into_command_error();
+        assert!(matches!(cmd_err, ffx_command_error::Error::User(_)));
+    }
+
+    #[fuchsia::test]
+    fn test_into_command_error_from_other_variants() {
+        let crate_err =
+            FfxTargetCrateError::Resolution(TargetResolutionError::ConnectionTerminated);
         let cmd_err = crate_err.into_command_error();
         assert!(matches!(cmd_err, ffx_command_error::Error::Unexpected(_)));
     }
@@ -285,5 +297,18 @@ mod tests {
             .into_command_error();
         assert!(matches!(lock_err, ffx_command_error::Error::User(_)), "{lock_err:?}");
         assert!(lock_err.to_string().contains("ffx agent claim id:SER1"), "{lock_err}");
+    }
+
+    #[fuchsia::test]
+    fn test_into_command_error_from_knock_no_target_registry() {
+        let target_err = FfxTargetError::OpenTargetError {
+            err: OpenTargetError::NoTargetRegistry,
+            target: Some("name:my-node".to_string()),
+            targets: vec![],
+            target_source: None,
+        };
+        let cmd_err = FfxTargetCrateError::Knock(crate::KnockError::NoTargetRegistry(target_err))
+            .into_command_error();
+        crate::resolve::test::assert_open_target_error(cmd_err, OpenTargetError::NoTargetRegistry);
     }
 }

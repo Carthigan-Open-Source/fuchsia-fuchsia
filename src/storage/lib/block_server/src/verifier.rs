@@ -1080,7 +1080,7 @@ mod tests {
     fn test_verifier_concurrent_page_ins_and_metadata_registrations_under_contention() {
         use mapping::reader::BlockService;
         use mapping::{
-            BLOCK_SIZE, Extent, Extents, Files, MAPPINGS_COMMAND, RawMappingCommand,
+            BLOCK_SIZE, Extent, Extents, ExtentsRef, Files, MappingPayload, RawMappingCommand,
             TARGET_READ_AHEAD_SIZE, process_mapping_command,
         };
         use storage_device::buffer::OwnedBuffer;
@@ -1180,30 +1180,16 @@ mod tests {
         let meta_extents =
             Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(TARGET_READ_AHEAD_SIZE))], 0)
                 .unwrap();
-        let mut data_only_payload = Vec::new();
-        for w in Extents::encode_extents(&data_extents) {
-            data_only_payload.extend_from_slice(&w.to_le_bytes());
-        }
-        let mut with_meta_payload = data_only_payload.clone();
-        for w in Extents::encode_extents(&meta_extents) {
-            with_meta_payload.extend_from_slice(&w.to_le_bytes());
-        }
 
         // Map key 1 (no metadata on disk) so it's immediately loaded for page faults.
         {
-            let mut buf = mapping_sender.reserve_payload(data_only_payload.len()).unwrap();
-            let offset = buf.offset();
-            buf.data().copy_from_slice(&data_only_payload);
-            buf.commit(RawMappingCommand {
-                opcode: MAPPINGS_COMMAND,
-                offset,
-                key: 1,
+            MappingPayload::Blob {
                 stored_size: TARGET_READ_AHEAD_SIZE,
                 uncompressed_size: TARGET_READ_AHEAD_SIZE,
-                device_offset: 0,
-                metadata_count: 0,
-                extent_count: 1,
-            })
+                data_extents: data_extents.as_ref(),
+                metadata_extents: ExtentsRef::EMPTY,
+            }
+            .send_sync(&mut mapping_sender, 1)
             .unwrap();
             let msg = mapping_receiver.claim().unwrap();
             process_mapping_command(msg, &mapping_receiver, &files).unwrap();
@@ -1260,21 +1246,14 @@ mod tests {
             })
             .collect();
 
+        let with_meta_payload = MappingPayload::Blob {
+            stored_size: TARGET_READ_AHEAD_SIZE,
+            uncompressed_size: TARGET_READ_AHEAD_SIZE,
+            data_extents: data_extents.as_ref(),
+            metadata_extents: meta_extents.as_ref(),
+        };
         for key in 100..(100 + METADATA_BLOBS) {
-            let mut buf = mapping_sender.reserve_payload(with_meta_payload.len()).unwrap();
-            let offset = buf.offset();
-            buf.data().copy_from_slice(&with_meta_payload);
-            buf.commit(RawMappingCommand {
-                opcode: MAPPINGS_COMMAND,
-                offset,
-                key,
-                stored_size: TARGET_READ_AHEAD_SIZE,
-                uncompressed_size: TARGET_READ_AHEAD_SIZE,
-                device_offset: 0,
-                metadata_count: 1,
-                extent_count: 1,
-            })
-            .unwrap();
+            with_meta_payload.send_sync(&mut mapping_sender, key).unwrap();
             let msg = mapping_receiver.claim().unwrap();
             process_mapping_command(msg, &mapping_receiver, &files).unwrap();
         }

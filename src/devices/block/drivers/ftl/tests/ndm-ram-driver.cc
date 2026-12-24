@@ -7,12 +7,18 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <algorithm>
+
 namespace {
 
 constexpr uint8_t kWrittenFlag = 1 << 0;
 constexpr uint8_t kFailEccFlag = 1 << 1;
 constexpr uint8_t kBadBlockFlag = 1 << 2;
 constexpr uint8_t kUnsafeEccFlag = 1 << 3;
+// Simulated bad block reported to NDM in the current mount, awaiting an NDM control-block commit.
+constexpr uint8_t kBadBlockPendingPersistFlag = 1u << 4u;
+// Simulated bad block whose mount was interrupted by a power cut before NDM persisted it.
+constexpr uint8_t kBadBlockUnpersistedFlag = 1u << 5u;
 
 // Technically, can be used to set / reset more than one flag at a time.
 void SetFlag(uint8_t flag, uint8_t* where) { *where = *where | flag; }
@@ -20,6 +26,36 @@ void SetFlag(uint8_t flag, uint8_t* where) { *where = *where | flag; }
 void ClearFlag(uint8_t flag, uint8_t* where) { *where = *where & static_cast<uint8_t>(~flag); }
 
 bool IsFlagSet(uint8_t flag, const uint8_t* where) { return (*where & flag) == flag; }
+
+// Returns true when |data| and |spare| represent the final page of an NDM control-block write,
+// which commits NDM's running bad-block table to flash (see wr_ctrl_info/wr_ctrl_page in
+// ndm_intrnl.c).
+bool IsControlBlockCommit(const uint8_t* data, size_t page_size, const uint8_t* spare,
+                          size_t spare_size) {
+  constexpr size_t kCtrlSigOffset = 1;
+  constexpr size_t kCtrlSigSize = 7;
+  constexpr char kCtrlSig[] = "NDMTA01";
+  constexpr size_t kRegMarkOffset = 15;
+  if (spare_size <= kRegMarkOffset || page_size < 8) {
+    return false;
+  }
+  if (spare[kRegMarkOffset] != 0 || memcmp(&spare[kCtrlSigOffset], kCtrlSig, kCtrlSigSize) != 0) {
+    return false;
+  }
+  auto read_u16 = [](const uint8_t* p) -> uint16_t {
+    return static_cast<uint16_t>(static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u));
+  };
+  uint16_t first = read_u16(data);
+  uint16_t second = read_u16(data + 2);
+  // Version 2 headers begin with major=2, minor=0 followed by curr_page and last_page.
+  // Version 1 headers begin directly with curr_page (>= 1) and last_page (>= 1).
+  if (first == 2 && second == 0) {
+    uint16_t curr_page = read_u16(data + 4);
+    uint16_t last_page = read_u16(data + 6);
+    return last_page > 0 && curr_page == last_page;
+  }
+  return second > 0 && first == second;
+}
 
 }  // namespace
 
@@ -66,7 +102,22 @@ const char* NdmRamDriver::Init() {
   return nullptr;
 }
 
+std::unique_ptr<NdmRamDriver> NdmRamDriver::Clone(const TestOptions& test_options) const {
+  auto copy = std::make_unique<NdmRamDriver>(options_, test_options);
+  if (!volume_.empty()) {
+    copy->volume_ = fbl::Array<uint8_t>(new uint8_t[volume_.size()], volume_.size());
+    memcpy(copy->volume_.data(), volume_.data(), volume_.size());
+  }
+  if (!flags_.empty()) {
+    copy->flags_ = fbl::Array<uint8_t>(new uint8_t[flags_.size()], flags_.size());
+    memcpy(copy->flags_.data(), flags_.data(), flags_.size());
+  }
+  copy->num_bad_blocks_ = num_bad_blocks_;
+  return copy;
+}
+
 const char* NdmRamDriver::Attach(const ftl::Volume* ftl_volume) {
+  PromoteUnpersistedBadBlocksAfterPowerFailure();
   const char* error = CreateNdmVolume(ftl_volume, options_, test_options_.save_config_data);
   if (!error) {
     // Follow the logic of the real driver.
@@ -79,7 +130,10 @@ const char* NdmRamDriver::Attach(const ftl::Volume* ftl_volume) {
   return error;
 }
 
-bool NdmRamDriver::Detach() { return RemoveNdmVolume(); }
+bool NdmRamDriver::Detach() {
+  PromoteUnpersistedBadBlocksAfterPowerFailure();
+  return RemoveNdmVolume();
+}
 
 // Returns kNdmOk, kNdmUncorrectableEcc, kNdmFatalError or kNdmUnsafeEcc.
 int NdmRamDriver::NandRead(uint32_t start_page, uint32_t page_count, void* page_buffer,
@@ -143,6 +197,9 @@ int NdmRamDriver::NandErase(uint32_t page_num) {
   }
 
   if (BadBlock(page_num)) {
+    if (RetryUnpersistedBadBlock(page_num)) {
+      return ftl::kNdmError;
+    }
     ZX_ASSERT(false);
   }
   if (SimulateBadBlock(page_num)) {
@@ -250,6 +307,9 @@ int NdmRamDriver::WritePage(uint32_t page_num, const uint8_t* data, const uint8_
   }
 
   if (BadBlock(page_num)) {
+    if (RetryUnpersistedBadBlock(page_num)) {
+      return ftl::kNdmError;
+    }
     ZX_ASSERT(false);
   }
 
@@ -264,6 +324,10 @@ int NdmRamDriver::WritePage(uint32_t page_num, const uint8_t* data, const uint8_
   memcpy(SpareData(page_num), spare, options_.eb_size);
   SetWritten(page_num, true);
 
+  if (IsControlBlockCommit(data, options_.page_size, spare, options_.eb_size)) {
+    MarkPendingBadBlocksPersisted();
+  }
+
   return ftl::kNdmOk;
 }
 
@@ -276,6 +340,7 @@ bool NdmRamDriver::SimulateBadBlock(uint32_t page_num) {
     bad_block_interval_++;
     if (bad_block_interval_ > test_options_.bad_block_interval) {
       SetBadBlock(page_num, true);
+      SetFlag(kBadBlockPendingPersistFlag, &flags_[page_num / PagesPerBlock()]);
       num_bad_blocks_++;
       if (bad_block_interval_ == test_options_.bad_block_interval + test_options_.bad_block_burst) {
         bad_block_interval_ = 0;
@@ -284,6 +349,37 @@ bool NdmRamDriver::SimulateBadBlock(uint32_t page_num) {
     }
   }
   return false;
+}
+
+bool NdmRamDriver::RetryUnpersistedBadBlock(uint32_t page_num) {
+  uint8_t* block_flags = &flags_[page_num / PagesPerBlock()];
+  if (IsFlagSet(kBadBlockUnpersistedFlag, block_flags)) {
+    ClearFlag(kBadBlockUnpersistedFlag, block_flags);
+    SetFlag(kBadBlockPendingPersistFlag, block_flags);
+    return true;
+  }
+  return false;
+}
+
+void NdmRamDriver::PromoteUnpersistedBadBlocksAfterPowerFailure() {
+  if (!power_failure_during_mount_) {
+    return;
+  }
+  power_failure_during_mount_ = false;
+  const size_t num_blocks = std::min<size_t>(options_.num_blocks, flags_.size());
+  for (size_t block = 0; block < num_blocks; ++block) {
+    if (IsFlagSet(kBadBlockPendingPersistFlag, &flags_[block])) {
+      ClearFlag(kBadBlockPendingPersistFlag, &flags_[block]);
+      SetFlag(kBadBlockUnpersistedFlag, &flags_[block]);
+    }
+  }
+}
+
+void NdmRamDriver::MarkPendingBadBlocksPersisted() {
+  const size_t num_blocks = std::min<size_t>(options_.num_blocks, flags_.size());
+  for (size_t block = 0; block < num_blocks; ++block) {
+    ClearFlag(kBadBlockPendingPersistFlag, &flags_[block]);
+  }
 }
 
 uint8_t* NdmRamDriver::MainData(uint32_t page_num) {
@@ -312,6 +408,10 @@ bool NdmRamDriver::BadBlock(uint32_t page_num) const {
   return IsFlagSet(kBadBlockFlag, &flags_[page_num / PagesPerBlock()]);
 }
 
+bool NdmRamDriver::UnpersistedBadBlock(uint32_t page_num) const {
+  return IsFlagSet(kBadBlockUnpersistedFlag, &flags_[page_num / PagesPerBlock()]);
+}
+
 void NdmRamDriver::SetWritten(uint32_t page_num, bool value) {
   if (value) {
     SetFlag(kWrittenFlag, &flags_[page_num]);
@@ -338,10 +438,13 @@ void NdmRamDriver::SetUnsafeEcc(uint32_t page_num, bool value) {
 
 void NdmRamDriver::SetBadBlock(uint32_t page_num, bool value) {
   // It doesn't really matter where the flag is stored.
+  uint8_t* block_flags = &flags_[page_num / PagesPerBlock()];
   if (value) {
-    SetFlag(kBadBlockFlag, &flags_[page_num / PagesPerBlock()]);
+    SetFlag(kBadBlockFlag, block_flags);
   } else {
-    ClearFlag(kBadBlockFlag, &flags_[page_num / PagesPerBlock()]);
+    ClearFlag(kBadBlockFlag, block_flags);
+    ClearFlag(kBadBlockPendingPersistFlag, block_flags);
+    ClearFlag(kBadBlockUnpersistedFlag, block_flags);
   }
 }
 
@@ -353,7 +456,11 @@ bool NdmRamDriver::ShouldTriggerPowerFailure() {
     return false;
   }
   power_failure_delay_++;
-  return (power_failure_triggered_ = (power_failure_delay_ > test_options_.power_failure_delay));
+  power_failure_triggered_ = (power_failure_delay_ > test_options_.power_failure_delay);
+  if (power_failure_triggered_) {
+    power_failure_during_mount_ = true;
+  }
+  return power_failure_triggered_;
 }
 
 void NdmRamDriver::OnWritePowerFailure(uint64_t page_number, const uint8_t* data,

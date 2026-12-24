@@ -2949,9 +2949,11 @@ mod tests {
     #[cfg(target_os = "fuchsia")]
     struct MockPowerManager {
         on_battery: Mutex<bool>,
+        disconnected: AtomicBool,
         grant_wake_lease: bool,
         event: event_listener::Event,
         wake_lease: Mutex<Option<zx::EventPair>>,
+        observed_delays: Mutex<Vec<Duration>>,
     }
 
     #[cfg(target_os = "fuchsia")]
@@ -2959,15 +2961,30 @@ mod tests {
         fn new(grant_wake_lease: bool) -> Self {
             Self {
                 on_battery: Mutex::new(false),
+                disconnected: AtomicBool::new(false),
                 grant_wake_lease,
                 event: event_listener::Event::new(),
                 wake_lease: Mutex::new(None),
+                observed_delays: Mutex::new(Vec::new()),
             }
         }
 
         fn set_on_battery(&self, v: bool) {
             *self.on_battery.lock() = v;
             self.event.notify(usize::MAX);
+        }
+
+        fn disconnect(&self) {
+            self.disconnected.store(true, Ordering::SeqCst);
+            self.event.notify(usize::MAX);
+        }
+
+        fn is_disconnected(&self) -> bool {
+            self.disconnected.load(Ordering::SeqCst)
+        }
+
+        fn observed_delays(&self) -> Vec<Duration> {
+            self.observed_delays.lock().clone()
         }
 
         fn is_lease_held(&self) -> bool {
@@ -2988,13 +3005,21 @@ mod tests {
             self: Arc<Self>,
             delay: Duration,
         ) -> futures::stream::BoxStream<'static, super::PowerSource> {
+            self.observed_delays.lock().push(delay);
             futures::stream::unfold(true, move |first| {
                 let this = self.clone();
                 async move {
                     if first {
                         fasync::Timer::new(delay).await;
                     } else {
-                        this.event.listen().await;
+                        let listener = this.event.listen();
+                        if this.is_disconnected() {
+                            return None;
+                        }
+                        listener.await;
+                    }
+                    if this.is_disconnected() {
+                        return None;
                     }
                     let on_battery = *this.on_battery.lock();
                     let source = if on_battery {
@@ -3050,7 +3075,7 @@ mod tests {
             self.inner.write_with_opts(offset, buffer, opts).await
         }
         async fn trim(&self, range: std::ops::Range<u64>) -> Result<(), anyhow::Error> {
-            if self.power_manager.grant_wake_lease {
+            if self.power_manager.grant_wake_lease && !self.power_manager.is_disconnected() {
                 assert!(self.power_manager.is_lease_held());
             }
             self.trim_count.fetch_add(1, Ordering::SeqCst);
@@ -3083,18 +3108,20 @@ mod tests {
     }
 
     #[cfg(target_os = "fuchsia")]
-    #[test_case(true; "with_wake_lease")]
-    #[test_case(false; "without_wake_lease")]
-    #[fuchsia::test(allow_stalls = false)]
-    async fn test_trim_with_power_manager(grant_wake_lease: bool) {
+    const TRIM_TEST_INITIAL_DELAY: Duration = Duration::from_millis(50);
+    #[cfg(target_os = "fuchsia")]
+    const TRIM_TEST_INTERVAL: Duration = Duration::from_millis(100);
+    #[cfg(target_os = "fuchsia")]
+    const TRIM_TEST_CHARGER_WAIT: Duration = Duration::from_millis(10);
+
+    #[cfg(target_os = "fuchsia")]
+    async fn setup_trim_test_fs(
+        pm: Arc<MockPowerManager>,
+    ) -> (super::OpenFxFilesystem, Arc<AtomicU32>, AsyncPausePoint) {
         fasync::TestExecutor::advance_to(fasync::MonotonicInstant::ZERO).await;
 
         let trim_count = Arc::new(AtomicU32::new(0));
         let trim_pause = AsyncPausePoint::default();
-        let pm = Arc::new(MockPowerManager::new(grant_wake_lease));
-
-        // Start on battery.
-        pm.set_on_battery(true);
 
         let fake_device = FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE);
         let device = DeviceHolder::new(TrimTrackingDevice {
@@ -3105,67 +3132,37 @@ mod tests {
         });
 
         let fs = FxFilesystemBuilder::new()
-            .power_manager(pm.clone())
-            .trim_config(Some((Duration::ZERO, Duration::from_millis(100))))
-            .trim_charger_wait(Duration::from_millis(10))
+            .power_manager(pm)
+            .trim_config(Some((TRIM_TEST_INITIAL_DELAY, TRIM_TEST_INTERVAL)))
+            .trim_charger_wait(TRIM_TEST_CHARGER_WAIT)
             .format(device)
             .await
             .expect("format failed");
 
-        // Initially on battery, so no trim should happen.
-        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::after(
-            Duration::from_millis(500).into(),
-        ))
-        .await;
+        (fs, trim_count, trim_pause)
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    async fn advance_by(duration: Duration) {
+        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::after(duration.into())).await;
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    #[test_case(true; "with_wake_lease")]
+    #[test_case(false; "without_wake_lease")]
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_trim_with_power_manager(grant_wake_lease: bool) {
+        let pm = Arc::new(MockPowerManager::new(grant_wake_lease));
+        // Start on battery.
+        pm.set_on_battery(true);
+        let (fs, trim_count, trim_pause) = setup_trim_test_fs(pm.clone()).await;
+
+        // Initially on battery, so no trim should happen even past `TRIM_TEST_INITIAL_DELAY`.
         let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        assert_eq!(pm.observed_delays(), vec![TRIM_TEST_INITIAL_DELAY]);
 
+        advance_by(Duration::from_millis(500)).await;
         assert_eq!(trim_count.load(Ordering::SeqCst), 0);
-
-        // Make some things to trim.
-        {
-            let root_store = fs.root_store();
-            let root_directory =
-                Directory::open(&root_store, root_store.root_directory_object_id())
-                    .await
-                    .expect("open failed");
-            let mut transaction = fs
-                .root_store()
-                .new_transaction(
-                    lock_keys![LockKey::object(
-                        root_store.store_object_id(),
-                        root_directory.object_id()
-                    )],
-                    Options::default(),
-                )
-                .await
-                .expect("new_transaction failed");
-            let handle = root_directory
-                .create_child_file(&mut transaction, "test")
-                .await
-                .expect("create_child_file failed");
-            transaction.commit().await.expect("commit failed");
-            handle.allocate(0..4096).await.expect("allocate failed");
-            // Now delete it to make it trimmable.
-            let mut transaction = fs
-                .root_store()
-                .new_transaction(
-                    lock_keys![
-                        LockKey::object(root_store.store_object_id(), root_directory.object_id()),
-                        LockKey::object(root_store.store_object_id(), handle.object_id()),
-                    ],
-                    Options::default(),
-                )
-                .await
-                .expect("new_transaction failed");
-            replace_child(&mut transaction, None, (&root_directory, "test"))
-                .await
-                .expect("delete failed");
-            transaction.commit().await.expect("commit failed");
-            fs.root_store()
-                .tombstone_object(handle.object_id(), Options::default(), None)
-                .await
-                .expect("tombstone failed");
-        }
 
         // Arm a pause point on the first extent so we can unplug mid-trim.
         let (mut trim_paused, resume_trim) = trim_pause.arm();
@@ -3173,12 +3170,8 @@ mod tests {
         // Put on external power source.
         pm.set_on_battery(false);
 
-        // Trim should start after 10ms and pause inside the first extent.
-        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::after(
-            Duration::from_millis(10).into(),
-        ))
-        .await;
-        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        // Trim should start after `TRIM_TEST_CHARGER_WAIT` and pause inside the first extent.
+        advance_by(TRIM_TEST_CHARGER_WAIT).await;
 
         assert_eq!(trim_paused.try_recv(), Ok(Some(())));
         assert_eq!(trim_count.load(Ordering::SeqCst), 1);
@@ -3200,29 +3193,104 @@ mod tests {
         let count_while_paused = trim_count.load(Ordering::SeqCst);
         assert_eq!(count_while_paused, 1);
 
-        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::after(
-            Duration::from_millis(500).into(),
-        ))
-        .await;
-        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        advance_by(Duration::from_millis(500)).await;
         assert_eq!(trim_count.load(Ordering::SeqCst), count_while_paused);
         if grant_wake_lease {
             assert!(!pm.is_lease_held());
         }
 
-        // Plug back in: trimming resumes and finishes the remaining extents, then releases any
-        // held wake lease upon completion.
+        // Plug back in: trimming resumes and finishes the remaining extents, releases any held
+        // wake lease upon completion, and schedules the second cycle with `TRIM_TEST_INTERVAL`.
         pm.set_on_battery(false);
-        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::after(
-            Duration::from_millis(10).into(),
-        ))
-        .await;
-        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        advance_by(TRIM_TEST_CHARGER_WAIT).await;
 
-        assert!(trim_count.load(Ordering::SeqCst) > count_while_paused);
+        let count_after_first_cycle = trim_count.load(Ordering::SeqCst);
+        assert!(count_after_first_cycle > count_while_paused);
         if grant_wake_lease {
             assert!(!pm.is_lease_held());
         }
+        assert_eq!(pm.observed_delays(), vec![TRIM_TEST_INITIAL_DELAY, TRIM_TEST_INTERVAL]);
+
+        // Second cycle: verify `watch_power_source` waits for `TRIM_TEST_INTERVAL` before
+        // starting, then finishes and reschedules with `TRIM_TEST_INTERVAL`.
+        advance_by(TRIM_TEST_INTERVAL - Duration::from_millis(1)).await;
+        assert_eq!(trim_count.load(Ordering::SeqCst), count_after_first_cycle);
+
+        advance_by(Duration::from_millis(1) + TRIM_TEST_CHARGER_WAIT).await;
+
+        assert!(trim_count.load(Ordering::SeqCst) > count_after_first_cycle);
+        if grant_wake_lease {
+            assert!(!pm.is_lease_held());
+        }
+        assert_eq!(
+            pm.observed_delays(),
+            vec![TRIM_TEST_INITIAL_DELAY, TRIM_TEST_INTERVAL, TRIM_TEST_INTERVAL]
+        );
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_trim_watcher_fallback_initial_disconnect() {
+        let pm = Arc::new(MockPowerManager::new(true));
+        pm.disconnect();
+        let (fs, trim_count, _trim_pause) = setup_trim_test_fs(pm.clone()).await;
+
+        // Before `TRIM_TEST_INITIAL_DELAY` elapses, no trim runs.
+        advance_by(TRIM_TEST_INITIAL_DELAY - Duration::from_millis(1)).await;
+        assert_eq!(trim_count.load(Ordering::SeqCst), 0);
+
+        // Once the disconnected watcher ends (`None`), `trim_task` unpauses, trims without a
+        // wake lease, and schedules the next cycle with `TRIM_TEST_INTERVAL`.
+        advance_by(Duration::from_millis(1) + TRIM_TEST_CHARGER_WAIT).await;
+
+        assert!(trim_count.load(Ordering::SeqCst) > 0);
+        assert_eq!(pm.observed_delays(), vec![TRIM_TEST_INITIAL_DELAY, TRIM_TEST_INTERVAL]);
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    #[test_case(false; "while_external")]
+    #[test_case(true; "while_paused_on_battery")]
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_trim_watcher_fallback_mid_trim_disconnect(pause_on_battery_first: bool) {
+        let pm = Arc::new(MockPowerManager::new(true));
+        let (fs, trim_count, trim_pause) = setup_trim_test_fs(pm.clone()).await;
+
+        let (mut trim_paused, resume_trim) = trim_pause.arm();
+        advance_by(TRIM_TEST_INITIAL_DELAY + TRIM_TEST_CHARGER_WAIT).await;
+
+        assert_eq!(trim_paused.try_recv(), Ok(Some(())));
+        assert_eq!(trim_count.load(Ordering::SeqCst), 1);
+        assert!(pm.is_lease_held());
+
+        if pause_on_battery_first {
+            // Pause on battery first, then verify a watcher disconnect unpauses and finishes trim.
+            pm.set_on_battery(true);
+            let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+            assert!(!pm.is_lease_held());
+
+            resume_trim.send(()).unwrap();
+            let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+            assert_eq!(trim_count.load(Ordering::SeqCst), 1);
+
+            pm.disconnect();
+            advance_by(TRIM_TEST_CHARGER_WAIT).await;
+        } else {
+            // Disconnecting mid-trim while holding a wake lease must drop the lease immediately
+            // and allow the remaining extents to complete unpaused.
+            pm.disconnect();
+            let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+            assert!(!pm.is_lease_held());
+
+            resume_trim.send(()).unwrap();
+            let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        }
+
+        assert!(trim_count.load(Ordering::SeqCst) > 1);
+        assert_eq!(pm.observed_delays(), vec![TRIM_TEST_INITIAL_DELAY, TRIM_TEST_INTERVAL]);
 
         fs.close().await.expect("close failed");
     }

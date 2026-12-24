@@ -2,6 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+# LINT.IfChange(Wno_shorten_64_to_32)
+# TODO(https://fxbug.dev/570694755): Fix -Wshorten-64-to-32 warnings in flatland
+# unit tests and remove this suppression.
+config("Wno_shorten_64_to_32") {
+  cflags = [ "-Wno-shorten-64-to-32" ]
+  visibility = [ ":*" ]
+}
+
+# LINT.ThenChange(BUILD.bazel:Wno_shorten_64_to_32)
+
 group("tests") {
   testonly = true
 
@@ -58,7 +68,10 @@ cc_test_executable("unittests") {
     "trusted_flatland_factory_unittest.cc",
     "uber_struct_system_unittest.cc",
   ]
-  configs += [ "//src/ui/scenic/lib/utils:pmr_stack_arena_config" ]
+  configs += [
+    ":Wno_shorten_64_to_32",
+    "//src/ui/scenic/lib/utils:pmr_stack_arena_config",
+  ]
   output_name = "flatland_unittests"
   visibility = [
     ":*",

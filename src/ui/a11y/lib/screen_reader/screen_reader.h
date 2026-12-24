@@ -72,7 +72,7 @@ class ScreenReader : public SemanticsEventListener {
                      a11y::gesture_util_v2::GestureContext gesture_context);
 
   // Speaks the message represented by |message_id|.
-  void SpeakMessage(fuchsia::intl::l10n::MessageIds message_id);
+  void SpeakMessage(fuchsia_intl_l10n::MessageIds message_id);
   void SpeakMessage(const std::string& message);
 
   // The Screen Reader can simulate a touch screen tap down, an optional sequence of injected moves,

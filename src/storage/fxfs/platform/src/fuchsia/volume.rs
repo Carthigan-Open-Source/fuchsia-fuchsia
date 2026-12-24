@@ -22,8 +22,8 @@ use async_trait::async_trait;
 use event_listener::Event;
 use fidl::endpoints::ServerEnd;
 use fidl_fuchsia_fxfs::{
-    BytesAndNodes, FileBackedVolumeProviderRequest, FileBackedVolumeProviderRequestStream,
-    ProjectIdRequest, ProjectIdRequestStream, ProjectIterToken,
+    BytesAndNodes, FileBackedVolumeProviderRequest, FileBackedVolumeProviderRequestStream, QuotaId,
+    QuotaInfoResponse, QuotaIterToken, QuotaRequest, QuotaRequestStream, QuotaType,
 };
 use fidl_fuchsia_io as fio;
 use fs_inspect::{FsInspectVolume, VolumeData};
@@ -1168,10 +1168,10 @@ impl FxVolume {
         Ok(())
     }
 
-    pub async fn handle_project_id_requests(
+    pub async fn handle_quota_requests(
         this: Weak<Self>,
         scope: ExecutionScope,
-        mut requests: ProjectIdRequestStream,
+        mut requests: QuotaRequestStream,
     ) -> Result<(), Error> {
         while let Some(request) = requests.try_next().await? {
             // Try and get an active guard before upgrading.
@@ -1180,46 +1180,74 @@ impl FxVolume {
             let store_id = this.store.store_object_id();
 
             match request {
-                ProjectIdRequest::SetLimit { responder, project_id, bytes, nodes } => {
+                QuotaRequest::SetLimit { responder, id, bytes, nodes } => {
+                    let result = match id {
+                        QuotaId::Project(project_id) => {
+                            let Some(project_id) = ProjectId::new(project_id) else {
+                                responder.send(Err(zx::Status::OUT_OF_RANGE.into_raw()))?;
+                                continue;
+                            };
+                            this.store().set_project_limit(project_id, bytes, nodes).await.map_err(
+                                |error| {
+                                    error!(
+                                        error:?,
+                                        store_id,
+                                        project_id;
+                                        "Failed to set project limit"
+                                    );
+                                    map_to_raw_status(error)
+                                },
+                            )
+                        }
+                        QuotaId::User(_) | QuotaId::Group(_) | QuotaId::__SourceBreaking { .. } => {
+                            Err(zx::Status::NOT_SUPPORTED.into_raw())
+                        }
+                    };
+                    responder.send(result)?
+                }
+                QuotaRequest::Clear { responder, id } => {
+                    let result = match id {
+                        QuotaId::Project(project_id) => {
+                            let Some(project_id) = ProjectId::new(project_id) else {
+                                responder.send(Err(zx::Status::OUT_OF_RANGE.into_raw()))?;
+                                continue;
+                            };
+                            this.store().clear_project_limit(project_id).await.map_err(|error| {
+                                error!(
+                                    error:?,
+                                    store_id,
+                                    project_id;
+                                    "Failed to clear project limit"
+                                );
+                                map_to_raw_status(error)
+                            })
+                        }
+                        QuotaId::User(_) | QuotaId::Group(_) | QuotaId::__SourceBreaking { .. } => {
+                            Err(zx::Status::NOT_SUPPORTED.into_raw())
+                        }
+                    };
+                    responder.send(result)?
+                }
+                QuotaRequest::SetProjectForNode { responder, node_id, project_id } => {
                     let result = if let Some(project_id) = ProjectId::new(project_id) {
-                        this.store()
-                        .set_project_limit(project_id, bytes, nodes)
-                        .await
-                        .map_err(|error| {
-                            error!(error:?, store_id, project_id; "Failed to set project limit");
-                            map_to_raw_status(error)
-                        })
+                        this.store().set_project_for_node(node_id, project_id).await.map_err(
+                            |error| {
+                                error!(
+                                    error:?,
+                                    store_id,
+                                    node_id,
+                                    project_id;
+                                    "Failed to apply node."
+                                );
+                                map_to_raw_status(error)
+                            },
+                        )
                     } else {
                         Err(zx::Status::OUT_OF_RANGE.into_raw())
                     };
                     responder.send(result)?
                 }
-                ProjectIdRequest::Clear { responder, project_id } => {
-                    let result = if let Some(project_id) = ProjectId::new(project_id) {
-                        this.store().clear_project_limit(project_id).await.map_err(|error| {
-                            error!(error:?, store_id, project_id; "Failed to clear project limit");
-                            map_to_raw_status(error)
-                        })
-                    } else {
-                        Err(zx::Status::OUT_OF_RANGE.into_raw())
-                    };
-                    responder.send(result)?
-                }
-                ProjectIdRequest::SetForNode { responder, node_id, project_id } => {
-                    let result = if let Some(project_id) = ProjectId::new(project_id) {
-                        this.store()
-                        .set_project_for_node(node_id, project_id)
-                        .await
-                        .map_err(|error| {
-                            error!(error:?, store_id, node_id, project_id; "Failed to apply node.");
-                            map_to_raw_status(error)
-                        })
-                    } else {
-                        Err(zx::Status::OUT_OF_RANGE.into_raw())
-                    };
-                    responder.send(result)?
-                }
-                ProjectIdRequest::GetForNode { responder, node_id } => responder.send(
+                QuotaRequest::GetProjectForNode { responder, node_id } => responder.send(
                     this.store()
                         .get_project_for_node(node_id)
                         .await
@@ -1229,30 +1257,51 @@ impl FxVolume {
                             map_to_raw_status(error)
                         }),
                 )?,
-                ProjectIdRequest::ClearForNode { responder, node_id } => responder.send(
+                QuotaRequest::ClearProjectForNode { responder, node_id } => responder.send(
                     this.store().clear_project_for_node(node_id).await.map_err(|error| {
                         error!(error:?, store_id, node_id; "Failed to clear for node.");
                         map_to_raw_status(error)
                     }),
                 )?,
-                ProjectIdRequest::List { responder, token } => {
-                    responder.send(match this.list_projects(&token).await {
-                        Ok((ref entries, ref next_token)) => Ok((entries, next_token.as_ref())),
-                        Err(error) => {
-                            error!(error:?, store_id, token:?; "Failed to list projects.");
-                            Err(map_to_raw_status(error))
-                        }
-                    })?
-                }
-                ProjectIdRequest::Info { responder, project_id } => {
-                    responder.send(match this.project_info(project_id).await {
-                        Ok((ref limit, ref usage)) => Ok((limit, usage)),
-                        Err(error) => {
-                            error!(error:?, store_id, project_id; "Failed to get project info.");
-                            Err(map_to_raw_status(error))
-                        }
-                    })?
-                }
+                QuotaRequest::List { responder, quota_type, token } => match quota_type {
+                    QuotaType::Project => {
+                        responder.send(match this.list_projects(&token).await {
+                            Ok((ref entries, ref next_token)) => Ok((entries, next_token.as_ref())),
+                            Err(error) => {
+                                error!(error:?, store_id, token:?; "Failed to list projects.");
+                                Err(map_to_raw_status(error))
+                            }
+                        })?
+                    }
+                    QuotaType::User | QuotaType::Group | QuotaType::__SourceBreaking { .. } => {
+                        responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()))?
+                    }
+                },
+                QuotaRequest::Info { responder, id } => match id {
+                    QuotaId::Project(project_id) => {
+                        let Some(project_id) = ProjectId::new(project_id) else {
+                            responder.send(Err(zx::Status::OUT_OF_RANGE.into_raw()))?;
+                            continue;
+                        };
+                        let result = match this.project_info(project_id).await {
+                            Ok(Some(info)) => Ok(info),
+                            Ok(None) => Err(zx::Status::NOT_FOUND.into_raw()),
+                            Err(error) => {
+                                error!(
+                                    error:?,
+                                    store_id,
+                                    project_id;
+                                    "Failed to get project info."
+                                );
+                                Err(map_to_raw_status(error))
+                            }
+                        };
+                        responder.send(result.as_ref().map_err(|e| *e))?
+                    }
+                    QuotaId::User(_) | QuotaId::Group(_) | QuotaId::__SourceBreaking { .. } => {
+                        responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()))?
+                    }
+                },
             }
         }
         Ok(())
@@ -1267,42 +1316,40 @@ impl FxVolume {
     // Maximum entries to fit based on 64KiB message size minus 16 bytes of header, 16 bytes
     // of vector header, 16 bytes for the optional token header, and 8 bytes of token value.
     // https://fuchsia.dev/fuchsia-src/development/languages/fidl/guides/max-out-pagination
-    const MAX_PROJECT_ENTRIES: usize = 8184;
+    const MAX_QUOTA_ENTRIES: usize = 8184;
 
     // Calls out to the inner volume to list available projects, removing and re-adding the fidl
     // wrapper types for the pagination token.
     async fn list_projects(
         &self,
-        last_token: &Option<Box<ProjectIterToken>>,
-    ) -> Result<(Vec<u64>, Option<ProjectIterToken>), Error> {
+        last_token: &Option<Box<QuotaIterToken>>,
+    ) -> Result<(Vec<u64>, Option<QuotaIterToken>), Error> {
         let (entries, token) = self
             .store()
             .list_projects(
                 last_token.as_ref().and_then(|v| ProjectId::new(v.value)),
-                Self::MAX_PROJECT_ENTRIES,
+                Self::MAX_QUOTA_ENTRIES,
             )
             .await?;
         Ok((
             entries.into_iter().map(ProjectId::raw).collect(),
-            token.map(|value| ProjectIterToken { value: value.raw() }),
+            token.map(|value| QuotaIterToken { value: value.raw() }),
         ))
     }
 
-    async fn project_info(&self, project_id: u64) -> Result<(BytesAndNodes, BytesAndNodes), Error> {
-        let project_id = ProjectId::new(project_id).ok_or(FxfsError::OutOfRange)?;
+    async fn project_info(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Option<QuotaInfoResponse>, Error> {
         let (limit, usage) = self.store().project_info(project_id).await?;
-        // At least one of them needs to be around to return anything.
-        ensure!(limit.is_some() || usage.is_some(), FxfsError::NotFound);
-        Ok((
-            limit.map_or(BytesAndNodes { bytes: u64::MAX, nodes: u64::MAX }, |v| BytesAndNodes {
-                bytes: v.0,
-                nodes: v.1,
-            }),
-            usage.map_or(BytesAndNodes { bytes: 0, nodes: 0 }, |v| BytesAndNodes {
-                bytes: v.0,
-                nodes: v.1,
-            }),
-        ))
+        if limit.is_none() && usage.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(QuotaInfoResponse {
+            limit: limit.map(|(bytes, nodes)| BytesAndNodes { bytes, nodes }),
+            usage: usage.map(|(bytes, nodes)| BytesAndNodes { bytes, nodes }),
+            ..Default::default()
+        }))
     }
 }
 
@@ -1554,7 +1601,7 @@ mod tests {
     use crate::fuchsia::volume::{FxVolume, MemoryPressureConfig, MemoryPressureLevelConfig};
     use crate::fuchsia::volumes_directory::VolumesDirectory;
     use fidl_fuchsia_fs_startup::CreateOptions;
-    use fidl_fuchsia_fxfs::{BytesAndNodes, ProjectIdMarker};
+    use fidl_fuchsia_fxfs::{BytesAndNodes, QuotaId, QuotaMarker, QuotaType};
     use fidl_fuchsia_io as fio;
     use fs_inspect::FsInspectVolume;
     use fuchsia_async::{self as fasync, TimeoutExt as _, unblock};
@@ -2185,40 +2232,49 @@ mod tests {
                 .serve_volume(&volume_and_root, dir_server_end, false)
                 .expect("serve_volume failed");
 
-            let project_proxy =
-                connect_to_protocol_at_dir_svc::<ProjectIdMarker>(&volume_dir_proxy)
-                    .expect("Unable to connect to project id service");
+            let quota_proxy = connect_to_protocol_at_dir_svc::<QuotaMarker>(&volume_dir_proxy)
+                .expect("Unable to connect to quota service");
 
-            project_proxy
-                .set_limit(0, BYTES_LIMIT_1, NODES_LIMIT_1)
+            quota_proxy
+                .set_limit(&QuotaId::Project(0), BYTES_LIMIT_1, NODES_LIMIT_1)
                 .await
                 .unwrap()
                 .expect_err("Should not set limits for project id 0");
 
             assert_eq!(
-                project_proxy.clear(0).await.unwrap().expect_err("Should not clear project id 0"),
+                quota_proxy
+                    .clear(&QuotaId::Project(0))
+                    .await
+                    .unwrap()
+                    .expect_err("Should not clear project id 0"),
                 Status::OUT_OF_RANGE.into_raw()
             );
 
             assert_eq!(
-                project_proxy
-                    .info(0)
+                quota_proxy
+                    .info(&QuotaId::Project(0))
                     .await
                     .unwrap()
                     .expect_err("Should not get info for project id 0"),
                 Status::OUT_OF_RANGE.into_raw()
             );
 
-            project_proxy
-                .set_limit(PROJECT_ID, BYTES_LIMIT_1, NODES_LIMIT_1)
+            quota_proxy
+                .set_limit(&QuotaId::Project(PROJECT_ID), BYTES_LIMIT_1, NODES_LIMIT_1)
                 .await
                 .unwrap()
                 .expect("To set limits");
             {
-                let BytesAndNodes { bytes, nodes } =
-                    project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").0;
-                assert_eq!(bytes, BYTES_LIMIT_1);
-                assert_eq!(nodes, NODES_LIMIT_1);
+                let info = quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect("Fetching project info");
+                assert_eq!(
+                    info.limit,
+                    Some(BytesAndNodes { bytes: BYTES_LIMIT_1, nodes: NODES_LIMIT_1 })
+                );
+                assert_eq!(info.usage, None);
             }
 
             let file_proxy = {
@@ -2249,32 +2305,37 @@ mod tests {
                 file_proxy.get_attributes(fio::NodeAttributesQuery::ID).await.unwrap().unwrap();
             node_id = immutable_attributes.id.unwrap();
 
-            project_proxy
-                .set_for_node(node_id, 0)
+            quota_proxy
+                .set_project_for_node(node_id, 0)
                 .await
                 .unwrap()
                 .expect_err("Should not set 0 project id");
 
-            project_proxy
-                .set_for_node(node_id, PROJECT_ID)
+            quota_proxy
+                .set_project_for_node(node_id, PROJECT_ID)
                 .await
                 .unwrap()
                 .expect("Setting project on node");
 
-            project_proxy
-                .set_limit(PROJECT_ID, BYTES_LIMIT_2, NODES_LIMIT_2)
+            quota_proxy
+                .set_limit(&QuotaId::Project(PROJECT_ID), BYTES_LIMIT_2, NODES_LIMIT_2)
                 .await
                 .unwrap()
                 .expect("To set limits");
             {
-                let BytesAndNodes { bytes, nodes } =
-                    project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").0;
+                let BytesAndNodes { bytes, nodes } = quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect("Fetching project info")
+                    .limit
+                    .expect("Expected project limit");
                 assert_eq!(bytes, BYTES_LIMIT_2);
                 assert_eq!(nodes, NODES_LIMIT_2);
             }
 
             assert_eq!(
-                project_proxy.get_for_node(node_id).await.unwrap().expect("Checking project"),
+                quota_proxy.get_project_for_node(node_id).await.unwrap().expect("Checking project"),
                 PROJECT_ID
             );
 
@@ -2309,52 +2370,73 @@ mod tests {
                 VOLUME_NAME,
             );
 
-            let project_proxy = {
+            let quota_proxy = {
                 let (volume_dir_proxy, dir_server_end) =
                     fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
                 volumes_directory
                     .serve_volume(&volume_and_root, dir_server_end, false)
                     .expect("serve_volume failed");
 
-                connect_to_protocol_at_dir_svc::<ProjectIdMarker>(&volume_dir_proxy)
-                    .expect("Unable to connect to project id service")
+                connect_to_protocol_at_dir_svc::<QuotaMarker>(&volume_dir_proxy)
+                    .expect("Unable to connect to quota service")
             };
 
             let usage_bytes_and_nodes = {
-                let (
-                    BytesAndNodes { bytes: limit_bytes, nodes: limit_nodes },
-                    usage_bytes_and_nodes,
-                ) = project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info");
-                assert_eq!(limit_bytes, BYTES_LIMIT_2);
-                assert_eq!(limit_nodes, NODES_LIMIT_2);
-                usage_bytes_and_nodes
+                let info = quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect("Fetching project info");
+                assert_eq!(
+                    info.limit,
+                    Some(BytesAndNodes { bytes: BYTES_LIMIT_2, nodes: NODES_LIMIT_2 })
+                );
+                info.usage.expect("Expected project usage")
             };
 
-            // Should be unable to clear the project limit, due to being in use.
-            project_proxy.clear(PROJECT_ID).await.unwrap().expect("To clear limits");
+            // Clear the project limit even while still in use; usage remains visible.
+            quota_proxy
+                .clear(&QuotaId::Project(PROJECT_ID))
+                .await
+                .unwrap()
+                .expect("To clear limits");
+            let info_after_clear = quota_proxy
+                .info(&QuotaId::Project(PROJECT_ID))
+                .await
+                .unwrap()
+                .expect("Fetching project info after clearing limit");
+            assert_eq!(info_after_clear.limit, None);
+            assert_eq!(info_after_clear.usage, Some(usage_bytes_and_nodes));
 
             assert_eq!(
-                project_proxy.get_for_node(node_id).await.unwrap().expect("Checking project"),
+                quota_proxy.get_project_for_node(node_id).await.unwrap().expect("Checking project"),
                 PROJECT_ID
             );
-            project_proxy
-                .set_for_node(node_id, PROJECT_ID2)
+            quota_proxy
+                .set_project_for_node(node_id, PROJECT_ID2)
                 .await
                 .unwrap()
                 .expect("Changing project");
             assert_eq!(
-                project_proxy.get_for_node(node_id).await.unwrap().expect("Checking project"),
+                quota_proxy.get_project_for_node(node_id).await.unwrap().expect("Checking project"),
                 PROJECT_ID2
             );
 
             assert_eq!(
-                project_proxy.info(PROJECT_ID).await.unwrap().expect_err("Expect missing limits"),
+                quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect_err("Expect missing limits"),
                 Status::NOT_FOUND.into_raw()
             );
-            assert_eq!(
-                project_proxy.info(PROJECT_ID2).await.unwrap().expect("Fetching project info").1,
-                usage_bytes_and_nodes
-            );
+            let info2 = quota_proxy
+                .info(&QuotaId::Project(PROJECT_ID2))
+                .await
+                .unwrap()
+                .expect("Fetching project info");
+            assert_eq!(info2.limit, None);
+            assert_eq!(info2.usage, Some(usage_bytes_and_nodes));
 
             std::mem::drop(volume_proxy);
             volumes_directory.terminate().await;
@@ -2387,10 +2469,14 @@ mod tests {
         volumes_directory
             .serve_volume(&volume_and_root, dir_server_end, false)
             .expect("serve_volume failed");
-        let project_proxy = connect_to_protocol_at_dir_svc::<ProjectIdMarker>(&volume_dir_proxy)
-            .expect("Unable to connect to project id service");
+        let quota_proxy = connect_to_protocol_at_dir_svc::<QuotaMarker>(&volume_dir_proxy)
+            .expect("Unable to connect to quota service");
         assert_eq!(
-            project_proxy.info(PROJECT_ID).await.unwrap().expect_err("Expect missing limits"),
+            quota_proxy
+                .info(&QuotaId::Project(PROJECT_ID))
+                .await
+                .unwrap()
+                .expect_err("Expect missing limits"),
             Status::NOT_FOUND.into_raw()
         );
         volumes_directory.terminate().await;
@@ -2440,18 +2526,22 @@ mod tests {
                 .serve_volume(&volume_and_root, dir_server_end, false)
                 .expect("serve_volume failed");
 
-            let project_proxy =
-                connect_to_protocol_at_dir_svc::<ProjectIdMarker>(&volume_dir_proxy)
-                    .expect("Unable to connect to project id service");
+            let quota_proxy = connect_to_protocol_at_dir_svc::<QuotaMarker>(&volume_dir_proxy)
+                .expect("Unable to connect to quota service");
 
-            project_proxy
-                .set_limit(PROJECT_ID, BYTES_LIMIT, NODES_LIMIT)
+            quota_proxy
+                .set_limit(&QuotaId::Project(PROJECT_ID), BYTES_LIMIT, NODES_LIMIT)
                 .await
                 .unwrap()
                 .expect("To set limits");
             {
-                let BytesAndNodes { bytes, nodes } =
-                    project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").0;
+                let BytesAndNodes { bytes, nodes } = quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect("Fetching project info")
+                    .limit
+                    .expect("Expected project limit");
                 assert_eq!(bytes, BYTES_LIMIT);
                 assert_eq!(nodes, NODES_LIMIT);
             }
@@ -2489,10 +2579,12 @@ mod tests {
             file_proxy.sync().await.expect("FIDL call failed").expect("Sync failed.");
 
             {
-                let BytesAndNodes { bytes, nodes } =
-                    project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").1;
-                assert_eq!(bytes, 0);
-                assert_eq!(nodes, 0);
+                let info = quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect("Fetching project info");
+                assert_eq!(info.usage, None);
             }
 
             let (_, immutable_attributes) =
@@ -2500,15 +2592,20 @@ mod tests {
             let node_id = immutable_attributes.id.unwrap();
 
             first_object_id = node_id;
-            project_proxy
-                .set_for_node(node_id, PROJECT_ID)
+            quota_proxy
+                .set_project_for_node(node_id, PROJECT_ID)
                 .await
                 .unwrap()
                 .expect("Setting project on node");
 
             bytes_usage = {
-                let BytesAndNodes { bytes, nodes } =
-                    project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").1;
+                let BytesAndNodes { bytes, nodes } = quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect("Fetching project info")
+                    .usage
+                    .expect("Expected project usage");
                 assert!(bytes > 0);
                 assert_eq!(nodes, 1);
                 bytes
@@ -2526,8 +2623,13 @@ mod tests {
             );
             file_proxy.sync().await.expect("FIDL call failed").expect("Sync failed.");
             bytes_usage = {
-                let BytesAndNodes { bytes, nodes } =
-                    project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").1;
+                let BytesAndNodes { bytes, nodes } = quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect("Fetching project info")
+                    .usage
+                    .expect("Expected project usage");
                 assert!(bytes > bytes_usage);
                 assert_eq!(nodes, 1);
                 bytes
@@ -2561,7 +2663,7 @@ mod tests {
                 .await
                 .expect("mount unencrypted volume failed");
 
-            let (root_proxy, project_proxy) = {
+            let (root_proxy, quota_proxy) = {
                 let (volume_dir_proxy, dir_server_end) =
                     fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
                 volumes_directory
@@ -2578,23 +2680,28 @@ mod tests {
                         root_server_end.into_channel(),
                     )
                     .expect("Failed to open volume root");
-                let project_proxy = {
-                    connect_to_protocol_at_dir_svc::<ProjectIdMarker>(&volume_dir_proxy)
-                        .expect("Unable to connect to project id service")
+                let quota_proxy = {
+                    connect_to_protocol_at_dir_svc::<QuotaMarker>(&volume_dir_proxy)
+                        .expect("Unable to connect to quota service")
                 };
-                (root_proxy, project_proxy)
+                (root_proxy, quota_proxy)
             };
 
             {
-                let BytesAndNodes { bytes, nodes } =
-                    project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").1;
+                let BytesAndNodes { bytes, nodes } = quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect("Fetching project info")
+                    .usage
+                    .expect("Expected project usage");
                 assert_eq!(bytes, bytes_usage);
                 assert_eq!(nodes, 1);
             }
 
             assert_eq!(
-                project_proxy
-                    .get_for_node(first_object_id)
+                quota_proxy
+                    .get_project_for_node(first_object_id)
                     .await
                     .unwrap()
                     .expect("Checking project"),
@@ -2608,10 +2715,12 @@ mod tests {
             filesystem.graveyard().flush().await;
 
             {
-                let BytesAndNodes { bytes, nodes } =
-                    project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").1;
-                assert_eq!(bytes, 0);
-                assert_eq!(nodes, 0);
+                let info = quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect("Fetching project info");
+                assert_eq!(info.usage, None);
             }
 
             let file_proxy = open_file_checked(
@@ -2626,15 +2735,20 @@ mod tests {
                 file_proxy.get_attributes(fio::NodeAttributesQuery::ID).await.unwrap().unwrap();
             let node_id = immutable_attributes.id.unwrap();
 
-            project_proxy
-                .set_for_node(node_id, PROJECT_ID)
+            quota_proxy
+                .set_project_for_node(node_id, PROJECT_ID)
                 .await
                 .unwrap()
                 .expect("Applying project");
 
             bytes_usage = {
-                let BytesAndNodes { bytes, nodes } =
-                    project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").1;
+                let BytesAndNodes { bytes, nodes } = quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect("Fetching project info")
+                    .usage
+                    .expect("Expected project usage");
                 // Empty file should have less space than the non-empty file from above.
                 assert!(bytes < bytes_usage);
                 assert_eq!(nodes, 1);
@@ -2652,8 +2766,13 @@ mod tests {
             );
             file_proxy.sync().await.expect("FIDL call failed").expect("Sync failed.");
             bytes_usage = {
-                let BytesAndNodes { bytes, nodes } =
-                    project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").1;
+                let BytesAndNodes { bytes, nodes } = quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect("Fetching project info")
+                    .usage
+                    .expect("Expected project usage");
                 assert!(bytes > bytes_usage);
                 assert_eq!(nodes, 1);
                 bytes
@@ -2663,23 +2782,30 @@ mod tests {
             file_proxy.resize(0).await.expect("FIDL call failed").expect("Resize file");
             file_proxy.sync().await.expect("FIDL call failed").expect("Sync failed.");
             {
-                let BytesAndNodes { bytes, nodes } =
-                    project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").1;
+                let BytesAndNodes { bytes, nodes } = quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect("Fetching project info")
+                    .usage
+                    .expect("Expected project usage");
                 assert!(bytes < bytes_usage);
                 assert_eq!(nodes, 1);
             };
 
             // Dropping node from project. Usage should go to zero.
-            project_proxy
-                .clear_for_node(node_id)
+            quota_proxy
+                .clear_project_for_node(node_id)
                 .await
                 .expect("FIDL call failed")
                 .expect("Clear failed.");
             {
-                let BytesAndNodes { bytes, nodes } =
-                    project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").1;
-                assert_eq!(bytes, 0);
-                assert_eq!(nodes, 0);
+                let info = quota_proxy
+                    .info(&QuotaId::Project(PROJECT_ID))
+                    .await
+                    .unwrap()
+                    .expect("Fetching project info");
+                assert_eq!(info.usage, None);
             };
 
             volumes_directory.terminate().await;
@@ -2738,12 +2864,11 @@ mod tests {
                 .serve_volume(&volume_and_root, dir_server_end, false)
                 .expect("serve_volume failed");
 
-            let project_proxy =
-                connect_to_protocol_at_dir_svc::<ProjectIdMarker>(&volume_dir_proxy)
-                    .expect("Unable to connect to project id service");
+            let quota_proxy = connect_to_protocol_at_dir_svc::<QuotaMarker>(&volume_dir_proxy)
+                .expect("Unable to connect to quota service");
 
-            project_proxy
-                .set_limit(PROJECT_ID, BYTES_LIMIT, NODES_LIMIT)
+            quota_proxy
+                .set_limit(&QuotaId::Project(PROJECT_ID), BYTES_LIMIT, NODES_LIMIT)
                 .await
                 .unwrap()
                 .expect("To set limits");
@@ -2776,8 +2901,8 @@ mod tests {
                     dir_proxy.get_attributes(fio::NodeAttributesQuery::ID).await.unwrap().unwrap();
                 let node_id = immutable_attributes.id.unwrap();
 
-                project_proxy
-                    .set_for_node(node_id, PROJECT_ID)
+                quota_proxy
+                    .set_project_for_node(node_id, PROJECT_ID)
                     .await
                     .unwrap()
                     .expect("Setting project on node");
@@ -2802,8 +2927,8 @@ mod tests {
                 let node_id = immutable_attributes.id.unwrap();
 
                 assert_eq!(
-                    project_proxy
-                        .get_for_node(node_id)
+                    quota_proxy
+                        .get_project_for_node(node_id)
                         .await
                         .unwrap()
                         .expect("Setting project on node"),
@@ -2824,8 +2949,8 @@ mod tests {
                 let node_id = immutable_attributes.id.unwrap();
 
                 assert_eq!(
-                    project_proxy
-                        .get_for_node(node_id)
+                    quota_proxy
+                        .get_project_for_node(node_id)
                         .await
                         .unwrap()
                         .expect("Setting project on node"),
@@ -2852,8 +2977,8 @@ mod tests {
                     .unwrap();
                 let node_id: u64 = immutable_attributes.id.unwrap();
                 assert_eq!(
-                    project_proxy
-                        .get_for_node(node_id)
+                    quota_proxy
+                        .get_project_for_node(node_id)
                         .await
                         .unwrap()
                         .expect("Setting project on node"),
@@ -2861,16 +2986,26 @@ mod tests {
                 );
             }
 
-            let BytesAndNodes { nodes, .. } =
-                project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").1;
+            let BytesAndNodes { nodes, .. } = quota_proxy
+                .info(&QuotaId::Project(PROJECT_ID))
+                .await
+                .unwrap()
+                .expect("Fetching project info")
+                .usage
+                .expect("Expected project usage");
             assert_eq!(nodes, 4);
 
             // Closing the unnamed temporary file queues it to be reaped in the graveyard; flush
             // the graveyard before unmounting so we verify project usage and fsck after reaping.
             file::close(tmpfile_proxy).await.expect("close tmpfile failed");
             filesystem.graveyard().flush().await;
-            let BytesAndNodes { nodes, .. } =
-                project_proxy.info(PROJECT_ID).await.unwrap().expect("Fetching project info").1;
+            let BytesAndNodes { nodes, .. } = quota_proxy
+                .info(&QuotaId::Project(PROJECT_ID))
+                .await
+                .unwrap()
+                .expect("Fetching project info")
+                .usage
+                .expect("Expected project usage");
             assert_eq!(nodes, 3);
 
             volumes_directory.terminate().await;
@@ -2924,19 +3059,22 @@ mod tests {
             volumes_directory
                 .serve_volume(&volume_and_root, dir_server_end, false)
                 .expect("serve_volume failed");
-            let project_proxy =
-                connect_to_protocol_at_dir_svc::<ProjectIdMarker>(&volume_dir_proxy)
-                    .expect("Unable to connect to project id service");
+            let quota_proxy = connect_to_protocol_at_dir_svc::<QuotaMarker>(&volume_dir_proxy)
+                .expect("Unable to connect to quota service");
             // This is just to ensure that the small numbers below can be used for this test.
-            assert!(FxVolume::MAX_PROJECT_ENTRIES >= 4);
-            // Create a bunch of proxies. 3 more than the limit to ensure pagination.
-            let num_entries = u64::try_from(FxVolume::MAX_PROJECT_ENTRIES + 3).unwrap();
+            assert!(FxVolume::MAX_QUOTA_ENTRIES >= 4);
+            // Create a bunch of entries. 3 more than the limit to ensure pagination.
+            let num_entries = u64::try_from(FxVolume::MAX_QUOTA_ENTRIES + 3).unwrap();
             for project_id in 1..=num_entries {
-                project_proxy.set_limit(project_id, 1, 1).await.unwrap().expect("To set limits");
+                quota_proxy
+                    .set_limit(&QuotaId::Project(project_id), 1, 1)
+                    .await
+                    .unwrap()
+                    .expect("To set limits");
             }
 
             // Add one usage entry to be interspersed with the limit entries. Verifies that the
-            // iterator will progress passed it with no effect.
+            // iterator will progress past it with no effect.
             let file_proxy = {
                 let (root_proxy, root_server_end) =
                     fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
@@ -2960,32 +3098,36 @@ mod tests {
             let (_, immutable_attributes) =
                 file_proxy.get_attributes(fio::NodeAttributesQuery::ID).await.unwrap().unwrap();
             let node_id = immutable_attributes.id.unwrap();
-            project_proxy
-                .set_for_node(node_id, NON_ZERO_PROJECT_ID)
+            quota_proxy
+                .set_project_for_node(node_id, NON_ZERO_PROJECT_ID)
                 .await
                 .unwrap()
                 .expect("Setting project on node");
             {
-                let BytesAndNodes { nodes, .. } = project_proxy
-                    .info(NON_ZERO_PROJECT_ID)
+                let BytesAndNodes { nodes, .. } = quota_proxy
+                    .info(&QuotaId::Project(NON_ZERO_PROJECT_ID))
                     .await
                     .unwrap()
                     .expect("Fetching project info")
-                    .1;
+                    .usage
+                    .expect("Expected project usage");
                 assert_eq!(nodes, 1);
             }
 
-            // If this `unwrap()` fails, it is likely the MAX_PROJECT_ENTRIES is too large for fidl.
-            let (mut entries, mut next_token) =
-                project_proxy.list(None).await.unwrap().expect("To get project listing");
-            assert_eq!(entries.len(), FxVolume::MAX_PROJECT_ENTRIES);
+            // If this `unwrap()` fails, it is likely the MAX_QUOTA_ENTRIES is too large for fidl.
+            let (mut entries, mut next_token) = quota_proxy
+                .list(QuotaType::Project, None)
+                .await
+                .unwrap()
+                .expect("To get project listing");
+            assert_eq!(entries.len(), FxVolume::MAX_QUOTA_ENTRIES);
             assert!(next_token.is_some());
             assert!(entries.contains(&1));
             assert!(entries.contains(&3));
             assert!(!entries.contains(&num_entries));
             // Page two should have a small set at the end.
-            (entries, next_token) = project_proxy
-                .list(next_token.as_deref())
+            (entries, next_token) = quota_proxy
+                .list(QuotaType::Project, next_token.as_deref())
                 .await
                 .unwrap()
                 .expect("To get project listing");
@@ -2995,17 +3137,20 @@ mod tests {
             assert!(!entries.contains(&1));
             assert!(!entries.contains(&3));
             // Delete a couple and list all again, but one has usage still.
-            project_proxy.clear(1).await.unwrap().expect("Clear project");
-            project_proxy.clear(3).await.unwrap().expect("Clear project");
-            (entries, next_token) =
-                project_proxy.list(None).await.unwrap().expect("To get project listing");
-            assert_eq!(entries.len(), FxVolume::MAX_PROJECT_ENTRIES);
+            quota_proxy.clear(&QuotaId::Project(1)).await.unwrap().expect("Clear project");
+            quota_proxy.clear(&QuotaId::Project(3)).await.unwrap().expect("Clear project");
+            (entries, next_token) = quota_proxy
+                .list(QuotaType::Project, None)
+                .await
+                .unwrap()
+                .expect("To get project listing");
+            assert_eq!(entries.len(), FxVolume::MAX_QUOTA_ENTRIES);
             assert!(next_token.is_some());
             assert!(!entries.contains(&num_entries));
             assert!(!entries.contains(&1));
             assert!(entries.contains(&3));
-            (entries, next_token) = project_proxy
-                .list(next_token.as_deref())
+            (entries, next_token) = quota_proxy
+                .list(QuotaType::Project, next_token.as_deref())
                 .await
                 .unwrap()
                 .expect("To get project listing");
@@ -3013,11 +3158,14 @@ mod tests {
             assert!(next_token.is_none());
             assert!(entries.contains(&num_entries));
             // Delete two more to hit the edge case.
-            project_proxy.clear(2).await.unwrap().expect("Clear project");
-            project_proxy.clear(4).await.unwrap().expect("Clear project");
-            (entries, next_token) =
-                project_proxy.list(None).await.unwrap().expect("To get project listing");
-            assert_eq!(entries.len(), FxVolume::MAX_PROJECT_ENTRIES);
+            quota_proxy.clear(&QuotaId::Project(2)).await.unwrap().expect("Clear project");
+            quota_proxy.clear(&QuotaId::Project(4)).await.unwrap().expect("Clear project");
+            (entries, next_token) = quota_proxy
+                .list(QuotaType::Project, None)
+                .await
+                .unwrap()
+                .expect("To get project listing");
+            assert_eq!(entries.len(), FxVolume::MAX_QUOTA_ENTRIES);
             assert!(next_token.is_none());
             assert!(entries.contains(&num_entries));
             volumes_directory.terminate().await;
@@ -3029,6 +3177,60 @@ mod tests {
         let filesystem = FxFilesystem::open(device as DeviceHolder).await.unwrap();
         fsck(filesystem.clone()).await.expect("Fsck");
         fsck_volume(filesystem.as_ref(), volume_store_id, None).await.expect("Fsck volume");
+        filesystem.close().await.expect("close filesystem failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_quota_unsupported_skeletons() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, 512));
+        let filesystem = FxFilesystem::new_empty(device).await.unwrap();
+        let page_fault_counter =
+            Arc::new(PageFaultCounter::new().expect("Failed to create PageFaultCounter"));
+        let volumes_directory = VolumesDirectory::new(
+            root_volume(filesystem.clone()).await.unwrap(),
+            Weak::new(),
+            None,
+            page_fault_counter,
+            MemoryPressureConfig::default(),
+        )
+        .await
+        .unwrap();
+        let volume_and_root = volumes_directory
+            .create_and_mount_volume("A", None, false, CreateOptions::default())
+            .await
+            .expect("create volume failed");
+
+        let (volume_dir_proxy, dir_server_end) =
+            fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+        volumes_directory
+            .serve_volume(&volume_and_root, dir_server_end, false)
+            .expect("serve_volume failed");
+        let quota_proxy = connect_to_protocol_at_dir_svc::<QuotaMarker>(&volume_dir_proxy)
+            .expect("Unable to connect to quota service");
+
+        for id in [QuotaId::User(1000), QuotaId::Group(1000)] {
+            assert_eq!(
+                quota_proxy.set_limit(&id, 1024, 10).await.unwrap().unwrap_err(),
+                Status::NOT_SUPPORTED.into_raw()
+            );
+            assert_eq!(
+                quota_proxy.clear(&id).await.unwrap().unwrap_err(),
+                Status::NOT_SUPPORTED.into_raw()
+            );
+            assert_eq!(
+                quota_proxy.info(&id).await.unwrap().unwrap_err(),
+                Status::NOT_SUPPORTED.into_raw()
+            );
+        }
+
+        for quota_type in [QuotaType::User, QuotaType::Group] {
+            assert_eq!(
+                quota_proxy.list(quota_type, None).await.unwrap().unwrap_err(),
+                Status::NOT_SUPPORTED.into_raw()
+            );
+        }
+
+        volumes_directory.terminate().await;
         filesystem.close().await.expect("close filesystem failed");
     }
 

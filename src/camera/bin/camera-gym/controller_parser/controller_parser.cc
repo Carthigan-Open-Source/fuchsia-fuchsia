@@ -209,9 +209,8 @@ fpromise::result<CaptureFrameCommand> ControllerParser::ParseCaptureFrameCommand
 // TODO(?????) - Should we tolerate the case where more than enough args are present?
 fpromise::result<camera::ControllerParser::ValuesArray> ControllerParser::ParseValues(
     const std::string& args, const char* types) {
-  char buffer[args.size() + 1];
-  strcpy(buffer, args.c_str());
-  char* start_ptr = buffer;
+  std::string buffer = args;
+  char* start_ptr = buffer.data();
   char* private_ptr;
 
   // This implementation prioritizes ',' as a separator character first.

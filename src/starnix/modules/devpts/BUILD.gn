@@ -65,8 +65,10 @@ rustc_test("starnix_modules_devpts_lib_test") {
            "//src/starnix/lib/starnix_uapi",
          ] +
          [
+           "//sdk/rust/zx",
            "//src/lib/fuchsia",
            "//src/starnix/lib/fs_args",
+           "//src/starnix/lib/selinux/testdata:selinux_test_policies",
            "//third_party/rust_crates:zerocopy",
          ]
   exclude_toolchain_tags = [

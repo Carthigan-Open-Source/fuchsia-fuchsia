@@ -7,8 +7,7 @@ use crate::task::{EventHandler, Pid, WaitCanceler, WaitQueue, Waiter};
 use crate::vfs::buffers::{InputBuffer, InputBufferExt as _, OutputBuffer};
 use crate::vfs::{DirEntryHandle, FsString};
 use derivative::Derivative;
-pub use line_discipline::TerminalSide;
-use line_discipline::{LineDiscipline, PendingSignals};
+use line_discipline::{LineDiscipline, PendingSignals, TerminalSide};
 use macro_rules_attribute::apply;
 use starnix_sync::{DeviceTerminalsLock, LockDepMutex, LockDepRwLock, PtsIdsSetLock};
 use starnix_uapi::auth::FsCred;
@@ -142,19 +141,36 @@ impl Terminal {
 
     /// `close` implementation of the main side of the terminal.
     pub fn main_close(&self) {
-        self.write().main_close();
+        let controlling_session = {
+            let mut terminal_state = self.write();
+            if !terminal_state.line_discipline.main_close() {
+                return;
+            }
+            terminal_state.controlling_session.take()
+        };
         if let Some(_fs) = self.dev_pts_root.node.try_fs() {
-            // Remove the entry from the devpts root while keeping `fs` alive across dcache
-            // eviction, leaving any single-file bind mounts attached until the devpts mount is
-            // detached (matching Linux).
+            // Remove the entry once the last main reference closes, before disassociating the
+            // controlling session or waking waiters so woken processes cannot observe the cached
+            // replica, while leaving any single-file bind mounts attached until the devpts mount
+            // is detached (matching Linux). Holding `_fs` alive prevents a concurrent unmount/drop
+            // from racing with dcache eviction, and closure is permanent because `try_main_open`
+            // rejects reopening after close.
             let id = FsString::from(self.id.to_string());
             self.dev_pts_root.remove_child(id.as_ref(), None);
         }
+        // Disassociate the controlling session before waking waiters so a woken session leader
+        // does not observe a stale controlling terminal (for example, `TIOCSCTTY` returning
+        // `EPERM`).
+        if let Some(controlling_session) = controlling_session {
+            controlling_session.disassociate(self);
+        }
+        self.read().notify_waiters();
     }
 
-    /// Called when a new reference to the main side of this terminal is made.
-    pub fn main_open(&self) {
-        self.write().main_open();
+    /// Opens a new reference to the main side of this terminal unless the last main reference has
+    /// already closed, in which case it returns `ENXIO`.
+    pub fn try_main_open(&self) -> Result<(), Errno> {
+        self.write().try_main_open()
     }
 
     /// `wait_async` implementation of the main side of the terminal.
@@ -189,9 +205,10 @@ impl Terminal {
         self.write().replica_close();
     }
 
-    /// Called when a new reference to the replica side of this terminal is made.
-    pub fn replica_open(&self) {
-        self.write().replica_open();
+    /// Opens a new reference to the replica side unless the main side has already closed
+    /// (returning `ENXIO`) or the replica is locked (returning `EIO`).
+    pub fn try_replica_open(&self) -> Result<(), Errno> {
+        self.write().try_replica_open()
     }
 
     /// `wait_async` implementation of the replica side of the terminal.
@@ -221,23 +238,10 @@ impl Terminal {
         self.write().replica_write(data)
     }
 
-    /// Disassociates the controlling session from the terminal.
-    ///
-    /// Clears the controlling session, clears `controlling_terminal` on all member
-    /// thread groups in the session, and sends SIGHUP and SIGCONT to the foreground
-    /// process group outside of any terminal locks.
-    pub fn disassociate_controlling_session(&self) {
-        self.disassociate_controlling_session_if(None, None);
-    }
-
     /// Disassociates the controlling session from the terminal if `expected_session` matches
     /// (or is `None`), clearing matching member `controlling_terminal` references and sending
     /// `SIGHUP` and `SIGCONT` to the foreground process group outside of any terminal locks.
-    pub fn disassociate_controlling_session_if(
-        &self,
-        expected_session: Option<&Pid>,
-        side: Option<TerminalSide>,
-    ) {
+    pub fn disassociate_controlling_session_if(&self, expected_session: Option<&Pid>) {
         let controlling_session = {
             let mut terminal_state = self.write();
             if expected_session.is_none_or(|sid| terminal_state.controlling_session() == Some(sid))
@@ -248,7 +252,7 @@ impl Terminal {
             }
         };
         if let Some(controlling_session) = controlling_session {
-            controlling_session.disassociate(self, side);
+            controlling_session.disassociate(self);
         }
     }
 
@@ -336,15 +340,9 @@ impl TerminalMutableState<Base = Terminal> {
         Ok(())
     }
 
-    /// `close` implementation of the main side of the terminal.
-    pub fn main_close(&mut self) {
-        self.line_discipline.main_close();
-        self.notify_waiters();
-    }
-
-    /// Called when a new reference to the main side of this terminal is made.
-    pub fn main_open(&mut self) {
-        self.line_discipline.main_open();
+    /// Opens a new reference to the main side of this terminal unless already closed.
+    fn try_main_open(&mut self) -> Result<(), Errno> {
+        if self.line_discipline.try_main_open() { Ok(()) } else { error!(ENXIO) }
     }
 
     pub fn is_main_closed(&self) -> bool {
@@ -385,14 +383,22 @@ impl TerminalMutableState<Base = Terminal> {
     }
 
     /// `close` implementation of the replica side of the terminal.
-    pub fn replica_close(&mut self) {
+    fn replica_close(&mut self) {
         self.line_discipline.replica_close();
         self.notify_waiters();
     }
 
-    /// Called when a new reference to the replica side of this terminal is made.
-    pub fn replica_open(&mut self) {
+    /// Opens a new reference to the replica side unless the main side has already closed
+    /// (returning `ENXIO`) or the replica is locked (returning `EIO`).
+    fn try_replica_open(&mut self) -> Result<(), Errno> {
+        if self.line_discipline.is_main_closed() {
+            return error!(ENXIO);
+        }
+        if self.line_discipline.locked {
+            return error!(EIO);
+        }
         self.line_discipline.replica_open();
+        Ok(())
     }
 
     /// `wait_async` implementation of the replica side of the terminal.
@@ -433,7 +439,7 @@ impl TerminalMutableState<Base = Terminal> {
     }
 
     /// Notify any waiters if the state of the terminal changes.
-    fn notify_waiters(&mut self) {
+    fn notify_waiters(&self) {
         let main_events = self.line_discipline.main_query_events();
         if main_events.bits() != 0 {
             self.main_wait_queue.notify_fd_events(main_events);
@@ -456,17 +462,15 @@ impl Drop for Terminal {
 pub struct ControllingTerminal {
     /// The controlling terminal.
     pub terminal: Arc<Terminal>,
-    /// The side of the terminal associated with the session.
-    pub side: TerminalSide,
 }
 
 impl ControllingTerminal {
-    pub fn new(terminal: &Terminal, side: TerminalSide) -> Self {
-        Self { terminal: terminal.to_owned(), side }
+    pub fn new(terminal: &Terminal) -> Self {
+        Self { terminal: terminal.to_owned() }
     }
 
-    pub fn matches(&self, terminal: &Terminal, side: TerminalSide) -> bool {
-        std::ptr::eq(terminal, Arc::as_ptr(&self.terminal)) && side == self.side
+    pub fn matches(&self, terminal: &Terminal) -> bool {
+        std::ptr::eq(terminal, Arc::as_ptr(&self.terminal))
     }
 }
 
@@ -499,8 +503,8 @@ impl ControllingSession {
 
     /// Clears matching member `controlling_terminal` references and sends `SIGHUP` and `SIGCONT`
     /// to the foreground process group after this session has been detached from `terminal`.
-    pub fn disassociate(self, terminal: &Terminal, side: Option<TerminalSide>) {
-        self.session.clear_controlling_terminal(Some((terminal, side)));
+    pub fn disassociate(self, terminal: &Terminal) {
+        self.session.clear_controlling_terminal(terminal);
         self.foreground_process_group.send_signals_to_pgid(&[SIGHUP, SIGCONT]);
     }
 }

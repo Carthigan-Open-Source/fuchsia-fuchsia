@@ -10,6 +10,8 @@ import json
 import math
 import os
 import pathlib
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -648,12 +650,13 @@ class TestExecution(_ExecutionTestCase):
                 "--max-severity-logs=INFO",
                 "--min-severity-logs=TRACE",
                 "--max-concurrent-test-case-runs=3",
-                "--test-case-filter=Case*",
+                "--test-case-filters=Case*",
                 "--run-disabled-cases",
                 "--show-full-moniker-in-logs",
                 "--break-on-failure",
                 "--target-test-args=--some_extra_arg",
                 "--timeout=300",
+                "--strict",
             ),
         )
         env = test.environment()
@@ -715,6 +718,94 @@ class TestExecution(_ExecutionTestCase):
                 "--strict",
             ),
         )
+
+    async def test_test_pilot_accepts_pure_device_args(self) -> None:
+        """The real test-pilot accepts all flags for a pure device test."""
+        test_data = pathlib.Path(__file__).absolute().parent / "test_data"
+        test, _flags = _make_test_execution(
+            _make_test_entry(
+                os_name="linux",
+                package_url=_FOO_URL,
+                path="bin/test_component_wrapper.sh",
+                parallel=3,
+                execution_entry=_make_component_execution_entry(),
+            ),
+            (
+                "--test-filter",
+                "CaseA*",
+                "--test-filter=-CaseA.Skip",
+                "--also-run-disabled-tests",
+                "--show-full-moniker-in-logs",
+                "--break-on-failure",
+                "--",
+                "--some_extra_arg",
+            ),
+            exec_env=_make_exec_env(usb_socket_path="/tmp/ffx_usb.sock"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "out"
+            # Stands in for the config that the test's package provides.
+            package_config = pathlib.Path(tmp) / "package_config.json"
+            package_config.write_text(
+                json.dumps(
+                    {
+                        "output_directory": str(out_dir),
+                        "host_test_binary": shutil.which("true"),
+                    }
+                )
+            )
+            command = [
+                str(test_data / "test-pilot"),
+                f"--schema={test_data / 'test_config_schema.json5'}",
+                f"--include={package_config}",
+                *test.command_line()[1:],
+            ]
+            for debug in (False, True):
+                result = subprocess.run(
+                    command + ["--debug"] * debug,
+                    capture_output=True,
+                    text=True,
+                    # Without this test's own TEST_OUTPUT_SUMMARY_PATH.
+                    env={"PATH": os.environ["PATH"]},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                # Only the output of the test itself, which prints nothing.
+                self.assertEqual(result.stdout, "")
+                self.assertEqual("Valid args received" in result.stderr, debug)
+            config = json.loads((out_dir / "test_config.json").read_text())
+
+        self.assertEqual(config["test_case_filters"], ["CaseA*", "-CaseA.Skip"])
+
+    def test_test_execution_pure_device_test_min_severity_override(
+        self,
+    ) -> None:
+        """Verify that --min-severity-logs overrides the package config."""
+        entry = _make_test_entry(
+            os_name="linux",
+            package_url=_FOO_URL,
+            path="bin/test_component_wrapper.sh",
+            execution_entry=_make_component_execution_entry(
+                min_severity_logs="DEBUG"
+            ),
+        )
+        for cli_args, expected_flag in (
+            (("--min-severity-logs", "WARN"), "--min-severity-logs=WARN"),
+            (
+                ("--min-severity-logs", "core/foo#ERROR"),
+                "--min-severity-logs=core/foo#ERROR",
+            ),
+            (
+                ("--min-severity-logs", "core/foo#ERROR", "core/bar#WARN"),
+                "--min-severity-logs=core/foo#ERROR,core/bar#WARN",
+            ),
+        ):
+            with self.subTest(cli_args=cli_args):
+                test, _flags = _make_test_execution(entry, cli_args)
+                cmd = test.command_line()
+                self.assertIn(expected_flag, cmd)
+                self.assertEqual(cmd[-1], "--strict")
+                self.assertEqual(cmd.count("--strict"), 1)
 
     @parameterized.expand(
         (

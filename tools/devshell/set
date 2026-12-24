@@ -131,8 +131,6 @@
 ##                         "main" assembly for the product will be assumed.
 ##   --main-pb             Build label for the main product bundle to work with.
 ##                         Useful for multi-product builds.
-##   --resultstore         Enable ResultStore uploading locally for the newly set up
-##                         build directory.
 ##   --no-change-env       Configure the build graph without modifying global .fx-build-dir
 ##                         or out/default symlinks. Keep environment pristine.
 ##   --prewarm[=true|false] Materialize a pre-warmed build directory via the checkout's
@@ -150,6 +148,9 @@
 ##      product: //products/core.gni
 ##      developer_test_labels: //bundles/tests (all test packages)
 
+# TODO(https://fxbug.dev/597018763): Delete this legacy Go-bootstrapping script
+# once FX_PYTHON_CLI=0 fallback and Go fx-set are retired (replaced by
+# tools/devshell/fx_cli/fx_builtins/set_cmd.py).
 # shellcheck source=/dev/null
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"/lib/vars.sh || exit $?
 
@@ -245,20 +246,29 @@ function main {
   fx-standard-switches "$@"
 
   # Check if the --dev flag is set. If it is, then we'll always build fx-set
-  # from source. Also intercept --resultstore to enable it on success.
+  # from source. Also explicitly reject the removed --resultstore flag before
+  # `--` since Go fx-set discards pflag errors.
   local dev=false
-  local enable_resultstore=false
+  local parse_flags=true
   for arg; do
     shift
-    if [ "$arg" = --dev ]; then
-      dev=true
-      continue
+    if $parse_flags; then
+      case "$arg" in
+        --)
+          parse_flags=false
+          ;;
+        --dev)
+          dev=true
+          continue
+          ;;
+        # TODO(https://fxbug.dev/597018763): Remove this error case after 2027-06-22.
+        --resultstore|--resultstore=*)
+          fx-error "--resultstore is no longer supported by 'fx set'; use 'fx resultstore enable --local' or 'fx build --resultstore' instead."
+          return 1
+          ;;
+      esac
     fi
-    if [ "$arg" = --resultstore ]; then
-      enable_resultstore=true
-      continue
-    fi
-    # Include every arg besides --dev and --resultstore in the args we pass to fx-set.
+    # Include every arg besides --dev in the args we pass to fx-set.
     set -- "$@" "$arg"
   done
 
@@ -349,16 +359,6 @@ function main {
   fi
   "$exe_path" "$@"
   status="$?"
-
-  if [[ "$status" -eq 0 && "$enable_resultstore" = true ]]; then
-    # Re-source vars.sh to update FUCHSIA_BUILD_DIR to the newly set up build dir.
-    source "${FUCHSIA_DIR}/tools/devshell/lib/vars.sh"
-    if [[ -n "${FUCHSIA_BUILD_DIR}" && -d "${FUCHSIA_BUILD_DIR}" ]]; then
-      local -r local_config="${FUCHSIA_BUILD_DIR}/.resultstore"
-      fx-resultstore-write-config "${local_config}" "all"
-      echo "ResultStore uploading has been enabled locally for this build directory: ${FUCHSIA_BUILD_DIR}"
-    fi
-  fi
 
   # Check for RBE requirements if enabled.
   # Could be interactive if credentials need to be refreshed.

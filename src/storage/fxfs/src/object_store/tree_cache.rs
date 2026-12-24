@@ -15,7 +15,6 @@ fn filter(key: &ObjectKey) -> bool {
         // somewhat redundant with a node cache planned to be added after.
         ObjectKeyData::Object => true,
         ObjectKeyData::AllocatedSize => true,
-        ObjectKeyData::ExtendedAttribute { .. } => true,
         ObjectKeyData::Keys => true,
         _ => false,
     }
@@ -68,7 +67,6 @@ impl<'a> ObjectCachePlaceholder<ObjectValue> for Placeholder<'a> {
         let entry_value = match value {
             value @ Some(ObjectValue::Object { .. }) => value.cloned(),
             value @ Some(ObjectValue::AllocatedSize(_)) => value.cloned(),
-            value @ Some(ObjectValue::ExtendedAttribute(_)) => value.cloned(),
             value @ Some(ObjectValue::Keys(_)) => value.cloned(),
             _ => None,
         }
@@ -273,13 +271,13 @@ mod tests {
     async fn test_is_cacheable() {
         let cache = TreeCache::new();
 
-        // Cacheable keys: Object, AllocatedSize, ExtendedAttribute, Keys
+        // Cacheable keys: Object, AllocatedSize, Keys
         assert!(cache.is_cacheable(&ObjectKey::object(1)));
         assert!(cache.is_cacheable(&ObjectKey::allocated_size(1)));
         assert!(cache.is_cacheable(&ObjectKey::keys(1)));
-        assert!(cache.is_cacheable(&ObjectKey::extended_attribute(1, vec![1, 2, 3])));
 
-        // Non-cacheable keys: Extent, Graveyard, etc.
+        // Non-cacheable keys: ExtendedAttribute, Extent, Graveyard, etc.
+        assert!(!cache.is_cacheable(&ObjectKey::extended_attribute(1, vec![1, 2, 3])));
         assert!(!cache.is_cacheable(&ObjectKey::extent(1, AttributeId::TEST_ID, 1..2)));
         assert!(!cache.is_cacheable(&ObjectKey::graveyard_entry(1, 2)));
         assert!(!cache.is_cacheable(&ObjectKey::graveyard_attribute_entry(

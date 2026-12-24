@@ -179,33 +179,33 @@ impl FileOps for BinderConnection {
         _file: &FileObject,
         current_task: &CurrentTask,
     ) -> Result<FdEvents, Errno> {
-        let binder_process = self.proc();
+        let Ok(binder_process) = self.proc() else {
+            return Ok(FdEvents::POLLERR);
+        };
         release_after!(binder_process, current_task.kernel(), {
-            Ok(match &binder_process {
-                Ok(binder_process) => {
-                    let binder_thread =
-                        binder_process.find_or_register_thread(&current_task.task)?;
-                    release_after!(binder_thread, current_task.kernel(), {
-                        let thread_state = binder_thread.lock();
-                        // A `DeferredTransactionComplete` is only read along with the next command,
-                        // so it does not make the binder readable on its own.
-                        if thread_state.command_queue.has_non_deferred_commands() {
-                            return FdEvents::POLLIN | FdEvents::POLLOUT;
-                        } else if !thread_state.transactions.is_empty() {
-                            return FdEvents::POLLOUT;
-                        }
-                        drop(thread_state);
-
-                        let proc_state = binder_process.lock();
-                        if proc_state.has_runnable_commands() {
-                            FdEvents::POLLIN | FdEvents::POLLOUT
-                        } else {
-                            FdEvents::POLLOUT
-                        }
-                    })
+            let Ok(binder_thread) = binder_process.find_or_register_thread(&current_task.task)
+            else {
+                return Ok(FdEvents::POLLERR);
+            };
+            let events = release_after!(binder_thread, current_task.kernel(), {
+                let thread_state = binder_thread.lock();
+                // A `DeferredTransactionComplete` is only read along with the next
+                // command, so it does not make the binder readable on its own.
+                if thread_state.command_queue.has_non_deferred_commands() {
+                    return FdEvents::POLLIN | FdEvents::POLLOUT;
+                } else if !thread_state.transactions.is_empty() {
+                    return FdEvents::POLLOUT;
                 }
-                Err(_) => FdEvents::POLLERR,
-            })
+                drop(thread_state);
+
+                let proc_state = binder_process.lock();
+                if proc_state.has_runnable_commands() {
+                    FdEvents::POLLIN | FdEvents::POLLOUT
+                } else {
+                    FdEvents::POLLOUT
+                }
+            });
+            Ok(events)
         })
     }
 
@@ -222,25 +222,23 @@ impl FileOps for BinderConnection {
         handler: EventHandler,
     ) -> Option<WaitCanceler> {
         log_trace!("binder wait_async");
-        let binder_process = self.proc();
+        let Ok(binder_process) = self.proc() else {
+            return Some(waiter.fake_wait());
+        };
         release_after!(binder_process, current_task.kernel(), {
-            if let Ok(binder_process) = &binder_process {
-                if let Ok(binder_thread) =
-                    binder_process.find_or_register_thread(&current_task.task)
-                {
-                    return release_after!(binder_thread, current_task.kernel(), {
-                        Some(self.device.wait_async(
-                            &binder_process,
-                            &binder_thread,
-                            waiter,
-                            events,
-                            handler,
-                        ))
-                    });
-                }
-            }
-            handler.handle(FdEvents::POLLERR);
-            Some(waiter.fake_wait())
+            let Ok(binder_thread) = binder_process.find_or_register_thread(&current_task.task)
+            else {
+                return Some(waiter.fake_wait());
+            };
+            release_after!(binder_thread, current_task.kernel(), {
+                Some(self.device.wait_async(
+                    &binder_process,
+                    &binder_thread,
+                    waiter,
+                    events,
+                    handler,
+                ))
+            })
         })
     }
 
@@ -957,24 +955,73 @@ impl BinderDriver {
                 )?;
                 return Ok(SUCCESS);
             }
+            uapi::BINDER_VERSION => {
+                // A thread is requesting the version of this binder driver.
+                if user_arg.is_null() {
+                    return error!(EINVAL);
+                }
+                let response =
+                    binder_version { protocol_version: BINDER_CURRENT_PROTOCOL_VERSION as i32 };
+                log_trace!("binder version is {:?}", response);
+                binder_proc
+                    .get_memory_accessor(current_task, remote_memory_accessor)
+                    .write_object(UserRef::new(user_arg), &response)?;
+                return Ok(SUCCESS);
+            }
+            uapi::BINDER_GET_NODE_DEBUG_INFO => {
+                track_stub!(TODO("https://fxbug.dev/322874232"), "binder GET_NODE_DEBUG_INFO");
+                return error!(EOPNOTSUPP);
+            }
+            uapi::BINDER_GET_NODE_INFO_FOR_REF => {
+                let memory_accessor =
+                    binder_proc.get_memory_accessor(current_task, remote_memory_accessor);
+                let user_ref = UserRef::<binder_node_info_for_ref>::new(user_arg);
+                let mut info = memory_accessor.read_object(user_ref)?;
+                // Only `handle` may be non-zero on input.
+                if info.strong_count != 0
+                    || info.weak_count != 0
+                    || info.reserved1 != 0
+                    || info.reserved2 != 0
+                    || info.reserved3 != 0
+                {
+                    return error!(EINVAL);
+                }
+                // Only the registered context manager may query node reference counts.
+                {
+                    let context_manager = self.context_manager.lock();
+                    let is_context_manager = context_manager
+                        .as_ref()
+                        .is_some_and(|cm| WeakRef::ptr_eq(&cm.owner, &binder_proc.weak_self));
+                    if !is_context_manager {
+                        return error!(EPERM);
+                    }
+                }
+                let Handle::Object { index } = Handle::from(info.handle) else {
+                    return error!(EINVAL);
+                };
+                {
+                    let proc_state = binder_proc.lock();
+                    let object = proc_state
+                        .handles
+                        .get_strong_object(index)
+                        .ok_or_else(|| errno!(EINVAL))?;
+                    let object_state = object.lock();
+                    info.strong_count = object_state.strong_count().try_into().unwrap_or(u32::MAX);
+                    // Linux reports only local weak refs (not remote BC_INCREFS), which
+                    // Starnix does not track.
+                    info.weak_count = 0;
+                }
+                memory_accessor.write_object(user_ref, &info)?;
+                return Ok(SUCCESS);
+            }
             _ => {}
         }
+        // Ioctls handled above are non-thread operations permitted cross-process (matching Linux
+        // `rust_binder`). Everything below requires a thread in the owning process and enforces
+        // owning-PID checks via `find_or_register_thread`.
         let binder_thread = binder_proc.find_or_register_thread(&current_task.task)?;
         release_after!(binder_thread, current_task.kernel(), {
             match request {
-                uapi::BINDER_VERSION => {
-                    // A thread is requesting the version of this binder driver.
-                    if user_arg.is_null() {
-                        return error!(EINVAL);
-                    }
-                    let response =
-                        binder_version { protocol_version: BINDER_CURRENT_PROTOCOL_VERSION as i32 };
-                    log_trace!("binder version is {:?}", response);
-                    binder_proc
-                        .get_memory_accessor(current_task, remote_memory_accessor)
-                        .write_object(UserRef::new(user_arg), &response)?;
-                    Ok(SUCCESS)
-                }
                 uapi::BINDER_SET_CONTEXT_MGR | uapi::BINDER_SET_CONTEXT_MGR_EXT => {
                     // A process is registering itself as the context manager.
                     // Match Linux binder_ioctl_set_ctx_mgr: reject if a live manager is
@@ -1186,53 +1233,6 @@ impl BinderDriver {
                     binder_proc
                         .get_memory_accessor(current_task, remote_memory_accessor)
                         .write_object(UserRef::new(user_arg), &ee)?;
-                    Ok(SUCCESS)
-                }
-                uapi::BINDER_GET_NODE_DEBUG_INFO => {
-                    track_stub!(TODO("https://fxbug.dev/322874232"), "binder GET_NODE_DEBUG_INFO");
-                    error!(EOPNOTSUPP)
-                }
-                uapi::BINDER_GET_NODE_INFO_FOR_REF => {
-                    let memory_accessor =
-                        binder_proc.get_memory_accessor(current_task, remote_memory_accessor);
-                    let user_ref = UserRef::<binder_node_info_for_ref>::new(user_arg);
-                    let mut info = memory_accessor.read_object(user_ref)?;
-                    // Only `handle` may be non-zero on input.
-                    if info.strong_count != 0
-                        || info.weak_count != 0
-                        || info.reserved1 != 0
-                        || info.reserved2 != 0
-                        || info.reserved3 != 0
-                    {
-                        return error!(EINVAL);
-                    }
-                    // Only the registered context manager may query node reference counts.
-                    {
-                        let context_manager = self.context_manager.lock();
-                        let is_context_manager = context_manager
-                            .as_ref()
-                            .is_some_and(|cm| WeakRef::ptr_eq(&cm.owner, &binder_proc.weak_self));
-                        if !is_context_manager {
-                            return error!(EPERM);
-                        }
-                    }
-                    let Handle::Object { index } = Handle::from(info.handle) else {
-                        return error!(EINVAL);
-                    };
-                    {
-                        let proc_state = binder_proc.lock();
-                        let object = proc_state
-                            .handles
-                            .get_strong_object(index)
-                            .ok_or_else(|| errno!(EINVAL))?;
-                        let object_state = object.lock();
-                        info.strong_count =
-                            object_state.strong_count().try_into().unwrap_or(u32::MAX);
-                        // Linux reports only local weak refs (not remote BC_INCREFS), which
-                        // Starnix does not track.
-                        info.weak_count = 0;
-                    }
-                    memory_accessor.write_object(user_ref, &info)?;
                     Ok(SUCCESS)
                 }
 
@@ -1450,11 +1450,13 @@ impl BinderDriver {
                     .get_task()
                     .ok_or_else(|| TransactionError::Dead(Some(errno!(EINVAL))))?;
 
+                // Linux maps binder transaction security denials to BR_FAILED_REPLY with -EPERM.
                 security::binder_transaction(
                     context.current_task,
                     &context.binder_proc.creds,
                     &target_proc.creds,
-                )?;
+                )
+                .map_err(|_| TransactionError::Failure(errno!(EPERM)))?;
 
                 let security_context: Option<FsString> =
                     object.flags.contains(BinderObjectFlags::TXN_SECURITY_CTX).then(|| {
@@ -2548,7 +2550,9 @@ impl BinderDriver {
                 return error!(ENOENT);
             };
 
-            security::binder_transfer_file(source.current_task, &target_proc.creds, &(file.0))?;
+            // Linux maps binder file-transfer security denials to -EPERM.
+            security::binder_transfer_file(source.current_task, &target_proc.creds, &(file.0))
+                .map_err(|_| errno!(EPERM))?;
 
             target_files.push(file);
         }
@@ -2613,11 +2617,13 @@ impl BinderDriver {
                     .ok_or_else(|| errno!(EINVAL))?;
                 let translated_object = match serialized_object {
                     SerializedBinderObject::Handle { handle, flags, cookie } => {
+                        // Linux maps binder handle-transfer security denials to -EPERM.
                         security::binder_transfer_binder(
                             source.current_task,
                             &source.binder_proc.creds,
                             &target_proc.creds,
-                        )?;
+                        )
+                        .map_err(|_| TransactionError::Failure(errno!(EPERM)))?;
 
                         match handle {
                             Handle::ContextManager => {
@@ -2667,11 +2673,13 @@ impl BinderDriver {
                         }
                     }
                     SerializedBinderObject::Object { local, flags } => {
+                        // Linux maps binder object-transfer security denials to -EPERM.
                         security::binder_transfer_binder(
                             source.current_task,
                             &source.binder_proc.creds,
                             &target_proc.creds,
-                        )?;
+                        )
+                        .map_err(|_| TransactionError::Failure(errno!(EPERM)))?;
 
                         let mut actions = RefCountActions::default();
                         release_after!(actions, (), {

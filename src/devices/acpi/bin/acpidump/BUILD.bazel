@@ -18,7 +18,6 @@ fx_cc_library(
         "//sdk/lib/fidl/cpp/wire",
         "//src/zircon/lib/zircon",
     ],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.acpi.tables:fuchsia.acpi.tables_cpp",
         "//sdk/lib/device-watcher/cpp",
@@ -30,13 +29,9 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# GN places this legacy Zircon binary under $root_out_dir/zircon-migrated.
-# @bazel2gn:raw_attribute:output_dir = "$root_out_dir/zircon-migrated"
 fx_cc_binary(
     name = "acpidump",
     srcs = ["main.cc"],
-    gn_output_name = "acpidump",
-    visibility = ["//visibility:private"],
     deps = [":src"],
 )
 
@@ -47,7 +42,6 @@ fx_packaged_binary(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
-# @bazel2gn:skip
 fx_cc_test_binary(
     name = "test",
     srcs = ["acpidump_test.cc"],

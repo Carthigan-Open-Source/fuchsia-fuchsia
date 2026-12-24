@@ -11,6 +11,7 @@ mod events;
 mod freeze;
 mod fs;
 mod kill;
+mod memory;
 mod procs;
 
 pub use fs::*;

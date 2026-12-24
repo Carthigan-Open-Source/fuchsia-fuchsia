@@ -71,5 +71,19 @@
             dependency: "weak",
             availability: "optional",
         },
+        {
+            directory: "log-storage",
+            from: "parent",
+            to: "#archivist",
+            dependency: "weak",
+            availability: "optional",
+        },
+        {
+            protocol: "fuchsia.time.TimezoneOffsetWatcher",
+            from: "parent",
+            to: "#archivist",
+            dependency: "weak",
+            availability: "optional",
+        },
     ],
 }

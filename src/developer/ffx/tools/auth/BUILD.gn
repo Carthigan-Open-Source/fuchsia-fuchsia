@@ -23,8 +23,3 @@ if (is_host) {
     public_deps = [ ":ffx_auth_versioned" ]
   }
 }
-
-# Needed for //src/developer/ffx/tools:tests.
-group("tests") {
-  testonly = true
-}

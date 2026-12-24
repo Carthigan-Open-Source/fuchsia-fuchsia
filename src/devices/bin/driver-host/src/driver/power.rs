@@ -25,6 +25,13 @@ pub enum DriverPowerState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerHookState {
+    Idle,
+    InFlight,
+    Draining,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerConfiguration {
     DriverOwned,
     RuntimeControlled,
@@ -123,31 +130,51 @@ pub fn power_state(driver: &Driver) -> DriverPowerState {
     driver.inner.lock().power_state
 }
 
+pub async fn stop_stale_power_runner(driver: &Driver) {
+    let (stale_runner, wait_for_hook) = {
+        let mut inner = driver.inner.lock();
+        let in_flight = inner.power_hook_state == PowerHookState::InFlight;
+        if in_flight || inner.power_state != DriverPowerState::Resumed {
+            inner.power_hook_state = PowerHookState::Draining;
+            (inner.power_element_runner_task.take(), in_flight)
+        } else {
+            (None, false)
+        }
+    };
+    match (stale_runner, wait_for_hook) {
+        (Some(runner), true) => runner.await,
+        (stale_runner, _) => drop(stale_runner),
+    }
+}
+
 pub fn release_stop_lease(driver: &Driver) {
-    drop(driver.inner.lock().stop_lease.take());
+    let stop_lease = driver.inner.lock().stop_lease.take();
+    drop(stop_lease);
 }
 
 pub fn stop_power_runner(driver: &Driver) {
-    // Drop the power element runner task to prevent it from sending any
+    // Drop the power element runner task outside `inner` to prevent it from sending any
     // more requests on the runtime_handle which we are about to take.
-    drop(driver.inner.lock().power_element_runner_task.take());
+    let power_element_runner_task = driver.inner.lock().power_element_runner_task.take();
+    drop(power_element_runner_task);
 
-    // Clean up our resume requester from the runtime. This is only available
-    // in drivers that have RuntimeControlled power_elements.
-    if let Some(registration) = driver.inner.lock().resume_requester.take() {
+    // Clean up our resume requester from the runtime. Bind `registration` so the `inner`
+    // mutex guard is dropped before `unregister()` runs; otherwise a runtime drain waiting
+    // for an in-flight resume requester (which locks `inner`) would AB-BA deadlock.
+    let registration = driver.inner.lock().resume_requester.take();
+    if let Some(registration) = registration {
         registration.unregister();
     }
 }
 
 pub fn drop_power_element(driver: &Driver) {
-    // Drop the element control channel to destroy the power element
-    match &mut driver.inner.lock().power_element {
+    // Drop the element control channel outside `inner` to destroy the power element.
+    let control = match &mut driver.inner.lock().power_element {
         PowerElementState::RuntimeControlled(PowerElementHandles { control, .. })
-        | PowerElementState::DriverOwned(control) => {
-            drop(control.take());
-        }
-        _ => {}
-    }
+        | PowerElementState::DriverOwned(control) => control.take(),
+        PowerElementState::NoElement => None,
+    };
+    drop(control);
 }
 
 #[cfg(test)]

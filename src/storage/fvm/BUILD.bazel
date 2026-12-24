@@ -182,8 +182,6 @@ fx_unittest_package(
 
 # Without optimizations, debug builds trigger test timeouts (e.g.
 # minfs-full-tests), so enable optimizations for all builds.
-# TODO(https://fxbug.dev/566966051): Switch to disable_build_flags in rustc_library.
-# @bazel2gn:raw_attribute:configs -= [ "//build/config:default_optimize" ]
 rustc_binary(
     name = "fvm_rust",
     srcs = [
@@ -197,6 +195,7 @@ rustc_binary(
         "//build/config/lto:lto-if-compatible",
     ],
     crate_name = "fvm",
+    disable_build_flags = ["//build/config:default_optimize"],
     edition = "2024",
     deps = [
         ":fvm_lib",

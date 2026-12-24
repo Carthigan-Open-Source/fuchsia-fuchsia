@@ -2846,3 +2846,138 @@ fi
 		}
 	})
 }
+
+func TestDeriveTargetsFromFilePropagatesProductBundles(t *testing.T) {
+	writeGCEConfig := func(t *testing.T, dir string) string {
+		t.Helper()
+		cfgPath := filepath.Join(dir, "gce.botanist.json")
+		cfg := `[{"type":"gce","mediator_url":"mediator.example.com","cloud_project":"fuchsia-infra","swarming_server":"chromium-swarm.appspot.com","machine_shape":"n4-standard-4","static_loader_image":"static-x64"}]`
+		if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return cfgPath
+	}
+
+	t.Run("missing_product_bundles_rejected_in_initTarget", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := writeGCEConfig(t, dir)
+		cmd := &RunCommand{
+			configFile:        cfgPath,
+			productBundleName: "bringup.x64",
+		}
+		_, _, err := cmd.deriveTargetsFromFile(t.Context(), targets.Options{})
+		if err == nil || !strings.Contains(err.Error(), "-product-bundles is required") {
+			t.Fatalf("deriveTargetsFromFile() err = %v, want -product-bundles is required", err)
+		}
+	})
+
+	t.Run("missing_product_bundle_name_rejected_in_initTarget", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := writeGCEConfig(t, dir)
+		cmd := &RunCommand{
+			configFile:     cfgPath,
+			productBundles: filepath.Join(dir, "product_bundles.json"),
+		}
+		_, _, err := cmd.deriveTargetsFromFile(t.Context(), targets.Options{})
+		if err == nil || !strings.Contains(err.Error(), "-product-bundle-name is required") {
+			t.Fatalf("deriveTargetsFromFile() err = %v, want -product-bundle-name is required", err)
+		}
+	})
+
+	t.Run("propagates_product_bundles_and_name_before_NewGCE_initTarget", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := writeGCEConfig(t, dir)
+		pbDir := filepath.Join(dir, "pb")
+		if err := os.MkdirAll(pbDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Write a product_bundle.json intentionally lacking a system_a ZBI so
+		// NewGCE -> initTarget proves it read both ProductBundles and
+		// ProductBundleName passed from RunCommand before hitting network/gcem_client.
+		if err := os.WriteFile(filepath.Join(pbDir, "product_bundle.json"), []byte(`{"version":"2","product_name":"bringup.x64","system_a":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pbManifest := filepath.Join(dir, "product_bundles.json")
+		if err := os.WriteFile(pbManifest, []byte(`[{"name":"bringup.x64","path":"pb"}]`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := &RunCommand{
+			configFile:        cfgPath,
+			productBundles:    pbManifest,
+			productBundleName: "bringup.x64",
+		}
+		_, _, err := cmd.deriveTargetsFromFile(t.Context(), targets.Options{})
+		if err == nil {
+			t.Fatal("deriveTargetsFromFile() succeeded, want missing system_a ZBI error")
+		}
+		if !strings.Contains(err.Error(), pbDir) || !strings.Contains(err.Error(), "does not contain a system_a ZBI image") {
+			t.Fatalf("deriveTargetsFromFile() err = %q, want resolved pbDir %q missing system_a ZBI error", err.Error(), pbDir)
+		}
+	})
+
+	t.Run("setupEnvironment_propagates_product_bundles_and_name", func(t *testing.T) {
+		t.Setenv("SWARMING_BOT_FILE", "")
+		cmd, _ := newTestSerialRunCommand(t, t.TempDir())
+		origFromJSON := cmd.fromJSON
+		var gotOpts targets.Options
+		cmd.productBundles = "/tmp/product_bundles.json"
+		cmd.productBundleName = "bringup.x64"
+		cmd.fromJSON = func(targetCtx context.Context, raw json.RawMessage, opts targets.Options) (targets.Base, error) {
+			gotOpts = opts
+			return origFromJSON(targetCtx, raw, opts)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		targetCtx, cancelTargets := context.WithCancel(ctx)
+		stageCtx, stageCancel := context.WithCancel(ctx)
+		t.Cleanup(func() {
+			stageCancel()
+			cancelTargets()
+			cancel()
+		})
+		rs := &runSession{
+			session:       botanist.NewSession(),
+			cancel:        cancel,
+			targetCtx:     targetCtx,
+			cancelTargets: cancelTargets,
+		}
+		if err := cmd.setupEnvironment(stageCtx, rs); err != nil {
+			t.Fatalf("setupEnvironment() failed: %v", err)
+		}
+		stageCancel()
+		rs.session.Teardown()
+		if gotOpts.ProductBundles != cmd.productBundles || gotOpts.ProductBundleName != cmd.productBundleName {
+			t.Fatalf("setupEnvironment passed opts = %+v, want ProductBundles=%q ProductBundleName=%q", gotOpts, cmd.productBundles, cmd.productBundleName)
+		}
+	})
+
+	t.Run("valid_product_bundle_reaches_swarming_task_id_check", func(t *testing.T) {
+		t.Setenv("SWARMING_TASK_ID", "")
+		dir := t.TempDir()
+		cfgPath := writeGCEConfig(t, dir)
+		pbDir := filepath.Join(dir, "pb")
+		if err := os.MkdirAll(pbDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pbDir, "fuchsia.zbi"), []byte("zbi-data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pbDir, "product_bundle.json"), []byte(`{"version":"2","product_name":"bringup.x64","system_a":[{"type":"zbi","name":"zircon-a","path":"fuchsia.zbi"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pbManifest := filepath.Join(dir, "product_bundles.json")
+		if err := os.WriteFile(pbManifest, []byte(`[{"name":"bringup.x64","path":"pb"}]`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := &RunCommand{
+			configFile:        cfgPath,
+			productBundles:    pbManifest,
+			productBundleName: "bringup.x64",
+		}
+		_, _, err := cmd.deriveTargetsFromFile(t.Context(), targets.Options{})
+		if err == nil || !strings.Contains(err.Error(), "task did not specify SWARMING_TASK_ID") {
+			t.Fatalf("deriveTargetsFromFile() err = %v, want task did not specify SWARMING_TASK_ID after product bundle resolution", err)
+		}
+	})
+}

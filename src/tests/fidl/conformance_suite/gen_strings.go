@@ -104,10 +104,7 @@ var cases = []interface{}{
 	validCase{"\xdf\xbf\xef\xbf\xbf\xe1\x80\x80", "mix and match from earlier cases"},
 
 	// UTF-8 BOM
-	exclude{
-		validCase{"\xef\xbb\xbf", "UTF-8 BOM"},
-		[]exclusion{{"dart", "TODO(https://fxbug.dev/42129370): Dart consumes the UTF-8 BOM."}},
-	},
+	validCase{"\xef\xbb\xbf", "UTF-8 BOM"},
 	invalidCase{"\xef", "Partial UTF-8 BOM (1)"},
 	invalidCase{"\xef\xbb", "Partial UTF-8 BOM (2)"},
 
@@ -128,10 +125,7 @@ var cases = []interface{}{
 	validCase{"\xc2\x81", ""},
 	validCase{"\xe1\x80\xbf", ""},
 	validCase{"\xf1\x80\xa0\xbf", ""},
-	exclude{
-		validCase{"\xef\xbb\xbf", "UTF-8 BOM"},
-		[]exclusion{{"dart", "TODO(https://fxbug.dev/42129370): Dart consumes the UTF-8 BOM."}},
-	},
+	validCase{"\xef\xbb\xbf", "UTF-8 BOM"},
 
 	// always invalid bytes
 	invalidCase{"\xc0", ""},
@@ -221,8 +215,6 @@ encode_failure("StringsInvalidCase{{ .index }}") {
 
 {{ if .comment }}// {{ .comment }}{{ end }}
 decode_failure("StringsInvalidCase{{ .index }}") {
-    // TODO(https://fxbug.dev/42129370): UTF8 encoding and decoding is not conformant in Dart.
-    bindings_denylist = [dart],
     type = StringWrapper,
     bytes = {
         v2 = [

@@ -61,15 +61,28 @@ TEST(EngineInfoTest, EqualityForDifferentCaptureSupport) {
   EXPECT_NE(kSingleLayerWithoutCapture, kSingleLayerWithCapture);
 }
 
+TEST(EngineInfoTest, EqualityForDifferentSplitVsyncSupport) {
+  static constexpr EngineInfo kSingleLayerWithCaptureAndSplitVsync({
+      .max_layer_count = 1,
+      .max_connected_display_count = 1,
+      .is_capture_supported = true,
+      .is_split_vsync_supported = true,
+  });
+  EXPECT_NE(kSingleLayerWithCapture, kSingleLayerWithCaptureAndSplitVsync);
+  EXPECT_NE(kSingleLayerWithCaptureAndSplitVsync, kSingleLayerWithCapture);
+}
+
 TEST(EngineInfoTest, FromDesignatedInitializer) {
   static constexpr EngineInfo engine_info({
       .max_layer_count = 4,
       .max_connected_display_count = 1,
       .is_capture_supported = false,
+      .is_split_vsync_supported = true,
   });
   EXPECT_EQ(4, engine_info.max_layer_count());
   EXPECT_EQ(1, engine_info.max_connected_display_count());
   EXPECT_EQ(false, engine_info.is_capture_supported());
+  EXPECT_TRUE(engine_info.is_split_vsync_supported());
 }
 
 TEST(EngineInfoTest, FromFidlEngineInfo) {
@@ -77,12 +90,23 @@ TEST(EngineInfoTest, FromFidlEngineInfo) {
       .max_layer_count = 4,
       .max_connected_display_count = 1,
       .is_capture_supported = false,
+      .is_split_vsync_supported = true,
   };
 
   static constexpr EngineInfo engine_info = EngineInfo::From(fidl_engine_info);
   EXPECT_EQ(4, engine_info.max_layer_count());
   EXPECT_EQ(1, engine_info.max_connected_display_count());
   EXPECT_EQ(false, engine_info.is_capture_supported());
+  EXPECT_TRUE(engine_info.is_split_vsync_supported());
+
+  static constexpr fuchsia_hardware_display_engine::wire::EngineInfo fidl_engine_info_no_split = {
+      .max_layer_count = 4,
+      .max_connected_display_count = 1,
+      .is_capture_supported = false,
+      .is_split_vsync_supported = false,
+  };
+  static constexpr EngineInfo engine_info_no_split = EngineInfo::From(fidl_engine_info_no_split);
+  EXPECT_FALSE(engine_info_no_split.is_split_vsync_supported());
 }
 
 TEST(EngineInfoTest, ToFidlEngineInfo) {
@@ -90,6 +114,7 @@ TEST(EngineInfoTest, ToFidlEngineInfo) {
       .max_layer_count = 4,
       .max_connected_display_count = 1,
       .is_capture_supported = false,
+      .is_split_vsync_supported = true,
   });
 
   static constexpr fuchsia_hardware_display_engine::wire::EngineInfo fidl_engine_info =
@@ -97,6 +122,17 @@ TEST(EngineInfoTest, ToFidlEngineInfo) {
   EXPECT_EQ(4u, fidl_engine_info.max_layer_count);
   EXPECT_EQ(1u, fidl_engine_info.max_connected_display_count);
   EXPECT_EQ(false, fidl_engine_info.is_capture_supported);
+  EXPECT_TRUE(fidl_engine_info.is_split_vsync_supported);
+
+  static constexpr EngineInfo engine_info_no_split({
+      .max_layer_count = 4,
+      .max_connected_display_count = 1,
+      .is_capture_supported = false,
+      .is_split_vsync_supported = false,
+  });
+  static constexpr fuchsia_hardware_display_engine::wire::EngineInfo fidl_engine_info_no_split =
+      engine_info_no_split.ToFidl();
+  EXPECT_FALSE(fidl_engine_info_no_split.is_split_vsync_supported);
 }
 
 TEST(EngineInfoTest, IsValidFidlMultiLayerCaptureSupported) {

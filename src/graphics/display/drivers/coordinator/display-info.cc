@@ -52,6 +52,7 @@ void DisplayInfo::InitializeInspect(inspect::Node* parent_node) {
   node = parent_node->CreateChild(fbl::StringPrintf("display-%" PRIu64, id().value()).c_str());
   latest_latched_driver_config_stamp_property_ = node.CreateUint(
       "latest_latched_driver_config_stamp", latest_latched_driver_config_stamp_.value());
+  engine_vsync_enabled_property_ = node.CreateBool("engine_vsync_enabled", engine_vsync_enabled_);
 
   for (const display::ModeAndId& mode_and_id : preferred_modes) {
     auto child = node.CreateChild(
@@ -176,6 +177,11 @@ std::optional<zx::duration> DisplayInfo::GetCommittedModeVsyncInterval() const {
 void DisplayInfo::SetLatestLatchedDriverConfigStamp(display::DriverConfigStamp stamp) {
   latest_latched_driver_config_stamp_ = stamp;
   latest_latched_driver_config_stamp_property_.Set(stamp.value());
+}
+
+void DisplayInfo::SetEngineVsyncEnabled(bool enabled) {
+  engine_vsync_enabled_ = enabled;
+  engine_vsync_enabled_property_.Set(enabled);
 }
 
 }  // namespace display_coordinator

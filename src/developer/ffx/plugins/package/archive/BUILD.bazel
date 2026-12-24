@@ -56,8 +56,4 @@ rustc_library(
 host_rustc_test(
     name = "lib_test",
     crate = ":lib",
-    # Sets GN `output_name` via bazel2gn to preserve `ffx_package_archive_utils_lib_test`
-    # and avoid a generic `lib_test` binary collision.
-    crate_name = "ffx_package_archive_utils_lib_test",
-    edition = "2024",
 )

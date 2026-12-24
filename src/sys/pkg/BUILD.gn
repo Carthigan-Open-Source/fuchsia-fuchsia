@@ -6,10 +6,7 @@ import("//build/bazel/bazel_test_suite.gni")
 
 group("pkg") {
   testonly = true
-  deps = [
-    "bin",
-    "lib",
-  ]
+  deps = [ "bin" ]
 }
 
 group("tests") {

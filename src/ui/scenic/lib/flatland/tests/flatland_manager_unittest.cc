@@ -905,57 +905,89 @@ TEST_F(FlatlandManagerTest, OnFramePresentedEvent) {
 }
 
 TEST_F(FlatlandManagerTest, SkipsOnFramePresentedComparison) {
-  // Client 1: skips_on_frame_presented = true
-  flatland::FlatlandConfig config1;
-  config1.skips_on_frame_presented = true;
-  FlatlandClient flatland1 = CreateFlatland(config1);
-  const scheduling::SessionId id1 = uber_struct_system_->GetLatestInstanceId();
+  auto run_comparison = [this](bool use_trusted_flatland_api) {
+    // Client 1: skips_on_frame_presented = true
+    flatland::FlatlandConfig config1;
+    config1.skips_on_frame_presented = true;
+    config1.use_trusted_flatland_api = use_trusted_flatland_api;
 
-  std::optional<fuchsia_scenic_scheduling::FramePresentedInfo> info1;
-  flatland1.events().on_frame_presented =
-      [&info1](fuchsia_scenic_scheduling::FramePresentedInfo info) { info1 = std::move(info); };
+    scheduling::SessionId skipped_session_id = scheduling::kInvalidSessionId;
+    EXPECT_CALL(*mock_flatland_presenter_, SetSessionSkipsOnFramePresented(_))
+        .WillOnce(::testing::SaveArg<0>(&skipped_session_id));
 
-  // Client 2: skips_on_frame_presented = false
-  flatland::FlatlandConfig config2;
-  config2.skips_on_frame_presented = false;
-  FlatlandClient flatland2 = CreateFlatland(config2);
-  const scheduling::SessionId id2 = uber_struct_system_->GetLatestInstanceId();
+    FlatlandClient flatland1 = CreateFlatland(config1);
+    const scheduling::SessionId id1 = uber_struct_system_->GetLatestInstanceId();
+    EXPECT_EQ(skipped_session_id, id1);
 
-  std::optional<fuchsia_scenic_scheduling::FramePresentedInfo> info2;
-  flatland2.events().on_frame_presented =
-      [&info2](fuchsia_scenic_scheduling::FramePresentedInfo info) { info2 = std::move(info); };
+    std::optional<fuchsia_scenic_scheduling::FramePresentedInfo> info1;
+    flatland1.events().on_frame_presented =
+        [&info1](fuchsia_scenic_scheduling::FramePresentedInfo info) { info1 = std::move(info); };
 
-  RunLoopUntilIdle();
+    // Client 2: skips_on_frame_presented = false
+    flatland::FlatlandConfig config2;
+    config2.skips_on_frame_presented = false;
+    config2.use_trusted_flatland_api = use_trusted_flatland_api;
+    FlatlandClient flatland2 = CreateFlatland(config2);
+    const scheduling::SessionId id2 = uber_struct_system_->GetLatestInstanceId();
 
-  // Present both instances.
-  PRESENT(flatland1, id1, true);
-  PRESENT(flatland2, id2, true);
+    std::optional<fuchsia_scenic_scheduling::FramePresentedInfo> info2;
+    flatland2.events().on_frame_presented =
+        [&info2](fuchsia_scenic_scheduling::FramePresentedInfo info) { info2 = std::move(info); };
 
-  // Call OnFramePresented() with PresentIds for both sessions.
-  scheduling::PresentTimestamps timestamps{
-      .presented_time = zx::time(111),
-      .vsync_interval = zx::duration(11),
+    RunLoopUntilIdle();
+
+    // Present both instances.
+    PRESENT(flatland1, id1, true);
+    PRESENT(flatland2, id2, true);
+
+    // Call OnFramePresented() with PresentIds for both sessions.
+    scheduling::PresentTimestamps timestamps{
+        .presented_time = zx::time(111),
+        .vsync_interval = zx::duration(11),
+    };
+
+    auto next_present_id1 = PopPendingPresent(id1);
+    auto next_present_id2 = PopPendingPresent(id2);
+
+    std::unordered_map<scheduling::SessionId,
+                       std::map<scheduling::PresentId, /*latched_time*/ zx::time>>
+        latch_times;
+    latch_times[id1] = {{next_present_id1, zx::time(123)}};
+    latch_times[id2] = {{next_present_id2, zx::time(456)}};
+
+    manager_->OnFramePresented(latch_times, timestamps);
+
+    // Wait until the event has fired for client 2.
+    RunLoopUntil([&info2] { return info2.has_value(); });
+    RunLoopUntilIdle();
+
+    // Verify that client 1 did NOT receive OnFramePresented.
+    EXPECT_FALSE(info1.has_value());
+
+    // Verify that client 2 DID receive OnFramePresented.
+    EXPECT_TRUE(info2.has_value());
+
+    // Verify expectations before the next iteration.
+    ::testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_.get());
+    EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(2);
+    flatland1.reset();
+    flatland2.reset();
+    RunLoopUntil([this, id1, id2] {
+      std::scoped_lock lock(removed_session_thread_checker_);
+      return manager_->GetSessionCount() == 0 && removed_sessions_.contains(id1) &&
+             removed_sessions_.contains(id2);
+    });
+    ::testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_.get());
   };
 
-  auto next_present_id1 = PopPendingPresent(id1);
-  auto next_present_id2 = PopPendingPresent(id2);
-
-  std::unordered_map<scheduling::SessionId,
-                     std::map<scheduling::PresentId, /*latched_time*/ zx::time>>
-      latch_times;
-  latch_times[id1] = {{next_present_id1, zx::time(123)}};
-  latch_times[id2] = {{next_present_id2, zx::time(456)}};
-
-  manager_->OnFramePresented(latch_times, timestamps);
-
-  // Wait until the event has fired for client 2.
-  RunLoopUntil([&info2] { return info2.has_value(); });
-
-  // Verify that client 1 did NOT receive OnFramePresented.
-  EXPECT_FALSE(info1.has_value());
-
-  // Verify that client 2 DID receive OnFramePresented.
-  EXPECT_TRUE(info2.has_value());
+  {
+    SCOPED_TRACE("untrusted");
+    run_comparison(/*use_trusted_flatland_api=*/false);
+  }
+  {
+    SCOPED_TRACE("trusted");
+    run_comparison(/*use_trusted_flatland_api=*/true);
+  }
 }
 
 TEST_F(FlatlandManagerTest, OnNextFrameBeginRespectsSkipsOnNextFrameBeginAndSkipsPresentCredits) {

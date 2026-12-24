@@ -17,6 +17,7 @@ pub use checkpoint::{
     CP_ORPHAN_PRESENT_FLAG, CheckpointHeader, ORPHANS_PER_BLOCK, OrphanBlock,
 };
 pub use dir::{DirEntry, FileType};
+pub use f2fs_compression::{ClusterParams, CompressionError};
 pub use fsverity::FsVerityDescriptor;
 pub use inode::{
     AdviseFlags, CompressedDataExtent, CompressionParams, Flags, InlineFlags, Inode,

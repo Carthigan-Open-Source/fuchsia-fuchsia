@@ -486,4 +486,11 @@ void DevicePort::GetPowerDependencyToken(GetPowerDependencyTokenCompleter::Sync&
   completer.Reply(std::move(token));
 }
 
+void DevicePort::GetInterfaceManagementWatcher(
+    GetInterfaceManagementWatcherRequestView request,
+    GetInterfaceManagementWatcherCompleter::Sync& _completer) {
+  // TODO(https://fxbug.dev/597515513): Serve the watcher.
+  request->watcher.Close(ZX_ERR_NOT_SUPPORTED);
+}
+
 }  // namespace network::internal

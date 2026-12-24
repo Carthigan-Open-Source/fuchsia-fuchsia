@@ -61,18 +61,12 @@ pub(crate) async fn verify_fastboot_live<T: AsyncRead + AsyncWrite + Unpin>(
 /// Converts the target identifier stored on a TCP/UDP Fastboot factory into a
 /// [`discovery::query::TargetInfoQuery`] for mid-flash rediscovery.
 pub(crate) fn query_for_target_name(target_name: &str) -> discovery::query::TargetInfoQuery {
-    if target_name.is_empty() || target_name.parse::<SocketAddr>().is_ok() {
-        discovery::query::TargetInfoQuery::First
-    } else if let Some(serial) =
-        target_name.strip_prefix("id:").or_else(|| target_name.strip_prefix("serial:"))
-    {
-        if serial.is_empty() {
-            discovery::query::TargetInfoQuery::First
-        } else {
-            discovery::query::TargetInfoQuery::Id(serial.to_string())
-        }
-    } else {
-        discovery::query::TargetInfoQuery::NodenameOrId(target_name.to_string())
+    use discovery::query::TargetInfoQuery;
+    match TargetInfoQuery::try_from(target_name) {
+        Ok(TargetInfoQuery::Id(s)) if !s.is_empty() => TargetInfoQuery::Id(s),
+        Ok(TargetInfoQuery::Nodename(s)) if !s.is_empty() => TargetInfoQuery::Nodename(s),
+        Ok(TargetInfoQuery::NodenameOrId(s)) if !s.is_empty() => TargetInfoQuery::NodenameOrId(s),
+        _ => TargetInfoQuery::First,
     }
 }
 
@@ -168,8 +162,14 @@ mod test {
         assert!(matches!(query_for_target_name(""), TargetInfoQuery::First));
         assert!(matches!(query_for_target_name("id:"), TargetInfoQuery::First));
         assert!(matches!(query_for_target_name("serial:"), TargetInfoQuery::First));
+        assert!(matches!(query_for_target_name("name:"), TargetInfoQuery::First));
+        assert!(matches!(query_for_target_name("127.0.0.1"), TargetInfoQuery::First));
         assert!(matches!(query_for_target_name("127.0.0.1:53027"), TargetInfoQuery::First));
         assert!(matches!(query_for_target_name("[::1]:5554"), TargetInfoQuery::First));
+        assert!(matches!(query_for_target_name("usb:cid:42"), TargetInfoQuery::First));
+        assert!(matches!(query_for_target_name("vsock:cid:3"), TargetInfoQuery::First));
+        assert!(matches!(query_for_target_name("uart:/dev/ttyUSB0"), TargetInfoQuery::First));
+        assert!(matches!(query_for_target_name("uart:"), TargetInfoQuery::First));
     }
 
     #[fuchsia::test]
@@ -178,6 +178,14 @@ mod test {
         assert_eq!(
             query_for_target_name("serial:serial456"),
             TargetInfoQuery::Id("serial456".into())
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_query_for_target_name_prefix_returns_nodename() {
+        assert_eq!(
+            query_for_target_name("name:fuchsia-5254-0063-5e7a"),
+            TargetInfoQuery::Nodename("fuchsia-5254-0063-5e7a".into())
         );
     }
 
@@ -194,10 +202,12 @@ mod test {
         assert!(!has_specific_target_query(""));
         assert!(!has_specific_target_query("id:"));
         assert!(!has_specific_target_query("serial:"));
+        assert!(!has_specific_target_query("name:"));
         assert!(!has_specific_target_query("127.0.0.1:53027"));
         assert!(!has_specific_target_query("[::1]:5554"));
         assert!(has_specific_target_query("id:serial123"));
         assert!(has_specific_target_query("serial:serial456"));
+        assert!(has_specific_target_query("name:fuchsia-5254-0063-5e7a"));
         assert!(has_specific_target_query("fuchsia-5254-0063-5e7a"));
     }
 

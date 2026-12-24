@@ -15,10 +15,17 @@ from unittest import mock
 
 import perf_publish.publish as perf_publish
 from honeydew.affordances.connectivity.wlan.core import wlan_core
+from honeydew.affordances.connectivity.wlan.errors import WlanError
 from honeydew.typing.custom_types import MacAddress
 from legacy_access_point.access_point import AccessPoint
+from legacy_access_point.ap_lib.hostapd import (
+    StationStatus as HostapdStationStatus,
+)
 from mobly import signals
-from openwrt_access_point import OpenWrtAP
+from openwrt_access_point import (
+    OpenWrtAP,
+)
+from openwrt_access_point import StationStatus as OpenWrtStationStatus
 from openwrt_access_point.lib.access_point_config import Band, SecurityWpa2
 from wlan_test_utils import throughput_utils
 
@@ -587,30 +594,32 @@ class ThroughputUtilsTest(unittest.TestCase):
             tcp_rx_phy=95.0,
         )
         self.assertEqual(
-            throughput_utils.get_phy_avg_mbps(measurements["tcp_tx"]), 85.0
+            throughput_utils.get_phy_avg_mbps(
+                "tx", measurements["tcp_tx"]["link_metrics"]
+            ),
+            85.0,
         )
         self.assertEqual(
-            throughput_utils.get_phy_avg_mbps(measurements["tcp_rx"]), 95.0
+            throughput_utils.get_phy_avg_mbps(
+                "rx", measurements["tcp_rx"]["link_metrics"]
+            ),
+            95.0,
         )
 
         measurements["tcp_tx"]["link_metrics"]["ap_rx_rate_mbps"]["avg"] = None
         self.assertIsNone(
-            throughput_utils.get_phy_avg_mbps(measurements["tcp_tx"])
+            throughput_utils.get_phy_avg_mbps(
+                "tx", measurements["tcp_tx"]["link_metrics"]
+            )
         )
 
     def test_compute_phy_avg_pct(self) -> None:
-        measurements = _make_measurements(
-            phy_possible_mbps=100.0,
-            tcp_tx_phy=80.0,
-        )
         self.assertEqual(
-            throughput_utils.compute_phy_avg_pct(measurements["tcp_tx"]), 80.0
+            throughput_utils.compute_phy_avg_pct(80.0, 100.0), 80.0
         )
-
-        measurements["tcp_tx"]["phy_possible_mbps"] = 0.0
-        self.assertIsNone(
-            throughput_utils.compute_phy_avg_pct(measurements["tcp_tx"])
-        )
+        self.assertIsNone(throughput_utils.compute_phy_avg_pct(80.0, 0.0))
+        self.assertIsNone(throughput_utils.compute_phy_avg_pct(None, 100.0))
+        self.assertIsNone(throughput_utils.compute_phy_avg_pct(80.0, None))
 
     def test_html_report_columns_and_order(self) -> None:
         measurements = _make_measurements(
@@ -853,6 +862,185 @@ class ThroughputUtilsAsyncTest(unittest.IsolatedAsyncioTestCase):
             iface.get_signal_report.return_value = report
             with self.assertRaises(signals.TestFailure):
                 await throughput_utils.sample_dut_link_metrics(iface)
+
+    async def test_sample_dut_link_metrics_best_effort(self) -> None:
+        iface = mock.create_autospec(wlan_core.ClientIface, instance=True)
+
+        iface.get_signal_report.return_value = SimpleNamespace(
+            connection_signal_report=SimpleNamespace(
+                rssi_dbm=-58, tx_rate_500kbps=144
+            )
+        )
+        valid_metrics = await throughput_utils.sample_dut_link_metrics(
+            iface, best_effort=True
+        )
+        self.assertEqual(valid_metrics.rssi, -58)
+        self.assertEqual(valid_metrics.tx_rate_mbps, 72.0)
+
+        # Preserves RSSI when tx_rate_500kbps is 0 on weak links.
+        iface.get_signal_report.return_value = SimpleNamespace(
+            connection_signal_report=SimpleNamespace(
+                rssi_dbm=-82, tx_rate_500kbps=0
+            )
+        )
+        zero_rate_metrics = await throughput_utils.sample_dut_link_metrics(
+            iface, best_effort=True
+        )
+        self.assertEqual(zero_rate_metrics.rssi, -82)
+        self.assertIsNone(zero_rate_metrics.tx_rate_mbps)
+
+        # Returns empty metrics when disconnected (connection_signal_report is None).
+        iface.get_signal_report.return_value = SimpleNamespace(
+            connection_signal_report=None
+        )
+        empty_metrics = await throughput_utils.sample_dut_link_metrics(
+            iface, best_effort=True
+        )
+        self.assertIsNone(empty_metrics.rssi)
+        self.assertIsNone(empty_metrics.tx_rate_mbps)
+
+    async def test_measure_link_metrics_best_effort_both_succeed(self) -> None:
+        mock_openwrt = mock.create_autospec(OpenWrtAP, instance=True)
+        mock_openwrt.get_sta_status.return_value = OpenWrtStationStatus(
+            auth=True,
+            assoc=True,
+            authorized=True,
+            rssi=-55,
+            rssi_per_chain=(-56, -58),
+            snr=35,
+            tx_rate_mbps=286.8,
+            rx_rate_mbps=216.0,
+            phy_mode="HE",
+            nss=2,
+        )
+
+        async def _sample_dut() -> throughput_utils.DutLinkMetrics:
+            return throughput_utils.DutLinkMetrics(rssi=-54, tx_rate_mbps=216.0)
+
+        sample = await throughput_utils.measure_link_metrics(
+            ap=mock_openwrt,
+            dut_mac=MacAddress("00:11:22:33:44:55"),
+            band=Band.BAND_5G,
+            sample_dut_metrics=_sample_dut,
+            require_phy_rates=False,
+            best_effort=True,
+        )
+        assert sample is not None
+        self.assertEqual(sample.ap_rssi, -55)
+        self.assertSequenceEqual(sample.ap_rssi_per_chain or (), (-56, -58))
+        self.assertEqual(sample.ap_snr, 35)
+        self.assertEqual(sample.ap_tx_rate_mbps, 286.8)
+        self.assertEqual(sample.ap_rx_rate_mbps, 216.0)
+        self.assertEqual(sample.ap_phy_mode, "HE")
+        self.assertEqual(sample.ap_nss, 2)
+        self.assertEqual(sample.dut_rssi, -54)
+        self.assertEqual(sample.dut_tx_rate_mbps, 216.0)
+
+    async def test_measure_link_metrics_best_effort_ap_fails_keeps_dut(
+        self,
+    ) -> None:
+        mock_openwrt = mock.create_autospec(OpenWrtAP, instance=True)
+        mock_openwrt.get_sta_status.side_effect = RuntimeError("STA not found")
+
+        async def _sample_dut() -> throughput_utils.DutLinkMetrics:
+            return throughput_utils.DutLinkMetrics(rssi=-79, tx_rate_mbps=12.0)
+
+        sample = await throughput_utils.measure_link_metrics(
+            ap=mock_openwrt,
+            dut_mac=MacAddress("00:11:22:33:44:55"),
+            band=Band.BAND_2G,
+            sample_dut_metrics=_sample_dut,
+            require_phy_rates=False,
+            best_effort=True,
+        )
+        assert sample is not None
+        self.assertIsNone(sample.ap_rssi)
+        self.assertEqual(sample.dut_rssi, -79)
+        self.assertEqual(sample.dut_tx_rate_mbps, 12.0)
+
+    async def test_measure_link_metrics_best_effort_dut_fails_keeps_ap(
+        self,
+    ) -> None:
+        mock_legacy = mock.create_autospec(AccessPoint, instance=True)
+        mock_legacy.wlan_2g = "wlan0"
+        mock_legacy.get_sta_status.return_value = HostapdStationStatus(
+            auth=True,
+            assoc=True,
+            authorized=True,
+            rssi=-71,
+            snr=24,
+            tx_rate_mbps=39.0,
+            rx_rate_mbps=26.0,
+            phy_mode="HT",
+            nss=1,
+        )
+
+        async def _failing_dut() -> throughput_utils.DutLinkMetrics:
+            raise WlanError("disconnected")
+
+        sample = await throughput_utils.measure_link_metrics(
+            ap=mock_legacy,
+            dut_mac=MacAddress("00:11:22:33:44:55"),
+            band=Band.BAND_2G,
+            sample_dut_metrics=_failing_dut,
+            require_phy_rates=False,
+            best_effort=True,
+        )
+        assert sample is not None
+        self.assertEqual(sample.ap_rssi, -71)
+        self.assertEqual(sample.ap_tx_rate_mbps, 39.0)
+        self.assertEqual(sample.ap_rx_rate_mbps, 26.0)
+        self.assertIsNone(sample.dut_rssi)
+        self.assertIsNone(sample.dut_tx_rate_mbps)
+
+    async def test_measure_link_metrics_best_effort_both_fail_returns_none(
+        self,
+    ) -> None:
+        mock_openwrt = mock.create_autospec(OpenWrtAP, instance=True)
+        mock_openwrt.get_sta_status.side_effect = RuntimeError("AP query error")
+
+        async def _failing_dut() -> throughput_utils.DutLinkMetrics:
+            raise signals.TestFailure("missing signal report")
+
+        sample = await throughput_utils.measure_link_metrics(
+            ap=mock_openwrt,
+            dut_mac=MacAddress("00:11:22:33:44:55"),
+            band=Band.BAND_5G,
+            sample_dut_metrics=_failing_dut,
+            require_phy_rates=False,
+            best_effort=True,
+        )
+        self.assertIsNone(sample)
+
+    async def test_measure_link_metrics_best_effort_all_none_returns_none(
+        self,
+    ) -> None:
+        mock_openwrt = mock.create_autospec(OpenWrtAP, instance=True)
+        mock_openwrt.get_sta_status.return_value = OpenWrtStationStatus(
+            auth=False,
+            assoc=False,
+            authorized=False,
+            rssi=None,
+            rssi_per_chain=None,
+            snr=None,
+            tx_rate_mbps=None,
+            rx_rate_mbps=None,
+            phy_mode=None,
+            nss=None,
+        )
+
+        async def _empty_dut() -> throughput_utils.DutLinkMetrics:
+            return throughput_utils.DutLinkMetrics()
+
+        sample = await throughput_utils.measure_link_metrics(
+            ap=mock_openwrt,
+            dut_mac=MacAddress("00:11:22:33:44:55"),
+            band=Band.BAND_5G,
+            sample_dut_metrics=_empty_dut,
+            require_phy_rates=False,
+            best_effort=True,
+        )
+        self.assertIsNone(sample)
 
     async def test_get_iperf_throughput_bps_cancels_running_task_on_sample_error(
         self,

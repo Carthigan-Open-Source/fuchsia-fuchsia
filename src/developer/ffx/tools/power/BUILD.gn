@@ -37,10 +37,6 @@ group("bin") {
   public_deps = [ ":ffx_power_tool_versioned" ]
 }
 
-group("tests") {
-  testonly = true
-}
-
 if (target_cpu == "riscv64") {
   group("host_tests") {
     testonly = true

@@ -232,7 +232,6 @@ zr::static_assert!(X86_CR0_CD == x86_asm_bindings::X86_CR0_CD as u64);
 zr::static_assert!(X86_CR0_PG == x86_asm_bindings::X86_CR0_PG as u64);
 zr::static_assert!(X86_CR4_PAE == x86_asm_bindings::X86_CR4_PAE as u64);
 zr::static_assert!(X86_CR4_PGE == x86_asm_bindings::X86_CR4_PGE as u64);
-zr::static_assert!(X86_CR3_BASE_MASK == x86_asm_bindings::X86_CR3_BASE_MASK);
 zr::static_assert!(X86_EFER_LME == x86_asm_bindings::X86_EFER_LME as u64);
 zr::static_assert!(X86_EFER_NXE == x86_asm_bindings::X86_EFER_NXE as u64);
 zr::static_assert!(X86_MSR_IA32_EFER == x86_asm_bindings::X86_MSR_IA32_EFER);
@@ -1840,6 +1839,7 @@ pub unsafe fn print_frame(frame: *const Iframe, file: &mut impl Write) {
 #[unittest::suite(name = "x86_registers_tests")]
 mod tests {
     use crate::arch_rs::InterruptDisableGuard;
+    use fbl::StringBuffer;
     use kalloc::Box;
     use kalloc::prelude::*;
     use unittest::{expect_eq, expect_false, expect_true, unwrap_ok, unwrap_some};
@@ -1964,18 +1964,11 @@ mod tests {
     /// Tests `print_frame`, `x86_print_dr6`, and `x86_print_dr7`.
     #[test]
     fn test_print_frame_and_dr() {
-        struct CountWriter(usize);
-        impl Write for CountWriter {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                self.0 += s.len();
-                Ok(())
-            }
-        }
         let frame = Iframe::default();
-        let mut writer = CountWriter(0);
+        let mut writer = StringBuffer::<128>::new();
         // SAFETY: Kernel tests execute at CPL 0 and `&frame` points to a valid `Iframe`.
         unsafe { print_frame(&frame, &mut writer) };
-        expect_true!(writer.0 > 100);
+        expect_true!(writer.len() > 100);
 
         x86_print_dr6(X86_DR6_MASK | X86_DR6_B0);
         x86_print_dr7(X86_DR7_MASK | X86_DR7_L0);

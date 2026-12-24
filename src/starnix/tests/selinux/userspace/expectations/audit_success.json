@@ -66,6 +66,12 @@
             ]
         },
         {
+            "name": "BinderTest.CrossDomainReplySucceedsWithoutImpersonate",
+            "audit_expectations": [
+                "avc:  denied  { impersonate } for scontext=test_u:test_r:test_binder_reply_deny_impersonate_t:s0 tcontext=test_u:test_r:test_binder_reply_server_open_t:s0 tclass=binder permissive=0"
+            ]
+        },
+        {
             "name": "BinderTest/CallPermission.DoCall/1",
             "audit_expectations": [
                 "avc:  denied  { call } for scontext=test_u:test_r:test_binder_ioctl_no_call_t:s0 tcontext=test_u:test_r:test_binder_context_manager_t:s0 tclass=binder permissive=0"

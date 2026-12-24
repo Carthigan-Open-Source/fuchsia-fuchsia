@@ -54,7 +54,7 @@ use crate::object_store::transaction::{
 };
 use crate::object_store::{
     AssocObj, AttributeId, DataObjectHandle, Extent, HandleOptions, INVALID_OBJECT_ID, Item,
-    ItemRef, LocalHandleOwner, NewChildStoreOptions, ObjectStore, ReservedId,
+    LocalHandleOwner, NewChildStoreOptions, ObjectStore, ReservedId,
 };
 use crate::range::RangeExt;
 use crate::round::round_div;
@@ -146,8 +146,16 @@ const COMPACTION_JOURNAL_OVERHEAD: u64 = 65_536;
 //    < 64 bytes = 1/64 of total journal size, i.e., `journal_bytes + CHUNK_SIZE`), plus up to
 //    `BLOCK_SIZE` for other `root_parent_store` items and end padding, rounded up to a block.
 pub const fn reserved_space(reclaim_size: u64) -> u64 {
+    reserved_space_with_extra(reclaim_size, 0)
+}
+
+/// Like [`reserved_space`], including `extra_journal_bytes` of additional per-compaction-window
+/// journal headroom (doubled internally across both active compaction windows alongside
+/// `2 * reclaim_size`, plus its proportional super-block extent growth).
+pub const fn reserved_space_with_extra(reclaim_size: u64, extra_journal_bytes: u64) -> u64 {
     let journal_bytes = reclaim_size
         .saturating_mul(4)
+        .saturating_add(extra_journal_bytes.saturating_mul(2))
         .saturating_add(2 * MAX_IN_FLIGHT_TRANSACTIONS * TRANSACTION_MAX_JOURNAL_USAGE)
         .saturating_add(CHUNK_SIZE)
         .saturating_add(COMPACTION_JOURNAL_OVERHEAD);
@@ -415,6 +423,29 @@ pub(super) fn journal_handle_options() -> HandleOptions {
     HandleOptions { skip_journal_checks: true, ..Default::default() }
 }
 
+/// RAII guard releasing extra journal headroom registered with [`Journal`] on drop.
+/// Returning excess reservation bytes to the allocator is deferred until journal compaction.
+#[must_use]
+pub struct ExtraJournalSpaceGuard {
+    journal: Arc<Journal>,
+    bytes: u64,
+}
+
+impl std::fmt::Debug for ExtraJournalSpaceGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtraJournalSpaceGuard").field("bytes", &self.bytes).finish()
+    }
+}
+
+impl Drop for ExtraJournalSpaceGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let _write_guard = self.journal.writer_mutex.lock();
+            self.journal.objects.release_extra_journal_space(self.bytes);
+        }
+    }
+}
+
 /// The journal records a stream of mutations that are to be applied to other objects.  At mount
 /// time, these records can be replayed into memory.  It provides a way to quickly persist changes
 /// without having to make a large number of writes; they can be deferred to a later time (e.g.
@@ -662,7 +693,7 @@ pub trait JournalHandle: ReadObjectHandle {
     /// Adds an extent to the current end of the journal stream.
     /// `added_offset` is the offset into the journal of the transaction which added this extent,
     /// used for discard_extents.
-    fn push_extent(&mut self, added_offset: u64, device_range: Range<u64>);
+    fn push_extent(&mut self, added_offset: u64, device_range: Range<u64>) -> Result<(), Error>;
     /// Discards all extents which were added in a transaction at offset >= |discard_offset|.
     fn discard_extents(&mut self, discard_offset: u64);
 }
@@ -674,12 +705,41 @@ impl<S: LocalHandleOwner> JournalHandle for DataObjectHandle<S> {
     fn end_offset(&self) -> Option<u64> {
         None
     }
-    fn push_extent(&mut self, _added_offset: u64, _device_range: Range<u64>) {
+    fn push_extent(&mut self, _added_offset: u64, _device_range: Range<u64>) -> Result<(), Error> {
         // NOP
+        Ok(())
     }
     fn discard_extents(&mut self, _discard_offset: u64) {
         // NOP
     }
+}
+
+fn push_journal_extent(
+    handle: &mut dyn JournalHandle,
+    added_offset: u64,
+    extent: &Extent,
+    device_offset: u64,
+    block_size: BlockSize,
+) -> Result<(), Error> {
+    let extent_len = extent.length().context("Invalid extent")?;
+    ensure!(
+        !extent.is_empty() && BLOCK_SIZE.is_aligned(extent) && block_size.is_aligned(extent),
+        anyhow!(FxfsError::Inconsistent).context(format!("Invalid journal extent {extent:?}"))
+    );
+    if let Some(end_offset) = handle.end_offset() {
+        if extent.start != end_offset {
+            bail!(anyhow!(FxfsError::Inconsistent).context(format!(
+                "Unexpected journal extent {extent:?} -> {device_offset}, expected start: \
+                 {end_offset}"
+            )));
+        }
+    }
+    let device_end = device_offset.checked_add(extent_len).ok_or_else(|| {
+        anyhow!(FxfsError::Inconsistent).context(format!(
+            "Journal extent device offset overflow: {extent:?} -> {device_offset}"
+        ))
+    })?;
+    handle.push_extent(added_offset, device_offset..device_end)
 }
 
 #[fxfs_trace::trace]
@@ -910,27 +970,29 @@ impl Journal {
 
         let mut handle;
         {
+            let checkpoint_offset = super_block.journal_checkpoint.file_offset;
+            let aligned_offset = BLOCK_SIZE.align_down(checkpoint_offset);
             let root_parent_layer = root_parent.tree().mutable_layer();
             let mut iter = root_parent_layer.seek(Bound::Included(&ObjectKey::attribute(
                 super_block.journal_object_id,
                 AttributeId::DATA,
-                AttributeKey::Extent(Extent::search_key_from_offset(
-                    BLOCK_SIZE.align_down(super_block.journal_checkpoint.file_offset),
-                )),
+                AttributeKey::Extent(Extent::search_key_from_offset(aligned_offset)),
             )));
-            let start_offset = if let Some(ItemRef {
-                key:
-                    ObjectKey {
-                        data:
-                            ObjectKeyData::Attribute(AttributeId::DATA, AttributeKey::Extent(extent)),
-                        ..
-                    },
-                ..
-            }) = iter.get()
-            {
-                extent.start
-            } else {
-                0
+            let start_offset = match iter.get().and_then(Into::into) {
+                Some((object_id, AttributeId::DATA, extent, ExtentValue::Some { .. }))
+                    if object_id == super_block.journal_object_id
+                        && extent.start <= aligned_offset
+                        && BLOCK_SIZE.is_aligned(extent.start)
+                        && block_size.is_aligned(extent.start) =>
+                {
+                    extent.start
+                }
+                _ => {
+                    bail!(anyhow!(FxfsError::Inconsistent).context(format!(
+                        "Missing or invalid journal extent for checkpoint offset \
+                         {checkpoint_offset}"
+                    )));
+                }
             };
             handle = BootstrapObjectHandle::new_with_start_offset(
                 super_block.journal_object_id,
@@ -945,19 +1007,13 @@ impl Journal {
                         extent,
                         ExtentValue::Some { device_offset, .. },
                     )) if object_id == super_block.journal_object_id => {
-                        if let Some(end_offset) = handle.end_offset() {
-                            if extent.start != end_offset {
-                                bail!(anyhow!(FxfsError::Inconsistent).context(format!(
-                                    "Unexpected journal extent {:?}, expected start: {}",
-                                    item, end_offset
-                                )));
-                            }
-                        }
-                        handle.push_extent(
+                        push_journal_extent(
+                            &mut handle,
                             0, // We never discard extents from the root parent store.
-                            *device_offset
-                                ..*device_offset + extent.length().context("Invalid extent")?,
-                        );
+                            extent,
+                            *device_offset,
+                            block_size,
+                        )?;
                         true
                     }
                     _ => false,
@@ -968,6 +1024,8 @@ impl Journal {
             }
         }
 
+        // `start_offset <= BLOCK_SIZE.align_down(super_block.journal_checkpoint.file_offset)` and
+        // is block-aligned, so `JournalReader` only reads at offsets `>= handle.start_offset`.
         let mut reader = JournalReader::new(handle, &super_block.journal_checkpoint);
         let JournaledTransactions { mut transactions, device_flushed_offset } = self
             .read_transactions(&mut reader, None, INVALID_OBJECT_ID)
@@ -1486,23 +1544,13 @@ impl Journal {
                                     if *object_id != handle.object_id() {
                                         continue;
                                     }
-                                    if let Some(end_offset) = handle.end_offset() {
-                                        if extent.start != end_offset {
-                                            bail!(anyhow!(FxfsError::Inconsistent).context(
-                                                format!(
-                                                    "Unexpected journal extent {:?} -> {}, \
-                                                       expected start: {}",
-                                                    *extent, device_offset, end_offset,
-                                                )
-                                            ));
-                                        }
-                                    }
-                                    handle.push_extent(
+                                    push_journal_extent(
+                                        handle,
                                         checkpoint.file_offset,
-                                        *device_offset
-                                            ..*device_offset
-                                                + extent.length().context("Invalid extent")?,
-                                    );
+                                        extent,
+                                        *device_offset,
+                                        self.objects.root_parent_store().block_size(),
+                                    )?;
                                 }
                             }
                             *end_offset = reader.journal_file_checkpoint().file_offset;
@@ -1695,7 +1743,7 @@ impl Journal {
         }
 
         // Write the root store object info.
-        root_store.create(&mut transaction).await?;
+        root_store.create(&mut transaction, None, None).await?;
 
         // The root parent graveyard.
         root_parent.set_graveyard_directory_object_id(
@@ -2160,6 +2208,38 @@ impl Journal {
         if zero_offset > 0 {
             inner.zero_offset = Some(zero_offset);
         }
+    }
+
+    /// Returns the remaining journal bytes before `check_journal_space()` blocks new transactions.
+    /// Returns `u64::MAX` in image-builder mode.
+    pub fn available_journal_space(&self) -> u64 {
+        let inner = self.inner.lock();
+        if inner.image_builder_mode.is_some() {
+            return u64::MAX;
+        }
+        self.objects.journal_reclaim_size().saturating_mul(2).saturating_sub(
+            self.objects
+                .last_end_offset()
+                .saturating_sub(inner.super_block_header.journal_checkpoint.file_offset),
+        )
+    }
+
+    /// Reserves `bytes` of per-compaction-window extra journal headroom (doubled internally across
+    /// both active compaction windows) in `ObjectManager` for operations that bypass
+    /// `check_journal_space()`, returning a guard that releases the headroom on drop.
+    ///
+    /// Fails with `FxfsError::NoSpace` if the allocator cannot fund the full headroom delta.
+    pub fn reserve_extra_journal_space(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<ExtraJournalSpaceGuard, Error> {
+        let registered = if bytes > 0 {
+            let _write_guard = self.writer_mutex.lock();
+            self.objects.add_extra_journal_space(bytes)?
+        } else {
+            0
+        };
+        Ok(ExtraJournalSpaceGuard { journal: self.clone(), bytes: registered })
     }
 
     /// Waits for there to be sufficient space in the journal.
@@ -2730,8 +2810,10 @@ pub use yielder::*;
 
 #[cfg(test)]
 mod tests {
+    use super::super_block::{SUPER_BLOCK_MAGIC, SuperBlockHeader, SuperBlockRecord};
     use super::{
-        JournalCheckpoint, JournalOptions, JournalRecord, JournalRecordV59, SuperBlockInstance,
+        BLOCK_SIZE, JournalCheckpoint, JournalOptions, JournalRecord, JournalRecordV59,
+        JournalWriter, SuperBlockInstance,
     };
     use crate::checksum::Checksums;
     use crate::errors::FxfsError;
@@ -2743,14 +2825,15 @@ mod tests {
         INVALID_OBJECT_ID, ObjectHandle, ReadObjectHandle, WriteObjectHandle,
     };
     use crate::object_store::directory::{Directory, replace_child};
-    use crate::object_store::object_record::{ObjectKey, ObjectValue};
+    use crate::object_store::extent_record::ExtentValue;
+    use crate::object_store::object_record::{ObjectItem, ObjectKey, ObjectValue};
     use crate::object_store::transaction::{AssocObj, Mutation, Options, ReservationOptions};
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
-        ApplyContext, ApplyMode, DataObjectHandle, HandleOptions, LockKey, NewChildStoreOptions,
-        ObjectStore, StoreOptions, lock_keys,
+        ApplyContext, ApplyMode, AttributeId, DataObjectHandle, HandleOptions, LockKey,
+        NewChildStoreOptions, ObjectStore, StoreOptions, lock_keys,
     };
-    use crate::serialized_types::Version;
+    use crate::serialized_types::{LATEST_VERSION, Version, Versioned, VersionedLatest};
     use anyhow::anyhow;
     #[cfg(target_os = "fuchsia")]
     use fuchsia_async::TestExecutor;
@@ -2759,6 +2842,7 @@ mod tests {
     use futures::channel::oneshot;
     use fxfs_insecure_crypto::new_insecure_crypt;
     use rustc_hash::FxHashMap as HashMap;
+    use std::io::Write as _;
     use std::ops::Range;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -6679,6 +6763,175 @@ mod tests {
         let mut overlay = vec![superblock::FLAG_OVERLAY_MODE | superblock::FLAG_FIX_CHECKSUM];
         overlay.extend_from_slice(&[0, 16, 0, 8, 0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4]);
         superblock::run(&overlay).await;
+    }
+
+    #[fuchsia::test]
+    async fn test_replay_rejects_invalid_journal_extents_and_checkpoints() {
+        async fn open_with_crafted_superblock(
+            header: SuperBlockHeader,
+            items: Vec<ObjectItem>,
+        ) -> anyhow::Error {
+            let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+            for instance in [SuperBlockInstance::A, SuperBlockInstance::B] {
+                let mut writer = JournalWriter::new(BLOCK_SIZE, 0);
+                writer.write_all(SUPER_BLOCK_MAGIC).unwrap();
+                header.serialize_with_version(&mut writer).unwrap();
+                for item in &items {
+                    SuperBlockRecord::ObjectItem(item.clone()).serialize_into(&mut writer).unwrap();
+                }
+                SuperBlockRecord::End.serialize_into(&mut writer).unwrap();
+                writer.pad_to_block().unwrap();
+                let mut buf = device.allocate_buffer(writer.flushable_bytes()).await;
+                writer.take_flushable(buf.as_mut());
+                device.write(instance.first_extent().start, buf.as_ref()).await.unwrap();
+            }
+            FxFilesystem::open(device).await.err().expect("expected replay to fail")
+        }
+
+        const ROOT_PARENT_ID: u64 = 3;
+        const GRAVEYARD_ID: u64 = 4;
+        const ROOT_STORE_ID: u64 = 5;
+        const ALLOCATOR_ID: u64 = 6;
+        const JOURNAL_ID: u64 = 7;
+
+        let make_header = |checkpoint_offset: u64, super_block_offset: u64| {
+            let mut header = SuperBlockHeader::new(
+                1,
+                ROOT_PARENT_ID,
+                GRAVEYARD_ID,
+                ROOT_STORE_ID,
+                ALLOCATOR_ID,
+                JOURNAL_ID,
+                JournalCheckpoint {
+                    file_offset: checkpoint_offset,
+                    version: LATEST_VERSION,
+                    ..Default::default()
+                },
+                LATEST_VERSION,
+            );
+            header.super_block_journal_file_offset = super_block_offset;
+            header
+        };
+
+        // 1. Checkpoint precedes the first journal extent (regression test for b/599541506).
+        let err = open_with_crafted_superblock(
+            make_header(0, 0),
+            vec![ObjectItem::new(
+                ObjectKey::extent(JOURNAL_ID, AttributeId::DATA, 131_072..262_144),
+                ObjectValue::Extent(ExtentValue::new_raw(131_072, 0)),
+            )],
+        )
+        .await;
+        assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+
+        // 2. Journal has no extent at checkpoint, and seek lands on a higher object's extent.
+        let err = open_with_crafted_superblock(
+            make_header(0, 0),
+            vec![ObjectItem::new(
+                ObjectKey::extent(JOURNAL_ID + 1, AttributeId::DATA, 131_072..262_144),
+                ObjectValue::Extent(ExtentValue::new_raw(131_072, 0)),
+            )],
+        )
+        .await;
+        assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+
+        // 3. Journal extent covering checkpoint is deleted (`ExtentValue::None`).
+        let err = open_with_crafted_superblock(
+            make_header(0, 0),
+            vec![ObjectItem::new(
+                ObjectKey::extent(JOURNAL_ID, AttributeId::DATA, 0..4096),
+                ObjectValue::Extent(ExtentValue::None),
+            )],
+        )
+        .await;
+        assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+
+        // 4. Journal extent is aligned to 512B (MIN_BLOCK_SIZE) but not BLOCK_SIZE (4096B).
+        let err = open_with_crafted_superblock(
+            make_header(4096, 4096),
+            vec![ObjectItem::new(
+                ObjectKey::extent(JOURNAL_ID, AttributeId::DATA, 512..4608),
+                ObjectValue::Extent(ExtentValue::new_raw(0, 0)),
+            )],
+        )
+        .await;
+        assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+
+        // 5. Journal extent `device_offset + length` overflows u64.
+        let err = open_with_crafted_superblock(
+            make_header(0, 0),
+            vec![ObjectItem::new(
+                ObjectKey::extent(JOURNAL_ID, AttributeId::DATA, 0..4096),
+                ObjectValue::Extent(ExtentValue::new_raw(u64::MAX, 0)),
+            )],
+        )
+        .await;
+        assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+
+        // 6. Mid-block checkpoint with an unreadable first block must fail cleanly instead of
+        // panicking when skipping to end of block. Use a non-zero seed checksum because
+        // `fletcher64(&[0; 4088], 0) == 0` would validate against the zero-initialized FakeDevice.
+        let mut mid_block_header = make_header(100, 100);
+        mid_block_header.journal_checkpoint.checksum = 1;
+        let err = open_with_crafted_superblock(
+            mid_block_header,
+            vec![ObjectItem::new(
+                ObjectKey::extent(JOURNAL_ID, AttributeId::DATA, 0..4096),
+                ObjectValue::Extent(ExtentValue::new_raw(131_072, 0)),
+            )],
+        )
+        .await;
+        assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+        assert!(
+            format!("{err:?}").contains("Checksum mismatch on partial journal checkpoint block"),
+            "unexpected error: {err:?}"
+        );
+
+        // 7. `super_block_journal_file_offset < journal_checkpoint.file_offset` must fail cleanly.
+        let err = open_with_crafted_superblock(
+            make_header(4096, 0),
+            vec![ObjectItem::new(
+                ObjectKey::extent(JOURNAL_ID, AttributeId::DATA, 0..8192),
+                ObjectValue::Extent(ExtentValue::new_raw(131_072, 0)),
+            )],
+        )
+        .await;
+        assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+
+        // 8. Replayed journal mutation extending the journal with an overflowing device_offset
+        // must fail cleanly with FxfsError::Inconsistent.
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_parent_id = fs.object_manager().root_parent_store_object_id();
+        let journal_handle = fs.journal().handle.get().unwrap();
+        let journal_id = journal_handle.object_id();
+        let journal_end = journal_handle.get_size();
+        {
+            let mut inner = fs.journal().inner.lock();
+            inner
+                .writer
+                .write_record(&JournalRecord::Mutation {
+                    object_id: root_parent_id,
+                    mutation: Mutation::merge_object(
+                        ObjectKey::extent(
+                            journal_id,
+                            AttributeId::DATA,
+                            journal_end..journal_end + BLOCK_SIZE.get(),
+                        ),
+                        ObjectValue::Extent(ExtentValue::new_raw(u64::MAX, 0)),
+                    ),
+                })
+                .unwrap();
+            inner.writer.write_record(&JournalRecord::Commit).unwrap();
+        }
+        fs.close().await.expect("close failed");
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let err = FxFilesystem::open(device)
+            .await
+            .err()
+            .expect("expected overflowing journal extent mutation to fail replay");
+        assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
     }
 }
 

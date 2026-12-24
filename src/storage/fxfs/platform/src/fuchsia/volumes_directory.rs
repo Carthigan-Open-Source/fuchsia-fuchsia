@@ -21,7 +21,7 @@ use fidl_fuchsia_fs_startup::{
 };
 use fidl_fuchsia_fxfs::{
     self as ffxfs, DebugMarker, DebugRequest, DebugRequestStream, FileBackedVolumeProviderMarker,
-    ProfileManagerRequest, ProjectIdMarker,
+    ProfileManagerRequest, QuotaMarker,
 };
 use fidl_fuchsia_io as fio;
 use fs_inspect::{FsInspectTree, FsInspectVolume};
@@ -1153,13 +1153,12 @@ impl VolumesDirectory {
             let vol_scope = vol_scope.clone();
             let weak_vol = weak_vol.clone();
             svc_dir.add_entry(
-                ProjectIdMarker::PROTOCOL_NAME,
+                QuotaMarker::PROTOCOL_NAME,
                 vfs::service::host(move |requests| {
                     let weak_vol = weak_vol.clone();
                     let scope = vol_scope.clone();
                     async move {
-                        let _ =
-                            FxVolume::handle_project_id_requests(weak_vol, scope, requests).await;
+                        let _ = FxVolume::handle_quota_requests(weak_vol, scope, requests).await;
                     }
                 }),
             )?;
@@ -5273,7 +5272,7 @@ mod tests {
                 .unwrap();
 
             remote_proxy.truncate(file_id, (page_size() * 2).into()).await.unwrap().unwrap();
-            remote_proxy.sync(file_id).await.unwrap().unwrap();
+            remote_proxy.sync(file_id, ffxfs::SyncMode::Full).await.unwrap().unwrap();
             let child_vmo = remote_proxy
                 .get_backing_memory(file_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
                 .await
@@ -5599,7 +5598,7 @@ mod tests {
         let (remote_proxy, remote_server) = create_proxy::<ffxfs::RemoteVolumeMarker>();
         volumes_directory.mount_remote_volume("crit_trigger", None, remote_server).await.unwrap();
         remote_proxy.truncate(remote_file_id, (page_size() * 4).into()).await.unwrap().unwrap();
-        remote_proxy.sync(remote_file_id).await.unwrap().unwrap();
+        remote_proxy.sync(remote_file_id, ffxfs::SyncMode::Full).await.unwrap().unwrap();
         let remote_child_vmo = remote_proxy
             .get_backing_memory(remote_file_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
             .await
@@ -6528,7 +6527,7 @@ mod tests {
             // `request_scope`.
             let tx_a = remote.make_create_encrypted_file_tx(crypt.as_ref(), file_a, name_a).await;
             remote.write_tx(&tx_a).unwrap();
-            remote.proxy.sync(file_a).await.unwrap().unwrap();
+            remote.proxy.sync(file_a, ffxfs::SyncMode::Full).await.unwrap().unwrap();
 
             let pin_a = remote_vol.pin_object_for_test(file_a).await;
 

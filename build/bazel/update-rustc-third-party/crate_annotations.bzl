@@ -24,7 +24,7 @@ load("@rules_rust//crate_universe:defs.bzl", "crate")
 CRATE_ANNOTATIONS = {
     "ahash": [
         crate.annotation(
-            version = "0.8.15",
+            version = "0.8.16",
             gen_build_script = False,
             rustc_flags = [
                 "--cfg=build_hasher_hash_one",
@@ -133,10 +133,10 @@ CRATE_ANNOTATIONS = {
             },
         ),
         crate.annotation(
-            version = "0.4.3",
+            version = "0.4.4",
             rustc_env = {
                 "CARGO_PKG_NAME": "getrandom",
-                "CARGO_PKG_VERSION": "0.4.3",
+                "CARGO_PKG_VERSION": "0.4.4",
             },
         ),
     ],
@@ -421,37 +421,37 @@ CRATE_ANNOTATIONS = {
     ],
     "serde": [
         crate.annotation(
-            version = "1.0.229",
+            version = "1.0.230",
             rustc_env = {
                 "CARGO_PKG_VERSION_MAJOR": "1",
                 "CARGO_PKG_VERSION_MINOR": "0",
-                "CARGO_PKG_VERSION_PATCH": "229",
+                "CARGO_PKG_VERSION_PATCH": "230",
             },
         ),
     ],
     "serde_core": [
         crate.annotation(
-            version = "1.0.229",
+            version = "1.0.230",
             rustc_env = {
                 "CARGO_PKG_VERSION_MAJOR": "1",
                 "CARGO_PKG_VERSION_MINOR": "0",
-                "CARGO_PKG_VERSION_PATCH": "229",
+                "CARGO_PKG_VERSION_PATCH": "230",
             },
         ),
     ],
     "serde_derive": [
         crate.annotation(
-            version = "1.0.229",
+            version = "1.0.230",
             rustc_env = {
                 "CARGO_PKG_VERSION_MAJOR": "1",
                 "CARGO_PKG_VERSION_MINOR": "0",
-                "CARGO_PKG_VERSION_PATCH": "229",
+                "CARGO_PKG_VERSION_PATCH": "230",
             },
         ),
     ],
     "serde_json": [
         crate.annotation(
-            version = "1.0.154",
+            version = "1.0.157",
             rustc_flags = [
                 '--cfg=fast_arithmetic="64"',
             ],
@@ -538,7 +538,7 @@ CRATE_ANNOTATIONS = {
                         "//third_party/rust_crates/vendor/bytes-1.12.2:bytes",
                         "//third_party/rust_crates/vendor/mio-1.2.5:mio",
                         "//third_party/rust_crates/vendor/num_cpus-1.17.0:num_cpus",
-                        "//third_party/rust_crates/vendor/signal-hook-registry-1.4.8:signal_hook_registry",
+                        "//third_party/rust_crates/vendor/signal-hook-registry-1.4.9:signal_hook_registry",
                         "//third_party/rust_crates/vendor/socket2-0.6.5:socket2",
                     ],
                     "@rules_rust//rust/platform:aarch64-unknown-linux-gnu": [
@@ -547,7 +547,7 @@ CRATE_ANNOTATIONS = {
                         "//third_party/rust_crates/vendor/bytes-1.12.2:bytes",
                         "//third_party/rust_crates/vendor/mio-1.2.5:mio",
                         "//third_party/rust_crates/vendor/num_cpus-1.17.0:num_cpus",
-                        "//third_party/rust_crates/vendor/signal-hook-registry-1.4.8:signal_hook_registry",
+                        "//third_party/rust_crates/vendor/signal-hook-registry-1.4.9:signal_hook_registry",
                         "//third_party/rust_crates/vendor/socket2-0.6.5:socket2",
                     ],
                 },

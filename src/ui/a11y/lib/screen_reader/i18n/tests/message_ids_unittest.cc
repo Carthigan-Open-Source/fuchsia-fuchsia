@@ -7,7 +7,7 @@
 #include <gtest/gtest.h>
 
 // This header file has been generated from the strings library fuchsia.intl.l10n.
-#include "fuchsia/intl/l10n/cpp/fidl.h"
+#include <fidl/fuchsia.intl.l10n/cpp/fidl.h>
 
 namespace accessibility_test {
 namespace {
@@ -16,11 +16,11 @@ namespace {
 // the test binary package. It is not the goal of this test to test every single string auto
 // generated ID.
 
-using fuchsia::intl::l10n::MessageIds;
+using fuchsia_intl_l10n::MessageIds;
 
 TEST(MessageIdTest, ResourcesAreLoadedWithBinary) {
   // It is enough to check for one message ID of the package we loaded.
-  EXPECT_EQ(static_cast<uint64_t>(MessageIds::ROLE_HEADER),
+  EXPECT_EQ(static_cast<uint64_t>(MessageIds::kRoleHeader),
             static_cast<uint64_t>(9495292885487086915u));
 }
 

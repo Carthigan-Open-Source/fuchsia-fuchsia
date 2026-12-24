@@ -7,6 +7,8 @@ group("inspect") {
     "contrib",
     "derive",
     "format/rust",
+    "ringbuffer/format/rust",
+    "ringbuffer/reader/rust",
     "ringbuffer/rust",
     "ringbuffer/rust/bench:build-only",
     "runtime/rust",
@@ -19,6 +21,8 @@ group("tests") {
   deps = [
     "contrib:tests",
     "format/rust:tests",
+    "ringbuffer/format/rust:tests",
+    "ringbuffer/reader/rust:tests",
     "ringbuffer/rust:tests",
     "runtime/rust:tests",
     "rust:tests",

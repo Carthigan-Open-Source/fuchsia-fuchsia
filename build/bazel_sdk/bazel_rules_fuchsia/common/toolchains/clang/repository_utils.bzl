@@ -64,12 +64,18 @@ def prepare_clang_repository(repo_ctx, clang_install_dir, needs_symlinks = True)
         clang_install_path = repo_ctx.path(clang_install_dir)
     else:
         clang_install_path = repo_ctx.path(workspace_dir + "/" + clang_install_dir)
+    clang_install_realpath = clang_install_path.realpath
 
     # We only need to symlink when the contents exist outside of the repository.
+    # Resolve symlinks in clang_install_path (such as
+    # @fuchsia_build_config//:host_prebuilts/clang) first so the created entries
+    # do not point through an intermediate directory symlink, which causes
+    # `cas archive` parent-symlink evaluation conflicts when test runtime_deps
+    # reference files inside this repository.
     # Skip Bazel package/workspace metadata from the source directory and any
     # entries already populated by the caller (e.g. `defs.bzl` or `common`).
     if needs_symlinks:
-        for f in clang_install_path.readdir():
+        for f in clang_install_realpath.readdir():
             if f.basename in _BAZEL_METADATA_FILES or repo_ctx.path(f.basename).exists:
                 continue
             repo_ctx.symlink(f, f.basename)
@@ -104,7 +110,7 @@ def prepare_clang_repository(repo_ctx, clang_install_dir, needs_symlinks = True)
     # exec-root-relative external/<repo>/<relative path>. Clang is invoked with
     # -no-canonical-prefixes through this repository, so those are also the
     # paths it reports for these headers.
-    install_prefix = str(clang_install_path.realpath) + "/"
+    install_prefix = str(clang_install_realpath) + "/"
     relocatable_include_paths = []
     for path in builtin_include_paths:
         normalized = paths.normalize(path)
