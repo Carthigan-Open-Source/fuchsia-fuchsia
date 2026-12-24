@@ -2187,10 +2187,6 @@ def generate_fuchsia_platform_sysroot_repository(
         module(name = "{repository_name}")
 
         bazel_dep(name = "fuchsia_rules_common", version = "")
-        local_path_override(
-            module_name = "fuchsia_rules_common",
-            path = "{fuchsia_dir}/build/bazel_sdk/fuchsia_rules_common",
-        )
         bazel_dep(name = "platforms", version = "1.1.0")
         bazel_dep(name = "rules_license", version = "1.0.0")
         """
