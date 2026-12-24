@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime
 import ipaddress
 import logging
+from collections.abc import Collection
 
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
@@ -214,24 +215,24 @@ class ThreadBorderRouterBaseTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         )
         wlan_iface_id = self.wlan_iface_id
 
-        # TODO(https://fxbug.dev/598394512): Replace snapshot polling with a
-        # fuchsia.net.interfaces/Watcher hanging get.
-        async def _check_wlan_addr() -> ipaddress.IPv6Address:
-            interfaces = await self.dut.netstack.list_interfaces()
+        def _find_wlan_addr(
+            interfaces: Collection[netstack_types.InterfaceProperties],
+        ) -> ipaddress.IPv6Address | None:
             for iface in interfaces:
                 if iface.id_ != wlan_iface_id:
                     continue
                 for addr in iface.ipv6_addresses:
                     if addr in target_net:
                         return addr
-            raise RuntimeError(
-                f"DUT WLAN interface {wlan_iface_id} has no IPv6 address in {target_net} yet"
-            )
+            return None
 
-        return await control_flows.retry_for_duration(
-            _check_wlan_addr,
-            duration=CONVERGENCE_TIMEOUT,
-            retry_delay=POLL_INTERVAL,
+        return await self.dut.netstack.wait_for_interfaces(
+            _find_wlan_addr,
+            timeout=CONVERGENCE_TIMEOUT,
+            description=(
+                f"an IPv6 address in {target_net} on DUT WLAN interface "
+                f"{wlan_iface_id}"
+            ),
         )
 
     async def form_thread_network(self) -> ipaddress.IPv6Network:
