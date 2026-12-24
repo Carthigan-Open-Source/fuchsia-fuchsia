@@ -13,17 +13,20 @@
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <lib/fpromise/promise.h>
 #include <lib/sync/completion.h>
 #include <lib/sync/cpp/completion.h>
+#include <lib/synchronous-executor/executor.h>
 #include <lib/zx/bti.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/vmar.h>
 #include <threads.h>
 #include <unistd.h>
+#include <zircon/assert.h>
 #include <zircon/compiler.h>
 #include <zircon/status.h>
 #include <zircon/syscalls/object.h>
@@ -788,6 +791,61 @@ class XhciHarness : public ::testing::Test {
     return ZX_OK;
   }
 
+  struct RequestOutcome {
+    std::atomic<zx_status_t> status{ZX_ERR_INTERNAL};
+    std::atomic<zx_off_t> actual{1};
+    std::atomic<bool> completed{false};
+    // Stored here so the TestRequest completion closure fits in its
+    // sizeof(max_align_t) inline storage; cleared once invoked.
+    fit::function<void()> on_complete;
+  };
+
+  static bool IsMutexUnlocked(fbl::Mutex& mutex) {
+    // Probe the mutex from another thread so C11 mtx_trylock is never invoked
+    // on the thread that holds the non-recursive mutex.
+    int trylock_rc = thrd_error;
+    std::thread probe([&]() __TA_NO_THREAD_SAFETY_ANALYSIS {
+      trylock_rc = mtx_trylock(mutex.GetInternal());
+      if (trylock_rc == thrd_success) {
+        mtx_unlock(mutex.GetInternal());
+      }
+    });
+    probe.join();
+    return trylock_rc == thrd_success;
+  }
+
+  void QueueTrackedSlotRequest(uint8_t slot, uint8_t ep_address,
+                               std::shared_ptr<RequestOutcome>* out, UsbXhci* xhci = nullptr,
+                               fit::function<void()> on_complete = nullptr) {
+    ASSERT_NE(slot, 0u);
+    auto outcome = std::make_shared<RequestOutcome>();
+    outcome->on_complete = std::move(on_complete);
+    std::optional<TestRequest> req;
+    ASSERT_OK(AllocateRequest(
+        &req, UsbXhci::SlotIdToDeviceId(slot), 8, ep_address,
+        [outcome](TestRequest completed_req) {
+          if (fit::function<void()> cb = std::exchange(outcome->on_complete, nullptr)) {
+            cb();
+          }
+          outcome->status.store(completed_req.request()->response.status,
+                                std::memory_order_release);
+          outcome->actual.store(completed_req.request()->response.actual,
+                                std::memory_order_release);
+          outcome->completed.store(true, std::memory_order_release);
+        },
+        xhci));
+    ASSERT_TRUE(req.has_value());
+    RequestQueue(std::move(*req), xhci);
+    ASSERT_FALSE(outcome->completed.load(std::memory_order_acquire));
+    *out = std::move(outcome);
+  }
+
+  void QueueTrackedEp0Request(uint8_t slot, std::shared_ptr<RequestOutcome>* out,
+                              UsbXhci* xhci = nullptr,
+                              fit::function<void()> on_complete = nullptr) {
+    QueueTrackedSlotRequest(slot, 0, out, xhci, std::move(on_complete));
+  }
+
   uint8_t AllocateSlot() {
     fbl::AutoLock _(&slot_lock_);
     if (slot_freelist_.empty()) {
@@ -1009,6 +1067,15 @@ class XhciHarness : public ::testing::Test {
         ctrl, fit::defer_callback([ctrl] { ctrl->AllowHaltAfterReads(0); }));
   }
 
+  template <typename DriverTest>
+  static void SetControllerEnabledOn(DriverTest& dt, bool enabled) {
+    const uint8_t cap_length = dt.driver()->CapLength();
+    dt.RunInEnvironmentTypeContext([cap_length, enabled](XhciTestEnvironment& env) {
+      fdf::MmioBuffer mmio = env.fake_device().mmio();
+      USBCMD::Get(cap_length).ReadFrom(&mmio).set_ENABLE(enabled ? 1 : 0).WriteTo(&mmio);
+    });
+  }
+
   class UnhaltedDeathTestControl {
    public:
     void EnterDeathChild() { in_death_child_.store(true, std::memory_order_release); }
@@ -1191,6 +1258,7 @@ class XhciMmioHarness : public XhciHarness {
     CommandCompletionEvent error_event;
     std::atomic<uint8_t> fail_disable_slot_id{0};
     std::atomic<uint8_t> not_present_slot{0};
+    std::atomic<int> disable_slot_count{0};
     std::atomic<zx_status_t> next_command_error{ZX_OK};
     std::atomic<bool> hold_commands{false};
     std::atomic<size_t> stop_endpoint_commands{0};
@@ -1253,6 +1321,7 @@ class XhciMmioHarness : public XhciHarness {
           }
         }
         if (cmd.trb && Control::FromTRB(cmd.trb).Type() == Control::DisableSlot) {
+          ctrl->disable_slot_count.fetch_add(1, std::memory_order_relaxed);
           DisableSlot disable_cmd;
           static_cast<TRB&>(disable_cmd) = *cmd.trb;
           const uint8_t slot = static_cast<uint8_t>(disable_cmd.slot());
@@ -1611,12 +1680,64 @@ class XhciMmioHarness : public XhciHarness {
     return fit::defer([ctrl] { ctrl->hold_commands.store(false, std::memory_order_release); });
   }
 
-  void SetControllerEnabled(bool enabled) {
-    const uint8_t cap_length = driver_test().driver()->CapLength();
-    driver_test().RunInEnvironmentTypeContext([cap_length, enabled](XhciTestEnvironment& env) {
-      fdf::MmioBuffer mmio = env.fake_device().mmio();
-      USBCMD::Get(cap_length).ReadFrom(&mmio).set_ENABLE(enabled ? 1 : 0).WriteTo(&mmio);
-    });
+  void SetControllerEnabled(bool enabled) { SetControllerEnabledOn(driver_test(), enabled); }
+
+  struct ParentHubAndChild {
+    fbl::RefPtr<DeviceState> child_state;
+    std::shared_ptr<RequestOutcome> hub_outcome;
+    std::shared_ptr<std::atomic<bool>> child_lock_unlocked;
+  };
+
+  void SetupParentHubAndChild(bool address_child, bool take_child, ParentHubAndChild* out,
+                              fit::function<void()> on_hub_complete = nullptr) {
+    UsbXhci* xhci = driver_test().driver();
+    const uint8_t hub_slot = AllocateSlot();
+    xhci->SetDeviceInformation(hub_slot, 1, std::nullopt);
+    ASSERT_OK(
+        xhci->RunSynchronously(0, xhci->AddressDeviceCommand(hub_slot, 1, std::nullopt, true)));
+
+    auto child_lock_unlocked = std::make_shared<std::atomic<bool>>(false);
+    auto raw_child_slot = std::make_shared<DeviceState*>(nullptr);
+    std::shared_ptr<RequestOutcome> hub_outcome;
+    ASSERT_NO_FATAL_FAILURE(QueueTrackedEp0Request(
+        hub_slot, &hub_outcome, nullptr,
+        [raw_child_slot, child_lock_unlocked, on_hub_complete = std::move(on_hub_complete)] {
+          DeviceState* child_ptr = *raw_child_slot;
+          if (child_ptr != nullptr) {
+            child_lock_unlocked->store(IsMutexUnlocked(child_ptr->transaction_lock()),
+                                       std::memory_order_release);
+          }
+          if (on_hub_complete) {
+            on_hub_complete();
+          }
+        }));
+    fbl::RefPtr<DeviceState> hub_state = xhci->TakeDeviceState(UsbXhci::SlotIdToDeviceId(hub_slot));
+    ASSERT_TRUE(hub_state);
+
+    const uint8_t child_slot = AllocateSlot();
+    HubInfo child_hub(std::move(hub_state), /*hub_depth=*/1, USB_SPEED_HIGH, /*multi_tt=*/false);
+    child_hub.rh_port = 1;
+    child_hub.parent_port_number = 1;
+    child_hub.speed = USB_SPEED_HIGH;
+    xhci->SetDeviceInformation(child_slot, 1, child_hub);
+    if (address_child) {
+      ASSERT_OK(
+          xhci->RunSynchronously(0, xhci->AddressDeviceCommand(child_slot, 1, child_hub, true)));
+    }
+    // Drop the local hub ref so child_state->hub_->hub_state is the sole owner.
+    child_hub.hub_state.reset();
+
+    const uint32_t child_id = UsbXhci::SlotIdToDeviceId(child_slot);
+    fbl::RefPtr<DeviceState> child_state =
+        take_child ? xhci->TakeDeviceState(child_id) : xhci->GetDeviceState(child_id);
+    ASSERT_TRUE(child_state);
+    *raw_child_slot = child_state.get();
+
+    *out = ParentHubAndChild{
+        .child_state = std::move(child_state),
+        .hub_outcome = std::move(hub_outcome),
+        .child_lock_unlocked = std::move(child_lock_unlocked),
+    };
   }
 
   std::shared_ptr<BulkRequestResult> QueueTrackedRequest(
@@ -1983,6 +2104,11 @@ zx_status_t TransferRing::Deinit() {
   dequeue_trb_ = nullptr;
   pcs_ = true;
   return ZX_OK;
+}
+
+void TransferRing::DetachEventRing() {
+  fbl::AutoLock _(&mutex_);
+  ring_ = nullptr;
 }
 
 zx_status_t TransferRing::DeinitIfActive() __TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -8546,6 +8672,473 @@ TEST_F(XhciMmioHarness, ConcurrentDisableSlotAndDeviceOfflineAwaitInFlightHardwa
   }
 }
 
+TEST_F(XhciMmioHarness, DeviceStateDestructorCompletesPendingRequests) {
+  constexpr uint8_t kBulkInEp = 1u | 0x80u;
+  UsbXhci* xhci = driver_test().driver();
+  auto halt_ctrl = InstallHaltStatusControl();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  auto run_subcase = [&](auto prepare_before_reset, int expected_disable_delta,
+                         bool expect_port_slot_preserved) {
+    const int before_disable_count = doorbell->disable_slot_count.load(std::memory_order_relaxed);
+    const uint8_t slot = AllocateSlot();
+    xhci->SetDeviceInformation(slot, 1, std::nullopt);
+    ASSERT_OK(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(slot, 1, std::nullopt, true)));
+    const uint32_t dev_id = UsbXhci::SlotIdToDeviceId(slot);
+    EnableEndpoint(dev_id, 1, /*is_in_endpoint=*/true);
+
+    fbl::RefPtr<DeviceState> state = xhci->GetDeviceState(dev_id);
+    ASSERT_TRUE(state);
+    auto halt_before_state = fit::defer([&halt_ctrl] { halt_ctrl->AllowHaltAfterReads(0); });
+    DeviceState* raw_state = state.get();
+    auto lock_free_in_cb = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<RequestOutcome> ep0_outcome;
+    std::shared_ptr<RequestOutcome> bulk_outcome;
+    ASSERT_NO_FATAL_FAILURE(
+        QueueTrackedEp0Request(slot, &ep0_outcome, nullptr, [raw_state, lock_free_in_cb] {
+          lock_free_in_cb->store(IsMutexUnlocked(raw_state->transaction_lock()),
+                                 std::memory_order_release);
+        }));
+    ASSERT_NO_FATAL_FAILURE(QueueTrackedSlotRequest(slot, kBulkInEp, &bulk_outcome));
+
+    state = xhci->TakeDeviceState(dev_id);
+    ASSERT_TRUE(state);
+    prepare_before_reset(state);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_FALSE(ep0_outcome->completed.load(std::memory_order_acquire));
+    ASSERT_FALSE(bulk_outcome->completed.load(std::memory_order_acquire));
+    halt_before_state.cancel();
+    state.reset();
+    EXPECT_TRUE(ep0_outcome->completed.load(std::memory_order_acquire));
+    EXPECT_STATUS(ep0_outcome->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(ep0_outcome->actual.load(std::memory_order_acquire), 0u);
+    EXPECT_TRUE(lock_free_in_cb->load(std::memory_order_acquire));
+    EXPECT_TRUE(bulk_outcome->completed.load(std::memory_order_acquire));
+    EXPECT_STATUS(bulk_outcome->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(bulk_outcome->actual.load(std::memory_order_acquire), 0u);
+    EXPECT_EQ(doorbell->disable_slot_count.load(std::memory_order_relaxed) - before_disable_count,
+              expected_disable_delta);
+    {
+      fbl::AutoLock _(&xhci->port_state_mutex());
+      EXPECT_EQ(xhci->GetPortState(1).slot_id, expect_port_slot_preserved ? slot : 0u);
+    }
+  };
+
+  // 1. Halted controller with !Running() skips DisableSlot and drains rings.
+  ASSERT_NO_FATAL_FAILURE(run_subcase(
+      [&](const fbl::RefPtr<DeviceState>&) {
+        halt_ctrl->AllowHaltAfterReads(0);
+        xhci->SetRunningForTesting(false);
+      },
+      /*expected_disable_delta=*/0, /*expect_port_slot_preserved=*/true));
+  xhci->SetRunningForTesting(true);
+  halt_ctrl->AllowHaltAfterReads(HaltStatusControl::kHoldUnhalted);
+
+  // 2. Synchronous DisableSlotCommand ZX_OK issues one DisableSlot and drains.
+  ASSERT_NO_FATAL_FAILURE(run_subcase([](const fbl::RefPtr<DeviceState>&) {},
+                                      /*expected_disable_delta=*/1,
+                                      /*expect_port_slot_preserved=*/false));
+
+  // 3. Asynchronous DisableSlotCommand ZX_OK avoids duplicate DisableSlot.
+  ASSERT_NO_FATAL_FAILURE(run_subcase(
+      [xhci](const fbl::RefPtr<DeviceState>& state) {
+        ASSERT_OK(xhci->RunSynchronously(0, xhci->DisableSlotCommand(*state, state)));
+      },
+      /*expected_disable_delta=*/1, /*expect_port_slot_preserved=*/false));
+}
+
+TEST(XhciDeviceStateTest, ConstructorAssertsNonNullHci) {
+  ASSERT_DEATH({ (void)fbl::MakeRefCounted<DeviceState>(0u, nullptr); }, "hci != nullptr");
+}
+
+TEST_F(XhciMmioHarness, SetDeviceInformationAssertsNoExistingHub) {
+#if ZX_DEBUG_ASSERT_IMPLEMENTED
+  UsbXhci* xhci = driver_test().driver();
+  ASSERT_DEATH(
+      {
+        auto state = fbl::MakeRefCounted<DeviceState>(0u, xhci);
+        fbl::AutoLock _(&state->transaction_lock());
+        state->SetDeviceInformation(0, 1, HubInfo{});
+        state->SetDeviceInformation(0, 1, std::nullopt);
+      },
+      "!hub_\\.has_value\\(\\)");
+#else
+  GTEST_SKIP() << "ZX_DEBUG_ASSERT is disabled.";
+#endif
+}
+
+TEST_F(XhciMmioHarness, DeviceStateSlotZeroDestructorSkipsUsbStsReadAndDisableSlot) {
+  UsbXhci* xhci = driver_test().driver();
+  auto halt_ctrl = InstallHaltStatusControl(/*initial_unhalted_reads=*/10);
+  auto doorbell = InstallCommandDoorbellListener();
+
+  auto state = fbl::MakeRefCounted<DeviceState>(0u, xhci);
+  const size_t reads_before = halt_ctrl->unhalted_reads_remaining();
+  const int disables_before = doorbell->disable_slot_count.load(std::memory_order_relaxed);
+  state.reset();
+  EXPECT_EQ(halt_ctrl->unhalted_reads_remaining(), reads_before);
+  EXPECT_EQ(doorbell->disable_slot_count.load(std::memory_order_relaxed), disables_before);
+}
+
+TEST_F(XhciMmioHarness, DeviceStateDestructorReleasesParentHubOutsideTransactionLock) {
+  auto doorbell = InstallCommandDoorbellListener();
+  ParentHubAndChild pair;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupParentHubAndChild(/*address_child=*/true, /*take_child=*/true, &pair));
+  pair.child_state.reset();
+  EXPECT_TRUE(pair.hub_outcome->completed.load(std::memory_order_acquire));
+  EXPECT_STATUS(pair.hub_outcome->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(pair.hub_outcome->actual.load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(pair.child_lock_unlocked->load(std::memory_order_acquire));
+}
+
+TEST_F(XhciMmioHarness, DeviceStateDestructorCompletesChildRequestsBeforeParentHubTeardown) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+  auto next_seq = std::make_shared<std::atomic<int>>(0);
+  auto child_seq = std::make_shared<std::atomic<int>>(0);
+  auto hub_seq = std::make_shared<std::atomic<int>>(0);
+
+  ParentHubAndChild pair;
+  ASSERT_NO_FATAL_FAILURE(SetupParentHubAndChild(
+      /*address_child=*/true, /*take_child=*/false, &pair, [next_seq, hub_seq] {
+        hub_seq->store(next_seq->fetch_add(1, std::memory_order_acq_rel) + 1,
+                       std::memory_order_release);
+      }));
+  const uint8_t child_slot = pair.child_state->GetSlot();
+  std::shared_ptr<RequestOutcome> child_outcome;
+  ASSERT_NO_FATAL_FAILURE(
+      QueueTrackedEp0Request(child_slot, &child_outcome, nullptr, [next_seq, child_seq] {
+        child_seq->store(next_seq->fetch_add(1, std::memory_order_acq_rel) + 1,
+                         std::memory_order_release);
+      }));
+  pair.child_state = xhci->TakeDeviceState(UsbXhci::SlotIdToDeviceId(child_slot));
+  ASSERT_TRUE(pair.child_state);
+
+  pair.child_state.reset();
+  EXPECT_TRUE(child_outcome->completed.load(std::memory_order_acquire));
+  EXPECT_STATUS(child_outcome->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(child_outcome->actual.load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(pair.hub_outcome->completed.load(std::memory_order_acquire));
+  EXPECT_STATUS(pair.hub_outcome->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(pair.hub_outcome->actual.load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(pair.child_lock_unlocked->load(std::memory_order_acquire));
+  EXPECT_EQ(child_seq->load(std::memory_order_acquire), 1);
+  EXPECT_EQ(hub_seq->load(std::memory_order_acquire), 2);
+}
+
+TEST_F(XhciMmioHarness, DeviceStateResetHciReleasesParentHubOutsideTransactionLock) {
+  auto doorbell = InstallCommandDoorbellListener();
+  auto waiter_executor = std::make_shared<synchronous_executor::synchronous_executor>();
+  auto waiter_status = std::make_shared<std::atomic<zx_status_t>>(ZX_OK);
+  auto waiter_resolved_before_hub = std::make_shared<std::atomic<bool>>(false);
+  fpromise::bridge<void, zx_status_t> waiter_bridge;
+  waiter_executor->schedule_task(waiter_bridge.consumer.promise().then(
+      [waiter_status](fpromise::result<void, zx_status_t>& result) {
+        if (result.is_error()) {
+          waiter_status->store(result.error(), std::memory_order_release);
+        }
+      }));
+  waiter_executor->run_until_idle();
+
+  ParentHubAndChild pair;
+  ASSERT_NO_FATAL_FAILURE(SetupParentHubAndChild(
+      /*address_child=*/true, /*take_child=*/true, &pair,
+      [waiter_executor, waiter_status, waiter_resolved_before_hub] {
+        waiter_executor->run_until_idle();
+        waiter_resolved_before_hub->store(
+            waiter_status->load(std::memory_order_acquire) == ZX_ERR_IO_NOT_PRESENT,
+            std::memory_order_release);
+      }));
+  {
+    fbl::AutoLock _(&pair.child_state->transaction_lock());
+    pair.child_state->AddSlotDisableWaiterLocked(std::move(waiter_bridge.completer));
+  }
+  pair.child_state->ResetHci();
+  EXPECT_TRUE(pair.hub_outcome->completed.load(std::memory_order_acquire));
+  EXPECT_STATUS(pair.hub_outcome->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(pair.hub_outcome->actual.load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(pair.child_lock_unlocked->load(std::memory_order_acquire));
+  EXPECT_TRUE(waiter_resolved_before_hub->load(std::memory_order_acquire));
+  pair.child_state.reset();
+}
+
+TEST_F(XhciMmioHarness, AddressDeviceCommandReleasesReplacedParentHubOutsideTransactionLock) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+  ParentHubAndChild pair;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupParentHubAndChild(/*address_child=*/false, /*take_child=*/false, &pair));
+  const uint8_t child_slot = pair.child_state->GetSlot();
+  ASSERT_OK(
+      xhci->RunSynchronously(0, xhci->AddressDeviceCommand(child_slot, 1, std::nullopt, true)));
+  EXPECT_TRUE(pair.hub_outcome->completed.load(std::memory_order_acquire));
+  EXPECT_STATUS(pair.hub_outcome->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(pair.hub_outcome->actual.load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(pair.child_lock_unlocked->load(std::memory_order_acquire));
+  (void)xhci->TakeDeviceState(UsbXhci::SlotIdToDeviceId(child_slot));
+  pair.child_state.reset();
+}
+
+TEST_F(XhciMmioHarness, DeviceStateDestructorDropsPendingFidlRequestAndReleasesSharedContext) {
+  UsbXhci* xhci = driver_test().driver();
+  auto halt_ctrl = InstallHaltStatusControl();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  auto sentinel = std::make_shared<int>(42);
+  std::weak_ptr<int> weak_sentinel = sentinel;
+  auto sentinel_expired_before_hub = std::make_shared<std::atomic<bool>>(false);
+  ParentHubAndChild pair;
+  ASSERT_NO_FATAL_FAILURE(SetupParentHubAndChild(
+      /*address_child=*/true, /*take_child=*/false, &pair,
+      [weak_sentinel, sentinel_expired_before_hub] {
+        sentinel_expired_before_hub->store(weak_sentinel.expired(), std::memory_order_release);
+      }));
+  const uint32_t dev_id = UsbXhci::SlotIdToDeviceId(pair.child_state->GetSlot());
+
+  usb::FidlRequest fidl_req(usb::EndpointType::CONTROL);
+  fidl_req->defer_completion() = false;
+  fidl_req->information()->control()->setup(
+      fdescriptor::UsbSetup()
+          .bm_request_type(kStandardDeviceIn)
+          .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+          .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+          .w_length(0));
+  fidl_req.add_shared_context(std::move(sentinel));
+
+  Endpoint* ep0 = nullptr;
+  {
+    fbl::AutoLock _(&pair.child_state->transaction_lock());
+    ep0 = &pair.child_state->GetEndpoint();
+  }
+  ASSERT_TRUE(ep0->QueueRequest(std::move(fidl_req)));
+  pair.child_state = xhci->TakeDeviceState(dev_id);
+  ASSERT_TRUE(pair.child_state);
+  EXPECT_FALSE(weak_sentinel.expired());
+
+  halt_ctrl->AllowHaltAfterReads(0);
+  {
+    auto restore_running = fit::defer([xhci] { xhci->SetRunningForTesting(true); });
+    xhci->SetRunningForTesting(false);
+    pair.child_state.reset();
+  }
+  EXPECT_TRUE(weak_sentinel.expired());
+  EXPECT_TRUE(pair.hub_outcome->completed.load(std::memory_order_acquire));
+  EXPECT_TRUE(sentinel_expired_before_hub->load(std::memory_order_acquire));
+}
+
+TEST_F(XhciMmioHarness,
+       DeviceStateDestructorDoesNotCompletePendingBanjoWhenUnhaltedAndNotDisabled) {
+  UsbXhci* xhci = driver_test().driver();
+  auto halt_ctrl = InstallHaltStatusControl();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  auto run_death_subcase = [&](auto setup_before_death) {
+    doorbell->fail_disable_slot_id.store(0, std::memory_order_release);
+    doorbell->not_present_slot.store(0, std::memory_order_release);
+    auto restore_running = fit::defer([xhci] { xhci->SetRunningForTesting(true); });
+    halt_ctrl->AllowHaltAfterReads(HaltStatusControl::kHoldUnhalted);
+    const uint8_t slot = AllocateSlot();
+    xhci->SetDeviceInformation(slot, 1, std::nullopt);
+    ASSERT_OK(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(slot, 1, std::nullopt, true)));
+    std::shared_ptr<RequestOutcome> outcome;
+    ASSERT_NO_FATAL_FAILURE(QueueTrackedEp0Request(slot, &outcome));
+    fbl::RefPtr<DeviceState> state = xhci->TakeDeviceState(UsbXhci::SlotIdToDeviceId(slot));
+    ASSERT_TRUE(state);
+    auto halt_before_state = fit::defer([&] { halt_ctrl->AllowHaltAfterReads(0); });
+    ASSERT_NO_FATAL_FAILURE(setup_before_death(state, slot));
+    ASSERT_DEATH({ state.reset(); }, "operation_ == nullptr");
+    // Parent process halts before dropping state so TearDown stays clean.
+    halt_ctrl->AllowHaltAfterReads(0);
+    halt_before_state.cancel();
+    state.reset();
+    EXPECT_TRUE(outcome->completed.load(std::memory_order_acquire));
+    EXPECT_STATUS(outcome->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(outcome->actual.load(std::memory_order_acquire), 0u);
+  };
+
+  // 1. !Running() with HCHalted == 0 must not silently unpin Banjo DMA.
+  ASSERT_NO_FATAL_FAILURE(run_death_subcase(
+      [xhci](const fbl::RefPtr<DeviceState>&, uint8_t) { xhci->SetRunningForTesting(false); }));
+
+  // 2. Failed async DisableSlot with HCHalted == 0 must not unpin Banjo DMA.
+  ASSERT_NO_FATAL_FAILURE(run_death_subcase([&](const fbl::RefPtr<DeviceState>& state,
+                                                uint8_t slot) {
+    doorbell->fail_disable_slot_id.store(slot, std::memory_order_release);
+    EXPECT_STATUS(xhci->RunSynchronously(0, xhci->DisableSlotCommand(*state, state)), ZX_ERR_IO);
+  }));
+
+  // 3. Failed sync DisableSlot in ~DeviceState() with HCHalted == 0 must not
+  //    silently unpin Banjo DMA.
+  ASSERT_NO_FATAL_FAILURE(run_death_subcase([&](const fbl::RefPtr<DeviceState>&, uint8_t slot) {
+    doorbell->fail_disable_slot_id.store(slot, std::memory_order_release);
+  }));
+
+  // 4. In-flight async DisableSlot (started without a recorded status) with
+  //    HCHalted == 0 must not silently unpin Banjo DMA.
+  ASSERT_NO_FATAL_FAILURE(run_death_subcase([](const fbl::RefPtr<DeviceState>& state, uint8_t) {
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_FALSE(state->ExchangeSlotDisableStarted());
+  }));
+
+  // 5. Sync DisableSlot returning ZX_ERR_IO_NOT_PRESENT with HCHalted == 0
+  //    must not silently unpin Banjo DMA.
+  ASSERT_NO_FATAL_FAILURE(run_death_subcase([&](const fbl::RefPtr<DeviceState>&, uint8_t slot) {
+    doorbell->not_present_slot.store(slot, std::memory_order_release);
+  }));
+}
+
+TEST_F(XhciMmioHarness, DeviceStateDestructorAfterUsbXhciDestroyedSkipsHciAccess) {
+  constexpr uint8_t kBulkInEp = 1u | 0x80u;
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  const uint8_t slot = AllocateSlot();
+  xhci->SetDeviceInformation(slot, 1, std::nullopt);
+  ASSERT_OK(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(slot, 1, std::nullopt, true)));
+  EnableEndpoint(UsbXhci::SlotIdToDeviceId(slot), 1, /*is_in_endpoint=*/true);
+
+  std::shared_ptr<RequestOutcome> ep0_outcome;
+  std::shared_ptr<RequestOutcome> bulk_outcome;
+  ASSERT_NO_FATAL_FAILURE(QueueTrackedEp0Request(slot, &ep0_outcome));
+  ASSERT_NO_FATAL_FAILURE(QueueTrackedSlotRequest(slot, kBulkInEp, &bulk_outcome));
+
+  // Prepare a second DeviceState kept in device_state_ across teardown to
+  // verify FinalizeTeardown() clears alive_token_ before TakeAllDeviceStates().
+  const uint8_t owned_slot = AllocateSlot();
+  xhci->SetDeviceInformation(owned_slot, 2, std::nullopt);
+  ASSERT_OK(
+      xhci->RunSynchronously(0, xhci->AddressDeviceCommand(owned_slot, 2, std::nullopt, true)));
+  std::shared_ptr<const std::atomic<bool>> alive_token = xhci->alive_token();
+  ASSERT_TRUE(alive_token);
+  EXPECT_TRUE(alive_token->load(std::memory_order_acquire));
+  auto alive_seen_during_finalize = std::make_shared<std::atomic<bool>>(true);
+  std::shared_ptr<RequestOutcome> owned_outcome;
+  ASSERT_NO_FATAL_FAILURE(QueueTrackedEp0Request(
+      owned_slot, &owned_outcome, nullptr, [alive_token, alive_seen_during_finalize] {
+        alive_seen_during_finalize->store(alive_token->load(std::memory_order_acquire),
+                                          std::memory_order_release);
+      }));
+  fbl::RefPtr<DeviceState> owned_state =
+      xhci->TakeDeviceState(UsbXhci::SlotIdToDeviceId(owned_slot));
+  ASSERT_TRUE(owned_state);
+
+  // Also park a third DeviceState inside a suspended interrupter-0 promise
+  // (keeping its completer alive outside command_ring_) so FinalizeTeardown()
+  // drops it during interrupters_.reset() and verifies alive_token_ is already
+  // false before interrupters_.reset().
+  const uint8_t interrupter_slot = AllocateSlot();
+  xhci->SetDeviceInformation(interrupter_slot, 3, std::nullopt);
+  ASSERT_OK(xhci->RunSynchronously(
+      0, xhci->AddressDeviceCommand(interrupter_slot, 3, std::nullopt, true)));
+  auto alive_seen_during_interrupter_reset = std::make_shared<std::atomic<bool>>(true);
+  std::shared_ptr<RequestOutcome> interrupter_outcome;
+  ASSERT_NO_FATAL_FAILURE(QueueTrackedEp0Request(
+      interrupter_slot, &interrupter_outcome, nullptr,
+      [alive_token, alive_seen_during_interrupter_reset] {
+        alive_seen_during_interrupter_reset->store(alive_token->load(std::memory_order_acquire),
+                                                   std::memory_order_release);
+      }));
+  fbl::RefPtr<DeviceState> interrupter_state =
+      xhci->TakeDeviceState(UsbXhci::SlotIdToDeviceId(interrupter_slot));
+  ASSERT_TRUE(interrupter_state);
+  fpromise::bridge<void, zx_status_t> interrupter_bridge;
+  xhci->ScheduleTask(
+      0, interrupter_bridge.consumer.promise().then(
+             [state = std::move(interrupter_state)](const fpromise::result<void, zx_status_t>&)
+                 -> fpromise::result<void, zx_status_t> { return fpromise::ok(); }));
+
+  // Keep an external reference with need_disable == true across StopDriver() +
+  // ShutdownAndDestroyDriver() so ~DeviceState() runs after ~UsbXhci() returns.
+  fbl::RefPtr<DeviceState> external_state = xhci->TakeDeviceState(UsbXhci::SlotIdToDeviceId(slot));
+  ASSERT_TRUE(external_state);
+  EXPECT_EQ(external_state->GetSlot(), slot);
+
+  stopped_ = true;
+  ASSERT_TRUE(driver_test().StopDriver().is_ok());
+  ASSERT_FALSE(interrupter_outcome->completed.load(std::memory_order_acquire));
+  // Re-attach owned_state after StopDriver() so FinalizeTeardown() drops it
+  // during TakeAllDeviceStates().
+  xhci->SetDeviceState(UsbXhci::SlotIdToDeviceId(owned_slot), std::move(owned_state));
+  driver_test().ShutdownAndDestroyDriver();
+  EXPECT_FALSE(alive_token->load(std::memory_order_acquire));
+  EXPECT_TRUE(owned_outcome->completed.load(std::memory_order_acquire));
+  EXPECT_STATUS(owned_outcome->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(owned_outcome->actual.load(std::memory_order_acquire), 0u);
+  EXPECT_FALSE(alive_seen_during_finalize->load(std::memory_order_acquire));
+  EXPECT_TRUE(interrupter_outcome->completed.load(std::memory_order_acquire));
+  EXPECT_STATUS(interrupter_outcome->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(interrupter_outcome->actual.load(std::memory_order_acquire), 0u);
+  EXPECT_FALSE(alive_seen_during_interrupter_reset->load(std::memory_order_acquire));
+  ASSERT_FALSE(ep0_outcome->completed.load(std::memory_order_acquire));
+  ASSERT_FALSE(bulk_outcome->completed.load(std::memory_order_acquire));
+
+  // ASan oracle: any dereference of destroyed hci_ during ~DeviceState()
+  // faults here, and draining pending_trbs_ completes both requests before
+  // ~TransferRing().
+  external_state.reset();
+  EXPECT_TRUE(ep0_outcome->completed.load(std::memory_order_acquire));
+  EXPECT_STATUS(ep0_outcome->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(ep0_outcome->actual.load(std::memory_order_acquire), 0u);
+  EXPECT_TRUE(bulk_outcome->completed.load(std::memory_order_acquire));
+  EXPECT_STATUS(bulk_outcome->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(bulk_outcome->actual.load(std::memory_order_acquire), 0u);
+}
+
+TEST_F(XhciMmioHarness, DeviceStateDestructorAfterUsbXhciDestroyedCompletesPendingControlSafely) {
+  UsbXhci* xhci = driver_test().driver();
+  const uint8_t slot = AllocateSlot();
+  const uint32_t dev_id = UsbXhci::SlotIdToDeviceId(slot);
+  {
+    auto doorbell = InstallCommandDoorbellListener();
+    xhci->SetDeviceInformation(slot, 1, std::nullopt);
+    ASSERT_OK(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(slot, 1, std::nullopt, true)));
+  }
+
+  auto ep0_doorbell_rung = std::make_shared<std::atomic<bool>>(false);
+  SetDoorbellListener([slot, ep0_doorbell_rung](uint8_t db, uint8_t target) {
+    if (db == slot && target == 1) {
+      ep0_doorbell_rung->store(true, std::memory_order_release);
+    }
+  });
+
+  zx::result hci_client_end =
+      driver_test().Connect<fuchsia_hardware_usb_hci::UsbHciService::Device>();
+  ASSERT_OK(hci_client_end);
+  fidl::Client<fuchsia_hardware_usb_hci::UsbHci> hci_client(
+      std::move(*hci_client_end), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  auto control_done = std::make_shared<std::atomic<bool>>(false);
+  hci_client
+      ->Control({{
+          .device_id = dev_id,
+          .setup = fdescriptor::UsbSetup()
+                       .bm_request_type(kStandardDeviceIn)
+                       .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+                       .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+                       .w_index(0)
+                       .w_length(0),
+          .write = {},
+      }})
+      .ThenExactlyOnce([control_done](fidl::Result<fuchsia_hardware_usb_hci::UsbHci::Control>&) {
+        control_done->store(true, std::memory_order_release);
+      });
+  driver_test().runtime().RunUntil(
+      [&] { return ep0_doorbell_rung->load(std::memory_order_acquire); });
+  ASSERT_FALSE(control_done->load(std::memory_order_acquire));
+
+  fbl::RefPtr<DeviceState> external_state = xhci->TakeDeviceState(dev_id);
+  ASSERT_TRUE(external_state);
+  stopped_ = true;
+  ASSERT_OK(driver_test().StopDriver());
+  driver_test().ShutdownAndDestroyDriver();
+  hci_client = {};
+  ASSERT_FALSE(fdf::Logger::HasGlobalInstance());
+
+  // CompleteAbortedRequests() invokes UsbXhci::Control()'s completion callback
+  // after ~DriverBase2() cleared the global logger.
+  external_state.reset();
+}
+
 TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
   UsbXhci* xhci = driver_test().driver();
   CommandCompletionEvent command_event;
@@ -11634,6 +12227,25 @@ class XhciDirectDestructorTest : public XhciHarness {
     destructor_driver_test_.ShutdownAndDestroyDriver();
   }
 
+  // DeviceState::AddressDeviceCommand() rejects halted or stopped
+  // controllers, so set USBCMD.RS only while addressing |slot| (initializing
+  // its EP0 ring and contexts), then clear it again before aborting the
+  // pending Address Device command.
+  void AddressSlotThenStopAndAbort(uint8_t slot) {
+    UsbXhci* xhci = destructor_driver_test_.driver();
+    SetControllerEnabledOn(destructor_driver_test_, true);
+    auto address_promise = xhci->AddressDeviceCommand(slot, 1, std::nullopt, true);
+    SetControllerEnabledOn(destructor_driver_test_, false);
+    {
+      fbl::RefPtr<DeviceState> state = xhci->GetDeviceState(UsbXhci::SlotIdToDeviceId(slot));
+      ASSERT_TRUE(state);
+      fbl::AutoLock _(&state->transaction_lock());
+      ASSERT_TRUE(state->GetEndpoint().transfer_ring().active());
+      ASSERT_NE(state->GetInputContext(), nullptr);
+    }
+    xhci->AbortPendingCommands();
+  }
+
  private:
   fdf_testing::ForegroundDriverTest<NoOpStopXhciTestConfig> destructor_driver_test_;
   bool stopped_ = false;
@@ -11768,6 +12380,36 @@ TEST_F(XhciDirectDestructorTest, SelfTerminatesWhenUnhalted) {
   // Parent process restores HCHalted == 1 and tears down the driver cleanly.
   death_ctrl->AllowHalt();
   ShutdownAndDestroyDestructorDriver();
+}
+
+TEST_F(XhciDirectDestructorTest, UnstoppedDestructorClearsAliveTokenForOutlivingDeviceState) {
+  UsbXhci* xhci = destructor_driver_test().driver();
+  std::shared_ptr<const std::atomic<bool>> alive_token = xhci->alive_token();
+  ASSERT_TRUE(alive_token);
+  EXPECT_TRUE(alive_token->load(std::memory_order_acquire));
+
+  constexpr uint8_t kSlot = 1;
+  xhci->SetDeviceInformation(kSlot, 1, std::nullopt);
+  ASSERT_NO_FATAL_FAILURE(AddressSlotThenStopAndAbort(kSlot));
+
+  std::shared_ptr<RequestOutcome> req_outcome;
+  ASSERT_NO_FATAL_FAILURE(QueueTrackedEp0Request(kSlot, &req_outcome, xhci));
+
+  fbl::RefPtr<DeviceState> external_state = xhci->TakeDeviceState(UsbXhci::SlotIdToDeviceId(kSlot));
+  ASSERT_TRUE(external_state);
+  EXPECT_EQ(external_state->GetSlot(), kSlot);
+
+  // NoOpStopXhciTestConfig leaves stopped_cleanly_ == false so
+  // ShutdownAndDestroyDestructorDriver() exercises unstopped ~UsbXhci().
+  StopDestructorDriver();
+  ShutdownAndDestroyDestructorDriver();
+  EXPECT_FALSE(alive_token->load(std::memory_order_acquire));
+  ASSERT_FALSE(req_outcome->completed.load(std::memory_order_acquire));
+
+  external_state.reset();
+  EXPECT_TRUE(req_outcome->completed.load(std::memory_order_acquire));
+  EXPECT_STATUS(req_outcome->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(req_outcome->actual.load(std::memory_order_acquire), 0u);
 }
 
 TEST_F(XhciHarness, HciFinalizePartialInterrupterStartFailureReleasesIrqsAndFencesStop) {

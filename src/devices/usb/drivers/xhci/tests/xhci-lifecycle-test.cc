@@ -7,6 +7,7 @@
 #include <fidl/fuchsia.hardware.usb.phy/cpp/fidl.h>
 #include <fidl/fuchsia.power.system/cpp/fidl.h>
 #include <fidl/fuchsia.power.system/cpp/test_base.h>
+#include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <lib/async/cpp/task.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
@@ -35,10 +36,14 @@
 #include <utility>
 #include <vector>
 
+#include <fbl/auto_lock.h>
+#include <fbl/ref_ptr.h>
 #include <gtest/gtest.h>
 
 #include "src/devices/usb/drivers/xhci/registers.h"
 #include "src/devices/usb/drivers/xhci/usb-xhci.h"
+#include "src/devices/usb/drivers/xhci/xhci-device-state.h"
+#include "src/devices/usb/drivers/xhci/xhci-endpoint.h"
 #include "src/lib/testing/predicates/status.h"
 
 namespace usb_xhci {
@@ -671,6 +676,8 @@ TEST(XhciLifecycleTest, StartSucceedsAfterPreviousStartFailedWithNodeRemoved) {
         });
     ASSERT_STATUS(start_result, ZX_ERR_INTERNAL);
 
+    EXPECT_FALSE(first_driver.driver()->alive_token()->load(std::memory_order_acquire));
+
     // Verify the interrupt is already unbound and closed by CleanupFailedInit() before ~UsbXhci().
     EXPECT_STATUS(shared_irq.ack(), ZX_ERR_BAD_STATE);
     zx::port port;
@@ -754,18 +761,128 @@ TEST(XhciLifecycleTest, StartFailsOnPartialGetInterruptReleasesPriorIrq) {
 }
 
 TEST(XhciLifecycleTest, StartFailsWithoutPdevOrPciDoesNotStartDdkInteractionDispatcher) {
-  fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> driver_test;
-  // Validate outgoing/incoming service routing even when pdev and pci are absent from the
-  // environment.
-  driver_test.SetServiceValidator(true);
-  driver_test.RunInEnvironmentTypeContext(
-      [](XhciLifecycleEnvironment& env) { env.set_serve_pdev(false); });
+  std::shared_ptr<const std::atomic<bool>> alive_token;
+  {
+    fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> driver_test;
+    // Validate outgoing/incoming service routing even when pdev and pci are
+    // absent from the environment.
+    driver_test.SetServiceValidator(true);
+    driver_test.RunInEnvironmentTypeContext(
+        [](XhciLifecycleEnvironment& env) { env.set_serve_pdev(false); });
 
-  zx::result<> start_result = driver_test.StartDriverWithCustomStartArgs(
-      [](fdf::DriverStartArgs& args) { SetTestConfig(args, /*enable_suspend=*/false); });
-  ASSERT_STATUS(start_result, ZX_ERR_IO_INVALID);
-  EXPECT_FALSE(driver_test.driver()->IsDdkInteractionStartedForTesting());
-  EXPECT_FALSE(driver_test.driver()->IsDdkInteractionShuttingDownForTesting());
+    zx::result<> start_result = driver_test.StartDriverWithCustomStartArgs(
+        [](fdf::DriverStartArgs& args) { SetTestConfig(args, /*enable_suspend=*/false); });
+    ASSERT_STATUS(start_result, ZX_ERR_IO_INVALID);
+    EXPECT_FALSE(driver_test.driver()->IsDdkInteractionStartedForTesting());
+    EXPECT_FALSE(driver_test.driver()->IsDdkInteractionShuttingDownForTesting());
+    alive_token = driver_test.driver()->alive_token();
+    ASSERT_TRUE(alive_token);
+    EXPECT_TRUE(alive_token->load(std::memory_order_acquire));
+  }
+  // ~UsbXhci() early return (!mmio_.has_value() || !HasDeviceState()) still
+  // clears alive_token_.
+  EXPECT_FALSE(alive_token->load(std::memory_order_acquire));
+}
+
+void SetupAddressedStateWithActiveEndpoint(UsbXhci* driver, fbl::RefPtr<DeviceState>* out_state) {
+  // Synchronize past Ring0Bringup()'s initial root-port scan on interrupter 0
+  // so HandlePortStatusChangeEvent(1) cannot race with synthetic slot 1 setup.
+  auto bringup_flushed = std::make_shared<libsync::Completion>();
+  ASSERT_OK(driver->PostDelayedTask(
+      0, zx::clock::get_monotonic(),
+      [done = fit::defer([bringup_flushed] { bringup_flushed->Signal(); })] {}));
+  bringup_flushed->Wait();
+
+  driver->SetDeviceInformation(1, 1, std::nullopt);
+  // AddressDeviceCommand() allocates input_context_, device_context_, and the
+  // real EP0 TransferRing segment synchronously; keep address_promise alive so
+  // its command bridge consumer stays owned until AbortPendingCommands() runs.
+  auto address_promise = driver->AddressDeviceCommand(1, 1, std::nullopt, true);
+
+  // Initialize a non-EP0 endpoint so both tr_ and rings_ segments are active.
+  {
+    fbl::RefPtr<DeviceState> state = driver->GetDeviceState(0);
+    ASSERT_TRUE(state);
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_TRUE(state->GetEndpoint().transfer_ring().active());
+    ASSERT_OK(state->InitEndpoint(0x81, &driver->interrupter(0).ring(), nullptr));
+    ASSERT_TRUE(state->GetEndpoint(XhciEndpointIndex(0x81) - 1).transfer_ring().active());
+  }
+
+  driver->AbortPendingCommands();
+  *out_state = driver->TakeDeviceState(0);
+  ASSERT_TRUE(*out_state);
+}
+
+TEST(XhciLifecycleTest, DeviceStateWithActiveRingsOutlivingUsbXhciDetachesEventRingSafely) {
+  usb_bus_interface_protocol_ops_t bus_ops{};
+  usb_bus_interface_protocol_t bus_intf{.ops = &bus_ops, .ctx = nullptr};
+  fbl::RefPtr<DeviceState> external_state;
+  std::shared_ptr<const std::atomic<bool>> alive_token;
+  {
+    fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> driver_test;
+    ASSERT_OK(driver_test.StartDriverWithCustomStartArgs(
+        [](fdf::DriverStartArgs& args) { SetTestConfig(args, /*enable_suspend=*/false); }));
+    auto stop_driver = fit::defer([&driver_test] { (void)driver_test.StopDriver(); });
+
+    UsbXhci* driver = driver_test.driver();
+    alive_token = driver->alive_token();
+    ASSERT_TRUE(alive_token);
+    EXPECT_TRUE(alive_token->load(std::memory_order_acquire));
+
+    auto clear_bus = fit::defer([driver] { driver->UsbHciSetBusInterface(nullptr); });
+    driver->UsbHciSetBusInterface(&bus_intf);
+
+    ASSERT_NO_FATAL_FAILURE(SetupAddressedStateWithActiveEndpoint(driver, &external_state));
+
+    clear_bus.call();
+    stop_driver.cancel();
+    ASSERT_OK(driver_test.StopDriver());
+    {
+      fbl::AutoLock _(&external_state->transaction_lock());
+      EXPECT_TRUE(external_state->GetEndpoint().transfer_ring().active());
+      EXPECT_TRUE(
+          external_state->GetEndpoint(XhciEndpointIndex(0x81) - 1).transfer_ring().active());
+    }
+  }
+
+  // ~ForegroundDriverTest() has destroyed UsbXhci (clearing alive_token_ and
+  // destroying interrupters_); ~DeviceState() must detach real EP0/non-EP0
+  // TransferRing::ring_ pointers before ~Endpoint() runs DeinitIfActive()
+  // (ASan detects any UAF inside destroyed EventRing).
+  EXPECT_FALSE(alive_token->load(std::memory_order_acquire));
+  external_state.reset();
+}
+
+TEST(XhciLifecycleTest, DeviceStateDestructionWhileUsbXhciAliveRemovesEventRingPressure) {
+  usb_bus_interface_protocol_ops_t bus_ops{};
+  usb_bus_interface_protocol_t bus_intf{.ops = &bus_ops, .ctx = nullptr};
+  // Declare state before driver_test so an early ASSERT_* tears down UsbXhci
+  // first and ~DeviceState() does not issue a blocking DisableSlotCommand().
+  fbl::RefPtr<DeviceState> state;
+  fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> driver_test;
+  ASSERT_OK(driver_test.StartDriverWithCustomStartArgs(
+      [](fdf::DriverStartArgs& args) { SetTestConfig(args, /*enable_suspend=*/false); }));
+  auto stop_driver = fit::defer([&driver_test] { (void)driver_test.StopDriver(); });
+
+  UsbXhci* driver = driver_test.driver();
+  auto clear_bus = fit::defer([driver] { driver->UsbHciSetBusInterface(nullptr); });
+  driver->UsbHciSetBusInterface(&bus_intf);
+
+  ASSERT_NO_FATAL_FAILURE(SetupAddressedStateWithActiveEndpoint(driver, &state));
+  const size_t pressure_before_reset = driver->interrupter(0).ring().GetPressure();
+  ASSERT_GE(pressure_before_reset, 2u);
+
+  // StopDriver() halts hardware while keeping UsbXhci and interrupters_ alive.
+  // Destroying DeviceState while alive_token_ is still true must keep
+  // TransferRing::ring_ attached so DeinitIfActive() calls RemovePressure()
+  // once for EP0 and once for the active non-EP0 ring.
+  clear_bus.call();
+  stop_driver.cancel();
+  ASSERT_OK(driver_test.StopDriver());
+  ASSERT_TRUE(driver->alive_token()->load(std::memory_order_acquire));
+  state.reset();
+  EXPECT_EQ(driver->interrupter(0).ring().GetPressure(), pressure_before_reset - 2u);
 }
 
 }  // namespace

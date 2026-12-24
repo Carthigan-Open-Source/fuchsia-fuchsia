@@ -12,10 +12,14 @@
 #include <lib/zx/result.h>
 #include <zircon/assert.h>
 
+#include <atomic>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
+
+#include <fbl/ref_ptr.h>
 
 #include "src/devices/usb/drivers/xhci/registers.h"
 #include "src/devices/usb/drivers/xhci/xhci-endpoint.h"
@@ -99,16 +103,22 @@ inline void WriteEndpointContext(const dma_buffer::PagedBuffer& input_context,
 // descendents is removed or when the hub itself is removed.
 class DeviceState : public fbl::RefCounted<DeviceState> {
  public:
-  DeviceState(uint32_t device_id, UsbXhci* hci)
-      : device_id_(device_id), hci_(hci), tr_(hci, device_id, 0) {
-    ZX_DEBUG_ASSERT(hci_ != nullptr);
-  }
+  DeviceState(uint32_t device_id, UsbXhci* hci);
+  // Callers must not drop the last RefPtr<DeviceState> while holding driver
+  // locks, and must serialize external drops against UsbXhci teardown (see
+  // UsbXhci::alive_token_). Live FIDL bindings pin DeviceState via
+  // Endpoint::binding_refs_ until Endpoint::OnUnbound() finishes; when
+  // UsbXhci is already destroyed, ~EndpointServer() does not touch bti_, and
+  // pending Banjo callbacks must not dereference UsbXhci or assume
+  // fdf::Logger::HasGlobalInstance().
   ~DeviceState();
 
   void Disconnect() __TA_REQUIRES(transaction_lock_) { disconnecting_ = true; }
 
+  // Precondition: !hub_.has_value() (avoids dropping a parent hub under lock).
   void SetDeviceInformation(uint8_t slot, uint8_t port, const std::optional<HubInfo>& hub)
       __TA_REQUIRES(transaction_lock_) {
+    ZX_DEBUG_ASSERT(!hub_.has_value());
     slot_ = slot;
     port_ = port;
     hub_ = hub;
@@ -242,6 +252,7 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
   // ddk_interaction_dispatcher_ still know whether to call bus.RemoveDevice() after
   // DrainAndResetDeviceOnInterrupter() runs ResetHci().
   void ResetHci() {
+    fbl::RefPtr<DeviceState> parent_hub;
     std::vector<fpromise::completer<void, zx_status_t>> waiters;
     {
       fbl::AutoLock l(&transaction_lock_);
@@ -253,10 +264,15 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
           ring->transfer_ring().DeinitIfActive();
         }
       }
-      hub_.reset();
+      if (hub_.has_value()) {
+        // hub_state is the only HubInfo member with non-trivial destruction.
+        parent_hub = std::move(hub_->hub_state);
+        hub_.reset();
+      }
       waiters = CompleteSlotDisableLocked(ZX_ERR_IO_NOT_PRESENT);
     }
     CompleteSlotDisableWaiters(waiters, ZX_ERR_IO_NOT_PRESENT);
+    parent_hub.reset();
   }
 
   void CreateInspectNode(inspect::Node node, uint16_t vendor_id, uint16_t product_id);
@@ -288,6 +304,9 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
 
   uint32_t device_id_;
   UsbXhci* const hci_;
+  // Shared liveness flag cleared during UsbXhci teardown before DeviceState
+  // entries and interrupters are dropped.
+  const std::shared_ptr<const std::atomic<bool>> hci_alive_;
   uint8_t slot_ = 0;
   uint8_t port_ = 0;
   uint16_t interrupter_target_ = 0;

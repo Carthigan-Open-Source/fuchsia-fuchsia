@@ -7,35 +7,131 @@
 #include <lib/fit/defer.h>
 #include <lib/memory_barriers/memory_barriers.h>
 #include <lib/zx/result.h>
+#include <zircon/assert.h>
 
+#include <atomic>
+#include <memory>
+#include <optional>
 #include <utility>
+#include <variant>
+
+#include <fbl/intrusive_double_list.h>
+#include <fbl/ref_ptr.h>
 
 #include "src/devices/usb/drivers/xhci/usb-xhci.h"
+#include "src/devices/usb/lib/usb-endpoint/include/usb-endpoint/usb-endpoint-server.h"
 
 namespace usb_xhci {
+namespace {
+
+UsbXhci* RequireHci(UsbXhci* hci) {
+  ZX_ASSERT(hci != nullptr);
+  return hci;
+}
+
+// Completes aborted Banjo requests with ZX_ERR_IO_NOT_PRESENT and drops
+// FidlRequests (releasing their handles/shared VMO pins without re-entering
+// EndpointServer) without allocating in ~DeviceState(). Bypasses
+// Endpoint::RequestComplete() (and needs no ScopedTransferCompletion) because
+// refcount is 0 and no FIDL binding is live after Endpoint::OnUnbound(). Frees
+// each TRBContext node before invoking its completion callback. Callers must
+// hold no locks because Banjo completion callbacks may re-enter the driver.
+void CompleteAbortedRequests(fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> drained_trbs) {
+  while (!drained_trbs.is_empty()) {
+    std::unique_ptr<TRBContext> trb = drained_trbs.pop_front();
+    std::optional<usb::RequestVariant> req = std::move(trb->request);
+    trb.reset();
+    if (req.has_value()) {
+      if (auto* banjo_req = std::get_if<Request>(&*req)) {
+        banjo_req->Complete(ZX_ERR_IO_NOT_PRESENT, 0);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+DeviceState::DeviceState(uint32_t device_id, UsbXhci* hci)
+    : device_id_(device_id),
+      hci_(RequireHci(hci)),
+      hci_alive_(hci_->alive_token()),
+      tr_(hci_, device_id, 0) {}
 
 DeviceState::~DeviceState() {
+  // Sequencing flag, not a concurrent lifetime guard; see
+  // UsbXhci::alive_token_ for the external serialization contract.
+  const bool hci_alive = hci_alive_->load(std::memory_order_acquire);
   // Each DeviceState corresponds to one slot. When the device is removed, we should call
   // DisableSlotCommand on the corresponding slot.
+  uint8_t slot = 0;
   bool need_disable = false;
+  bool slot_disabled = false;
   {
     fbl::AutoLock _(&transaction_lock_);
+    slot = slot_;
     need_disable = (slot_ != 0 && !slot_disable_started_);
+    slot_disabled = (slot_ != 0 && slot_disable_started_ && slot_disable_status_ == ZX_OK);
   }
-  if (need_disable && hci_->Running()) {
+  if (need_disable && hci_alive && hci_->Running()) {
     auto status =
         hci_->RunSynchronously(kPrimaryInterrupter, hci_->DisableSlotCommand(*this).box());
-    if (status != ZX_OK && status != ZX_ERR_IO_NOT_PRESENT) {
+    if (status == ZX_OK) {
+      slot_disabled = true;
+    } else if (status != ZX_ERR_IO_NOT_PRESENT) {
       fdf::error("Could not DisableSlot for {} on DeviceState destruction {}", GetSlot(), status);
     }
   }
 
-  fbl::AutoLock _(&transaction_lock_);
-  disconnecting_ = true;
-  input_context_.reset();
-  device_context_.reset();
-  slot_ = 0;
-  hub_.reset();
+  // Only drain and abort pending requests (completing Banjo requests and
+  // dropping FIDL requests) when UsbXhci is torn down, or for an assigned slot
+  // whose Disable Slot succeeded or while the controller is halted (skipping
+  // the USBSTS MMIO read, barrier, and ring scan when slot == 0). Otherwise
+  // leave pending_trbs_ untouched so ~BorrowedOperation() asserts for Banjo
+  // requests (contexts, rings, client VMOs, and pending FidlRequests are still
+  // released below until https://fxrev.dev/2046277 quarantines live DMA).
+  const bool can_complete_pending =
+      !hci_alive || (slot != 0 && (slot_disabled || hci_->IsControllerHalted()));
+  if (can_complete_pending) {
+    // Order prior halt/disable observation before releasing DMA or completing
+    // requests.
+    BarrierBeforeRelease();
+  }
+
+  fbl::RefPtr<DeviceState> parent_hub;
+  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> drained_trbs;
+  {
+    fbl::AutoLock _(&transaction_lock_);
+    disconnecting_ = true;
+    input_context_.reset();
+    device_context_.reset();
+    if (hub_.has_value()) {
+      // hub_state is the only HubInfo member with non-trivial destruction.
+      parent_hub = std::move(hub_->hub_state);
+      hub_.reset();
+    }
+    auto drain_endpoint = [&](Endpoint& ep) {
+      if (!hci_alive) {
+        // UsbXhci::interrupters_ has already been or is about to be destroyed,
+        // so detach EventRing pointers before ~Endpoint() -> DeinitIfActive().
+        ep.transfer_ring().DetachEventRing();
+      }
+      if (can_complete_pending) {
+        auto trbs = ep.transfer_ring().TakePendingTRBs();
+        drained_trbs.splice(drained_trbs.end(), trbs);
+      }
+    };
+    drain_endpoint(tr_);
+    for (auto& ring : rings_) {
+      if (ring.has_value()) {
+        drain_endpoint(*ring);
+      }
+    }
+    slot_ = 0;
+  }
+  // Complete drained child requests and free their TRBContexts before
+  // dropping parent_hub so teardown runs bottom-up.
+  CompleteAbortedRequests(std::move(drained_trbs));
+  parent_hub.reset();
 }
 
 zx_status_t DeviceState::InitEndpoint(uint8_t ep_addr, EventRing* event_ring, fdf::MmioBuffer* mmio)
@@ -177,6 +273,10 @@ TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot, uint8_t
                                              std::optional<HubInfo> hub_info, uint64_t* dcbaa,
                                              uint16_t interrupter_target, CommandRing* command_ring,
                                              fdf::MmioBuffer* mmio, bool bsr) {
+  // Declare old_parent_hub before transaction_lock_ so any replaced parent
+  // DeviceState drops after unlocking (hub_state is HubInfo's only
+  // non-trivially-destructible member).
+  fbl::RefPtr<DeviceState> old_parent_hub;
   // Serialize against ResetHci()/Disconnect() and reject halted/stopping
   // controllers, disconnecting slots, or command-context OOM before allocating
   // DMA buffers or reading PORTSC MMIO.
@@ -268,6 +368,9 @@ TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot, uint8_t
   restore_port_slot.cancel();
   restore_dcbaa.cancel();
   deinit_tr.cancel();
+  if (hub_.has_value()) {
+    old_parent_hub = std::move(hub_->hub_state);
+  }
   hub_ = std::move(hub_info);
   interrupter_target_ = interrupter_target;
   input_context_ = std::move(slot_context_buffer);

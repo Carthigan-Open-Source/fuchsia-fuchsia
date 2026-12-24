@@ -362,6 +362,8 @@ class UsbXhci : public fdf::DriverBase2,
     return static_cast<bool>(device_state_);
   }
 
+  std::shared_ptr<const std::atomic<bool>> alive_token() const { return alive_token_; }
+
   void InitDeviceState(fbl::Array<fbl::RefPtr<DeviceState>> states) {
     fbl::Array<fbl::RefPtr<DeviceState>> old_states;
     {
@@ -666,6 +668,13 @@ class UsbXhci : public fdf::DriverBase2,
   }
   void TeardownHardwareAndDispatchers(std::string_view caller, bool wait_for_halt,
                                       bool remask_after_stop);
+  void FinalizeTeardown() {
+    // Mark UsbXhci dead before dropping DeviceStates so ~DeviceState() neither
+    // re-enters hci_ nor touches destroyed interrupters_.
+    alive_token_->store(false, std::memory_order_release);
+    (void)TakeAllDeviceStates();
+    interrupters_.reset();
+  }
   void CleanupFailedInit();
   void ScheduleRemoveControllerOnError(zx_status_t status);
   void RemoveControllerOnError(zx_status_t status);
@@ -871,6 +880,13 @@ class UsbXhci : public fdf::DriverBase2,
 
   // Whether or not the HCI instance is currently active
   std::atomic_bool running_ = true;
+
+  // Shared liveness token cleared in FinalizeTeardown() (from
+  // CleanupFailedInit() and ~UsbXhci()) once internal dispatchers are no
+  // longer running, before DeviceState entries and interrupters_ are dropped.
+  // External RefPtr<DeviceState> holders must serialize drops against
+  // CleanupFailedInit() and ~UsbXhci().
+  const std::shared_ptr<std::atomic<bool>> alive_token_ = std::make_shared<std::atomic<bool>>(true);
 
   // Pointer to the test harness when being called from a unit test
   // This is an opaque pointer that is managed by the test.
