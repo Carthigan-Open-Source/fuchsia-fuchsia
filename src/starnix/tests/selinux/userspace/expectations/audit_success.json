@@ -72,6 +72,13 @@
             ]
         },
         {
+            "name": "BinderTest.ImpersonateDeniedTransactionSgAndOneway",
+            "audit_expectations": [
+                "avc:  denied  { impersonate } for scontext=test_u:test_r:test_binder_impersonation_deny_impersonate_posttransition_t:s0 tcontext=test_u:test_r:test_binder_impersonation_allow_call_pretransition_t:s0 tclass=binder permissive=0",
+                "avc:  denied  { impersonate } for scontext=test_u:test_r:test_binder_impersonation_deny_impersonate_posttransition_t:s0 tcontext=test_u:test_r:test_binder_impersonation_allow_call_pretransition_t:s0 tclass=binder permissive=0"
+            ]
+        },
+        {
             "name": "BinderTest/CallPermission.DoCall/1",
             "audit_expectations": [
                 "avc:  denied  { call } for scontext=test_u:test_r:test_binder_ioctl_no_call_t:s0 tcontext=test_u:test_r:test_binder_context_manager_t:s0 tclass=binder permissive=0"

@@ -45,6 +45,12 @@ constexpr std::string_view kReplyDenyImpersonateLabel =
     "test_u:test_r:test_binder_reply_deny_impersonate_t:s0";
 constexpr std::string_view kReplyThirdPartyLabel =
     "test_u:test_r:test_binder_reply_third_party_t:s0";
+constexpr std::string_view kImpersonationAllowCallPreLabel =
+    "test_u:test_r:test_binder_impersonation_allow_call_pretransition_t:s0";
+constexpr std::string_view kImpersonationAllowImpersonatePostLabel =
+    "test_u:test_r:test_binder_impersonation_allow_impersonate_posttransition_t:s0";
+constexpr std::string_view kImpersonationDenyImpersonatePostLabel =
+    "test_u:test_r:test_binder_impersonation_deny_impersonate_posttransition_t:s0";
 
 const void* BinderPtrToVoid(binder_uintptr_t ptr) {
   // Binder UAPI returns userspace mmap pointers encoded as `__u64` (`binder_uintptr_t`).
@@ -102,9 +108,12 @@ BinderReadResult SendReply(int binder_fd, uint32_t code, const void* data = null
   return ReadUntil(binder_fd, WriteRead(binder_fd, &reply, sizeof(reply)), BR_TRANSACTION_COMPLETE);
 }
 
-// Sends a `BC_REPLY_SG` with a single `BINDER_TYPE_PTR` scatter-gather payload and reads until
-// `BR_TRANSACTION_COMPLETE`.
-BinderReadResult SendSgReply(int binder_fd, uint32_t code, std::string_view payload) {
+// Sends a `BC_TRANSACTION_SG` or `BC_REPLY_SG` command carrying a single `BINDER_TYPE_PTR`
+// scatter-gather payload and reads until `until`.
+template <typename WriteBuffer>
+BinderReadResult SendSgCommand(int binder_fd, binder_driver_command_protocol command,
+                               uint32_t target_handle, uint32_t code, uint32_t flags,
+                               std::string_view payload, binder_driver_return_protocol until) {
   struct binder_buffer_object sg_buf_obj = {
       .hdr = {.type = BINDER_TYPE_PTR},
       .flags = 0,
@@ -114,11 +123,13 @@ BinderReadResult SendSgReply(int binder_fd, uint32_t code, std::string_view payl
       .parent_offset = 0,
   };
   binder_size_t sg_offset = 0;
-  SgReplyWriteBuffer reply = {
-      .command = BC_REPLY_SG,
+  WriteBuffer buf = {
+      .command = command,
       .sg_data = {
           .transaction_data = {
+              .target = {.handle = target_handle},
               .code = code,
+              .flags = flags,
               .data_size = sizeof(sg_buf_obj),
               .offsets_size = sizeof(sg_offset),
               .data = {.ptr = {
@@ -129,7 +140,23 @@ BinderReadResult SendSgReply(int binder_fd, uint32_t code, std::string_view payl
           .buffers_size = (payload.size() + 7u) & ~7ull,
       },
   };
-  return ReadUntil(binder_fd, WriteRead(binder_fd, &reply, sizeof(reply)), BR_TRANSACTION_COMPLETE);
+  return ReadUntil(binder_fd, WriteRead(binder_fd, &buf, sizeof(buf)), until);
+}
+
+// Sends a `BC_TRANSACTION_SG` with a single `BINDER_TYPE_PTR` scatter-gather payload and reads
+// until `until`.
+BinderReadResult SendSgTransaction(int binder_fd, uint32_t target_handle, uint32_t code,
+                                   uint32_t flags, std::string_view payload,
+                                   binder_driver_return_protocol until) {
+  return SendSgCommand<SgTransactionWriteBuffer>(binder_fd, BC_TRANSACTION_SG, target_handle, code,
+                                                 flags, payload, until);
+}
+
+// Sends a `BC_REPLY_SG` with a single `BINDER_TYPE_PTR` scatter-gather payload and reads until
+// `BR_TRANSACTION_COMPLETE`.
+BinderReadResult SendSgReply(int binder_fd, uint32_t code, std::string_view payload) {
+  return SendSgCommand<SgReplyWriteBuffer>(binder_fd, BC_REPLY_SG, 0, code, 0, payload,
+                                           BR_TRANSACTION_COMPLETE);
 }
 
 // Sends a duplicate `BC_REPLY` and verifies the server transaction stack is empty.
@@ -825,6 +852,91 @@ TEST_F(BinderTest, CrossDomainReplySucceedsWithoutImpersonate) {
   ASSERT_TRUE(helper_forks.WaitForChild(server_pid).determined_result);
   stop_p3.call();
   ASSERT_TRUE(helper_forks.WaitForChildren());
+}
+
+// Verifies that both `BC_TRANSACTION_SG` and `TF_ONE_WAY` `BC_TRANSACTION` enforce
+// `binder { impersonate }` and fail before queuing with `BR_FAILED_REPLY`, `ee.param == -EPERM`,
+// and no `BR_TRANSACTION_COMPLETE`.
+TEST_F(BinderTest, ImpersonateDeniedTransactionSgAndOneway) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  static constexpr uint32_t kSgDeniedCode = 1;
+  static constexpr uint32_t kOnewayDeniedCode = 2;
+
+  auto context_manager = ScopedContextManagerProcess(
+      temp_dir_.path(), "test_u:test_r:test_binder_service_manager_t:s0");
+
+  ASSERT_TRUE(RunSubprocessAs(kImpersonationAllowCallPreLabel, [&] {
+    auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
+
+    ASSERT_THAT(WriteTaskAttr("current", kImpersonationDenyImpersonatePostLabel),
+                SyscallResultIsOk());
+
+    // 1. `BC_TRANSACTION_SG` with a scatter-gather buffer denied with `-EPERM`.
+    auto sg_res = SendSgTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, kSgDeniedCode,
+                                    0, "sg_denied", BR_REPLY);
+    ASSERT_TRUE(sg_res.Contains(BR_FAILED_REPLY));
+    ASSERT_FALSE(sg_res.Contains(BR_TRANSACTION_COMPLETE));
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_FAILED_REPLY, -EPERM);
+
+    // 2. `TF_ONE_WAY` `BC_TRANSACTION` denied with `-EPERM`.
+    auto oneway_res = SendEmptyTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle,
+                                           kOnewayDeniedCode, TF_ONE_WAY, BR_TRANSACTION_COMPLETE);
+    ASSERT_TRUE(oneway_res.Contains(BR_FAILED_REPLY));
+    ASSERT_FALSE(oneway_res.Contains(BR_TRANSACTION_COMPLETE));
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_FAILED_REPLY, -EPERM);
+  }));
+}
+
+// Verifies that `FLAT_BINDER_FLAG_TXN_SECURITY_CTX` (`BR_TRANSACTION_SEC_CTX`) delivers the
+// sender's open-time binder process security context under impersonation rather than the calling
+// task's post-transition domain.
+TEST_F(BinderTest, TxnSecurityCtxUsesOpenTimeDomainUnderImpersonation) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  static constexpr uint32_t kSecCtxCode = 1;
+
+  test_helper::ForkHelper server_fork;
+  server_fork.OnlyWaitForForkedChildren();
+  server_fork.KillChildrenOnDestroy();
+
+  pid_t server_pid = ForkContextManagerWithLabel(
+      server_fork, "test_u:test_r:test_binder_service_manager_t:s0",
+      FLAT_BINDER_FLAG_TXN_SECURITY_CTX, [](const fbl::unique_fd& binder) {
+        auto req = ReadUntil(binder, {BR_TRANSACTION_SEC_CTX, BR_TRANSACTION});
+        ASSERT_TRUE(req.Contains(BR_TRANSACTION_SEC_CTX));
+        ASSERT_EQ(req.secctx_transactions.size(), 1u);
+        const auto& secctx_txn = req.secctx_transactions[0];
+        EXPECT_EQ(secctx_txn.transaction_data.code, kSecCtxCode);
+        ASSERT_NE(secctx_txn.secctx, 0u);
+        EXPECT_EQ(std::string_view(BinderPtrToChar(secctx_txn.secctx)),
+                  kImpersonationAllowCallPreLabel);
+        FreeBinderBuffer(binder, secctx_txn.transaction_data.data.ptr.buffer);
+
+        auto rep_res = SendReply(binder.get(), kSecCtxCode);
+        ASSERT_TRUE(rep_res.Contains(BR_TRANSACTION_COMPLETE));
+      });
+  ASSERT_GT(server_pid, 0);
+  ASSERT_FALSE(HasFailure());
+
+  ASSERT_TRUE(RunSubprocessAs(kImpersonationAllowCallPreLabel, [&] {
+    auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
+    ASSERT_THAT(WriteTaskAttr("current", kImpersonationAllowImpersonatePostLabel),
+                SyscallResultIsOk());
+
+    auto res = SendEmptyTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, kSecCtxCode, 0,
+                                    BR_REPLY);
+    ASSERT_TRUE(res.Contains(BR_TRANSACTION_COMPLETE));
+    ASSERT_TRUE(res.Contains(BR_REPLY));
+    ASSERT_EQ(res.transactions.size(), 1u);
+    ASSERT_NE(res.transactions[0].data.ptr.buffer, 0u);
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_OK, 0);
+    FreeBinderBuffer(fd_and_mapping.fd_, res.transactions[0].data.ptr.buffer);
+  }));
+
+  ASSERT_TRUE(server_fork.WaitForChildren());
 }
 
 }  // namespace
