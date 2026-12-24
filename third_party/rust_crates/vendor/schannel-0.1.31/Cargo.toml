@@ -13,7 +13,7 @@
 edition = "2018"
 rust-version = "1.71.0"
 name = "schannel"
-version = "0.1.30"
+version = "0.1.31"
 authors = [
     "Steven Fackler <sfackler@gmail.com>",
     "Steffen Butzer <steffen.butzer@outlook.com>",
@@ -48,22 +48,3 @@ default-target = "x86_64-pc-windows-msvc"
 [lib]
 name = "schannel"
 path = "src/lib.rs"
-
-[dependencies.windows-sys]
-version = "0.61"
-features = [
-    "Win32_Foundation",
-    "Win32_Security_Cryptography",
-    "Win32_Security_Authentication_Identity",
-    "Win32_Security_Credentials",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
-    "Win32_System_SystemInformation",
-]
-
-[dev-dependencies.windows-sys]
-version = "0.61"
-features = [
-    "Win32_System_SystemInformation",
-    "Win32_System_Time",
-]
