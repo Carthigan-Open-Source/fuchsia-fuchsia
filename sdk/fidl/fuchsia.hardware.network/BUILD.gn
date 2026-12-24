@@ -33,6 +33,7 @@ fidl("fuchsia.hardware.network") {
     "diagnostics.fidl",
     "frames.fidl",
     "mac.fidl",
+    "management.fidl",
     "overview.fidl",
     "port.fidl",
     "session.fidl",

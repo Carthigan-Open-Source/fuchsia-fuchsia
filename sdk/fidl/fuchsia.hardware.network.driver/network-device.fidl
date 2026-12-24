@@ -517,6 +517,24 @@ closed protocol NetworkDeviceIfc {
         /// than allowed by the device impl.
         requested uint64;
     });
+
+    /// Attaches a [`fuchsia.hardware.network/InterfaceManagementConnector`] to the
+    /// port with `id`.
+    ///
+    /// Optional. Devices whose control component does not coordinate with the
+    /// network stack never call this. May be called again to replace a
+    /// previously attached connector, which is then closed.
+    ///
+    /// ## Error
+    ///
+    /// * `ZX_ERR_INVALID_ARGS`: a required field was omitted.
+    /// * `ZX_ERR_NOT_FOUND`: no port with `id` exists.
+    strict AttachInterfaceManagementConnector(resource table {
+        /// Port identifier. Required.
+        1: id fuchsia.hardware.network.BasePortId;
+        /// Server end of the connector. Required.
+        2: connector server_end:fuchsia.hardware.network.InterfaceManagementConnector;
+    }) -> () error zx.Status;
 };
 
 /// Static device information.
