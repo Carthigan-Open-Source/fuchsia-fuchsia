@@ -1,0 +1,33 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Standalone fake ODPM service component
+rustc_binary(
+    name = "fake_odpm_bin",
+    testonly = True,
+    srcs = ["src/fake_odpm.rs"],
+    binary_name = "fake_odpm",
+    crate_root = "src/fake_odpm.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.google.odpm:fuchsia.hardware.google.odpm_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+# Linux Rust test binary
+rustc_test(
+    name = "odpm_test_bin",
+    srcs = ["src/odpm_test.rs"],
+    crate_root = "src/odpm_test.rs",
+    edition = "2024",
+)
