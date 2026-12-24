@@ -81,15 +81,20 @@ _REPROXY_RRPL: str = reproxy_wrap.RRPL_NAME
 _RSPROXY_LOGS_DIR: str = rsproxy_wrap.LOGS_SUBDIR
 _PYTHON_FORKSERVER_LOGS_DIR: str = forkserver_wrap.LOGS_SUBDIR
 
+_FAILURE_SUMMARY_TIMEOUT_SECONDS: float = 15.0
 
-def msg(text: str, file: TextIO = sys.stderr) -> None:
+
+def msg(text: str, file: TextIO | None = None) -> None:
     """Print a message prefixed with the script's basename."""
-    print(f"[{_SCRIPT.name}]: {text}", file=file)
+    print(f"[{_SCRIPT.name}]: {text}", file=file or sys.stderr)
 
 
-def ts_msg(text: str, file: TextIO = sys.stderr) -> None:
+def ts_msg(text: str, file: TextIO | None = None) -> None:
     """Print a message with a timestamp prefixed with the script's basename."""
-    print(f"[@{time.time():.6f}] [{_SCRIPT.name}]: {text}", file=file)
+    print(
+        f"[@{time.time():.6f}] [{_SCRIPT.name}]: {text}",
+        file=file or sys.stderr,
+    )
 
 
 @dataclasses.dataclass
@@ -253,6 +258,92 @@ class WrapContext:
             )
             reproxy_tmpdir.mkdir(parents=True, exist_ok=True)
 
+    def render_failure_summary(self) -> pathlib.Path | None:
+        """Renders failure_summary.txt from unsuccessful_actions.json using buildsnapshot.
+
+        Intended to be called after the wrapped build finishes. Degrades
+        gracefully (logging warnings to stderr without raising) so summary
+        rendering errors never mask the build exit status.
+
+        Returns:
+            Path to the written failure summary file if a non-empty summary was
+            rendered, or None if summarization is disabled, no snapshot exists,
+            no failures were recorded, or rendering failed.
+        """
+        if self.config.dry_run or not self.config.summarize_failures:
+            return None
+
+        tui_layer = self.tui
+        if tui_layer is None:
+            return None
+
+        report_path = tui_layer.artifacts.get(ARTIFACT_UNSUCCESSFUL_ACTIONS)
+        summary_path = tui_layer.artifacts.get(ARTIFACT_FAILURE_SUMMARY)
+        if (
+            report_path is None
+            or summary_path is None
+            or not report_path.is_file()
+        ):
+            return None
+
+        cmd = list(
+            build_tui_wrap.generate_buildsnapshot_summary_command(
+                fuchsia_dir=self.source_dir,
+                snapshot_path=report_path,
+            )
+        )
+        buildsnapshot_bin = pathlib.Path(cmd[0])
+        if not buildsnapshot_bin.is_file():
+            msg(
+                f"Warning: buildsnapshot binary not found at {buildsnapshot_bin}; "
+                "skipping failure summary generation."
+            )
+            return None
+
+        if self.config.verbose:
+            ts_msg(f"Rendering failure summary: {' '.join(cmd)}")
+
+        try:
+            result = subprocess.run(
+                cmd,
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_FAILURE_SUMMARY_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as e:
+            msg(
+                f"Timed out after {e.timeout}s rendering failure summary with buildsnapshot."
+            )
+            return None
+        except subprocess.CalledProcessError as e:
+            stderr_text = e.stderr.strip() if e.stderr else str(e)
+            msg(
+                f"Failed to render failure summary with buildsnapshot: {stderr_text}"
+            )
+            return None
+        except OSError as e:
+            msg(f"Failed to execute buildsnapshot: {e}")
+            return None
+
+        if not result.stdout.strip():
+            try:
+                summary_path.unlink(missing_ok=True)
+            except OSError as e:
+                msg(f"Failed to remove {summary_path}: {e}")
+            return None
+
+        try:
+            summary_path.parent.mkdir(parents=True, exist_ok=True)
+            summary_path.write_text(result.stdout, encoding="utf-8")
+        except OSError as e:
+            msg(f"Failed to write failure summary to {summary_path}: {e}")
+            return None
+
+        return summary_path
+
     @functools.cached_property
     def tui(self) -> FeatureLayer | None:
         """Composes the TUI / buildminder wrapper feature layer."""
@@ -271,12 +362,13 @@ class WrapContext:
         if self.config.summarize_failures:
             report_path = self.log_dir / UNSUCCESSFUL_ACTIONS_REPORT_RELPATH
             summary_path = self.log_dir / FAILURE_SUMMARY_RELPATH
+            # Capture only the lossless JSON snapshot during the build; the
+            # formatted failure_summary.txt is rendered post-build via
+            # `buildsnapshot summary` in render_failure_summary().
             bm_options.extend(
                 [
                     "--unsuccessful_actions_report",
                     str(report_path),
-                    "--write_failed_actions",
-                    str(summary_path),
                 ]
             )
             artifacts[ARTIFACT_UNSUCCESSFUL_ACTIONS] = report_path
@@ -622,8 +714,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=(
-            "Generate a structured report and failure summary upon build completion "
-            f"under the build log directory ({FAILURE_SUMMARY_RELPATH})."
+            "Capture a structured unsuccessful-actions snapshot upon build "
+            f"completion ({UNSUCCESSFUL_ACTIONS_REPORT_RELPATH}) for failure "
+            "summarization."
         ),
     )
     parser.add_argument(

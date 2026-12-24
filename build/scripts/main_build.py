@@ -1505,7 +1505,11 @@ class BuildInvocation(object):
                 artifact_path = self.wrap_context.tui.artifacts.get(
                     artifact_key
                 )
-                if artifact_path and artifact_path.exists():
+                if (
+                    artifact_path
+                    and artifact_path.is_file()
+                    and artifact_path.stat().st_size > 0
+                ):
                     metadata[metadata_key] = str(artifact_path.resolve())
         try:
             mkdir(output_path.parent)
@@ -1564,6 +1568,15 @@ class BuildInvocation(object):
                 f"Failed to execute fint metadata ingestion: {e}",
                 file=sys.stderr,
             )
+
+    def generate_failure_summary(self) -> pathlib.Path | None:
+        """Renders failure_summary.txt from unsuccessful_actions.json if enabled."""
+        if (
+            self.context.config.dry_run
+            or not self.context.config.summarize_failures
+        ):
+            return None
+        return self.wrap_context.render_failure_summary()
 
     @functools.cached_property
     def build_uuid(self) -> str:
@@ -1957,6 +1970,8 @@ class BuildCommandExecution(object):
                 f"Build command execution completed with status {return_code}",
                 config.verbose,
             )
+            if self.is_build and return_code != 0:
+                self.invocation.generate_failure_summary()
 
         if self.is_build and return_code == 0:
             pruned_count = debug_symbols.prune_unreferenced_build_id_files(

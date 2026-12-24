@@ -14,6 +14,7 @@ BESPROXY_WRAP_SH = "besproxy-wrap.sh"
 RS_BAZEL_SH = "rs-bazel.sh"
 BUILDMINDER_BIN = "buildminder"
 BUILDMINDER_WRAP_SH = "buildminder-wrap.sh"
+BUILDSNAPSHOT_BIN = "buildsnapshot"
 RSPROXY_BIN = "rsproxy"
 RSPROXY_WRAP_SH = "rsproxy-wrap.sh"
 

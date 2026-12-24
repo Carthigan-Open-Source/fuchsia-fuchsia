@@ -90,6 +90,36 @@ class GenerateBuildminderPrefixTest(unittest.TestCase):
         self.assertEqual(res, expected)
 
 
+class GenerateBuildsnapshotSummaryCommandTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.fuchsia_dir = pathlib.Path(self.tmpdir.name)
+        self.snapshot_path = self.fuchsia_dir / "unsuccessful_actions.json"
+        self.rsclient_bin = build_tui_wrap._rsclient_bin_dir(self.fuchsia_dir)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def test_command(self) -> None:
+        res = list(
+            build_tui_wrap.generate_buildsnapshot_summary_command(
+                self.fuchsia_dir, self.snapshot_path
+            )
+        )
+        self.assertEqual(
+            res,
+            [
+                str(self.rsclient_bin / rsclient.BUILDSNAPSHOT_BIN),
+                "summary",
+                f"--format={build_tui_wrap.DEFAULT_FAILURE_SUMMARY_FORMAT}",
+                "--color=never",
+                "--strip_ansi",
+                f"--max_bytes={build_tui_wrap.DEFAULT_FAILURE_SUMMARY_MAX_BYTES}",
+                str(self.snapshot_path),
+            ],
+        )
+
+
 class ComposeBuildminderCommandTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
