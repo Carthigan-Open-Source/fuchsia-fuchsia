@@ -1614,6 +1614,40 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         # Reset the `_on_device_close_fns` variable at the end of the test
         self.fd_fc_obj._on_device_close_fns = []
 
+    @parameterized.expand(
+        [
+            param(
+                label="default",
+                kwargs={},
+                expected_timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+                expected_backstop=int(
+                    affordances_capable.DEFAULT_HEALTH_CHECK_TIMEOUT_SECS
+                    + fuchsia_device._HEALTH_CHECK_TIME_LIMIT_MARGIN_SECS
+                ),
+            ),
+            param(
+                label="large_capped_per_leg",
+                kwargs={"timeout": 300.0},
+                expected_timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+                expected_backstop=int(
+                    300.0 + fuchsia_device._HEALTH_CHECK_TIME_LIMIT_MARGIN_SECS
+                ),
+            ),
+            param(
+                label="unbounded_none",
+                kwargs={"timeout": None},
+                expected_timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+                expected_backstop=None,
+            ),
+            param(
+                label="unbounded_inf",
+                kwargs={"timeout": float("inf")},
+                expected_timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+                expected_backstop=None,
+            ),
+        ],
+        name_func=_custom_test_name_func,
+    )
     @mock.patch.object(
         common,
         "time_limit",
@@ -1630,22 +1664,144 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_ffx_check_connection: mock.Mock,
         mock_fc_check_connection: mock.Mock,
         mock_time_limit: mock.Mock,
+        *,
+        label: str,  # pylint: disable=unused-argument
+        kwargs: dict[str, Any],
+        expected_timeout: float,
+        expected_backstop: int | None,
     ) -> None:
         """Testcase for FuchsiaDevice.health_check() when transport is set to
         Fuchsia-Controller"""
-        self.fd_fc_obj.health_check()
-        mock_time_limit.assert_called_once_with(
-            timeout=fuchsia_device._HEALTH_CHECK_TIMEOUT_SECS,
-            exception_message=f"Timeout occurred during the health check of '{self.fd_fc_obj.device_name}'",
-        )
+        self.fd_fc_obj.health_check(**kwargs)
+        if expected_backstop is not None:
+            mock_time_limit.assert_called_once_with(
+                timeout=expected_backstop,
+                exception_message=f"Timeout occurred during the health check of '{self.fd_fc_obj.device_name}'",
+            )
+        else:
+            mock_time_limit.assert_not_called()
         mock_ffx_check_connection.assert_called_once_with(
             self.fd_fc_obj.ffx,
-            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+            timeout=expected_timeout,
         )
         mock_fc_check_connection.assert_called_once_with(
             self.fd_fc_obj.fuchsia_controller,
-            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+            timeout=expected_timeout,
         )
+
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    def test_health_check_propagates_remaining_timeout(
+        self,
+        mock_ffx_check_connection: mock.Mock,
+        mock_fc_check_connection: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify health_check() subtracts elapsed leg time from remaining budget."""
+        now = 100.0
+        mock_time.monotonic.side_effect = lambda: now
+
+        def _slow_ffx(
+            _self: ffx_impl.FfxImpl, timeout: float | None = None
+        ) -> None:
+            nonlocal now
+            self.assertEqual(timeout, 20.0)
+            now += 12.0
+
+        mock_ffx_check_connection.side_effect = _slow_ffx
+
+        self.fd_fc_obj.health_check(timeout=20.0)
+
+        mock_ffx_check_connection.assert_called_once_with(
+            self.fd_fc_obj.ffx, timeout=20.0
+        )
+        mock_fc_check_connection.assert_called_once_with(
+            self.fd_fc_obj.fuchsia_controller, timeout=8.0
+        )
+
+    @mock.patch.object(usb_affordance.USB, "get_diagnostic_info", autospec=True)
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
+    @mock.patch.object(fuchsia_device, "time", autospec=True)
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "__init__",
+        return_value=None,
+        autospec=True,
+    )
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    def test_health_check_expires_before_fc_leg(
+        self,
+        mock_ffx_check_connection: mock.Mock,
+        mock_fc_check_connection: mock.Mock,
+        mock_fc_init: mock.Mock,
+        mock_time: mock.Mock,
+        mock_deadline_time: mock.Mock,
+        mock_get_diagnostic_info: mock.Mock,
+    ) -> None:
+        """Verify health_check() fails fast before fc leg without initializing uncached fc."""
+        now = 100.0
+        mock_time.monotonic.side_effect = lambda: now
+        mock_deadline_time.monotonic.side_effect = lambda: now
+
+        def _exhaust_budget(
+            _self: ffx_impl.FfxImpl, timeout: float | None = None
+        ) -> None:
+            nonlocal now
+            self.assertEqual(timeout, 10.0)
+            now += 10.0
+
+        mock_ffx_check_connection.side_effect = _exhaust_budget
+        # Pre-cache `usb` so the post-failure `self.usb.get_diagnostic_info()`
+        # diagnostic call does not lazily construct `self.fuchsia_controller`.
+        _ = self.fd_fc_obj.usb
+        orig_fc = self.fd_fc_obj.__dict__.pop("fuchsia_controller", None)
+        try:
+            with self.assertRaises(errors.HealthCheckError) as context:
+                self.fd_fc_obj.health_check(timeout=10.0)
+
+            self.assertIsInstance(
+                context.exception.__cause__, errors.HoneydewTimeoutError
+            )
+            self.assertRegex(
+                str(context.exception),
+                r"\[leg=fc \| ffx=ok\(10\.0s\) fc=FAIL\(0\.0s\)\] "
+                r"HoneydewTimeoutError: Health check timed out after 10\.0s before 'fc' leg",
+            )
+            mock_fc_init.assert_not_called()
+            mock_fc_check_connection.assert_not_called()
+            self.assertNotIn("fuchsia_controller", self.fd_fc_obj.__dict__)
+            mock_get_diagnostic_info.assert_called_once_with(self.fd_fc_obj.usb)
+        finally:
+            if orig_fc is not None:
+                self.fd_fc_obj.__dict__["fuchsia_controller"] = orig_fc
+
+    @mock.patch.object(common, "time_limit", autospec=True)
+    @mock.patch.object(usb_affordance.USB, "get_diagnostic_info", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    def test_health_check_invalid_timeout_fails_fast(
+        self,
+        mock_ffx_check_connection: mock.Mock,
+        mock_get_diagnostic_info: mock.Mock,
+        mock_time_limit: mock.Mock,
+    ) -> None:
+        """Verify non-positive and NaN timeouts fail fast without running diagnostics."""
+        with self.assertRaises(ValueError):
+            self.fd_fc_obj.health_check(timeout=0)
+        with self.assertRaises(ValueError):
+            self.fd_fc_obj.health_check(timeout=float("nan"))
+        mock_ffx_check_connection.assert_not_called()
+        mock_get_diagnostic_info.assert_not_called()
+        mock_time_limit.assert_not_called()
 
     @mock.patch.object(
         fc_transport.FuchsiaController,
@@ -2001,138 +2157,6 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
         )
 
-    def test_connection_check_timeout(self) -> None:
-        """Testcase for FuchsiaDevice._connection_check_timeout()."""
-        with mock.patch.object(
-            time, "monotonic", autospec=True, return_value=100.0
-        ):
-            self.assertEqual(
-                self.fd_fc_obj._connection_check_timeout(200.0),
-                fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
-            )
-            self.assertEqual(
-                self.fd_fc_obj._connection_check_timeout(112.9),
-                12,
-            )
-            with self.assertRaises(errors.HoneydewTimeoutError):
-                self.fd_fc_obj._connection_check_timeout(100.9)
-
-    @mock.patch.object(
-        fc_transport.FuchsiaController,
-        "check_connection",
-        autospec=True,
-    )
-    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
-    def test_check_connections_deducts_ffx_elapsed_for_fc(
-        self,
-        mock_ffx_check_connection: mock.Mock,
-        mock_fc_check_connection: mock.Mock,
-    ) -> None:
-        """Testcase for _check_connections() deducting ffx elapsed time from fc timeout."""
-        now = [0.0]
-
-        def advance_ffx(*_args: Any, **_kwargs: Any) -> None:
-            now[0] += 25.0
-
-        mock_ffx_check_connection.side_effect = advance_ffx
-
-        with mock.patch.object(
-            time, "monotonic", autospec=True, side_effect=lambda: now[0]
-        ):
-            self.fd_fc_obj._check_connections(timeout=40.0)
-
-        mock_ffx_check_connection.assert_called_once_with(
-            self.fd_fc_obj.ffx,
-            timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
-        )
-        mock_fc_check_connection.assert_called_once_with(
-            self.fd_fc_obj.fuchsia_controller,
-            timeout=15,
-        )
-
-    @mock.patch.object(
-        serial_transport.Serial,
-        "send_and_recv",
-        return_value="USB Policy: OK\n[usb-cli:DONE]",
-        autospec=True,
-    )
-    @mock.patch.object(
-        fc_transport.FuchsiaController,
-        "check_connection",
-        autospec=True,
-    )
-    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
-    def test_health_check_fails_when_fc_has_less_than_one_second_left(
-        self,
-        mock_ffx_check_connection: mock.Mock,
-        mock_fc_check_connection: mock.Mock,
-        mock_serial_send_and_recv: mock.Mock,
-    ) -> None:
-        """Testcase for health_check() wrapping _connection_check_timeout HoneydewTimeoutError."""
-        del mock_serial_send_and_recv
-        now = [0.0]
-
-        def exhaust_budget(*_args: Any, **_kwargs: Any) -> None:
-            now[0] += (
-                fuchsia_device._HEALTH_CHECK_TIMEOUT_SECS
-                - fuchsia_device._HEALTH_CHECK_TIME_LIMIT_MARGIN_SECS
-                - 0.5
-            )
-
-        mock_ffx_check_connection.side_effect = exhaust_budget
-
-        with (
-            mock.patch.object(
-                time, "monotonic", autospec=True, side_effect=lambda: now[0]
-            ),
-            self.assertRaises(errors.HealthCheckError) as context,
-        ):
-            self.fd_fc_obj.health_check()
-
-        self.assertIsInstance(
-            context.exception.__cause__, errors.HoneydewTimeoutError
-        )
-        self.assertIn("[leg=fc", str(context.exception))
-        mock_fc_check_connection.assert_not_called()
-
-    @mock.patch.object(
-        common,
-        "time_limit",
-        autospec=True,
-    )
-    @mock.patch.object(
-        fuchsia_device.FuchsiaDevice,
-        "_check_connections",
-        autospec=True,
-    )
-    def test_health_check_passes_remaining_timeout_budget(
-        self,
-        mock_check_connections: mock.Mock,
-        mock_time_limit: mock.Mock,
-    ) -> None:
-        """Testcase for health_check() passing time-limit minus margin minus elapsed."""
-        del mock_time_limit
-        # 1st call captures start_time (10.0); 2nd call before _check_connections (13.5) -> elapsed = 3.5.
-        clock = iter([10.0, 13.5])
-
-        with mock.patch.object(
-            time,
-            "monotonic",
-            autospec=True,
-            side_effect=lambda: next(clock),
-        ):
-            self.fd_fc_obj.health_check()
-
-        expected_timeout = (
-            fuchsia_device._HEALTH_CHECK_TIMEOUT_SECS
-            - fuchsia_device._HEALTH_CHECK_TIME_LIMIT_MARGIN_SECS
-            - 3.5
-        )
-        mock_check_connections.assert_called_once_with(
-            self.fd_fc_obj,
-            timeout=expected_timeout,
-        )
-
     @mock.patch.object(
         usb_affordance.USB,
         "get_diagnostic_info",
@@ -2178,6 +2202,171 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(mock_ffx_check_connection.call_count, 2)
         mock_get_diagnostic_info.assert_called_once_with(self.fd_fc_obj.usb)
+
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    def test_health_check_nested_clamps_to_earlier_outer_deadline(
+        self,
+        mock_ffx_check_connection: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Verify nested health_check() cannot extend an active outer deadline."""
+        now = 100.0
+        mock_time.monotonic.side_effect = lambda: now
+        nested_calls = 0
+
+        def _fc_side_effect(*_args: Any, **_kwargs: Any) -> None:
+            nonlocal now, nested_calls
+            if nested_calls == 0:
+                nested_calls += 1
+                now += 40.0  # 10s left of outer 50s budget.
+                # Default 160s and unbounded None must both clamp to outer 10s.
+                self.fd_fc_obj.health_check()
+                self.fd_fc_obj.health_check(timeout=None)
+                # Shorter inner timeout (4s) stays 4s.
+                self.fd_fc_obj.health_check(timeout=4.0)
+
+        with mock.patch.object(
+            fc_transport.FuchsiaController,
+            "check_connection",
+            side_effect=_fc_side_effect,
+            autospec=True,
+        ):
+            self.fd_fc_obj.health_check(timeout=50.0)
+
+        self.assertEqual(
+            [
+                c.kwargs["timeout"]
+                for c in mock_ffx_check_connection.call_args_list
+            ],
+            [30.0, 10.0, 10.0, 4.0],
+        )
+        # Outer deadline state is restored to None after returning.
+        self.assertIsNone(self.fd_fc_obj._health_check_deadline)
+        self.assertIsNone(self.fd_fc_obj._health_check_total_timeout)
+
+    @mock.patch.object(usb_affordance.USB, "get_diagnostic_info", autospec=True)
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    def test_health_check_nested_fails_immediately_when_outer_expired(
+        self,
+        mock_ffx_check_connection: mock.Mock,
+        mock_time: mock.Mock,
+        _mock_get_diagnostic_info: mock.Mock,
+    ) -> None:
+        """Verify nested health_check() fails immediately if outer deadline expired."""
+        now = 100.0
+        mock_time.monotonic.side_effect = lambda: now
+
+        def _fc_side_effect(*_args: Any, **_kwargs: Any) -> None:
+            nonlocal now
+            now += 25.0  # Past outer 20s budget.
+            with self.assertRaisesRegex(
+                errors.HealthCheckError,
+                r"timed out after 20\.0s before 'ffx' leg",
+            ):
+                self.fd_fc_obj.health_check()
+
+        with mock.patch.object(
+            fc_transport.FuchsiaController,
+            "check_connection",
+            side_effect=_fc_side_effect,
+            autospec=True,
+        ):
+            self.fd_fc_obj.health_check(timeout=20.0)
+
+        mock_ffx_check_connection.assert_called_once_with(
+            self.fd_fc_obj.ffx, timeout=20.0
+        )
+        self.assertIsNone(self.fd_fc_obj._health_check_deadline)
+
+    @mock.patch.object(usb_affordance.USB, "get_diagnostic_info", autospec=True)
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    def test_health_check_clears_leg_state_after_failure(
+        self,
+        _mock_ffx_check_connection: mock.Mock,
+        mock_fc_check_connection: mock.Mock,
+        _mock_get_diagnostic_info: mock.Mock,
+    ) -> None:
+        """Verify a failed top-level health_check() clears current_leg and does not poison subsequent calls."""
+        mock_fc_check_connection.side_effect = (
+            fc_errors.FuchsiaControllerConnectionError("fc failed")
+        )
+        with self.assertRaises(errors.HealthCheckError):
+            self.fd_fc_obj.health_check()
+        self.assertIsNone(self.fd_fc_obj._current_health_check_leg)
+        self.assertIsNone(self.fd_fc_obj._health_check_deadline)
+
+        mock_fc_check_connection.side_effect = None
+        self.fd_fc_obj.health_check()
+        self.assertIsNone(self.fd_fc_obj._current_health_check_leg)
+        self.assertEqual(len(self.fd_fc_obj._health_check_leg_statuses), 2)
+        self.assertTrue(
+            self.fd_fc_obj._health_check_leg_statuses[0].startswith("ffx=ok(")
+        )
+        self.assertTrue(
+            self.fd_fc_obj._health_check_leg_statuses[1].startswith("fc=ok(")
+        )
+
+    @mock.patch.object(common, "time_limit", autospec=True)
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "check_connection",
+        autospec=True,
+    )
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    def test_health_check_off_main_thread_skips_time_limit_and_isolates_state(
+        self,
+        mock_ffx_check_connection: mock.Mock,
+        _mock_fc_check_connection: mock.Mock,
+        mock_time_limit: mock.Mock,
+    ) -> None:
+        """Verify off-main-thread health_check() skips SIGALRM and isolates per-thread state."""
+        main_in_ffx = threading.Event()
+        worker_done = threading.Event()
+        worker_errors: list[BaseException] = []
+        worker_ffx_timeouts: list[float | None] = []
+
+        def _ffx_side_effect(
+            _self: ffx_impl.FfxImpl, timeout: float | None = None
+        ) -> None:
+            if threading.current_thread() is threading.main_thread():
+                main_in_ffx.set()
+                self.assertTrue(worker_done.wait(timeout=5.0))
+            else:
+                worker_ffx_timeouts.append(timeout)
+
+        mock_ffx_check_connection.side_effect = _ffx_side_effect
+
+        def _run_worker() -> None:
+            try:
+                self.assertTrue(main_in_ffx.wait(timeout=5.0))
+                self.fd_fc_obj.health_check(timeout=12.0)
+            except BaseException as err:  # pylint: disable=broad-except
+                worker_errors.append(err)
+            finally:
+                worker_done.set()
+
+        worker = threading.Thread(target=_run_worker)
+        worker.start()
+        try:
+            self.fd_fc_obj.health_check(timeout=50.0)
+        finally:
+            worker.join(timeout=5.0)
+
+        self.assertEqual(worker_errors, [])
+        self.assertEqual(len(worker_ffx_timeouts), 1)
+        self.assertIsNotNone(worker_ffx_timeouts[0])
+        assert worker_ffx_timeouts[0] is not None
+        self.assertAlmostEqual(worker_ffx_timeouts[0], 12.0, delta=1.0)
+        # Only the main-thread call sets common.time_limit().
+        mock_time_limit.assert_called_once()
+        self.assertIsNone(self.fd_fc_obj._health_check_deadline)
 
     @parameterized.expand(
         [

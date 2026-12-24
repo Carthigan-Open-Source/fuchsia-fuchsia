@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from honeydew import errors
+from honeydew import affordances_capable, errors
 from honeydew.affordances.android_diagnostics import (
     android_diagnostics as android_diagnostics_affordance,
 )
@@ -55,7 +55,7 @@ from honeydew.transports.fuchsia_controller import (
     fuchsia_controller as fc_transport,
 )
 from honeydew.typing import custom_types
-from honeydew.utils import common, host_shell
+from honeydew.utils import common, deadline, host_shell
 from mobly import signals
 from mobly.controllers import android_device as mobly_android_device
 
@@ -1597,6 +1597,146 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
             adb_inst._is_recovering = False
             self.ad_obj.__dict__.pop("adb", None)
 
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
+    @mock.patch.object(adb_transport.Adb, "check_connection", autospec=True)
+    @mock.patch.object(adb_transport.Adb, "verify_supported", autospec=True)
+    @mock.patch.object(
+        fc_transport.FuchsiaController, "check_connection", autospec=True
+    )
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    def test_health_check_propagates_remaining_timeout_to_adb(
+        self,
+        mock_ffx_check: mock.Mock,
+        mock_fc_check: mock.Mock,
+        _mock_adb_verify: mock.Mock,
+        mock_adb_check: mock.Mock,
+        mock_deadline_time: mock.Mock,
+    ) -> None:
+        """Verify AndroidDevice.health_check() propagates remaining budget across ffx -> fc -> adb."""
+        now = 100.0
+        mock_deadline_time.monotonic.side_effect = lambda: now
+        _ = self.ad_obj.adb
+        mock_adb_check.reset_mock()
+
+        def _advance(delta: float) -> Any:
+            def _fn(*_args: Any, **_kwargs: Any) -> None:
+                nonlocal now
+                now += delta
+
+            return _fn
+
+        mock_ffx_check.side_effect = _advance(10.0)
+        mock_fc_check.side_effect = _advance(8.0)
+        try:
+            self.ad_obj.health_check(timeout=25.0)
+            mock_ffx_check.assert_called_once_with(
+                self.ad_obj.ffx, timeout=25.0
+            )
+            mock_fc_check.assert_called_once_with(
+                self.ad_obj.fuchsia_controller, timeout=15.0
+            )
+            mock_adb_check.assert_called_once_with(
+                self.ad_obj.adb,
+                timeout=7.0,
+                wait_for_android_ready=True,
+            )
+
+            # With a large budget (> 30s left), `wait_for_android_ready=True`
+            # receives the full remaining budget so Android boot-readiness
+            # polling is not capped at 30s.
+            mock_ffx_check.side_effect = _advance(10.0)
+            mock_ffx_check.reset_mock()
+            mock_fc_check.side_effect = _advance(8.0)
+            mock_fc_check.reset_mock()
+            mock_adb_check.reset_mock()
+            self.ad_obj.health_check(timeout=160.0)
+            mock_adb_check.assert_called_once_with(
+                self.ad_obj.adb,
+                timeout=142.0,
+                wait_for_android_ready=True,
+            )
+
+            mock_ffx_check.side_effect = None
+            mock_ffx_check.reset_mock()
+            mock_fc_check.side_effect = None
+            mock_fc_check.reset_mock()
+            mock_adb_check.reset_mock()
+            self.ad_obj.health_check(timeout=None)
+            mock_ffx_check.assert_called_once_with(
+                self.ad_obj.ffx,
+                timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+            )
+            mock_fc_check.assert_called_once_with(
+                self.ad_obj.fuchsia_controller,
+                timeout=fuchsia_device._CHECK_CONNECTIONS_TIMEOUT_SECS,
+            )
+            mock_adb_check.assert_called_once_with(
+                self.ad_obj.adb,
+                timeout=None,
+                wait_for_android_ready=True,
+            )
+        finally:
+            self.ad_obj.__dict__.pop("adb", None)
+
+    @mock.patch.object(usb_affordance.USB, "get_diagnostic_info", autospec=True)
+    @mock.patch("honeydew.utils.deadline.time", autospec=True)
+    @mock.patch.object(fuchsia_device, "time", autospec=True)
+    @mock.patch.object(
+        android_device.AndroidDevice,
+        "_resolve_adb_serial",
+        autospec=True,
+    )
+    @mock.patch.object(adb_transport.Adb, "check_connection", autospec=True)
+    @mock.patch.object(adb_transport.Adb, "verify_supported", autospec=True)
+    @mock.patch.object(
+        fc_transport.FuchsiaController, "check_connection", autospec=True
+    )
+    @mock.patch.object(ffx_impl.FfxImpl, "check_connection", autospec=True)
+    def test_health_check_expires_before_adb_leg(
+        self,
+        mock_ffx_check: mock.Mock,
+        mock_fc_check: mock.Mock,
+        mock_adb_verify: mock.Mock,
+        mock_adb_check: mock.Mock,
+        mock_resolve_adb_serial: mock.Mock,
+        mock_fd_time: mock.Mock,
+        mock_deadline_time: mock.Mock,
+        mock_get_diagnostic_info: mock.Mock,
+    ) -> None:
+        """Verify AndroidDevice.health_check() fails fast before adb leg without initializing uncached adb."""
+        now = 100.0
+        mock_fd_time.monotonic.side_effect = lambda: now
+        mock_deadline_time.monotonic.side_effect = lambda: now
+        self.ad_obj.__dict__.pop("adb", None)
+
+        def _advance(delta: float) -> Any:
+            def _fn(*_args: Any, **_kwargs: Any) -> None:
+                nonlocal now
+                now += delta
+
+            return _fn
+
+        mock_ffx_check.side_effect = _advance(10.0)
+        mock_fc_check.side_effect = _advance(5.0)
+        try:
+            with self.assertRaises(errors.HealthCheckError) as context:
+                self.ad_obj.health_check(timeout=15.0)
+            self.assertIsInstance(
+                context.exception.__cause__, errors.HoneydewTimeoutError
+            )
+            self.assertRegex(
+                str(context.exception),
+                r"\[leg=adb \| ffx=ok\(10\.0s\) fc=ok\(5\.0s\) adb=FAIL\(0\.0s\)\] "
+                r"HoneydewTimeoutError: Health check timed out after 15\.0s before 'adb' leg",
+            )
+            mock_resolve_adb_serial.assert_not_called()
+            mock_adb_verify.assert_not_called()
+            mock_adb_check.assert_not_called()
+            self.assertNotIn("adb", self.ad_obj.__dict__)
+            mock_get_diagnostic_info.assert_called_once_with(self.ad_obj.usb)
+        finally:
+            self.ad_obj.__dict__.pop("adb", None)
+
     @mock.patch.object(
         adb_transport.Adb,
         "check_connection",
@@ -1632,8 +1772,7 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertAlmostEqual(
             mock_adb_check_connection.call_args.kwargs["timeout"],
-            fuchsia_device._HEALTH_CHECK_TIMEOUT_SECS
-            - fuchsia_device._HEALTH_CHECK_TIME_LIMIT_MARGIN_SECS,
+            affordances_capable.DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
             delta=5,
         )
         self.assertRegex(
@@ -1681,10 +1820,14 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_ffx_check_connection.side_effect = advance_ffx
         mock_fc_check_connection.side_effect = advance_fc
 
-        with mock.patch.object(
-            time, "monotonic", autospec=True, side_effect=lambda: now[0]
-        ):
-            self.ad_obj._check_connections(timeout=50)
+        with mock.patch(
+            "honeydew.utils.deadline.time", autospec=True
+        ) as mock_time:
+            mock_time.monotonic.side_effect = lambda: now[0]
+            self.ad_obj._check_connections(
+                deadline=deadline.Deadline.from_timeout(timedelta(seconds=50)),
+                total_timeout=50.0,
+            )
 
         mock_ffx_check_connection.assert_called_once_with(
             self.ad_obj.ffx,
@@ -1735,12 +1878,16 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_super_check_connections.side_effect = consume_all
 
         with (
-            mock.patch.object(
-                time, "monotonic", autospec=True, side_effect=lambda: now[0]
-            ),
+            mock.patch(
+                "honeydew.utils.deadline.time", autospec=True
+            ) as mock_time,
             self.assertRaises(errors.HoneydewTimeoutError),
         ):
-            self.ad_obj._check_connections(timeout=50.0)
+            mock_time.monotonic.side_effect = lambda: now[0]
+            self.ad_obj._check_connections(
+                deadline=deadline.Deadline.from_timeout(timedelta(seconds=50)),
+                total_timeout=50.0,
+            )
 
         mock_adb_check_connection.assert_not_called()
         self.ad_obj.__dict__.pop("adb", None)

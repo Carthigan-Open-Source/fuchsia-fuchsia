@@ -9,10 +9,12 @@ import dataclasses
 import inspect
 import json
 import logging
+import math
 import os
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import fidl_fuchsia_buildinfo as f_buildinfo
@@ -102,6 +104,11 @@ from honeydew.transports.fuchsia_controller import (
 from honeydew.transports.serial import serial as serial_transport
 from honeydew.typing import custom_types
 from honeydew.utils import common, properties
+from honeydew.utils.deadline import (
+    Deadline,
+    deadline_from_timeout,
+    step_timeout,
+)
 
 _FC_PROXIES: dict[str, custom_types.FidlEndpoint] = {
     "BuildInfo": custom_types.FidlEndpoint(
@@ -133,15 +140,23 @@ _LOG_SEVERITIES: dict[custom_types.LEVEL, f_diagnostics_types.Severity] = {
     custom_types.LEVEL.ERROR: f_diagnostics_types.Severity.ERROR,
 }
 
-_CHECK_CONNECTIONS_TIMEOUT_SECS: int = 30
-# 30s (ffx) + 30s (fc) + 3 * 30s (adb retries) + 10s buffer.
-_HEALTH_CHECK_TIMEOUT_SECS: int = 160
-# `health_check()` gives its connection checks the time of its time limit less
-# this margin, which leaves time for a timed out command to be killed, for
-# diagnostic snapshots (`adb devices -l` / USB diagnostics), and for the health
-# check to record the result before SIGALRM fires.
+_CHECK_CONNECTIONS_TIMEOUT_SECS = 30.0
+# Extra grace added to the temporary main-thread `common.time_limit()` backstop
+# so inner `Deadline` timeouts can kill timed-out commands and record leg
+# status before SIGALRM fires.
 _HEALTH_CHECK_TIME_LIMIT_MARGIN_SECS: float = 5.0
 _RESOLVE_DEVICE_ADDRESS_MAX_ATTEMPTS = 3
+
+
+@dataclasses.dataclass
+class _HealthCheckState:
+    """Per-thread health-check leg tracking and active deadline."""
+
+    leg_statuses: list[str] = dataclasses.field(default_factory=list)
+    current_leg: str | None = None
+    deadline: Deadline | None = None
+    total_timeout: float | None = None
+
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -262,8 +277,7 @@ class FuchsiaDevice(
             device_config=self._config,
         )
 
-        self._health_check_leg_statuses: list[str] = []
-        self._current_health_check_leg: str | None = None
+        self._health_check_local: threading.local = threading.local()
 
         self.health_check()
 
@@ -1003,41 +1017,139 @@ class FuchsiaDevice(
             if inspect.isawaitable(res):
                 await res
 
-    def health_check(self) -> None:
+    def _get_health_check_state(self) -> _HealthCheckState:
+        """Returns the current thread's health-check tracking state."""
+        state: _HealthCheckState | None = getattr(
+            self._health_check_local, "state", None
+        )
+        if state is None:
+            state = _HealthCheckState()
+            self._health_check_local.state = state
+        return state
+
+    @property
+    def _health_check_leg_statuses(self) -> list[str]:
+        return self._get_health_check_state().leg_statuses
+
+    @_health_check_leg_statuses.setter
+    def _health_check_leg_statuses(self, value: list[str]) -> None:
+        self._get_health_check_state().leg_statuses = value
+
+    @property
+    def _current_health_check_leg(self) -> str | None:
+        return self._get_health_check_state().current_leg
+
+    @_current_health_check_leg.setter
+    def _current_health_check_leg(self, value: str | None) -> None:
+        self._get_health_check_state().current_leg = value
+
+    @property
+    def _health_check_deadline(self) -> Deadline | None:
+        return self._get_health_check_state().deadline
+
+    @property
+    def _health_check_total_timeout(self) -> float | None:
+        return self._get_health_check_state().total_timeout
+
+    def health_check(
+        self,
+        timeout: float
+        | None = affordances_capable.DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
+    ) -> None:
         """Ensure device is healthy.
 
+        Each transport probe leg (`ffx` and `fc`) receives the smaller of the
+        remaining budget and `_CHECK_CONNECTIONS_TIMEOUT_SECS` (30s) via
+        `step_timeout()`, even when `timeout` is `None` or positive infinity.
+        Nested (re-entrant) `health_check()` calls on the same thread are
+        clamped to the earlier active outer deadline so recovery cannot extend
+        an enclosing budget. When `timeout` is finite on the main thread,
+        `common.time_limit()` remains as a temporary backstop (with
+        `_HEALTH_CHECK_TIME_LIMIT_MARGIN_SECS` grace) until remaining unbounded
+        inner steps (fxr/2073873, b/581459315) land under b/597669269;
+        off-main-thread calls skip `SIGALRM` and rely on `Deadline`
+        propagation with thread-local leg/deadline state.
+
+        Args:
+            timeout: Maximum total time in seconds budgeted across transport
+                connection checks. Must be positive and not NaN. Defaults to
+                `DEFAULT_HEALTH_CHECK_TIMEOUT_SECS`. If None or positive
+                infinity, total health check time is unbounded while individual
+                probes remain capped at `_CHECK_CONNECTIONS_TIMEOUT_SECS`.
+
         Raises:
-            errors.HealthCheckError
+            ValueError: If `timeout` is NaN or `<= 0`.
+            errors.HealthCheckError: If any transport health check fails or
+                the budget expires.
         """
+        resolved_timeout = common.validate_timeout_arg(timeout)
         # `health_check()` can be re-entered when an outer health check leg
         # triggers recovery (for example: `health_check()` ->
         # `adb.check_connection()` -> `adb.run()` -> `_recover_adb_server()` ->
         # `usb.after_connect()` -> `health_check()`). Save any in-progress outer
-        # leg state on the call stack and restore it in `finally` so the nested
-        # `health_check()` does not overwrite the outer call's leg tracking or
-        # error attribution.
-        prev_leg_statuses: list[str] = self._health_check_leg_statuses
-        prev_current_leg: str | None = self._current_health_check_leg
-        self._health_check_leg_statuses = []
-        self._current_health_check_leg = None
+        # leg state and deadline on the call stack, clamp nested calls to the
+        # earlier active deadline, and restore in `finally`.
+        state = self._get_health_check_state()
+        prev_leg_statuses: list[str] = state.leg_statuses
+        prev_current_leg: str | None = state.current_leg
+        prev_deadline: Deadline | None = state.deadline
+        prev_total_timeout: float | None = state.total_timeout
+        if prev_deadline is not None:
+            deadline = (
+                prev_deadline
+                if resolved_timeout is None
+                else prev_deadline.subdeadline_with_timeout(
+                    timedelta(seconds=resolved_timeout)
+                )
+            )
+            effective_total_timeout = (
+                prev_total_timeout
+                if deadline == prev_deadline
+                else resolved_timeout
+            )
+        else:
+            deadline = deadline_from_timeout(resolved_timeout)
+            effective_total_timeout = resolved_timeout
+        state.leg_statuses = []
+        state.current_leg = None
+        state.deadline = deadline
+        state.total_timeout = effective_total_timeout
+
         try:
-            start_time: float = time.monotonic()
-            with common.time_limit(
-                timeout=_HEALTH_CHECK_TIMEOUT_SECS,
-                exception_message=f"Timeout occurred during the health check of '{self._device_info.name}'",
-            ):
+            # Keep `common.time_limit()` as a temporary main-thread backstop
+            # until FFXWithMonitor per-poll timeouts (fxr/2073873, b/590375152)
+            # and ADB multi-attempt retry budgets (b/581459315) land under
+            # b/597669269.
+            backstop_remaining = (
+                deadline.remaining_seconds()
+                if threading.current_thread() is threading.main_thread()
+                else None
+            )
+            if backstop_remaining is not None:
+                backstop_secs = math.ceil(
+                    max(0.0, backstop_remaining)
+                    + _HEALTH_CHECK_TIME_LIMIT_MARGIN_SECS
+                )
+                time_limit_ctx: contextlib.AbstractContextManager[
+                    None
+                ] = common.time_limit(
+                    timeout=backstop_secs,
+                    exception_message=f"Timeout occurred during the health check of '{self._device_info.name}'",
+                )
+            else:
+                time_limit_ctx = contextlib.nullcontext()
+            with time_limit_ctx:
                 _LOGGER.info(
                     "Starting the health check on %s...",
                     self.device_name,
                 )
 
                 self._check_connections(
-                    timeout=_HEALTH_CHECK_TIMEOUT_SECS
-                    - _HEALTH_CHECK_TIME_LIMIT_MARGIN_SECS
-                    - (time.monotonic() - start_time)
+                    deadline=deadline,
+                    total_timeout=effective_total_timeout,
                 )
 
-                leg_summary: str = " ".join(self._health_check_leg_statuses)
+                leg_summary: str = " ".join(state.leg_statuses)
                 _LOGGER.info(
                     "Completed the health check successfully on %s (%s)...",
                     self.device_name,
@@ -1062,9 +1174,13 @@ class FuchsiaDevice(
             _LOGGER.warning("%s", err_msg)
             raise errors.HealthCheckError(err_msg) from err
         finally:
-            if prev_current_leg is not None:
-                self._health_check_leg_statuses = prev_leg_statuses
-                self._current_health_check_leg = prev_current_leg
+            state.deadline = prev_deadline
+            state.total_timeout = prev_total_timeout
+            if prev_deadline is not None:
+                state.leg_statuses = prev_leg_statuses
+                state.current_leg = prev_current_leg
+            else:
+                state.current_leg = None
 
     def _format_health_check_error(self, err: Exception) -> str:
         """Formats the error message for a failed health check."""
@@ -1107,15 +1223,23 @@ class FuchsiaDevice(
         self._current_health_check_leg = None
         self._health_check_leg_statuses.append(f"{leg_name}=ok({elapsed:.1f}s)")
 
-    def _check_connections(self, timeout: float) -> None:
+    def _check_connections(
+        self,
+        *,
+        deadline: Deadline | None = None,
+        total_timeout: float | None = None,
+    ) -> None:
         """Checks health of all device transports.
 
+        Skips transports currently marked unavailable via `is_available`.
+        Each probe leg is capped at `_CHECK_CONNECTIONS_TIMEOUT_SECS` or the
+        remaining monotonic time before `deadline`.
+
         Args:
-            timeout: Time in seconds left for all connection checks (e.g. of
-                the health check's time limit). Each transport connection check
-                gets `_CHECK_CONNECTIONS_TIMEOUT_SECS`, or the time left if
-                that is less. Subclasses that add checks (e.g. waiting for a
-                guest OS to boot) can bound them by the time left after these.
+            deadline: Optional `Deadline` for all connection checks, or None
+                for `Deadline.infinite()`.
+            total_timeout: Original health-check timeout in seconds, included in
+                timeout error messages when `deadline` is reached.
 
         Raises:
             errors.HoneydewTimeoutError: If a transport connection check
@@ -1123,16 +1247,31 @@ class FuchsiaDevice(
             errors.TransportConnectionError: If a transport connection check
                 fails.
         """
-        deadline: float = time.monotonic() + timeout
+        effective_deadline = (
+            Deadline.infinite() if deadline is None else deadline
+        )
         # Note - FFX is invoked first to verify connectivity
         try:
             with self._health_check_leg("ffx"):
+                ffx_timeout_msg = (
+                    f"Health check timed out after {total_timeout}s "
+                    f"before 'ffx' leg on '{self.device_name}'"
+                )
+                step_timeout(
+                    effective_deadline,
+                    _CHECK_CONNECTIONS_TIMEOUT_SECS,
+                    message=ffx_timeout_msg,
+                )
                 if not self.ffx.is_available:
                     raise errors.NotEnabledError(
                         f"FFX transport is marked unavailable on '{self.device_name}'."
                     )
                 self.ffx.check_connection(
-                    timeout=self._connection_check_timeout(deadline)
+                    timeout=step_timeout(
+                        effective_deadline,
+                        _CHECK_CONNECTIONS_TIMEOUT_SECS,
+                        message=ffx_timeout_msg,
+                    )
                 )
         except errors.NotEnabledError:
             _LOGGER.info(
@@ -1142,38 +1281,31 @@ class FuchsiaDevice(
 
         try:
             with self._health_check_leg("fc"):
+                fc_timeout_msg = (
+                    f"Health check timed out after {total_timeout}s "
+                    f"before 'fc' leg on '{self.device_name}'"
+                )
+                step_timeout(
+                    effective_deadline,
+                    _CHECK_CONNECTIONS_TIMEOUT_SECS,
+                    message=fc_timeout_msg,
+                )
                 if not self.fuchsia_controller.is_available:
                     raise errors.NotEnabledError(
                         f"FuchsiaController transport is marked unavailable on '{self.device_name}'."
                     )
                 self.fuchsia_controller.check_connection(
-                    timeout=self._connection_check_timeout(deadline)
+                    timeout=step_timeout(
+                        effective_deadline,
+                        _CHECK_CONNECTIONS_TIMEOUT_SECS,
+                        message=fc_timeout_msg,
+                    )
                 )
         except errors.NotEnabledError:
             _LOGGER.info(
                 "FuchsiaController is not enabled or is marked unavailable on %s, so skipping the FC connection check.",
                 self.device_name,
             )
-
-    def _connection_check_timeout(self, deadline: float) -> int:
-        """Returns the timeout of a transport connection check.
-
-        Args:
-            deadline: `time.monotonic()` value by which the check must end.
-
-        Returns:
-            `_CHECK_CONNECTIONS_TIMEOUT_SECS`, or the whole seconds left until
-            `deadline` if that is less.
-
-        Raises:
-            errors.HoneydewTimeoutError: If less than a second is left.
-        """
-        remaining: float = deadline - time.monotonic()
-        if remaining < 1:
-            raise errors.HoneydewTimeoutError(
-                f"No time left for the connection checks of {self.device_name}"
-            )
-        return min(_CHECK_CONNECTIONS_TIMEOUT_SECS, int(remaining))
 
     def get_inspect_data(
         self,

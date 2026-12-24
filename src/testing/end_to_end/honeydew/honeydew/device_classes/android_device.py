@@ -49,6 +49,7 @@ from honeydew.transports.adb import errors as adb_errors
 from honeydew.transports.ffx.config import FfxConfigData
 from honeydew.typing import custom_types
 from honeydew.utils import common, host_shell, properties
+from honeydew.utils.deadline import Deadline, step_timeout
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -583,15 +584,23 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
             )
             return None
 
-    def _check_connections(self, timeout: float) -> None:
+    def _check_connections(
+        self,
+        *,
+        deadline: Deadline | None = None,
+        total_timeout: float | None = None,
+    ) -> None:
         """Checks health of all device transports including ADB.
 
         The ADB check (`adb.check_connection(..., wait_for_android_ready=True)`)
-        also waits for Android to be ready for use, within the time left of
-        `timeout` after the other transport checks.
+        also waits for Android to be ready for use within the remaining time
+        before `deadline` after the other transport checks.
 
         Args:
-            timeout: Time in seconds left for all connection checks.
+            deadline: Optional `Deadline` for all connection checks, or None
+                for `Deadline.infinite()`.
+            total_timeout: Original health-check timeout in seconds, included in
+                timeout error messages when `deadline` is reached.
 
         Raises:
             errors.HoneydewTimeoutError: If a transport connection check
@@ -600,8 +609,13 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 fails.
             errors.NotSupportedError: If ADB is not supported on the device.
         """
-        deadline: float = time.monotonic() + timeout
-        super()._check_connections(timeout=timeout)
+        effective_deadline = (
+            Deadline.infinite() if deadline is None else deadline
+        )
+        super()._check_connections(
+            deadline=effective_deadline,
+            total_timeout=total_timeout,
+        )
 
         # Skip `self.adb.check_connection()` when:
         # 1. `Adb.__init__()` is still running (`self._initializing_adb`), to
@@ -624,18 +638,20 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
 
         try:
             with self._health_check_leg("adb"):
+                adb_timeout_msg = (
+                    f"Health check timed out after {total_timeout}s "
+                    f"before 'adb' leg on '{self.device_name}'"
+                )
+                step_timeout(effective_deadline, message=adb_timeout_msg)
                 if not self.adb.is_available:
                     raise errors.NotEnabledError(
                         f"ADB transport is marked unavailable on '{self.device_name}'."
                     )
-                remaining_timeout: float = deadline - time.monotonic()
-                if remaining_timeout <= 0:
-                    raise errors.HoneydewTimeoutError(
-                        f"No time left for ADB connection check of "
-                        f"{self.device_name}"
-                    )
                 self.adb.check_connection(
-                    timeout=remaining_timeout,
+                    timeout=step_timeout(
+                        effective_deadline,
+                        message=adb_timeout_msg,
+                    ),
                     wait_for_android_ready=True,
                 )
         except errors.NotEnabledError:
