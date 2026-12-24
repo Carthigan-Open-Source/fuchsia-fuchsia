@@ -2175,19 +2175,19 @@ if (!(current_os == "fuchsia")) {
 }
 
 group("serde") {
-  public_deps = [ ":serde-v1_0_229" ]
+  public_deps = [ ":serde-v1_0_230" ]
 }
 
-group("serde-1.0.229") {
-  public_deps = [ ":serde-v1_0_229" ]
+group("serde-1.0.230") {
+  public_deps = [ ":serde-v1_0_230" ]
 }
 
 group("serde_derive") {
-  public_deps = [ ":serde_derive-v1_0_229($host_toolchain)" ]
+  public_deps = [ ":serde_derive-v1_0_230($host_toolchain)" ]
 }
 
-group("serde_derive-1.0.229") {
-  public_deps = [ ":serde_derive-v1_0_229" ]
+group("serde_derive-1.0.230") {
+  public_deps = [ ":serde_derive-v1_0_230" ]
 }
 
 group("serde_json") {
@@ -3186,7 +3186,7 @@ rustc_library("ahash-v0_8_16") {
   deps = []
   deps += [ ":cfg-if-v1_0_5" ]
   deps += [ ":getrandom-v0_4_4" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":zerocopy-v0_8_66" ]
   if (!(false && false)) {
     deps += [ ":once_cell-v1_21_4" ]
@@ -3622,7 +3622,7 @@ rustc_library("argh_shared-v0_1_19") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
 
   rustenv = []
 
@@ -3789,7 +3789,7 @@ rustc_library("askama-v0_16_1") {
   deps += [ ":askama_macros-v0_16_1($host_toolchain)" ]
   deps += [ ":itoa-v1_0_19" ]
   deps += [ ":percent-encoding-v2_3_2" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
 
   rustenv = []
@@ -3837,8 +3837,8 @@ rustc_library("askama_derive-v0_16_1") {
   deps += [ ":proc-macro2-v1_0_107" ]
   deps += [ ":quote-v1_0_47" ]
   deps += [ ":rustc-hash-v2_1_4" ]
-  deps += [ ":serde-v1_0_229" ]
-  deps += [ ":serde_derive-v1_0_229($host_toolchain)" ]
+  deps += [ ":serde-v1_0_230" ]
+  deps += [ ":serde_derive-v1_0_230($host_toolchain)" ]
   deps += [ ":syn-v3_0_10" ]
 
   rustenv = []
@@ -3922,8 +3922,8 @@ rustc_library("askama_parser-v0_16_1") {
 
   deps = []
   deps += [ ":rustc-hash-v2_1_4" ]
-  deps += [ ":serde-v1_0_229" ]
-  deps += [ ":serde_derive-v1_0_229($host_toolchain)" ]
+  deps += [ ":serde-v1_0_230" ]
+  deps += [ ":serde_derive-v1_0_230($host_toolchain)" ]
   deps += [ ":unicode-ident-v1_0_27" ]
   deps += [ ":winnow-v1_0_5" ]
 
@@ -4509,7 +4509,7 @@ rustc_library("basic-toml-v0_1_10") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
 
   rustenv = [
     "CARGO_PKG_VERSION_MAJOR=0",
@@ -4544,7 +4544,7 @@ rustc_library("bincode-v1_3_3") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
 
   rustenv = []
 
@@ -4648,7 +4648,7 @@ rustc_library("bit-vec-v0_10_2") {
 
   deps = []
   deps += [ ":borsh-v1_8_1" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
 
   rustenv = []
 
@@ -4820,7 +4820,7 @@ rustc_library("bitflags-v2_13_2") {
 
   deps = []
   if (!is_kernel) {
-    deps += [ ":serde_core-v1_0_229" ]
+    deps += [ ":serde_core-v1_0_230" ]
   }
 
   rustenv = []
@@ -5033,7 +5033,7 @@ rustc_library("bstr-v1_14_0") {
 
   deps = []
   deps += [ ":memchr-v2_8_4" ]
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
 
   rustenv = []
 
@@ -5547,7 +5547,7 @@ rustc_library("camino-v1_2_6") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
 
   rustenv = []
 
@@ -5590,7 +5590,7 @@ rustc_library("cargo_metadata-v0_23_1") {
   deps += [ ":semver-v1_0_28" ]
   deps += [ ":camino-v1_2_6" ]
   deps += [ ":cargo-platform-v0_3_3" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":thiserror-v2_0_21" ]
 
@@ -5627,9 +5627,9 @@ rustc_library("cargo-platform-v0_3_3") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
   if (true) {
-    deps += [ ":serde-v1_0_229" ]
+    deps += [ ":serde-v1_0_230" ]
   }
 
   rustenv = []
@@ -5802,7 +5802,7 @@ rustc_library("chrono-v0_4_45") {
 
   deps = []
   deps += [ ":num-traits-v0_2_19" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   if (current_cpu == "wasm32" && !(false || false)) {
     deps += [ ":js-sys-v0_3_102" ]
     deps += [ ":wasm-bindgen-v0_2_125" ]
@@ -5890,7 +5890,7 @@ rustc_library("ciborium-v0_2_2") {
   deps = []
   deps += [ ":ciborium-io-v0_2_2" ]
   deps += [ ":ciborium-ll-v0_2_2" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
 
   rustenv = []
 
@@ -6757,7 +6757,7 @@ rustc_library("criterion-v0_8_2") {
   deps += [ ":oorandom-v11_1_5" ]
   deps += [ ":page_size-v0_6_0" ]
   deps += [ ":regex-v1_13_2" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":tinytemplate-v1_2_1" ]
   if (false || true) {
@@ -7311,7 +7311,7 @@ rustc_library("csv-v1_4_0") {
   deps += [ ":csv-core-v0_1_13" ]
   deps += [ ":itoa-v1_0_19" ]
   deps += [ ":ryu-v1_0_23" ]
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
 
   rustenv = []
 
@@ -8807,7 +8807,7 @@ rustc_library("erased-serde-v0_3_31") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
 
   rustenv = []
 
@@ -8889,7 +8889,7 @@ rustc_library("euclid-v0_22_14") {
 
   deps = []
   deps += [ ":num-traits-v0_2_19" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
 
   rustenv = []
 
@@ -8926,7 +8926,7 @@ rustc_library("eui48-v1_1_0") {
 
   deps = []
   deps += [ ":regex-v1_13_2" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
 
   rustenv = []
 
@@ -9213,7 +9213,7 @@ rustc_library("figment-v0_10_19") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":uncased-v0_9_10" ]
   if (false || false || (current_cpu == "riscv32" || current_cpu == "arm")) {
     deps += [ ":atomic-v0_6_1" ]
@@ -9389,7 +9389,7 @@ rustc_library("flyweights-v0_1_5") {
   deps += [ ":byteorder-v1_5_1" ]
   deps += [ ":ahash-v0_8_16" ]
   deps += [ ":bstr-v1_14_0" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":static_assertions-v1_1_0" ]
 
   rustenv = []
@@ -10727,7 +10727,7 @@ rustc_library("handlebars-v6_4_4") {
   deps += [ ":num-order-v1_2_0" ]
   deps += [ ":pest-v2_9_7" ]
   deps += [ ":pest_derive-v2_9_7($host_toolchain)" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":thiserror-v2_0_21" ]
 
@@ -10799,9 +10799,9 @@ rustc_library("hashbrown-v0_17_2") {
 
   deps = []
   deps += [ ":foldhash-v0_2_0" ]
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
   if (true) {
-    deps += [ ":serde-v1_0_229" ]
+    deps += [ ":serde-v1_0_230" ]
   }
 
   rustenv = []
@@ -10963,7 +10963,7 @@ rustc_library("hex-v0_4_3") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
 
   rustenv = []
 
@@ -12168,9 +12168,9 @@ rustc_library("indexmap-v2_14_2") {
   deps = []
   deps += [ ":equivalent-v1_0_3" ]
   deps += [ ":hashbrown-v0_17_2" ]
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
   if (true) {
-    deps += [ ":serde-v1_0_229" ]
+    deps += [ ":serde-v1_0_230" ]
   }
 
   rustenv = []
@@ -12369,7 +12369,7 @@ rustc_library("ipnet-v2_12_3") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
 
   rustenv = []
 
@@ -12655,7 +12655,7 @@ rustc_library("jsonway-v2_0_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
 
   rustenv = []
@@ -12944,7 +12944,7 @@ rustc_library("lock_api-v0_4_14") {
   deps = []
   deps += [ ":scopeguard-v1_2_0" ]
   if (!is_kernel) {
-    deps += [ ":serde-v1_0_229" ]
+    deps += [ ":serde-v1_0_230" ]
   }
 
   rustenv = []
@@ -13020,7 +13020,7 @@ rustc_library("loom-v0_7_3") {
   deps += [ ":cfg-if-v1_0_5" ]
   deps += [ ":generator-v0_8_13" ]
   deps += [ ":scoped-tls-v1_0_1" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":tracing-subscriber-v0_3_23" ]
   deps += [ ":tracing-v0_1_44" ]
@@ -13642,7 +13642,7 @@ rustc_binary("mock-omaha-server.mock-omaha-server-v0_5_0") {
   deps += [ ":mock-omaha-server-v0_5_0" ]
   deps += [ ":omaha_client-v0_4_1" ]
   deps += [ ":p256-v0_14_0" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":sha2-v0_11_3" ]
   deps += [ ":url-v2_5_9" ]
@@ -13699,7 +13699,7 @@ rustc_test("mock-omaha-server.mock-omaha-server-v0_5_0.test") {
   deps += [ ":mock-omaha-server-v0_5_0" ]
   deps += [ ":omaha_client-v0_4_1" ]
   deps += [ ":p256-v0_14_0" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":sha2-v0_11_3" ]
   deps += [ ":url-v2_5_9" ]
@@ -13756,7 +13756,7 @@ rustc_library("mock-omaha-server-v0_5_0") {
   deps += [ ":log-v0_4_35" ]
   deps += [ ":omaha_client-v0_4_1" ]
   deps += [ ":p256-v0_14_0" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":sha2-v0_11_3" ]
   deps += [ ":url-v2_5_9" ]
@@ -13817,7 +13817,7 @@ rustc_test("mock-omaha-server-v0_5_0.test") {
   deps += [ ":log-v0_4_35" ]
   deps += [ ":omaha_client-v0_4_1" ]
   deps += [ ":p256-v0_14_0" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":sha2-v0_11_3" ]
   deps += [ ":url-v2_5_9" ]
@@ -14834,7 +14834,7 @@ rustc_library("omaha_client-v0_4_1") {
   deps += [ ":pkcs8-v0_11_0" ]
   deps += [ ":pretty_assertions-v1_4_1" ]
   deps += [ ":rand-v0_9_5" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":serde_repr-v0_1_21($host_toolchain)" ]
   deps += [ ":sha2-v0_11_3" ]
@@ -15449,7 +15449,7 @@ rustc_library("pem-v4_0_0") {
 
   deps = []
   deps += [ ":base64-v0_23_1" ]
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
 
   rustenv = []
 
@@ -15802,7 +15802,7 @@ rustc_library("petgraph-v0_8_3") {
   deps += [ ":hashbrown-v0_15_5" ]
   deps += [ ":indexmap-v2_14_2" ]
   if (!(current_os == "fuchsia")) {
-    deps += [ ":serde-v1_0_229" ]
+    deps += [ ":serde-v1_0_230" ]
   }
 
   rustenv = []
@@ -15844,7 +15844,7 @@ rustc_library("phf-v0_14_0") {
   deps = []
   deps += [ ":phf_macros-v0_14_0($host_toolchain)" ]
   deps += [ ":phf_shared-v0_14_0" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
 
   rustenv = []
 
@@ -17392,7 +17392,7 @@ rustc_library("pulldown-cmark-v0_13_6") {
   deps += [ ":bitflags-v2_13_2" ]
   deps += [ ":getopts-v0_2_24" ]
   deps += [ ":pulldown-cmark-escape-v0_11_0" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":unicase-v2_10_0" ]
 
   rustenv = []
@@ -19017,7 +19017,7 @@ rustc_library("rustfix-v0_9_8") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":thiserror-v2_0_21" ]
 
@@ -19443,7 +19443,7 @@ rustc_library("rutabaga_gfx-v0_1_90") {
   deps += [ ":log-v0_4_35" ]
   deps += [ ":magma-gpu-v0_1_91" ]
   deps += [ ":remain-v0_2_16($host_toolchain)" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":thiserror-v1_0_69" ]
   deps += [ ":zerocopy-v0_8_66" ]
@@ -20171,7 +20171,7 @@ rustc_library("schemars-v1_2_3") {
   deps += [ ":dyn-clone-v1_0_20" ]
   deps += [ ":ref-cast-v1_0_27" ]
   deps += [ ":schemars_derive-v1_2_3($host_toolchain)" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
 
   rustenv = []
@@ -20442,7 +20442,7 @@ rustc_library("semver-v1_0_28") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
 
   rustenv = []
 
@@ -20456,45 +20456,45 @@ rustc_library("semver-v1_0_28") {
   ]
 
   aliased_deps = {
-    serde = ":serde_core-v1_0_229.actual"
+    serde = ":serde_core-v1_0_230.actual"
   }
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":semver-v1_0_28.license" ]
 }
 
-license("serde-v1_0_229.license") {
+license("serde-v1_0_230.license") {
   public_package_name = "serde"
   license_files = [
-    "//third_party/rust_crates/vendor/serde-1.0.229/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/serde-1.0.229/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/serde-1.0.230/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/serde-1.0.230/LICENSE-MIT",
   ]
 }
 
-rustc_library("serde-v1_0_229") {
+rustc_library("serde-v1_0_230") {
   crate_name = "serde"
-  source_root = "//third_party/rust_crates/vendor/serde-1.0.229/src/lib.rs"
-  output_name = "serde-5cb5ef4973f9305d"
+  source_root = "//third_party/rust_crates/vendor/serde-1.0.230/src/lib.rs"
+  output_name = "serde-182c0cd81ae99c66"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde_core-v1_0_229" ]
-  deps += [ ":serde_derive-v1_0_229($host_toolchain)" ]
+  deps += [ ":serde_core-v1_0_230" ]
+  deps += [ ":serde_derive-v1_0_230($host_toolchain)" ]
 
   rustenv = [
     "CARGO_PKG_VERSION_MAJOR=1",
     "CARGO_PKG_VERSION_MINOR=0",
-    "CARGO_PKG_VERSION_PATCH=229",
+    "CARGO_PKG_VERSION_PATCH=230",
     "OUT_DIR=../../../compat/serde",
   ]
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=5cb5ef4973f9305d",
-    "-Cextra-filename=-5cb5ef4973f9305d",
+    "-Cmetadata=182c0cd81ae99c66",
+    "-Cextra-filename=-182c0cd81ae99c66",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"derive\"",
@@ -20504,21 +20504,21 @@ rustc_library("serde-v1_0_229") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":serde-v1_0_229.license" ]
+  applicable_licenses = [ ":serde-v1_0_230.license" ]
 }
 
-license("serde_core-v1_0_229.license") {
+license("serde_core-v1_0_230.license") {
   public_package_name = "serde_core"
   license_files = [
-    "//third_party/rust_crates/vendor/serde_core-1.0.229/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/serde_core-1.0.229/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/serde_core-1.0.230/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/serde_core-1.0.230/LICENSE-MIT",
   ]
 }
 
-rustc_library("serde_core-v1_0_229") {
+rustc_library("serde_core-v1_0_230") {
   crate_name = "serde_core"
-  source_root = "//third_party/rust_crates/vendor/serde_core-1.0.229/src/lib.rs"
-  output_name = "serde_core-fa0896c771ca5b37"
+  source_root = "//third_party/rust_crates/vendor/serde_core-1.0.230/src/lib.rs"
+  output_name = "serde_core-7daf9510f81ed0d2"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -20526,20 +20526,20 @@ rustc_library("serde_core-v1_0_229") {
 
   deps = []
   if (true) {
-    deps += [ ":serde_derive-v1_0_229($host_toolchain)" ]
+    deps += [ ":serde_derive-v1_0_230($host_toolchain)" ]
   }
 
   rustenv = [
     "CARGO_PKG_VERSION_MAJOR=1",
     "CARGO_PKG_VERSION_MINOR=0",
-    "CARGO_PKG_VERSION_PATCH=229",
+    "CARGO_PKG_VERSION_PATCH=230",
     "OUT_DIR=../../../compat/serde_core",
   ]
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=fa0896c771ca5b37",
-    "-Cextra-filename=-fa0896c771ca5b37",
+    "-Cmetadata=7daf9510f81ed0d2",
+    "-Cextra-filename=-7daf9510f81ed0d2",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"result\"",
@@ -20548,22 +20548,22 @@ rustc_library("serde_core-v1_0_229") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":serde_core-v1_0_229.license" ]
+  applicable_licenses = [ ":serde_core-v1_0_230.license" ]
 }
 
-license("serde_derive-v1_0_229.license") {
+license("serde_derive-v1_0_230.license") {
   public_package_name = "serde_derive"
   license_files = [
-    "//third_party/rust_crates/vendor/serde_derive-1.0.229/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/serde_derive-1.0.229/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/serde_derive-1.0.230/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/serde_derive-1.0.230/LICENSE-MIT",
   ]
 }
 
-rustc_macro("serde_derive-v1_0_229") {
+rustc_macro("serde_derive-v1_0_230") {
   crate_name = "serde_derive"
   source_root =
-      "//third_party/rust_crates/vendor/serde_derive-1.0.229/src/lib.rs"
-  output_name = "serde_derive-6e5702ca913dc32e"
+      "//third_party/rust_crates/vendor/serde_derive-1.0.230/src/lib.rs"
+  output_name = "serde_derive-a318b6e6d2551f9f"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -20577,19 +20577,19 @@ rustc_macro("serde_derive-v1_0_229") {
   rustenv = [
     "CARGO_PKG_VERSION_MAJOR=1",
     "CARGO_PKG_VERSION_MINOR=0",
-    "CARGO_PKG_VERSION_PATCH=229",
+    "CARGO_PKG_VERSION_PATCH=230",
   ]
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=6e5702ca913dc32e",
-    "-Cextra-filename=-6e5702ca913dc32e",
+    "-Cmetadata=a318b6e6d2551f9f",
+    "-Cextra-filename=-a318b6e6d2551f9f",
     "--cfg=feature=\"default\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":serde_derive-v1_0_229.license" ]
+  applicable_licenses = [ ":serde_derive-v1_0_230.license" ]
 }
 
 license("serde_derive_internals-v0_30_0.license") {
@@ -20650,10 +20650,10 @@ rustc_library("serde_json-v1_0_157") {
   deps += [ ":foldhash-v0_2_0" ]
   deps += [ ":indexmap-v2_14_2" ]
   deps += [ ":itoa-v1_0_19" ]
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
   deps += [ ":zmij-v1_0_23" ]
   if (true) {
-    deps += [ ":serde-v1_0_229" ]
+    deps += [ ":serde-v1_0_230" ]
   }
 
   rustenv = [ "OUT_DIR=../../../compat/serde_json" ]
@@ -20698,7 +20698,7 @@ rustc_library("serde_json5-v0_2_1") {
   deps = []
   deps += [ ":pest-v2_9_7" ]
   deps += [ ":pest_derive-v2_9_7($host_toolchain)" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
 
   rustenv = []
 
@@ -20767,7 +20767,7 @@ rustc_library("serde_spanned-v1_1_3") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
 
   rustenv = []
 
@@ -20807,7 +20807,7 @@ rustc_library("serde_yaml-v0_9_34+deprecated") {
   deps += [ ":indexmap-v2_14_2" ]
   deps += [ ":itoa-v1_0_19" ]
   deps += [ ":ryu-v1_0_23" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":unsafe-libyaml-v0_2_11" ]
 
   rustenv = []
@@ -20842,7 +20842,7 @@ rustc_library("serdect-v0_4_3") {
 
   deps = []
   deps += [ ":base16ct-v1_0_0" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
 
   rustenv = []
 
@@ -22844,7 +22844,7 @@ rustc_library("time-v0_3_55") {
   deps += [ ":deranged-v0_5_9" ]
   deps += [ ":num-conv-v0_2_2" ]
   deps += [ ":powerfmt-v0_2_1" ]
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
   deps += [ ":time-core-v0_1_9" ]
   deps += [ ":time-macros-v0_2_32($host_toolchain)" ]
 
@@ -22983,7 +22983,7 @@ rustc_library("tinytemplate-v1_2_1") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
 
   rustenv = []
@@ -23332,7 +23332,7 @@ rustc_library("toml-v1_2_3+spec-1_1_0") {
 
   deps = []
   deps += [ ":indexmap-v2_14_2" ]
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
   deps += [ ":serde_spanned-v1_1_3" ]
   deps += [ ":toml_datetime-v1_1_3+spec-1_1_0" ]
   deps += [ ":toml_parser-v1_1_7+spec-1_1_0" ]
@@ -23375,7 +23375,7 @@ rustc_library("toml_datetime-v1_1_3+spec-1_1_0") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
 
   rustenv = []
 
@@ -24006,7 +24006,7 @@ rustc_library("tuf-v0_3_0-beta14") {
   deps += [ ":log-v0_4_35" ]
   deps += [ ":percent-encoding-v2_3_2" ]
   deps += [ ":ring-v0_17_14" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":tempfile-v3_27_0" ]
   deps += [ ":thiserror-v2_0_21" ]
@@ -24062,7 +24062,7 @@ rustc_test("tuf-v0_3_0-beta14.test") {
   deps += [ ":percent-encoding-v2_3_2" ]
   deps += [ ":pretty_assertions-v1_4_1" ]
   deps += [ ":ring-v0_17_14" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":tempfile-v3_27_0" ]
   deps += [ ":thiserror-v2_0_21" ]
@@ -24952,8 +24952,8 @@ rustc_library("url-v2_5_9") {
   deps += [ ":form_urlencoded-v1_2_3" ]
   deps += [ ":idna-v1_1_0" ]
   deps += [ ":percent-encoding-v2_3_2" ]
-  deps += [ ":serde-v1_0_229" ]
-  deps += [ ":serde_derive-v1_0_229($host_toolchain)" ]
+  deps += [ ":serde-v1_0_230" ]
+  deps += [ ":serde_derive-v1_0_230($host_toolchain)" ]
 
   rustenv = []
 
@@ -25087,7 +25087,7 @@ rustc_library("uuid-v1_29_3") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde_core-v1_0_229" ]
+  deps += [ ":serde_core-v1_0_230" ]
   if (current_cpu == "wasm32" && (current_os == "unknown" || false)) {
     deps += [ ":wasm-bindgen-v0_2_125" ]
   }
@@ -25144,7 +25144,7 @@ rustc_library("valico-v4_0_0") {
   deps += [ ":jsonway-v2_0_0" ]
   deps += [ ":percent-encoding-v2_3_2" ]
   deps += [ ":phf-v0_14_0" ]
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":serde_json-v1_0_157" ]
   deps += [ ":uritemplate-next-v0_2_0" ]
   deps += [ ":url-v2_5_9" ]
@@ -26389,7 +26389,7 @@ rustc_library("zerovec-v0_11_9") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":serde-v1_0_229" ]
+  deps += [ ":serde-v1_0_230" ]
   deps += [ ":yoke-v0_8_4" ]
   deps += [ ":zerofrom-v0_1_8" ]
   deps += [ ":zerovec-derive-v0_11_7($host_toolchain)" ]

@@ -81,6 +81,6 @@ rust_library(
     deps = [
         "//third_party/rust_crates/vendor/equivalent-1.0.3:equivalent",
         "//third_party/rust_crates/vendor/hashbrown-0.17.2:hashbrown",
-        "//third_party/rust_crates/vendor/serde_core-1.0.229:serde_core",
+        "//third_party/rust_crates/vendor/serde_core-1.0.230:serde_core",
     ],
 )

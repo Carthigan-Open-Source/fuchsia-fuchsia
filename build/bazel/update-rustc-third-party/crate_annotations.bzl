@@ -421,31 +421,31 @@ CRATE_ANNOTATIONS = {
     ],
     "serde": [
         crate.annotation(
-            version = "1.0.229",
+            version = "1.0.230",
             rustc_env = {
                 "CARGO_PKG_VERSION_MAJOR": "1",
                 "CARGO_PKG_VERSION_MINOR": "0",
-                "CARGO_PKG_VERSION_PATCH": "229",
+                "CARGO_PKG_VERSION_PATCH": "230",
             },
         ),
     ],
     "serde_core": [
         crate.annotation(
-            version = "1.0.229",
+            version = "1.0.230",
             rustc_env = {
                 "CARGO_PKG_VERSION_MAJOR": "1",
                 "CARGO_PKG_VERSION_MINOR": "0",
-                "CARGO_PKG_VERSION_PATCH": "229",
+                "CARGO_PKG_VERSION_PATCH": "230",
             },
         ),
     ],
     "serde_derive": [
         crate.annotation(
-            version = "1.0.229",
+            version = "1.0.230",
             rustc_env = {
                 "CARGO_PKG_VERSION_MAJOR": "1",
                 "CARGO_PKG_VERSION_MINOR": "0",
-                "CARGO_PKG_VERSION_PATCH": "229",
+                "CARGO_PKG_VERSION_PATCH": "230",
             },
         ),
     ],
