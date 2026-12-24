@@ -74,6 +74,7 @@ rustc_library("openthread_fuchsia") {
     "//third_party/rust_crates:log",
     "//third_party/rust_crates:socket2",
     "//third_party/rust_crates:thiserror",
+    "//third_party/rust_crates:zerocopy",
   ]
 }
 if (is_fuchsia) {
@@ -115,6 +116,7 @@ if (is_fuchsia) {
       "//third_party/rust_crates:log",
       "//third_party/rust_crates:socket2",
       "//third_party/rust_crates:thiserror",
+      "//third_party/rust_crates:zerocopy",
     ]
     configs += [ "//build/config/fuchsia:dynamic_cpp_standard_library" ]
   }
