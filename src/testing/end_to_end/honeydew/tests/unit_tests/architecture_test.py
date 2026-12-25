@@ -108,7 +108,7 @@ _MISSING_TIMEOUT_ALLOWLIST = frozenset(
 # don't add new entries.
 _BARE_TIMEOUT_RAISE_ALLOWLIST = types.MappingProxyType(
     {
-        "honeydew.transports.fastboot.fastboot": 5,
+        "honeydew.transports.fastboot.fastboot": 4,
         "honeydew.transports.serial.serial": 4,
     }
 )

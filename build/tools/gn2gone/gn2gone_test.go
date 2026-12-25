@@ -2846,6 +2846,561 @@ w = "../$v4"
 	}
 }
 
+// Bare-directory entries in a single-assignment, file-scope literal-list
+// variable in a BUILD.gn resolve to the union of target names produced by its
+// actual uses (direct deps/public_deps/data_deps `+` expressions and
+// static-suffix `foreach(item, var)` loops), falling back to TierDir on any
+// opaque assignment, subtraction, target-local, .gni, or unhandled use.
+func TestBareDirListVars(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		// ffx/tools-style (without subtraction): public_deps = _tools plus
+		// foreach appending :bin and :tests.
+		"ffx/tools/BUILD.gn": `_tools = [
+  "//ffx/plugins/ok",
+  "//ffx/plugins/synced_bin",
+  "//ffx/plugins/synced_both",
+  "missing_bin",
+]
+
+group("tools") {
+  public_deps = _tools
+}
+
+group("bins") {
+  public_deps = []
+  foreach(tool, _tools) {
+    public_deps += [ "$tool:bin" ]
+  }
+}
+
+group("tests") {
+  testonly = true
+  deps = []
+  foreach(tool, _tools) {
+    deps += [ "$tool:tests" ]
+  }
+}
+`,
+		"ffx/plugins/ok/BUILD.gn": `group("ok") {}
+group("bin") {}
+group("tests") {}
+` + sentinel + `source_set("lib") {}
+`,
+		"ffx/plugins/synced_bin/BUILD.gn": `group("synced_bin") {}
+group("tests") {}
+` + sentinel + `executable("bin") {}
+source_set("lib") {}
+`,
+		"ffx/plugins/synced_both/BUILD.gn": `group("synced_both") {}
+` + sentinel + `group("tests") {
+  testonly = true
+}
+executable("bin") {}
+source_set("lib") {}
+`,
+		"ffx/tools/missing_bin/BUILD.gn": `group("missing_bin") {}
+group("tests") {}
+` + sentinel + `source_set("lib") {}
+`,
+
+		// Supported suffix forms, toolchain stripping, nested if/foreach inside
+		// foreach body (bundles/infra/test-style at file scope), + list deps,
+		// and not_needed.
+		"forms/BUILD.gn": `_all = [ "a" ]
+_base = [ "b" ]
+_unused_nn = [ "c" ]
+not_needed([ "_all", "_base", "_unused_nn" ])
+
+group("g") {
+  deps = _base + [ "//other:x" ]
+  data_deps += _base
+  public_deps = []
+  foreach(t, _all) {
+    if (is_host) {
+      public_deps += [
+        "${t}:tests",
+        t + ":extra",
+        "${t}:host($host_toolchain)",
+        "${t}($host_toolchain)",
+      ]
+    } else {
+      foreach(tc, [ host_toolchain ]) {
+        public_deps += [
+          t,
+          "$t($tc)",
+        ]
+      }
+    }
+  }
+}
+`,
+		"forms/a/BUILD.gn": `group("a") {}
+group("tests") {}
+group("extra") {}
+group("host") {}
+` + sentinel + `source_set("lib") {}
+`,
+		"forms/b/BUILD.gn": `group("b") {}
+` + sentinel + `source_set("lib") {}
+`,
+		"forms/c/BUILD.gn": sentinel + `source_set("lib") {}
+`,
+
+		// A dir whose only above-sentinel target is group("tests") referenced via
+		// a bare-dir list must stay STRIP_BELOW_SENTINEL (not DELETE_BUILD_GN).
+		"strip/BUILD.gn": `_dirs = [ "pkg" ]
+group("tests") {
+  testonly = true
+  deps = []
+  foreach(d, _dirs) {
+    deps += [ "$d:tests" ]
+  }
+}
+`,
+		"strip/pkg/BUILD.gn": `group("tests") {
+  testonly = true
+  deps = [ ":t" ]
+}
+` + sentinel + `go_test("t") {}
+`,
+		"strip/pkg/BUILD.bazel": `go_test(name = "t")
+`,
+		"strip/wiring/BUILD.gn": `bazel_test_suite("all") {
+  tests = [ "//strip/pkg:t" ]
+}
+`,
+
+		// .gni files are out of scope: both underscore-prefixed and public lists
+		// stay conservative TierDir.
+		"gni/defs.gni": `_priv = [ "priv_stay" ]
+pub = [ "pub_stay" ]
+group("g") {
+  deps = _priv + pub
+}
+`,
+		"gni/priv_stay/BUILD.gn": `group("priv_stay") {}
+` + sentinel + `source_set("lib") {}
+`,
+		"gni/pub_stay/BUILD.gn": `group("pub_stay") {}
+` + sentinel + `source_set("lib") {}
+`,
+
+		// import() between assignment and use invalidates a non-_ variable, but
+		// not a file-private _ variable.
+		"imp/BUILD.gn": `pub_imp = [ "pub_stay" ]
+_priv_imp = [ "priv_ok" ]
+import("//imp/other.gni")
+group("g") {
+  deps = pub_imp + _priv_imp
+}
+`,
+		"imp/pub_stay/BUILD.gn": `group("pub_stay") {}
+` + sentinel + `source_set("lib") {}
+`,
+		"imp/priv_ok/BUILD.gn": `group("priv_ok") {}
+` + sentinel + `source_set("lib") {}
+`,
+
+		// Conservative fallback cases: every directory below must stay BLOCKED
+		// as TierDir, with placeholder names in invalidating statements so each case
+		// tests fallback on the candidate assignment itself.
+		"fb/BUILD.gn": `_plus_eq = [ "plus_eq" ]
+_plus_eq += [ "other" ]
+_minus_eq = [ "minus_eq" ]
+_minus_eq -= [ "other" ]
+_reassign = [ "reassign" ]
+_reassign = [ "reassign2" ]
+_cond_reassign = [ "cond_reassign" ]
+if (is_host) {
+  _cond_reassign = [ "other" ]
+}
+if (is_host) {
+  _cond_only = [ "cond_only" ]
+}
+_non_lit = [ "non_lit" ] + [ "other" ]
+_unused = [ "unused" ]
+_fn_arg = [ "fn_arg" ]
+print(_fn_arg)
+_vis = [ "vis" ]
+_indexed = [ "indexed" ]
+_x = _indexed[0]
+_interp = [ "interp" ]
+_y = "${_interp}"
+_interp_idx = [ "interp_idx" ]
+_z = "${_interp_idx[0]}"
+_acc_idx = [ "acc_idx" ]
+_acc_idx[0] = "other"
+_acc_mem = [ "acc_mem" ]
+_acc_mem.x = "other"
+_dep_sub = [ "dep_sub" ]
+_dep_rhs = [ "dep_rhs" ]
+_dep_meq = [ "dep_meq" ]
+_for_sub = [ "for_sub" ]
+_for_rhs = [ "for_rhs" ]
+_for_plus_a = [ "for_plus_a" ]
+_for_plus_b = [ "for_plus_b" ]
+_dyn_suf = [ "dyn_suf" ]
+_no_colon = [ "no_colon" ]
+_sub_path = [ "sub_path" ]
+_repeat_var = [ "repeat_var" ]
+_bad_tc = [ "bad_tc" ]
+_two_colon = [ "two_colon" ]
+_empty_colon = [ "empty_colon" ]
+_loop_print = [ "loop_print" ]
+_loop_cond = [ "loop_cond" ]
+_loop_shadow = [ "loop_shadow" ]
+_meta = [ "meta" ]
+_shadowed = [ "shadowed" ]
+_loop_var = [ "loop_var" ]
+foreach(_loop_var, [ "other" ]) {
+}
+_file_for = [ "file_for" ]
+foreach(t, _file_for) {
+  deps += [ "$t:bin" ]
+}
+group("g") {
+  deps = _plus_eq + _minus_eq + _reassign + _cond_reassign + _non_lit + _fn_arg + _indexed + _interp + _interp_idx + _acc_idx + _acc_mem + _meta + _shadowed + _loop_var + _before
+  if (is_host) {
+    deps += _cond_only
+  }
+  deps += _dep_sub - _dep_rhs
+  deps -= _dep_meq
+  visibility = _vis
+  metadata = {
+    deps = _meta
+  }
+  _shadowed = [ "other" ]
+  _grp_local = [ "grp_local" ]
+  deps += _grp_local
+  foreach(t, _for_sub - _for_rhs) {
+    deps += [ "$t:bin" ]
+  }
+  foreach(t, _for_plus_a + _for_plus_b) {
+    deps += [ "$t:bin" ]
+  }
+  foreach(t, _dyn_suf) {
+    deps += [ "$t:$x" ]
+  }
+  foreach(t, _no_colon) {
+    deps += [ "${t}_bin" ]
+  }
+  foreach(t, _sub_path) {
+    deps += [ "$t/sub:bin" ]
+  }
+  foreach(t, _repeat_var) {
+    deps += [ "${t}:prefix-${t}-test($host_toolchain)" ]
+  }
+  foreach(t, _bad_tc) {
+    deps += [ "$t:bin($host_toolchain)extra" ]
+  }
+  foreach(t, _two_colon) {
+    deps += [ "$t:a:b" ]
+  }
+  foreach(t, _empty_colon) {
+    deps += [ "$t:" ]
+  }
+  foreach(t, _loop_print) {
+    deps += [ "$t:bin" ]
+    print(t)
+  }
+  foreach(t, _loop_cond) {
+    if (t == "x") {
+      deps += [ "$t:bin" ]
+    }
+  }
+  foreach(t, _loop_shadow) {
+    foreach(t, [ "other" ]) {
+      deps += [ "$t:bin" ]
+    }
+  }
+}
+_before = [ "before" ]
+`,
+		// Reading back deps/public_deps/data_deps in the same target
+		// invalidates candidates written to dep attributes there, while
+		// defined(...) checks and reads in other targets stay exempted.
+		"depread/BUILD.gn": `_direct = [ "direct" ]
+_loop_def = [ "loop_def" ]
+_loop_suf = [ "loop_suf" ]
+_rhs = [ "rhs" ]
+_pub = [ "pub" ]
+_data = [ "data" ]
+_cond_read = [ "cond_read" ]
+_sub = [ "sub" ]
+_idx = [ "idx" ]
+_defined_ok = [ "defined_ok" ]
+_other_ok = [ "other_ok" ]
+_tpl_ok = [ "tpl_ok" ]
+_noncand_body = [ "noncand_body" ]
+group("g_direct") {
+  deps = _direct
+  public_deps = []
+  foreach(d, deps) {
+    public_deps += [ "$d:bin" ]
+  }
+}
+group("g_loop_def") {
+  deps = []
+  foreach(d, _loop_def) {
+    deps += [ d ]
+  }
+  public_deps = []
+  foreach(x, deps) {
+    public_deps += [ "$x:bin" ]
+  }
+}
+group("g_loop_suf") {
+  deps = []
+  foreach(d, _loop_suf) {
+    deps += [ "$d:bin" ]
+  }
+  other = deps
+}
+group("g_rhs") {
+  deps = _rhs
+  public_deps = []
+  public_deps += deps
+}
+group("g_pub") {
+  public_deps = _pub
+  data_deps = []
+  data_deps += public_deps
+}
+group("g_data") {
+  data_deps = _data
+  other = data_deps
+}
+group("g_cond_read") {
+  deps = _cond_read
+  if (defined(deps) && deps != []) {
+  }
+}
+group("g_sub") {
+  deps = _sub
+  other = deps[0]
+}
+group("g_idx") {
+  deps = _idx
+  other = foo[deps]
+}
+group("g_defined_ok") {
+  deps = _defined_ok
+  assert(defined(deps))
+  if (!defined(deps)) {
+    deps = []
+  }
+  if (defined(public_deps) && defined(data_deps)) {
+  }
+  deps += [ "//other:x" ]
+}
+group("g_other_ok") {
+  deps = _other_ok
+}
+template("g_tpl") {
+  group(target_name) {
+    deps = _tpl_ok
+    if (defined(invoker.deps)) {
+      deps += invoker.deps
+    }
+  }
+}
+group("g_unrelated_reader") {
+  deps = [ "//other:x" ]
+  public_deps = []
+  foreach(d, deps) {
+    public_deps += [ "$d:bin" ]
+  }
+}
+group("g_noncand_body") {
+  deps = _noncand_body
+  foreach(x, unknown_list) {
+    print(_noncand_body)
+  }
+}
+`,
+		// forward_variables_from disables narrowing at target scope and inside templates.
+		"fwd/BUILD.gn": `_tools = [ "a" ]
+group("g") {
+  forward_variables_from(other, "*")
+  deps = _tools
+}
+`,
+		"fwd/a/BUILD.gn": `group("a") {}
+` + sentinel + `source_set("lib") {}
+`,
+		"fwdtpl/BUILD.gn": `_tools = [ "a" ]
+template("wrap") {
+  forward_variables_from(invoker, "*")
+}
+group("g") {
+  deps = _tools
+}
+`,
+		"fwdtpl/a/BUILD.gn": `group("a") {}
+` + sentinel + `source_set("lib") {}
+`,
+		// Deduplicating a test subtarget (foo_test) and a non-test subtarget
+		// (foo_utils) of the same target must keep the non-test subtarget so
+		// gnBuiltSynced and dual-test checks still see that GN builds :foo.
+		"subtgt/BUILD.gn": `_dirs = [ "pkg" ]
+group("g") {
+  deps = []
+  foreach(d, _dirs) {
+    deps += [
+      "$d:foo_test",
+      "$d:foo_utils",
+    ]
+  }
+}
+`,
+		"subtgt/pkg/BUILD.gn": sentinel + `rustc_library("foo") {}
+`,
+		"subtgt/pkg/tests/BUILD.gn": `group("tests") {
+  testonly = true
+  deps = [ ":t" ]
+}
+` + sentinel + `go_test("t") {
+  deps = [ "..:foo" ]
+}
+`,
+		"subtgt/pkg/tests/BUILD.bazel": `go_test(name = "t")
+`,
+		"subtgt/wiring/BUILD.gn": `bazel_test_suite("all") {
+  tests = [ "//subtgt/pkg/tests:t" ]
+}
+`,
+		// Liveness: bare-dir list narrowing keeps only referenced above-sentinel
+		// targets live, not an unrelated dead target in the same directory.
+		"live/BUILD.gn": `_tools = [ "svc" ]
+group("bins") {
+  public_deps = []
+  foreach(t, _tools) {
+    public_deps += [ "$t:bin" ]
+  }
+}
+`,
+		"live/svc/BUILD.gn": `group("bin") {}
+group("unused_tests") {
+  testonly = true
+  deps = [ ":lib" ]
+}
+` + sentinel + `source_set("lib") {}
+`,
+	}
+	fbDirs := []string{
+		"plus_eq", "minus_eq", "reassign", "reassign2", "cond_reassign", "cond_only",
+		"non_lit", "unused", "fn_arg", "vis", "indexed", "interp", "interp_idx",
+		"acc_idx", "acc_mem", "dep_sub", "dep_rhs", "dep_meq", "for_sub", "for_rhs",
+		"for_plus_a", "for_plus_b", "dyn_suf", "no_colon", "sub_path", "repeat_var",
+		"bad_tc", "two_colon", "empty_colon", "loop_print", "loop_cond",
+		"loop_shadow", "meta", "shadowed", "loop_var", "file_for", "before",
+		"grp_local",
+	}
+	for _, d := range fbDirs {
+		files["fb/"+d+"/BUILD.gn"] = "group(\"" + d + "\") {}\ngroup(\"bin\") {}\n" + sentinel + "source_set(\"lib\") {}\n"
+	}
+	depReadFB := []string{"direct", "loop_def", "loop_suf", "rhs", "pub", "data", "cond_read", "sub", "idx", "noncand_body"}
+	for _, d := range append(slices.Clone(depReadFB), "defined_ok", "other_ok", "tpl_ok") {
+		if d == "direct" || d == "loop_def" {
+			files["depread/"+d+"/BUILD.gn"] = "group(\"" + d + "\") {}\n" + sentinel + "executable(\"bin\") {}\n"
+		} else {
+			files["depread/"+d+"/BUILD.gn"] = "group(\"" + d + "\") {}\ngroup(\"bin\") {}\n" + sentinel + "source_set(\"lib\") {}\n"
+		}
+	}
+
+	writeTree(t, root, files)
+	idx := load(t, root)
+	reps := idx.ScanAll()
+	byDir := map[string]*DirReport{}
+	for _, r := range reps {
+		byDir[r.Dir] = r
+	}
+
+	wantState := map[string]State{
+		"ffx/plugins/ok":          StateReady,
+		"ffx/plugins/synced_bin":  StateBlocked,
+		"ffx/plugins/synced_both": StateBlocked,
+		"ffx/tools/missing_bin":   StateBlocked,
+		"forms/a":                 StateReady,
+		"forms/b":                 StateReady,
+		"forms/c":                 StateBlocked,
+		"strip/pkg":               StateReady,
+		"gni/priv_stay":           StateBlocked,
+		"gni/pub_stay":            StateBlocked,
+		"imp/pub_stay":            StateBlocked,
+		"imp/priv_ok":             StateReady,
+		"fwd/a":                   StateBlocked,
+		"fwdtpl/a":                StateBlocked,
+		"depread/defined_ok":      StateReady,
+		"depread/other_ok":        StateReady,
+		"depread/tpl_ok":          StateReady,
+		"subtgt/pkg":              StateBlocked,
+		"subtgt/pkg/tests":        StateBlockedDualTested,
+		"live/svc":                StateBlocked,
+	}
+	for _, d := range fbDirs {
+		wantState["fb/"+d] = StateBlocked
+	}
+	for _, d := range depReadFB {
+		wantState["depread/"+d] = StateBlocked
+	}
+	if diff := cmp.Diff(wantState, scanStates(idx)); diff != "" {
+		t.Errorf("states diff (-want +got):\n%s", diff)
+	}
+	for _, d := range depReadFB {
+		if bs := byDir["depread/"+d].Blockers; len(bs) != 1 || bs[0].Tier != TierDir || bs[0].Attr != "_"+d {
+			t.Errorf("depread/%s blockers = %+v, want single TierDir blocker from _%s", d, bs, d)
+		}
+	}
+
+	for _, d := range []string{"ffx/plugins/ok", "strip/pkg"} {
+		if got := byDir[d].Mode; got != ModeStripBelowSentinel {
+			t.Errorf("%s mode = %s, want %s", d, got, ModeStripBelowSentinel)
+		}
+	}
+	var bothBlockers []string
+	for _, b := range byDir["ffx/plugins/synced_both"].Blockers {
+		bothBlockers = append(bothBlockers, b.String())
+	}
+	wantBoth := []string{
+		`ffx/tools/BUILD.gn:4 _tools "//ffx/plugins/synced_both" -> :bin`,
+		`ffx/tools/BUILD.gn:4 _tools "//ffx/plugins/synced_both" -> :tests`,
+	}
+	if diff := cmp.Diff(wantBoth, bothBlockers); diff != "" {
+		t.Errorf("synced_both blockers diff (-want +got):\n%s", diff)
+	}
+	if got := byDir["ffx/plugins/synced_both"].Cleanup; len(got) != 0 {
+		t.Errorf("synced_both cleanup = %v, want empty (list entries must not be auto-removed)", got)
+	}
+	if refs, err := idx.Query("//ffx/plugins/synced_bin:lib"); err != nil || len(refs) != 0 {
+		t.Errorf("Query(synced_bin:lib) = %v, %v; want empty", refs, err)
+	}
+	if refs, err := idx.Query("//ffx/plugins/synced_bin:bin"); err != nil || len(refs) != 1 || refs[0].Target != "bin" {
+		t.Errorf("Query(synced_bin:bin) = %v, %v; want 1 exact :bin ref", refs, err)
+	}
+	if bs := byDir["ffx/tools/missing_bin"].Blockers; len(bs) != 1 || bs[0].Tier != TierDir {
+		t.Errorf("missing_bin blockers = %v, want single TierDir fallback", bs)
+	}
+	var subtgtRefs []Ref
+	for _, r := range idx.Refs["subtgt/pkg"] {
+		if r.Lit.File == "subtgt/BUILD.gn" && r.Lit.Attr == "_dirs" {
+			subtgtRefs = append(subtgtRefs, r)
+		}
+	}
+	if len(subtgtRefs) != 1 || subtgtRefs[0].Target != "foo" || subtgtRefs[0].Tier != TierPrefix || subtgtRefs[0].RefName != "foo_utils" {
+		t.Errorf("subtgt/pkg _dirs refs = %+v, want single TierPrefix ref foo_utils on :foo", subtgtRefs)
+	}
+	if !idx.gnBuiltSynced("subtgt/pkg", nil, idx.Sentinel["subtgt/pkg"])["foo"] {
+		t.Errorf("gnBuiltSynced(subtgt/pkg) missing foo; foo_test likely dropped foo_utils")
+	}
+
+	idx.Follow(reps, true)
+	if got := byDir["live/svc"].State; got != StateBlockedByDeadGN {
+		t.Errorf("live/svc state after Follow = %s, want %s", got, StateBlockedByDeadGN)
+	}
+}
+
 func TestIsTestGroupNames(t *testing.T) {
 	for name, want := range map[string]bool{
 		"tests":          true,

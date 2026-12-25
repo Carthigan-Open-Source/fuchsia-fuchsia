@@ -1357,6 +1357,12 @@ func sortRefs(refs []Reference) {
 		if a.Line != b.Line {
 			return a.Line < b.Line
 		}
-		return a.Column < b.Column
+		if a.Column != b.Column {
+			return a.Column < b.Column
+		}
+		if a.Target != b.Target {
+			return a.Target < b.Target
+		}
+		return a.Tier < b.Tier
 	})
 }

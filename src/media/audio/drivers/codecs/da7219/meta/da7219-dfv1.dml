@@ -7,6 +7,9 @@
         compat: "driver/da7219.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
+    capabilities: [
+        { devfs_class: "codec" },
+    ],
     use: [
         {
             name: "acpi",

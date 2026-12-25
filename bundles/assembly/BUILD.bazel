@@ -4732,10 +4732,10 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "battery_manager",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/power/battery-manager",
+        "//src/power/battery-manager:battery-manager",
     ],
     core_shards = [
-        "//src/power/battery-manager:meta/battery_manager.core_shard.cml",
+        "//src/power/battery-manager:battery_manager_core_shard",
     ],
 )
 

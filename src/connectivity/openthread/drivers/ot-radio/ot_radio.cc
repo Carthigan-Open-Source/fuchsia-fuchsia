@@ -10,7 +10,6 @@
 #include <lib/ddk/debug.h>
 #include <lib/ddk/driver.h>
 #include <lib/ddk/trace/event.h>
-#include <lib/driver-unit-test/utils.h>
 #include <lib/fidl/cpp/wire/server.h>
 #include <lib/fit/defer.h>
 #include <lib/zx/clock.h>
@@ -223,10 +222,6 @@ zx_status_t OtRadioDevice::StartLoopThread() {
   return status;
 }
 
-bool OtRadioDevice::RunUnitTests(void* ctx, zx_device_t* parent, zx_handle_t channel) {
-  return driver_unit_test::RunZxTests("OtRadioTests", parent, channel);
-}
-
 zx_status_t OtRadioDevice::Init() {
   const char* kSpiFragmentName = "spi";
   zx::result spi = DdkConnectFragmentFidlProtocol<fuchsia_hardware_spi::Service::Device>(
@@ -375,13 +370,13 @@ zx_status_t OtRadioDevice::ReadRadioPacket() {
                                    static_cast<uint16_t>(pkt.size()));
         });
       } else {
-        // Loop thread is not running, this is one off case to be handled
-        // Results either when running test or getting NCP version
+        // Loop thread is not running; this one-off path is used when getting
+        // the NCP version in CheckFWUpdateRequired().
         inbound_allowance_ = 0;
         spinel_framer_->SetInboundAllowanceStatus(false);
       }
 
-      // Signal to driver test, waiting for a response
+      // Signal to CheckFWUpdateRequired(), waiting for a response.
       sync_completion_signal(&spi_rx_complete_);
     }
     inbound_frame_available_ = true;
@@ -471,8 +466,6 @@ zx::result<bool> OtRadioDevice::IsInterruptAsserted() {
   return zx::ok(!result.value()->value);
 }
 
-zx_status_t OtRadioDevice::DriverUnitTestGetNCPVersion() { return GetNCPVersion(); }
-
 void OtRadioDevice::SetMaxInboundAllowance() {
   spinel_framer_->SetInboundAllowanceStatus(true);
   inbound_allowance_ = kOutboundAllowanceInit;
@@ -484,11 +477,6 @@ zx_status_t OtRadioDevice::GetNCPVersion() {
   // populate TID (lower 4 bits in header)
   get_ncp_version_cmd[0] = (get_ncp_version_cmd[0] & 0xf0) | (kGetNcpVersionTID & 0x0f);
   return RadioPacketTx(get_ncp_version_cmd, sizeof(get_ncp_version_cmd));
-}
-
-zx_status_t OtRadioDevice::DriverUnitTestGetResetEvent() {
-  SetMaxInboundAllowance();
-  return Reset();
 }
 
 zx_status_t OtRadioDevice::AssertResetPin() {
@@ -953,7 +941,6 @@ static constexpr zx_driver_ops_t driver_ops = []() {
   zx_driver_ops_t ops = {};
   ops.version = DRIVER_OPS_VERSION;
   ops.bind = OtRadioDevice::CreateBindAndStart;
-  ops.run_unit_tests = OtRadioDevice::RunUnitTests;
   return ops;
 }();
 

@@ -25,9 +25,9 @@ def _resource_impl(
         outputs,
         deps,  # buildifier: disable=unused-variable - For GN conversion only.
         **kwargs):
-    if sources != None and srcs != None:
+    if sources != None and srcs:
         fail("resource() cannot specify both `sources` and `srcs`")
-    actual_sources = sources if sources != None else srcs
+    actual_sources = sources if sources != None else (srcs or None)
     common_resource(
         name = name,
         src = src,
@@ -49,6 +49,7 @@ as `deps` for `bazel2gn` forwarding.""",
         "srcs": attr.label_list(
             doc = "Alias for `sources`.",
             allow_files = True,
+            configurable = False,
         ),
         "deps": attr.label_list(
             doc = "Optional list of targets that produce `sources` (used by `bazel2gn`).",
@@ -91,6 +92,7 @@ def resource_group(
         allow_binary_output_dir = False,
         deps = None,  # buildifier: disable=unused-variable - For GN conversion only.
         data_deps = None,
+        validations = None,
         **kwargs):
     """Declares a group of resources to be included in a Fuchsia package.
 
@@ -107,6 +109,8 @@ def resource_group(
         allow_binary_output_dir: Whether installing under `bin/` is allowed.
         deps: Optional GN dependency list forwarded by `bazel2gn`.
         data_deps: Additional runtime resource dependencies.
+        validations: Optional validation targets whose actions run whenever this
+            resource group or a package containing it is built.
         **kwargs: Additional common attributes forwarded to the underlying rule.
     """
     if files != None:
@@ -125,6 +129,7 @@ def resource_group(
             dests = group_dests,
             allow_binary_output_dir = allow_binary_output_dir,
             data_deps = data_deps,
+            validations = validations,
             **kwargs
         )
     else:
@@ -136,6 +141,7 @@ def resource_group(
             basename_only = basename_only,
             allow_binary_output_dir = allow_binary_output_dir,
             data_deps = data_deps,
+            validations = validations,
             **kwargs
         )
 

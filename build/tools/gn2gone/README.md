@@ -148,7 +148,19 @@ stripped annotation or attribute.
     placed and blocks nothing; when it iterates over a
     list of directories, the list's entries cover it: a bare directory
     (`"efi"`, `"//dir"`) outside a `deps`/`public_deps`/`data_deps` list blocks
-    every synced target in that directory, not just its default target. A
+    every synced target in that directory, not just its default target, except
+    when it is in a file-scope variable in a `BUILD.gn` (not `.gni`) assigned
+    once unconditionally to a list of string literals, in a file without
+    `forward_variables_from`, whose every use is a variable or `+` list
+    expression assigned/appended to a target's `deps`/`public_deps`/`data_deps`
+    or `foreach(item, var)` appending the item or static `:target` suffixes
+    (with optional trailing `(toolchain)`) to those attributes (allowing `if`
+    and nested `foreach` whose condition/list does not mention `item`). Those
+    entries resolve to the union of the referenced target names. Any mutation
+    (`+=`/`-=`), reassignment, conditional or target-local assignment,
+    subtraction (`-`/`-=`), `import()` between assignment and use of a non-`_`
+    variable, indexing, interpolation, or other unhandled use keeps the
+    all-targets fallback. A
     string like `"//$x"` (empty prefix) or one whose static text matches more than 50 sentinel
     directories blocks nothing either; `scan` prints how many there are
     (`-v` and `--json` list them). Labels starting with a
@@ -213,6 +225,9 @@ stripped annotation or attribute.
 *   [`index.go`](./index.go): `IndexFile()` extracts `Target`s and `Literal`s
     (with enclosing target, attribute, and region: above/below the sentinel,
     external `BUILD.gn`, `.gni`, `.gn`).
+*   [`baredir.go`](./baredir.go): `analyzeBareDirLists()` and
+    `FileIndex.bareDirTargets()` resolve simple same-file bare-directory list
+    variables to their referenced target suffixes.
 *   [`resolve.go`](./resolve.go): `Resolver` maps literals to sentinel
     directories and targets (`Ref`, with `How` and `Tier`).
 *   [`testwiring.go`](./testwiring.go): `TestWiring` computes which Bazel

@@ -11,7 +11,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -43,8 +45,79 @@ constexpr std::string_view kReplyServerOpenLabel =
     "test_u:test_r:test_binder_reply_server_open_t:s0";
 constexpr std::string_view kReplyDenyImpersonateLabel =
     "test_u:test_r:test_binder_reply_deny_impersonate_t:s0";
+constexpr std::string_view kReplyServerNoTransferLabel =
+    "test_u:test_r:test_binder_reply_server_no_transfer_t:s0";
 constexpr std::string_view kReplyThirdPartyLabel =
     "test_u:test_r:test_binder_reply_third_party_t:s0";
+constexpr std::string_view kImpersonationAllowCallPreLabel =
+    "test_u:test_r:test_binder_impersonation_allow_call_pretransition_t:s0";
+constexpr std::string_view kImpersonationAllowImpersonatePostLabel =
+    "test_u:test_r:test_binder_impersonation_allow_impersonate_posttransition_t:s0";
+constexpr std::string_view kImpersonationDenyImpersonatePostLabel =
+    "test_u:test_r:test_binder_impersonation_deny_impersonate_posttransition_t:s0";
+constexpr std::string_view kTxImpersonateOpenLabel =
+    "test_u:test_r:test_binder_tx_impersonate_open_t:s0";
+constexpr std::string_view kTxImpersonatePostLabel =
+    "test_u:test_r:test_binder_tx_impersonate_post_t:s0";
+
+struct TwoObjectsAndFdPayload {
+  flat_binder_object obj1;
+  flat_binder_object obj2;
+  binder_fd_object fd_obj;
+};
+static_assert(sizeof(TwoObjectsAndFdPayload) ==
+              (2 * sizeof(flat_binder_object)) + sizeof(binder_fd_object));
+
+constexpr std::array<binder_size_t, 2> kTwoObjectOffsets = {0, sizeof(flat_binder_object)};
+
+constexpr std::array<binder_size_t, 3> kTwoObjectsAndFdOffsets = {
+    offsetof(TwoObjectsAndFdPayload, obj1),
+    offsetof(TwoObjectsAndFdPayload, obj2),
+    offsetof(TwoObjectsAndFdPayload, fd_obj),
+};
+
+constexpr flat_binder_object MakeLocalBinderObject(binder_uintptr_t binder,
+                                                   binder_uintptr_t cookie) {
+  return {
+      .hdr = {.type = BINDER_TYPE_BINDER},
+      .flags = kLocalObject.flags,
+      .binder = binder,
+      .cookie = cookie,
+  };
+}
+
+fbl::unique_fd CreateTempFileWithContent(const std::string& path, std::string_view content) {
+  fbl::unique_fd fd(open(path.c_str(), O_CREAT | O_RDWR, 0600));
+  EXPECT_TRUE(fd) << strerror(errno);
+  if (fd) {
+    EXPECT_THAT(write(fd.get(), content.data(), content.size()),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(content.size())));
+    EXPECT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceeds());
+  }
+  return fd;
+}
+
+std::string ReadAllFromFd(int fd) {
+  const off_t seek_res = lseek(fd, 0, SEEK_SET);
+  EXPECT_THAT(seek_res, SyscallSucceeds());
+  if (seek_res < 0) {
+    return {};
+  }
+  std::string result;
+  std::array<char, 128> buf = {};
+  while (true) {
+    ssize_t n = read(fd, buf.data(), buf.size());
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    EXPECT_THAT(n, SyscallSucceeds());
+    if (n <= 0) {
+      break;
+    }
+    result.append(buf.data(), static_cast<size_t>(n));
+  }
+  return result;
+}
 
 const void* BinderPtrToVoid(binder_uintptr_t ptr) {
   // Binder UAPI returns userspace mmap pointers encoded as `__u64` (`binder_uintptr_t`).
@@ -53,6 +126,39 @@ const void* BinderPtrToVoid(binder_uintptr_t ptr) {
 
 const char* BinderPtrToChar(binder_uintptr_t ptr) {
   return static_cast<const char*>(BinderPtrToVoid(ptr));
+}
+
+// Verifies that `txn` carries two translated non-zero `BINDER_TYPE_HANDLE` objects.
+void ExpectTwoReceivedHandles(const binder_transaction_data& txn) {
+  ASSERT_EQ(txn.data_size, 2 * sizeof(flat_binder_object));
+  ASSERT_NE(txn.data.ptr.buffer, 0u);
+  std::array<flat_binder_object, 2> received = {};
+  memcpy(received.data(), BinderPtrToVoid(txn.data.ptr.buffer), sizeof(received));
+  for (const auto& obj : received) {
+    EXPECT_EQ(obj.hdr.type, static_cast<uint32_t>(BINDER_TYPE_HANDLE));
+    if (obj.hdr.type == static_cast<uint32_t>(BINDER_TYPE_HANDLE)) {
+      EXPECT_NE(obj.handle, 0u);
+    }
+  }
+}
+
+// Verifies that `txn` carries two translated non-zero `BINDER_TYPE_HANDLE` objects and a
+// `BINDER_TYPE_FD` whose contents match `expected_fd_content`.
+void ExpectTwoReceivedHandlesAndFd(const binder_transaction_data& txn,
+                                   std::string_view expected_fd_content) {
+  TwoObjectsAndFdPayload received = {};
+  ASSERT_EQ(txn.data_size, sizeof(received));
+  ASSERT_NE(txn.data.ptr.buffer, 0u);
+  memcpy(&received, BinderPtrToVoid(txn.data.ptr.buffer), sizeof(received));
+  for (const auto& obj : {received.obj1, received.obj2}) {
+    EXPECT_EQ(obj.hdr.type, static_cast<uint32_t>(BINDER_TYPE_HANDLE));
+    if (obj.hdr.type == static_cast<uint32_t>(BINDER_TYPE_HANDLE)) {
+      EXPECT_NE(obj.handle, 0u);
+    }
+  }
+  ASSERT_EQ(received.fd_obj.hdr.type, static_cast<uint32_t>(BINDER_TYPE_FD));
+  fbl::unique_fd duped_fd(static_cast<int>(received.fd_obj.fd));
+  EXPECT_EQ(ReadAllFromFd(duped_fd.get()), expected_fd_content);
 }
 
 // Sends a `BC_TRANSACTION` with optional payload/object offsets and reads until `until`.
@@ -102,9 +208,12 @@ BinderReadResult SendReply(int binder_fd, uint32_t code, const void* data = null
   return ReadUntil(binder_fd, WriteRead(binder_fd, &reply, sizeof(reply)), BR_TRANSACTION_COMPLETE);
 }
 
-// Sends a `BC_REPLY_SG` with a single `BINDER_TYPE_PTR` scatter-gather payload and reads until
-// `BR_TRANSACTION_COMPLETE`.
-BinderReadResult SendSgReply(int binder_fd, uint32_t code, std::string_view payload) {
+// Sends a `BC_TRANSACTION_SG` or `BC_REPLY_SG` command carrying a single `BINDER_TYPE_PTR`
+// scatter-gather payload and reads until `until`.
+template <typename WriteBuffer>
+BinderReadResult SendSgCommand(int binder_fd, binder_driver_command_protocol command,
+                               uint32_t target_handle, uint32_t code, uint32_t flags,
+                               std::string_view payload, binder_driver_return_protocol until) {
   struct binder_buffer_object sg_buf_obj = {
       .hdr = {.type = BINDER_TYPE_PTR},
       .flags = 0,
@@ -114,11 +223,13 @@ BinderReadResult SendSgReply(int binder_fd, uint32_t code, std::string_view payl
       .parent_offset = 0,
   };
   binder_size_t sg_offset = 0;
-  SgReplyWriteBuffer reply = {
-      .command = BC_REPLY_SG,
+  WriteBuffer buf = {
+      .command = command,
       .sg_data = {
           .transaction_data = {
+              .target = {.handle = target_handle},
               .code = code,
+              .flags = flags,
               .data_size = sizeof(sg_buf_obj),
               .offsets_size = sizeof(sg_offset),
               .data = {.ptr = {
@@ -129,7 +240,23 @@ BinderReadResult SendSgReply(int binder_fd, uint32_t code, std::string_view payl
           .buffers_size = (payload.size() + 7u) & ~7ull,
       },
   };
-  return ReadUntil(binder_fd, WriteRead(binder_fd, &reply, sizeof(reply)), BR_TRANSACTION_COMPLETE);
+  return ReadUntil(binder_fd, WriteRead(binder_fd, &buf, sizeof(buf)), until);
+}
+
+// Sends a `BC_TRANSACTION_SG` with a single `BINDER_TYPE_PTR` scatter-gather payload and reads
+// until `until`.
+BinderReadResult SendSgTransaction(int binder_fd, uint32_t target_handle, uint32_t code,
+                                   uint32_t flags, std::string_view payload,
+                                   binder_driver_return_protocol until) {
+  return SendSgCommand<SgTransactionWriteBuffer>(binder_fd, BC_TRANSACTION_SG, target_handle, code,
+                                                 flags, payload, until);
+}
+
+// Sends a `BC_REPLY_SG` with a single `BINDER_TYPE_PTR` scatter-gather payload and reads until
+// `BR_TRANSACTION_COMPLETE`.
+BinderReadResult SendSgReply(int binder_fd, uint32_t code, std::string_view payload) {
+  return SendSgCommand<SgReplyWriteBuffer>(binder_fd, BC_REPLY_SG, 0, code, 0, payload,
+                                           BR_TRANSACTION_COMPLETE);
 }
 
 // Sends a duplicate `BC_REPLY` and verifies the server transaction stack is empty.
@@ -177,10 +304,10 @@ uint32_t AcceptRegisteredHandle(int server_fd) {
 
 // Spawns a third-party process (`kReplyThirdPartyLabel`) from the test parent so its coordination
 // pipes inherit `unconfined_t`, waits until it registers a local binder object with the context
-// manager, and returns a deferred callback that unblocks it to exit (or an empty callback if
-// registration failed so cleanup cannot SIGPIPE on a closed pipe).
-[[nodiscard]] fit::deferred_callback StartThirdPartyHandleProvider(
-    test_helper::ForkHelper& fork_helper, std::string_view binder_dir) {
+// manager, and returns a `Poker` that callers `.poke()` on the normal path before
+// `WaitForChildren()` (or an invalid `Poker` if registration failed).
+[[nodiscard]] test_helper::Poker StartThirdPartyHandleProvider(test_helper::ForkHelper& fork_helper,
+                                                               std::string_view binder_dir) {
   test_helper::Rendezvous registered = test_helper::MakeRendezvous();
   test_helper::Rendezvous done = test_helper::MakeRendezvous();
   RunInForkedProcessWithLabel(
@@ -201,9 +328,9 @@ uint32_t AcceptRegisteredHandle(int server_fd) {
       });
   registered.holder.hold();
   if (::testing::Test::HasFailure()) {
-    return fit::deferred_callback();
+    return test_helper::Poker();
   }
-  return fit::defer_callback([done = std::move(done.poker)] mutable { done.poke(); });
+  return std::move(done.poker);
 }
 
 // Makes the current process register itself as a Binder context manager,
@@ -778,8 +905,8 @@ TEST_F(BinderTest, CrossDomainReplySucceedsWithoutImpersonate) {
   ASSERT_GT(server_pid, 0);
   ASSERT_FALSE(HasFailure());
 
-  auto stop_p3 = StartThirdPartyHandleProvider(helper_forks, temp_dir_.path());
-  ASSERT_FALSE(HasFailure());
+  test_helper::Poker stop_p3 = StartThirdPartyHandleProvider(helper_forks, temp_dir_.path());
+  ASSERT_TRUE(stop_p3);
 
   ASSERT_TRUE(RunSubprocessAs(kReplyClientLabel, [&] {
     auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
@@ -823,8 +950,543 @@ TEST_F(BinderTest, CrossDomainReplySucceedsWithoutImpersonate) {
   }));
 
   ASSERT_TRUE(helper_forks.WaitForChild(server_pid).determined_result);
-  stop_p3.call();
+  stop_p3.poke();
   ASSERT_TRUE(helper_forks.WaitForChildren());
+}
+
+// Verifies that both `BC_TRANSACTION_SG` and `TF_ONE_WAY` `BC_TRANSACTION` enforce
+// `binder { impersonate }` and fail before queuing with `BR_FAILED_REPLY`, `ee.param == -EPERM`,
+// and no `BR_TRANSACTION_COMPLETE`.
+TEST_F(BinderTest, ImpersonateDeniedTransactionSgAndOneway) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  static constexpr uint32_t kSgDeniedCode = 1;
+  static constexpr uint32_t kOnewayDeniedCode = 2;
+
+  auto context_manager = ScopedContextManagerProcess(
+      temp_dir_.path(), "test_u:test_r:test_binder_service_manager_t:s0");
+
+  ASSERT_TRUE(RunSubprocessAs(kImpersonationAllowCallPreLabel, [&] {
+    auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
+
+    ASSERT_THAT(WriteTaskAttr("current", kImpersonationDenyImpersonatePostLabel),
+                SyscallResultIsOk());
+
+    // 1. `BC_TRANSACTION_SG` with a scatter-gather buffer denied with `-EPERM`.
+    auto sg_res = SendSgTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, kSgDeniedCode,
+                                    0, "sg_denied", BR_REPLY);
+    ASSERT_TRUE(sg_res.Contains(BR_FAILED_REPLY));
+    ASSERT_FALSE(sg_res.Contains(BR_TRANSACTION_COMPLETE));
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_FAILED_REPLY, -EPERM);
+
+    // 2. `TF_ONE_WAY` `BC_TRANSACTION` denied with `-EPERM`.
+    auto oneway_res = SendEmptyTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle,
+                                           kOnewayDeniedCode, TF_ONE_WAY, BR_TRANSACTION_COMPLETE);
+    ASSERT_TRUE(oneway_res.Contains(BR_FAILED_REPLY));
+    ASSERT_FALSE(oneway_res.Contains(BR_TRANSACTION_COMPLETE));
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_FAILED_REPLY, -EPERM);
+  }));
+}
+
+// Verifies that `FLAT_BINDER_FLAG_TXN_SECURITY_CTX` (`BR_TRANSACTION_SEC_CTX`) delivers the
+// sender's open-time binder process security context under impersonation rather than the calling
+// task's post-transition domain.
+TEST_F(BinderTest, TxnSecurityCtxUsesOpenTimeDomainUnderImpersonation) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  static constexpr uint32_t kSecCtxCode = 1;
+
+  test_helper::ForkHelper server_fork;
+  server_fork.OnlyWaitForForkedChildren();
+  server_fork.KillChildrenOnDestroy();
+
+  pid_t server_pid = ForkContextManagerWithLabel(
+      server_fork, "test_u:test_r:test_binder_service_manager_t:s0",
+      FLAT_BINDER_FLAG_TXN_SECURITY_CTX, [](const fbl::unique_fd& binder) {
+        auto req = ReadUntil(binder, {BR_TRANSACTION_SEC_CTX, BR_TRANSACTION});
+        ASSERT_TRUE(req.Contains(BR_TRANSACTION_SEC_CTX));
+        ASSERT_EQ(req.secctx_transactions.size(), 1u);
+        const auto& secctx_txn = req.secctx_transactions[0];
+        EXPECT_EQ(secctx_txn.transaction_data.code, kSecCtxCode);
+        ASSERT_NE(secctx_txn.secctx, 0u);
+        EXPECT_EQ(std::string_view(BinderPtrToChar(secctx_txn.secctx)),
+                  kImpersonationAllowCallPreLabel);
+        FreeBinderBuffer(binder, secctx_txn.transaction_data.data.ptr.buffer);
+
+        auto rep_res = SendReply(binder.get(), kSecCtxCode);
+        ASSERT_TRUE(rep_res.Contains(BR_TRANSACTION_COMPLETE));
+      });
+  ASSERT_GT(server_pid, 0);
+  ASSERT_FALSE(HasFailure());
+
+  ASSERT_TRUE(RunSubprocessAs(kImpersonationAllowCallPreLabel, [&] {
+    auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
+    ASSERT_THAT(WriteTaskAttr("current", kImpersonationAllowImpersonatePostLabel),
+                SyscallResultIsOk());
+
+    auto res = SendEmptyTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, kSecCtxCode, 0,
+                                    BR_REPLY);
+    ASSERT_TRUE(res.Contains(BR_TRANSACTION_COMPLETE));
+    ASSERT_TRUE(res.Contains(BR_REPLY));
+    ASSERT_EQ(res.transactions.size(), 1u);
+    ASSERT_NE(res.transactions[0].data.ptr.buffer, 0u);
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_OK, 0);
+    FreeBinderBuffer(fd_and_mapping.fd_, res.transactions[0].data.ptr.buffer);
+  }));
+
+  ASSERT_TRUE(server_fork.WaitForChildren());
+}
+
+// Verifies that `BC_REPLY` carrying `BINDER_TYPE_BINDER`, real registered `BINDER_TYPE_HANDLE`,
+// and `BINDER_TYPE_FD` after transitioning to a domain lacking `impersonate`, `call`, and
+// `transfer` emits zero `impersonate` checks. `binder { transfer }` checks the sender's open-time
+// binder credentials, whereas `fd { use }` checks the receiver's open-time binder credentials
+// against the transferred file's open-time label (which matches the sender's open-time domain here
+// because the file was opened before transitioning).
+TEST_F(BinderTest, CrossDomainReplyTransfersObjectsAndFdAfterTransition) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  static constexpr std::string_view kFdContent = "reply_fd_payload";
+  test_helper::ScopedTempDir file_dir;
+  std::string file_path = file_dir.path() + "/reply_file";
+
+  test_helper::ForkHelper helper_forks;
+  helper_forks.OnlyWaitForForkedChildren();
+  helper_forks.KillChildrenOnDestroy();
+
+  pid_t server_pid = ForkContextManagerWithLabel(
+      helper_forks, kReplyServerOpenLabel, 0, [this, file_path](const fbl::unique_fd& binder) {
+        // Acquire a real non-zero handle from the third-party process and open the file while
+        // still in `kReplyServerOpenLabel` so the file's open-time label matches the open domain.
+        uint32_t third_party_handle = AcceptRegisteredHandle(binder.get());
+        ASSERT_NE(third_party_handle, 0u);
+        fbl::unique_fd file_fd = CreateTempFileWithContent(file_path, kFdContent);
+        ASSERT_TRUE(file_fd);
+
+        // Transition to `kReplyDenyImpersonateLabel` (`neverallow impersonate` over open domain,
+        // `neverallow call/transfer` to client) before sending all three replies.
+        ASSERT_THAT(WriteTaskAttr("current", kReplyDenyImpersonateLabel), SyscallResultIsOk());
+
+        // 1. Reply carrying two `BINDER_TYPE_BINDER` objects (0 `impersonate`, 2 `transfer`).
+        auto req1 = ReadUntil(binder, BR_TRANSACTION);
+        ASSERT_TRUE(req1.Contains(BR_TRANSACTION));
+        ASSERT_EQ(req1.transactions.size(), 1u);
+        EXPECT_EQ(req1.transactions[0].code, 1u);
+        FreeBinderBuffer(binder, req1.transactions[0].data.ptr.buffer);
+
+        const std::array<flat_binder_object, 2> two_binders = {{
+            MakeLocalBinderObject(0x3000, 0x3001),
+            MakeLocalBinderObject(0x4000, 0x4001),
+        }};
+        auto r1 = SendReply(binder.get(), 1, two_binders.data(), sizeof(two_binders),
+                            kTwoObjectOffsets.data(), sizeof(kTwoObjectOffsets));
+        ASSERT_TRUE(r1.Contains(BR_TRANSACTION_COMPLETE));
+
+        // 2. Reply carrying two real registered `BINDER_TYPE_HANDLE` objects.
+        auto req2 = ReadUntil(binder, BR_TRANSACTION);
+        ASSERT_TRUE(req2.Contains(BR_TRANSACTION));
+        ASSERT_EQ(req2.transactions.size(), 1u);
+        EXPECT_EQ(req2.transactions[0].code, 2u);
+        FreeBinderBuffer(binder, req2.transactions[0].data.ptr.buffer);
+
+        const std::array<flat_binder_object, 2> two_handles = {{
+            {
+                .hdr = {.type = BINDER_TYPE_HANDLE},
+                .flags = kLocalObject.flags,
+                .handle = third_party_handle,
+            },
+            {
+                .hdr = {.type = BINDER_TYPE_HANDLE},
+                .flags = kLocalObject.flags,
+                .handle = third_party_handle,
+            },
+        }};
+        auto r2 = SendReply(binder.get(), 2, two_handles.data(), sizeof(two_handles),
+                            kTwoObjectOffsets.data(), sizeof(kTwoObjectOffsets));
+        ASSERT_TRUE(r2.Contains(BR_TRANSACTION_COMPLETE));
+
+        // 3. Reply carrying `BINDER_TYPE_BINDER`, `BINDER_TYPE_HANDLE`, and `BINDER_TYPE_FD`.
+        auto req3 = ReadUntil(binder, BR_TRANSACTION);
+        ASSERT_TRUE(req3.Contains(BR_TRANSACTION));
+        ASSERT_EQ(req3.transactions.size(), 1u);
+        EXPECT_EQ(req3.transactions[0].code, 3u);
+        FreeBinderBuffer(binder, req3.transactions[0].data.ptr.buffer);
+
+        const TwoObjectsAndFdPayload mixed = {
+            .obj1 = MakeLocalBinderObject(0x5000, 0x5001),
+            .obj2 = {
+                .hdr = {.type = BINDER_TYPE_HANDLE},
+                .flags = kLocalObject.flags,
+                .handle = third_party_handle,
+            },
+            .fd_obj = {
+                .hdr = {.type = BINDER_TYPE_FD},
+                .pad_flags = kLocalObject.flags,
+                .fd = static_cast<uint32_t>(file_fd.get()),
+            },
+        };
+        auto r3 = SendReply(binder.get(), 3, &mixed, sizeof(mixed), kTwoObjectsAndFdOffsets.data(),
+                            sizeof(kTwoObjectsAndFdOffsets));
+        ASSERT_TRUE(r3.Contains(BR_TRANSACTION_COMPLETE));
+        ExpectExtendedError(binder, has_extended_error(), BR_OK, 0);
+      });
+  ASSERT_GT(server_pid, 0);
+  ASSERT_FALSE(HasFailure());
+
+  test_helper::Poker stop_p3 = StartThirdPartyHandleProvider(helper_forks, temp_dir_.path());
+  ASSERT_TRUE(stop_p3);
+
+  ASSERT_TRUE(RunSubprocessAs(kReplyClientLabel, [&] {
+    auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
+
+    for (uint32_t code = 1; code <= 2; ++code) {
+      auto res =
+          SendEmptyTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, code, 0, BR_REPLY);
+      ASSERT_TRUE(res.Contains(BR_REPLY));
+      ASSERT_EQ(res.transactions.size(), 1u);
+      ASSERT_NO_FATAL_FAILURE(ExpectTwoReceivedHandles(res.transactions[0]));
+      FreeBinderBuffer(fd_and_mapping.fd_, res.transactions[0].data.ptr.buffer);
+    }
+
+    auto res3 = SendEmptyTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, 3,
+                                     TF_ACCEPT_FDS, BR_REPLY);
+    ASSERT_TRUE(res3.Contains(BR_REPLY));
+    ASSERT_EQ(res3.transactions.size(), 1u);
+    ASSERT_NO_FATAL_FAILURE(ExpectTwoReceivedHandlesAndFd(res3.transactions[0], kFdContent));
+    FreeBinderBuffer(fd_and_mapping.fd_, res3.transactions[0].data.ptr.buffer);
+  }));
+
+  ASSERT_TRUE(helper_forks.WaitForChild(server_pid).determined_result);
+  stop_p3.poke();
+  ASSERT_TRUE(helper_forks.WaitForChildren());
+}
+
+// Verifies that `BC_TRANSACTION` carrying `BINDER_TYPE_BINDER`, real registered
+// `BINDER_TYPE_HANDLE`, and `BINDER_TYPE_FD` under impersonation checks `impersonate` once per
+// transaction without per-object impersonation checks. `binder { transfer }` checks the sender's
+// open-time binder credentials, whereas `fd { use }` checks the receiver's open-time binder
+// credentials against the transferred file's open-time label (the file is opened after
+// transitioning, and the server holds `fd { use }` only on the post-transition domain).
+TEST_F(BinderTest, TransactionTransfersObjectsAndFdUnderImpersonation) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  static constexpr uint32_t kFetchHandleCode = 400;
+  static constexpr std::string_view kTxFdContent = "tx_fd_payload";
+  test_helper::ScopedTempDir file_dir;
+  std::string file_path = file_dir.path() + "/tx_file";
+
+  test_helper::ForkHelper helper_forks;
+  helper_forks.OnlyWaitForForkedChildren();
+  helper_forks.KillChildrenOnDestroy();
+
+  pid_t server_pid = ForkContextManagerWithLabel(
+      helper_forks, kReplyServerOpenLabel, FLAT_BINDER_FLAG_ACCEPTS_FDS,
+      [](const fbl::unique_fd& binder) {
+        uint32_t third_party_handle = AcceptRegisteredHandle(binder.get());
+        ASSERT_NE(third_party_handle, 0u);
+
+        // Setup call: deliver `third_party_handle` to `kTxImpersonateOpenLabel` so the client
+        // holds a real registered non-zero handle before transitioning.
+        auto setup_req = ReadUntil(binder, BR_TRANSACTION);
+        ASSERT_TRUE(setup_req.Contains(BR_TRANSACTION));
+        ASSERT_EQ(setup_req.transactions.size(), 1u);
+        EXPECT_EQ(setup_req.transactions[0].code, kFetchHandleCode);
+        FreeBinderBuffer(binder, setup_req.transactions[0].data.ptr.buffer);
+
+        const flat_binder_object handle_obj = {
+            .hdr = {.type = BINDER_TYPE_HANDLE},
+            .flags = kLocalObject.flags,
+            .handle = third_party_handle,
+        };
+        const binder_size_t offset = 0;
+        auto sr = SendReply(binder.get(), kFetchHandleCode, &handle_obj, sizeof(handle_obj),
+                            &offset, sizeof(offset));
+        ASSERT_TRUE(sr.Contains(BR_TRANSACTION_COMPLETE));
+
+        // 1. Receive impersonated transaction carrying two `BINDER_TYPE_BINDER` objects.
+        auto req1 = ReadUntil(binder, BR_TRANSACTION);
+        ASSERT_TRUE(req1.Contains(BR_TRANSACTION));
+        ASSERT_EQ(req1.transactions.size(), 1u);
+        EXPECT_EQ(req1.transactions[0].code, 1u);
+        ASSERT_NO_FATAL_FAILURE(ExpectTwoReceivedHandles(req1.transactions[0]));
+        FreeBinderBuffer(binder, req1.transactions[0].data.ptr.buffer);
+        auto a1 = SendReply(binder.get(), 1);
+        ASSERT_TRUE(a1.Contains(BR_TRANSACTION_COMPLETE));
+
+        // 2. Receive impersonated transaction carrying two `BINDER_TYPE_HANDLE` objects and a
+        // `BINDER_TYPE_FD`, verifying the transferred FD content.
+        auto req2 = ReadUntil(binder, BR_TRANSACTION);
+        ASSERT_TRUE(req2.Contains(BR_TRANSACTION));
+        ASSERT_EQ(req2.transactions.size(), 1u);
+        EXPECT_EQ(req2.transactions[0].code, 2u);
+        ASSERT_NO_FATAL_FAILURE(ExpectTwoReceivedHandlesAndFd(req2.transactions[0], kTxFdContent));
+        FreeBinderBuffer(binder, req2.transactions[0].data.ptr.buffer);
+        auto a2 = SendReply(binder.get(), 2);
+        ASSERT_TRUE(a2.Contains(BR_TRANSACTION_COMPLETE));
+      });
+  ASSERT_GT(server_pid, 0);
+  ASSERT_FALSE(HasFailure());
+
+  test_helper::Poker stop_p3 = StartThirdPartyHandleProvider(helper_forks, temp_dir_.path());
+  ASSERT_TRUE(stop_p3);
+
+  ASSERT_TRUE(RunSubprocessAs(kTxImpersonateOpenLabel, [&] {
+    auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
+
+    // Fetch real registered handle before transitioning.
+    auto fetch_res = SendEmptyTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle,
+                                          kFetchHandleCode, 0, BR_REPLY);
+    ASSERT_TRUE(fetch_res.Contains(BR_REPLY));
+    ASSERT_EQ(fetch_res.transactions.size(), 1u);
+    ASSERT_EQ(fetch_res.transactions[0].data_size, sizeof(flat_binder_object));
+    ASSERT_NE(fetch_res.transactions[0].data.ptr.buffer, 0u);
+    flat_binder_object received_handle = {};
+    memcpy(&received_handle, BinderPtrToVoid(fetch_res.transactions[0].data.ptr.buffer),
+           sizeof(received_handle));
+    ASSERT_EQ(received_handle.hdr.type, static_cast<uint32_t>(BINDER_TYPE_HANDLE));
+    ASSERT_NE(received_handle.handle, 0u);
+    uint32_t client_handle = received_handle.handle;
+    AcquireBinderHandle(fd_and_mapping.fd_, client_handle);
+    FreeBinderBuffer(fd_and_mapping.fd_, fetch_res.transactions[0].data.ptr.buffer);
+
+    // Transition to post-transition domain (`auditallow impersonate` over open domain,
+    // `neverallow call/transfer` to server).
+    ASSERT_THAT(WriteTaskAttr("current", kTxImpersonatePostLabel), SyscallResultIsOk());
+
+    // 1. Send two `BINDER_TYPE_BINDER` objects (1 `impersonate`, 1 `call`, 2 `transfer`).
+    const std::array<flat_binder_object, 2> two_binders = {{
+        MakeLocalBinderObject(0x6000, 0x6001),
+        MakeLocalBinderObject(0x7000, 0x7001),
+    }};
+    auto res1 = SendTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, 1, 0,
+                                two_binders.data(), sizeof(two_binders), kTwoObjectOffsets.data(),
+                                sizeof(kTwoObjectOffsets), BR_REPLY);
+    ASSERT_TRUE(res1.Contains(BR_REPLY));
+    ASSERT_EQ(res1.transactions.size(), 1u);
+    ASSERT_NE(res1.transactions[0].data.ptr.buffer, 0u);
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_OK, 0);
+    FreeBinderBuffer(fd_and_mapping.fd_, res1.transactions[0].data.ptr.buffer);
+
+    // 2. Open the file under `kTxImpersonatePostLabel` and send two real `BINDER_TYPE_HANDLE`
+    // objects and a `BINDER_TYPE_FD`, verifying `fd { use }` checks the file's open-time label.
+    fbl::unique_fd file_fd = CreateTempFileWithContent(file_path, kTxFdContent);
+    ASSERT_TRUE(file_fd);
+    const TwoObjectsAndFdPayload payload = {
+        .obj1 = {
+            .hdr = {.type = BINDER_TYPE_HANDLE},
+            .flags = kLocalObject.flags,
+            .handle = client_handle,
+        },
+        .obj2 = {
+            .hdr = {.type = BINDER_TYPE_HANDLE},
+            .flags = kLocalObject.flags,
+            .handle = client_handle,
+        },
+        .fd_obj = {
+            .hdr = {.type = BINDER_TYPE_FD},
+            .pad_flags = kLocalObject.flags,
+            .fd = static_cast<uint32_t>(file_fd.get()),
+        },
+    };
+    auto res2 = SendTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, 2, 0, &payload,
+                                sizeof(payload), kTwoObjectsAndFdOffsets.data(),
+                                sizeof(kTwoObjectsAndFdOffsets), BR_REPLY);
+    ASSERT_TRUE(res2.Contains(BR_REPLY));
+    ASSERT_EQ(res2.transactions.size(), 1u);
+    ASSERT_NE(res2.transactions[0].data.ptr.buffer, 0u);
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_OK, 0);
+    FreeBinderBuffer(fd_and_mapping.fd_, res2.transactions[0].data.ptr.buffer);
+  }));
+
+  ASSERT_TRUE(helper_forks.WaitForChild(server_pid).determined_result);
+  stop_p3.poke();
+  ASSERT_TRUE(helper_forks.WaitForChildren());
+}
+
+// Verifies that `binder { transfer }` denials on `BC_REPLY` fail with `BR_FAILED_REPLY` and
+// `-EPERM` for both `BINDER_TYPE_BINDER` and registered `BINDER_TYPE_HANDLE` objects. On denial,
+// the server stack pops and delivers `BR_TRANSACTION_COMPLETE` with `BR_OK` to the replier,
+// with no `impersonate` AVC even after transitioning to a domain lacking `impersonate`.
+TEST_F(BinderTest, ReplyTransferBinderDeniedReportsEperm) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  static constexpr size_t kNumDeniedObjects = 2;
+
+  test_helper::ForkHelper helper_forks;
+  helper_forks.OnlyWaitForForkedChildren();
+  helper_forks.KillChildrenOnDestroy();
+
+  pid_t server_pid = ForkContextManagerWithLabel(
+      helper_forks, kReplyServerNoTransferLabel, 0, [this](const fbl::unique_fd& binder) {
+        uint32_t third_party_handle = AcceptRegisteredHandle(binder.get());
+        ASSERT_NE(third_party_handle, 0u);
+
+        ASSERT_THAT(WriteTaskAttr("current", kReplyDenyImpersonateLabel), SyscallResultIsOk());
+
+        const std::array<flat_binder_object, kNumDeniedObjects> denied_objects = {{
+            kLocalObject,
+            {
+                .hdr = {.type = BINDER_TYPE_HANDLE},
+                .flags = kLocalObject.flags,
+                .handle = third_party_handle,
+            },
+        }};
+        const binder_size_t offset = 0;
+
+        for (uint32_t i = 0; i < denied_objects.size(); ++i) {
+          auto req = ReadUntil(binder, BR_TRANSACTION);
+          ASSERT_TRUE(req.Contains(BR_TRANSACTION));
+          ASSERT_EQ(req.transactions.size(), 1u);
+          FreeBinderBuffer(binder, req.transactions[0].data.ptr.buffer);
+
+          auto rep_res = SendReply(binder.get(), i + 1, &denied_objects[i],
+                                   sizeof(denied_objects[i]), &offset, sizeof(offset));
+          ASSERT_TRUE(rep_res.Contains(BR_TRANSACTION_COMPLETE));
+          ExpectExtendedError(binder, has_extended_error(), BR_OK, 0);
+          ASSERT_NO_FATAL_FAILURE(
+              ExpectDuplicateReplyEproto(binder.get(), has_extended_error(), i + 1));
+        }
+      });
+  ASSERT_GT(server_pid, 0);
+  ASSERT_FALSE(HasFailure());
+
+  test_helper::Poker stop_p3 = StartThirdPartyHandleProvider(helper_forks, temp_dir_.path());
+  ASSERT_TRUE(stop_p3);
+
+  ASSERT_TRUE(RunSubprocessAs(kReplyClientLabel, [&] {
+    auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
+
+    for (uint32_t i = 0; i < kNumDeniedObjects; ++i) {
+      auto res =
+          SendEmptyTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, i + 1, 0, BR_REPLY);
+      ASSERT_TRUE(res.Contains(BR_TRANSACTION_COMPLETE));
+      ASSERT_TRUE(res.Contains(BR_FAILED_REPLY));
+      ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_FAILED_REPLY, -EPERM);
+    }
+  }));
+
+  ASSERT_TRUE(helper_forks.WaitForChild(server_pid).determined_result);
+  stop_p3.poke();
+  ASSERT_TRUE(helper_forks.WaitForChildren());
+}
+
+// Verifies that `fd { use }` denial on `BC_REPLY` carrying `BINDER_TYPE_FD` evaluates the file's
+// open-time label rather than the sender's binder open-time domain: the server opens `/dev/binder`
+// as `kReplyServerOpenLabel` (which `kReplyClientLabel` holds `fd { use }` on), transitions to
+// `kReplyDenyImpersonateLabel` (which `kReplyClientLabel` lacks `fd { use }` on), and opens the
+// file after transitioning. On denial, the server stack pops (`BR_TRANSACTION_COMPLETE` / `BR_OK`
+// to replier) and the caller receives `BR_FAILED_REPLY` (`ee.param = -EPERM`).
+TEST_F(BinderTest, ReplyTransferFileDeniedReportsEperm) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  test_helper::ScopedTempDir file_dir;
+  std::string file_path = file_dir.path() + "/denied_reply_file";
+
+  test_helper::ForkHelper server_fork;
+  server_fork.OnlyWaitForForkedChildren();
+  server_fork.KillChildrenOnDestroy();
+
+  pid_t server_pid = ForkContextManagerWithLabel(
+      server_fork, kReplyServerOpenLabel, 0, [this, file_path](const fbl::unique_fd& binder) {
+        auto req = ReadUntil(binder, BR_TRANSACTION);
+        ASSERT_TRUE(req.Contains(BR_TRANSACTION));
+        ASSERT_EQ(req.transactions.size(), 1u);
+        FreeBinderBuffer(binder, req.transactions[0].data.ptr.buffer);
+
+        ASSERT_THAT(WriteTaskAttr("current", kReplyDenyImpersonateLabel), SyscallResultIsOk());
+        fbl::unique_fd file_fd = CreateTempFileWithContent(file_path, "secret");
+        ASSERT_TRUE(file_fd);
+
+        const binder_fd_object fd_obj = {
+            .hdr = {.type = BINDER_TYPE_FD},
+            .pad_flags = kLocalObject.flags,
+            .fd = static_cast<uint32_t>(file_fd.get()),
+        };
+        const binder_size_t offset = 0;
+        auto rep_res = SendReply(binder.get(), 1, &fd_obj, sizeof(fd_obj), &offset, sizeof(offset));
+        ASSERT_TRUE(rep_res.Contains(BR_TRANSACTION_COMPLETE));
+        ExpectExtendedError(binder, has_extended_error(), BR_OK, 0);
+        ASSERT_NO_FATAL_FAILURE(ExpectDuplicateReplyEproto(binder.get(), has_extended_error(), 1));
+      });
+  ASSERT_GT(server_pid, 0);
+  ASSERT_FALSE(HasFailure());
+
+  ASSERT_TRUE(RunSubprocessAs(kReplyClientLabel, [&] {
+    auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
+
+    auto res = SendEmptyTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, 1,
+                                    TF_ACCEPT_FDS, BR_REPLY);
+    ASSERT_TRUE(res.Contains(BR_TRANSACTION_COMPLETE));
+    ASSERT_TRUE(res.Contains(BR_FAILED_REPLY));
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_FAILED_REPLY, -EPERM);
+  }));
+
+  ASSERT_TRUE(server_fork.WaitForChildren());
+}
+
+// Verifies that `binder { transfer }` and `fd { use }` denials on `BC_TRANSACTION` fail before
+// queuing without emitting `BR_TRANSACTION_COMPLETE`, reporting `BR_FAILED_REPLY` with
+// `BINDER_GET_EXTENDED_ERROR` `ee.param == -EPERM`.
+TEST_F(BinderTest, TransactionTransferBinderAndFileDeniedReportEperm) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  test_helper::ScopedTempDir file_dir;
+  std::string file_path = file_dir.path() + "/denied_tx_file";
+
+  test_helper::Rendezvous server_done = test_helper::MakeRendezvous();
+  test_helper::ForkHelper server_fork;
+  server_fork.OnlyWaitForForkedChildren();
+  server_fork.KillChildrenOnDestroy();
+
+  pid_t server_pid = ForkContextManagerWithLabel(
+      server_fork, kReplyServerNoTransferLabel, FLAT_BINDER_FLAG_ACCEPTS_FDS,
+      [done = std::move(server_done.holder)](const fbl::unique_fd&) mutable { done.hold(); });
+  ASSERT_GT(server_pid, 0);
+  ASSERT_FALSE(HasFailure());
+
+  ASSERT_TRUE(RunSubprocessAs(kReplyClientLabel, [&] {
+    auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
+    ASSERT_TRUE(fd_and_mapping.fd_);
+    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
+
+    const binder_size_t offset = 0;
+
+    // 1. `BINDER_TYPE_BINDER` transfer denied -> `BR_FAILED_REPLY`, `ee.param = -EPERM`.
+    auto res1 = SendTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, 1, TF_ONE_WAY,
+                                &kLocalObject, sizeof(kLocalObject), &offset, sizeof(offset),
+                                BR_TRANSACTION_COMPLETE);
+    ASSERT_TRUE(res1.Contains(BR_FAILED_REPLY));
+    ASSERT_FALSE(res1.Contains(BR_TRANSACTION_COMPLETE));
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_FAILED_REPLY, -EPERM);
+
+    // 2. `BINDER_TYPE_FD` `fd { use }` denied -> `BR_FAILED_REPLY`, `ee.param = -EPERM`.
+    fbl::unique_fd file_fd = CreateTempFileWithContent(file_path, "denied");
+    ASSERT_TRUE(file_fd);
+    const binder_fd_object fd_obj = {
+        .hdr = {.type = BINDER_TYPE_FD},
+        .pad_flags = kLocalObject.flags,
+        .fd = static_cast<uint32_t>(file_fd.get()),
+    };
+    auto res2 =
+        SendTransaction(fd_and_mapping.fd_.get(), kServiceManagerHandle, 2, TF_ONE_WAY, &fd_obj,
+                        sizeof(fd_obj), &offset, sizeof(offset), BR_TRANSACTION_COMPLETE);
+    ASSERT_TRUE(res2.Contains(BR_FAILED_REPLY));
+    ASSERT_FALSE(res2.Contains(BR_TRANSACTION_COMPLETE));
+    ExpectExtendedError(fd_and_mapping.fd_, has_extended_error(), BR_FAILED_REPLY, -EPERM);
+  }));
+
+  server_done.poker.poke();
+  ASSERT_TRUE(server_fork.WaitForChildren());
 }
 
 }  // namespace

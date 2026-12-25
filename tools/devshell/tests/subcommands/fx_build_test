@@ -505,7 +505,7 @@ TEST_fx-build-summarize-failures() {
     export FX_BUILD_DRY_RUN=1
     BT_EXPECT "${fx}" build --summarize-failures //src:foo ">" stdout.txt
     BT_EXPECT grep -q -- "--unsuccessful_actions_report" stdout.txt
-    BT_EXPECT grep -q -- "--write_failed_actions" stdout.txt
+    BT_EXPECT_FAIL grep -q -- "--write_failed_actions" stdout.txt
 }
 
 TEST_fx-build-no-summarize-failures() {

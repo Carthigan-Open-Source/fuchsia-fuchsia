@@ -2,24 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/power/battery-manager:battery_manager_fake_time migrate
-fuchsia_component("fake_governor") {
-  testonly = true
-  component_name = "fake_governor"
-  manifest = "meta/fake_governor.cml"
-  deps = [ ":fake_governor_bin" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/power/battery-manager:battery_manager_fake_time migrate
-fuchsia_component("fake_telemetry_governor") {
-  testonly = true
-  component_name = "fake_telemetry_governor"
-  manifest = "meta/fake_telemetry_governor.cml"
-  deps = [ ":fake_telemetry_governor_bin" ]
-}
-
 # Components that `battery_manager_test_harness` starts, which test packages
 # using it must include.
 group("harness_components") {
@@ -29,35 +11,6 @@ group("harness_components") {
     "//src/lib/fake-clock/svc",
     "//src/power/battery-manager:battery_manager_fake_time",
     "//src/power/testing/fake-battery:fake_battery_component",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/power/battery-manager:battery_manager_fake_time migrate
-fuchsia_test_component("battery_manager_integration_test_component") {
-  component_name = "battery_manager_integration_test"
-  manifest = "meta/battery_manager_test.cml"
-  deps = [ ":battery_manager_integration_test" ]
-}
-
-resource("test_config") {
-  sources = [ "config/test_config.json" ]
-  outputs = [ "config/test_config.json" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/power/battery-manager:battery_manager_fake_time migrate
-fuchsia_test_package("battery-manager-integration-tests") {
-  package_name = "battery_manager_integration_test"
-  test_components = [ ":battery_manager_integration_test_component" ]
-  test_specs = {
-    log_settings = {
-      max_severity = "ERROR"
-    }
-  }
-  deps = [
-    ":fake_governor",
-    ":fake_telemetry_governor",
-    ":harness_components",
-    ":test_config",
   ]
 }
 
@@ -152,4 +105,64 @@ rustc_binary("fake_telemetry_governor_bin") {
     "//src/power/lib/governor",
     "//third_party/rust_crates:anyhow",
   ]
+}
+
+fuchsia_component_manifest("fake_governor_manifest") {
+  testonly = true
+  component_name = "fake_governor"
+  manifest = "meta/fake_governor.cml"
+}
+
+fuchsia_component("fake_governor") {
+  testonly = true
+  cm_label = ":fake_governor_manifest"
+  deps = [ ":fake_governor_bin" ]
+}
+
+fuchsia_component_manifest("fake_telemetry_governor_manifest") {
+  testonly = true
+  component_name = "fake_telemetry_governor"
+  manifest = "meta/fake_telemetry_governor.cml"
+}
+
+fuchsia_component("fake_telemetry_governor") {
+  testonly = true
+  cm_label = ":fake_telemetry_governor_manifest"
+  deps = [ ":fake_telemetry_governor_bin" ]
+}
+
+fuchsia_component_manifest("battery_manager_integration_test_manifest") {
+  testonly = true
+  component_name = "battery_manager_integration_test"
+  manifest = "meta/battery_manager_test.cml"
+}
+
+fuchsia_test_component("battery_manager_integration_test_component") {
+  cm_label = ":battery_manager_integration_test_manifest"
+  deps = [ ":battery_manager_integration_test" ]
+}
+
+resource("test_config") {
+  sources = [ "config/test_config.json" ]
+  outputs = [ "config/test_config.json" ]
+}
+
+fuchsia_test_package("battery-manager-integration-tests") {
+  package_name = "battery_manager_integration_test-gn"
+  test_components = [ ":battery_manager_integration_test_component" ]
+  deps = [
+    ":fake_governor",
+    ":fake_telemetry_governor",
+    ":test_config",
+    "//sdk/lib/driver_test_realm",
+    "//src/devices/bus/drivers/platform:platform-bus",
+    "//src/lib/fake-clock/svc",
+    "//src/power/battery-manager:battery_manager_fake_time",
+    "//src/power/testing/fake-battery:fake_battery_component",
+  ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }

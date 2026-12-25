@@ -46,8 +46,10 @@ the tool.
     file in a batch can't be read or parsed, gn fails the whole batch with no
     output, so the batch is retried one file at a time.
 3.  `IndexFile` ([`index.go`](./index.go)) records targets and string
-    literals. A target is a call with a block, at any depth of `if`/`else`,
-    outside another target. A scope literal (`foo = { ... }`) is not a target.
+    literals, then runs `analyzeBareDirLists` ([`baredir.go`](./baredir.go))
+    to resolve simple same-file bare-directory list variables. A target is a
+    call with a block, at any depth of `if`/`else`, outside another target. A
+    scope literal (`foo = { ... }`) is not a target.
 4.  `Resolver.Resolve` ([`resolve.go`](./resolve.go)) handles toolchain
     suffixes, absolute / relative / `:local` labels, `//.gn` variable
     substitution, and dynamic prefixes (matched by plain string prefix, so a
@@ -103,9 +105,22 @@ the tool.
     Fuchsia BUILD.gn files, which produced false blockers. Revisit if a CIPD
     package's BUILD.gn starts depending on synced targets.
 -   **Bare directory labels** (`"//dir"`, `"dir"`) mean the default target
-    only directly in `deps` / `public_deps` / `data_deps`. Elsewhere (lists of
-    directories iterated into `"$dir:bin"`, `"${lib}:tests"`) they block every
-    synced target in the directory (`bareDirName`).
+    only directly in `deps` / `public_deps` / `data_deps`. Elsewhere they
+    block every synced target in the directory (`bareDirName`), except when
+    the literal is an entry of a simple, single-assignment, file-scope
+    literal-list variable in a `BUILD.gn` (`FileIndex.bareDirTargets` /
+    `Resolver.resolveBareDir`, populated by `analyzeBareDirLists` in
+    [`baredir.go`](./baredir.go) reusing `VarAssigns`, `DefAssignLine`,
+    `NoSubst`, `FileScopeForward`, and `ImportLines`) whose every use is a `+`
+    list expression assigned/appended to a target's `deps` / `public_deps` /
+    `data_deps` or `foreach(item, var)` appending the item or static `:target`
+    suffixes (with optional trailing `(toolchain)`) to those attributes.
+    `.gni` files, target-local variables (including `group(...)`), subtraction
+    (`-`/`-=`), files with `forward_variables_from` (including in templates),
+    mutations (`+=`/`-=`), `ACCESSOR` assignments, conditional or repeated
+    assignments, `import()` between assignment and use of a non-`_` variable,
+    and any unhandled use (including indexing and `"$var"` interpolation) fall
+    back to `TierDir`.
 -   **Test groups with opaque entries** (`deps = [ ... ] + some_list`) force
     `STRIP_BELOW_SENTINEL`: deleting BUILD.gn could drop tests we can't see.
 -   **Dual-run decision.** `BLOCKED_DUAL_TESTED` (`gnBuiltUnderTest`) keeps

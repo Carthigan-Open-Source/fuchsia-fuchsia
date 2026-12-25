@@ -7,6 +7,7 @@ import json
 import logging
 import time
 from dataclasses import asdict
+from datetime import timedelta
 from typing import Any
 
 from honeydew import errors
@@ -19,7 +20,7 @@ from honeydew.transports.ffx.types import (
     MonitorTargetInfo,
 )
 from honeydew.typing import custom_types
-from honeydew.utils import common
+from honeydew.utils.deadline import deadline_from_timeout, step_timeout
 
 _FFX_MONITOR_CMDS: dict[str, list[str]] = {
     "MONITOR_STATUS": ["monitor", "status"],
@@ -57,10 +58,11 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
 
     Raises:
         ValueError: If target_addr is provided and device_address_change is not provided.
-        FfxTimeoutError: If `DEFAULT_INIT_TIMEOUT_SECS` expires before the
-            initial connection check completes.
+        FfxTimeoutError: If `DEFAULT_INIT_TIMEOUT_SECS` expires during initial
+            USB address refresh.
         FfxMonitorNotRunningError: If no running monitor is detected.
-        FfxConnectionError: In case of failed to check FFX connection.
+        FfxConnectionError: In case of failed to check FFX connection,
+            including when `DEFAULT_INIT_TIMEOUT_SECS` expires.
         FfxCommandError: In case of failure.
     """
 
@@ -90,26 +92,27 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
 
         Raises:
             ValueError: If `timeout` is NaN or `<= 0`.
-            FfxTimeoutError: If `timeout` expires while checking for a running
-                monitor.
             FfxMonitorNotRunningError: If no running monitor is detected.
-            FfxConnectionError: If FFX connection check fails.
+            FfxConnectionError: If FFX connection check fails, including when
+                `timeout` expires while checking for a running monitor.
         """
-        resolved_timeout = common.validate_timeout_arg(timeout=timeout)
-        deadline = (
-            None
-            if resolved_timeout is None
-            else time.monotonic() + resolved_timeout
+        deadline = deadline_from_timeout(timeout)
+        timeout_message = (
+            f"Timed out after {timeout}s checking for a running FFX monitor "
+            f"for {self._target_name}"
         )
-        monitor_running = self._check_running_monitor(timeout=resolved_timeout)
-        remaining_timeout = (
-            None if deadline is None else deadline - time.monotonic()
-        )
-        if remaining_timeout is not None and remaining_timeout <= 0:
-            raise ffx_errors.FfxTimeoutError(
-                f"Timed out after {resolved_timeout}s checking for a running "
-                f"FFX monitor for {self._target_name}"
+        monitor_running = self._check_running_monitor(
+            timeout=step_timeout(
+                deadline,
+                message=timeout_message,
+                exception_type=ffx_errors.FfxConnectionError,
             )
+        )
+        remaining_timeout = step_timeout(
+            deadline,
+            message=timeout_message,
+            exception_type=ffx_errors.FfxConnectionError,
+        )
         if not monitor_running:
             raise ffx_errors.FfxMonitorNotRunningError(
                 "No running monitor detected."
@@ -244,46 +247,46 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
         Args:
             include_target_name: Unused in FFXWithMonitor (monitor always queries by target name).
             timeout: Maximum time in seconds to wait for the RCS connection.
-                If None (default), waits indefinitely.
+                Must be positive and not NaN. If None (default) or positive
+                infinity, waits indefinitely.
 
         Raises:
-            DeviceNotConnectedError: If FFX fails to reach target within the
+            ValueError: If `timeout` is NaN or `<= 0`.
+            FfxTimeoutError: If the target does not connect within the
                 timeout.
             FfxCommandError: In case of other FFX command failure.
         """
-        _LOGGER.info("Waiting for %s to connect to host...", self._target_name)
-        deadline: float | None = (
-            time.monotonic() + timeout if timeout is not None else None
+        deadline = deadline_from_timeout(timeout)
+        timeout_message = (
+            f"{self._target_name} did not connect to host within {timeout} "
+            f"seconds."
         )
-
-        def _remaining_timeout() -> float | None:
-            return None if deadline is None else deadline - time.monotonic()
-
+        _LOGGER.info("Waiting for %s to connect to host...", self._target_name)
         while True:
-            remaining = _remaining_timeout()
-            if remaining is not None and remaining <= 0:
-                raise errors.DeviceNotConnectedError(
-                    f"{self._target_name} did not connect to host within "
-                    f"{timeout} seconds."
-                )
-            try:
-                target = self._get_target_status_from_monitor(timeout=remaining)
-                if target.target_state == "Product" and target.rcs_state == "Y":
-                    _LOGGER.info("%s is connected to host", self._target_name)
-                    return
-            except ffx_errors.FfxTimeoutError as e:
-                _LOGGER.debug("Error polling monitor status: %s", e)
-            remaining = _remaining_timeout()
-            if remaining is not None and remaining <= 0:
-                raise errors.DeviceNotConnectedError(
-                    f"{self._target_name} did not connect to host within "
-                    f"{timeout} seconds."
-                )
-            time.sleep(
-                _MONITOR_CONNECTION_POLL_INTERVAL_SECS
-                if remaining is None
-                else min(_MONITOR_CONNECTION_POLL_INTERVAL_SECS, remaining)
+            poll_timeout = step_timeout(
+                deadline,
+                message=timeout_message,
+                exception_type=ffx_errors.FfxTimeoutError,
             )
+            try:
+                target = self._get_target_status_from_monitor(
+                    timeout=poll_timeout
+                )
+            except ffx_errors.FfxTimeoutError as err:
+                # The poll only gets the time left, so it timing out means the
+                # wait did.
+                raise ffx_errors.FfxTimeoutError(timeout_message) from err
+            if target.target_state == "Product" and target.rcs_state == "Y":
+                _LOGGER.info("%s is connected to host", self._target_name)
+                return
+            sleep_secs = step_timeout(
+                deadline,
+                _MONITOR_CONNECTION_POLL_INTERVAL_SECS,
+                message=timeout_message,
+                exception_type=ffx_errors.FfxTimeoutError,
+            )
+            assert sleep_secs is not None  # Set because step_cap is.
+            time.sleep(sleep_secs)
 
     def wait_for_rcs_disconnection(
         self,
@@ -303,37 +306,52 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
 
         Args:
             timeout: Maximum time in seconds to wait for the RCS disconnection.
-                If None (default), waits indefinitely for the target to
-                disconnect and up to `_MONITOR_DISCONNECTION_TIMEOUT_SECS` for
-                `ffx monitor` to observe it.
+                Must be positive and not NaN. If None (default) or positive
+                infinity, waits indefinitely for the target to disconnect and
+                up to `_MONITOR_DISCONNECTION_TIMEOUT_SECS` for `ffx monitor`
+                to observe it.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             DeviceNotConnectedError: If FFX fails to reach target.
             FfxTimeoutError: If the target does not disconnect within the
                 timeout.
             FfxCommandError: In case of other FFX command failure.
         """
-        caller_deadline: float | None = (
-            time.monotonic() + timeout if timeout is not None else None
-        )
+        deadline = deadline_from_timeout(timeout)
         super().wait_for_rcs_disconnection(timeout=timeout)
 
         _LOGGER.info(
             "Waiting for ffx monitor to observe that %s disconnected...",
             self._target_name,
         )
-        now: float = time.monotonic()
-        monitor_timeout: float = (
-            _MONITOR_DISCONNECTION_TIMEOUT_SECS
-            if caller_deadline is None
-            else min(
-                _MONITOR_DISCONNECTION_TIMEOUT_SECS,
-                max(0.0, caller_deadline - now),
-            )
+        monitor_deadline = deadline.subdeadline_with_timeout(
+            timedelta(seconds=_MONITOR_DISCONNECTION_TIMEOUT_SECS)
         )
-        deadline: float = now + monitor_timeout
+
+        def _give_up() -> None:
+            _LOGGER.warning(
+                "ffx monitor did not observe that %s disconnected within "
+                "%s seconds or the remaining timeout.",
+                self._target_name,
+                _MONITOR_DISCONNECTION_TIMEOUT_SECS,
+            )
+
         while True:
-            target = self._get_target_status_from_monitor()
+            # Best effort: give up with a warning, not an error, once the
+            # time is used up.
+            poll_timeout = monitor_deadline.remaining_seconds()
+            if poll_timeout is not None and poll_timeout <= 0:
+                _give_up()
+                return
+            try:
+                target = self._get_target_status_from_monitor(
+                    timeout=poll_timeout
+                )
+            except ffx_errors.FfxTimeoutError as err:
+                _LOGGER.debug("Error polling monitor status: %s", err)
+                _give_up()
+                return
             if not (
                 target.target_state == "Product" and target.rcs_state == "Y"
             ):
@@ -342,15 +360,15 @@ class FFXWithMonitor(ffx_impl.FfxImpl):
                     self._target_name,
                 )
                 return
-            if time.monotonic() >= deadline:
-                _LOGGER.warning(
-                    "ffx monitor did not observe that %s disconnected within "
-                    "%s seconds.",
-                    self._target_name,
-                    monitor_timeout,
-                )
+            remaining = monitor_deadline.remaining_seconds()
+            if remaining is not None and remaining <= 0:
+                _give_up()
                 return
-            time.sleep(_MONITOR_CONNECTION_POLL_INTERVAL_SECS)
+            time.sleep(
+                _MONITOR_CONNECTION_POLL_INTERVAL_SECS
+                if remaining is None
+                else min(_MONITOR_CONNECTION_POLL_INTERVAL_SECS, remaining)
+            )
 
     def _get_target_status_from_monitor(
         self, timeout: float | None = None

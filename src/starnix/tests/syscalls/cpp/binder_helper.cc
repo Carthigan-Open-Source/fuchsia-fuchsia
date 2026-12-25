@@ -9,7 +9,9 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <initializer_list>
 
 #include <fbl/unique_fd.h>
 #include <gmock/gmock.h>
@@ -159,10 +161,13 @@ BinderReadResult WriteRead(int binder_fd, const void* write_buffer, size_t write
 }
 
 BinderReadResult ReadUntil(int binder_fd, BinderReadResult result,
-                           binder_driver_return_protocol command) {
-  while (!result.Contains(command) && !result.Contains(BR_DEAD_REPLY) &&
-         !result.Contains(BR_FAILED_REPLY) && !result.Contains(BR_ERROR) &&
-         !testing::Test::HasFailure()) {
+                           std::initializer_list<binder_driver_return_protocol> commands) {
+  const auto contains_any = [&] {
+    return std::ranges::any_of(
+        commands, [&](binder_driver_return_protocol cmd) { return result.Contains(cmd); });
+  };
+  while (!contains_any() && !result.Contains(BR_DEAD_REPLY) && !result.Contains(BR_FAILED_REPLY) &&
+         !result.Contains(BR_ERROR) && !testing::Test::HasFailure()) {
     BinderReadResult next = WriteRead(binder_fd, nullptr, 0);
     result.commands.insert(result.commands.end(), next.commands.begin(), next.commands.end());
     result.transactions.insert(result.transactions.end(), next.transactions.begin(),
@@ -172,10 +177,6 @@ BinderReadResult ReadUntil(int binder_fd, BinderReadResult result,
                                       next.secctx_transactions.end());
   }
   return result;
-}
-
-BinderReadResult ReadUntil(int binder_fd, binder_driver_return_protocol command) {
-  return ReadUntil(binder_fd, BinderReadResult(), command);
 }
 
 void FreeBinderBuffer(int binder_fd, binder_uintptr_t buffer) {

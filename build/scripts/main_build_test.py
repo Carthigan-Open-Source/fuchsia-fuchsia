@@ -1466,7 +1466,7 @@ class BuildInvocationTest(MainBuildTestBase):
 
                 mock_mkdir.assert_called_once_with(custom_path)
                 mock_write.assert_called_once_with(
-                    custom_path / "invocation_id", "uuid-123\n"
+                    custom_path / main_build.INVOCATION_ID_FILE, "uuid-123\n"
                 )
 
     def test_timeout_command_prefix(self) -> None:
@@ -2406,6 +2406,74 @@ class BuildCommandExecutionTest(MainBuildTestBase):
                         )
                     self.assertTrue(stale_dst.is_file())
 
+    @mock.patch.object(signal_utils, "SignalManagedProcess")
+    def test_run_generates_failure_summary_on_build_failure_and_interrupt(
+        self, mock_managed: mock.Mock
+    ) -> None:
+        for side_effect, expected_rc in (
+            ([1], 1),
+            (
+                [signal_utils.BuildInterruptedError(143, signal.SIGTERM)],
+                None,
+            ),
+        ):
+            with self.subTest(expected_rc=expected_rc):
+                context = self.create_context()
+                context.config.summarize_failures = True
+                with self.mock_invocation_context():
+                    invocation = main_build.BuildInvocation(context)
+                mock_managed.return_value.run.side_effect = side_effect
+                exec_info = main_build.BuildCommandExecution(
+                    full_command=["cmd", "arg"],
+                    env={"VAR": "VAL"},
+                    invocation=invocation,
+                    is_build=True,
+                )
+                with mock.patch.object(
+                    invocation, "generate_failure_summary", autospec=True
+                ) as mock_gen:
+                    if expected_rc is None:
+                        with self.assertRaises(
+                            signal_utils.BuildInterruptedError
+                        ):
+                            exec_info._run_without_locking()
+                    else:
+                        self.assertEqual(
+                            exec_info._run_without_locking().return_code,
+                            expected_rc,
+                        )
+                    mock_gen.assert_called_once_with()
+
+    @mock.patch.object(signal_utils, "SignalManagedProcess")
+    def test_run_skips_failure_summary_on_success_dry_run_or_non_build(
+        self, mock_managed: mock.Mock
+    ) -> None:
+        for dry_run, is_build, rc in (
+            (False, True, 0),
+            (True, True, 1),
+            (False, False, 1),
+        ):
+            with self.subTest(dry_run=dry_run, is_build=is_build, rc=rc):
+                context = self.create_context(dry_run=dry_run)
+                context.config.summarize_failures = True
+                with self.mock_invocation_context():
+                    invocation = main_build.BuildInvocation(context)
+                mock_managed.return_value.run.return_value = rc
+                exec_info = main_build.BuildCommandExecution(
+                    full_command=["cmd", "arg"],
+                    env={"VAR": "VAL"},
+                    invocation=invocation,
+                    is_build=is_build,
+                )
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    mock.patch.object(
+                        invocation, "generate_failure_summary", autospec=True
+                    ) as mock_gen,
+                ):
+                    exec_info._run_without_locking()
+                    mock_gen.assert_not_called()
+
 
 class BuildLockTest(unittest.TestCase):
     @mock.patch.object(os, "getpid", return_value=1234, autospec=True)
@@ -2738,8 +2806,41 @@ class TopBuildCommandPrefixTest(MainBuildTestBase):
             self.assertIn("--headless", prefix)
             self.assertIn("--print_failed_actions", prefix)
             self.assertIn("--unsuccessful_actions_report", prefix)
-            self.assertIn("--write_failed_actions", prefix)
+            self.assertNotIn("--write_failed_actions", prefix)
             self.assertIsNotNone(invocation.wrap_context.resultstore)
+
+    def test_generate_failure_summary_delegation(self) -> None:
+        # When summarize_failures is False, wrap_context must not be evaluated.
+        disabled_ctx = self.create_context(tui=False)
+        disabled_ctx.config.summarize_failures = False
+        with self.mock_invocation_context():
+            disabled_inv = main_build.BuildInvocation(disabled_ctx)
+            with mock.patch.object(
+                main_build.BuildInvocation,
+                "wrap_context",
+                new_callable=mock.PropertyMock,
+            ) as mock_wrap:
+                self.assertIsNone(disabled_inv.generate_failure_summary())
+                mock_wrap.assert_not_called()
+
+        # When summarize_failures is True, delegates to wrap_context.render_failure_summary().
+        enabled_ctx = self.create_context(tui=False)
+        enabled_ctx.config.summarize_failures = True
+        with self.mock_invocation_context():
+            enabled_inv = main_build.BuildInvocation(enabled_ctx)
+            expected = (
+                pathlib.Path("/logs") / top_build_wrap.FAILURE_SUMMARY_RELPATH
+            )
+            with mock.patch.object(
+                enabled_inv.wrap_context,
+                "render_failure_summary",
+                autospec=True,
+                return_value=expected,
+            ) as mock_render:
+                self.assertEqual(
+                    enabled_inv.generate_failure_summary(), expected
+                )
+                mock_render.assert_called_once_with()
 
     def test_summarize_failures_defaults(self) -> None:
         parser = main_build._main_arg_parser()
@@ -4180,10 +4281,10 @@ class ContextPropertiesAndLoggingTest(MainBuildTestBase):
             ):
                 assert invocation.wrap_context.tui is not None
                 report_path = invocation.wrap_context.tui.artifacts[
-                    "unsuccessful_actions"
+                    top_build_wrap.ARTIFACT_UNSUCCESSFUL_ACTIONS
                 ]
                 summary_path = invocation.wrap_context.tui.artifacts[
-                    "failure_summary"
+                    top_build_wrap.ARTIFACT_FAILURE_SUMMARY
                 ]
                 self.assertEqual(
                     report_path,
@@ -4567,7 +4668,9 @@ class CollectTimeoutMetadataTest(MainBuildTestBase):
                 summary_file = tmp_path / "failure_summary.txt"
                 summary_file.write_text("failure text")
                 mock_tui = mock.Mock(
-                    artifacts={"failure_summary": summary_file}
+                    artifacts={
+                        top_build_wrap.ARTIFACT_FAILURE_SUMMARY: summary_file
+                    }
                 )
                 with mock.patch.object(
                     top_build_wrap.WrapContext,
@@ -4578,6 +4681,39 @@ class CollectTimeoutMetadataTest(MainBuildTestBase):
                     out_path = tmp_path / "output_metadata.json"
                     invocation.write_metadata_json(out_path)
                     mock_ingest.assert_called_once_with(out_path)
+
+    def test_write_metadata_json_ignores_empty_failure_summary(self) -> None:
+        """Verifies empty failure_summary.txt is omitted from metadata and skips fint ingestion."""
+        context = self.create_context()
+        context.config.fint_context_path = pathlib.Path("/path/to/context.pb")
+        context.config.summarize_failures = True
+        with self.mock_invocation_context():
+            invocation = main_build.BuildInvocation(context)
+            with (
+                mock.patch.object(
+                    invocation, "_run_fint_ingest_metadata", autospec=True
+                ) as mock_ingest,
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                tmp_path = pathlib.Path(tmpdir)
+                summary_file = tmp_path / "failure_summary.txt"
+                summary_file.write_text("", encoding="utf-8")
+                mock_tui = mock.Mock(
+                    artifacts={
+                        top_build_wrap.ARTIFACT_FAILURE_SUMMARY: summary_file
+                    }
+                )
+                with mock.patch.object(
+                    top_build_wrap.WrapContext,
+                    "tui",
+                    new_callable=mock.PropertyMock,
+                    return_value=mock_tui,
+                ):
+                    out_path = tmp_path / "output_metadata.json"
+                    invocation.write_metadata_json(out_path)
+                    data = json.loads(out_path.read_text(encoding="utf-8"))
+                    self.assertNotIn("failure_summary", data)
+                    mock_ingest.assert_not_called()
 
     def test_run_fint_ingest_metadata(self) -> None:
         """Verifies _run_fint_ingest_metadata invokes fint_build.py with expected arguments."""

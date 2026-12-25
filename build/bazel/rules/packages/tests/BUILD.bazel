@@ -4,11 +4,11 @@
 
 """Tests for the platform Bazel package and device test rules."""
 
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@fuchsia_build_info//:args.bzl", "target_cpu")
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
 load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
-load("@fuchsia_rules_common//packages:resources.bzl", "resource")
 load("@rules_cc//cc:defs.bzl", "cc_import")
 load("@rules_license//rules:license.bzl", "license")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
@@ -41,6 +41,12 @@ load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_file
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/packages:prebuilt_package.bzl", "prebuilt_package")
+load(
+    "//build/bazel/rules/packages:resources.bzl",
+    "fuchsia_package_resource_group",
+    "resource",
+    "resource_group",
+)
 load("//build/bazel/rules/rust:defs.bzl", "rustc_binary", "rustc_dylib", "rustc_library", "rustc_test")
 load(
     "//build/bazel/rules/testing:defs.bzl",
@@ -60,6 +66,7 @@ load(
 )
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 load("//build/bazel/rules/testing:prebuilt_test_package.bzl", "prebuilt_test_package")
+load("//build/json:validate_json.bzl", "validate_json5")
 load("//build/testing/environments:device_types.bzl", "device_types")
 load(
     ":disable_instrumentation_test.bzl",
@@ -81,6 +88,13 @@ load(
     "expect_elf_failure_inputs_test",
     "expect_package_validation_failure",
     "package_validations_test",
+)
+load(
+    ":resource_validation_tests.bzl",
+    "fake_validation_target",
+    "package_resource_validation_isolation_test",
+    "resource_license_isolation_test",
+    "resource_validations_test",
 )
 load(
     ":rules.bzl",
@@ -829,6 +843,10 @@ filegroup(
         ":example_unittest_package_default_name",
         ":example_unittest_package_with_packaged_binary_resource",
         ":example_unknown_restricted_feature_failure_test",
+        ":example_validated_resource_bootfs_package",
+        ":example_validated_resource_component_package",
+        ":example_validated_resource_unittest_package",
+        ":example_validated_resources_package",
         ":example_zxtest_unittest_package",
         ":gn_visibility_pattern_matches_test",
         ":mixed_instrumentation_package_asan_test",
@@ -2869,4 +2887,429 @@ verify_fx_test_package_deps(
     testonly = True,
     package_deps = [],
     test = ":example_self_dep_test",
+)
+
+# Tests for `validations` support on `resource()`, `resource_group()`, and
+# `fuchsia_package_resource_group()`.
+write_file(
+    name = "example_resource_validation_schema",
+    testonly = True,
+    out = "example_resource_validation.schema.json",
+    content = [
+        "{",
+        '  "type": "object",',
+        '  "properties": { "name": { "type": "string" } },',
+        '  "required": ["name"],',
+        '  "additionalProperties": false',
+        "}",
+    ],
+)
+
+write_file(
+    name = "example_resource_validation_valid_json5",
+    testonly = True,
+    out = "example_resource_validation_valid.json5",
+    content = [
+        "{",
+        "  // Valid JSON5 fixture for `resource(validations = ...)` tests.",
+        '  name: "ok",',
+        "}",
+    ],
+)
+
+write_file(
+    name = "example_resource_validation_invalid_json5",
+    testonly = True,
+    out = "example_resource_validation_invalid.json5",
+    content = [
+        "{",
+        "  // Missing required `name` field; violates schema.",
+        "  wrong_key: 123,",
+        "}",
+    ],
+    tags = ["manual"],
+)
+
+validate_json5(
+    name = "example_resource_valid_json5_validation",
+    testonly = True,
+    data = ":example_resource_validation_valid_json5",
+    schema = ":example_resource_validation_schema",
+)
+
+fake_validation_target(
+    name = "example_resource_default_validation",
+    testonly = True,
+    emit_leaked_resource = True,
+    mode = "default_output",
+)
+
+fake_validation_target(
+    name = "example_resource_group_validation",
+    testonly = True,
+    mode = "validation_group",
+)
+
+fake_validation_target(
+    name = "example_resource_both_validation",
+    testonly = True,
+    mode = "both",
+)
+
+resource(
+    name = "example_resource_without_validations",
+    testonly = True,
+    src = "example_license.txt",
+    dest = "data/unvalidated.txt",
+)
+
+resource(
+    name = "example_resource_with_validations",
+    testonly = True,
+    src = ":example_resource_validation_valid_json5",
+    dest = "config/validated.json5",
+    validations = [
+        ":example_resource_both_validation",
+        ":example_resource_default_validation",
+        ":example_resource_group_validation",
+        ":example_resource_valid_json5_validation",
+    ],
+)
+
+resource(
+    name = "example_resource_sources_with_select_validations",
+    testonly = True,
+    outputs = ["config/{{source_file_part}}"],
+    sources = [":example_resource_validation_valid_json5"],
+    validations = select({
+        "//conditions:default": [":example_resource_default_validation"],
+    }),
+)
+
+resource_group(
+    name = "example_resource_group_files_with_validations",
+    testonly = True,
+    files = [
+        {
+            "source": "example_license.txt",
+            "dest": "data/group_files/example_license.txt",
+        },
+    ],
+    validations = [
+        ":example_resource_default_validation",
+        ":example_resource_group_validation",
+    ],
+)
+
+fuchsia_package_resource_group(
+    name = "example_fuchsia_package_resource_group_with_validations",
+    testonly = True,
+    srcs = ["example_license.txt"],
+    basename_only = True,
+    dest = "data/group_srcs",
+    validations = [":example_resource_group_validation"],
+)
+
+# License-collection isolation fixtures and tests: verify that
+# `collect_licenses_aspect` ignores `validations` on resources (neither
+# propagating unlicensed external inputs nor validation-only licenses into a
+# resource or package).
+license(
+    name = "example_validation_only_license",
+    package_name = "Validation Only License",
+    license_kinds = ["@rules_license//licenses/spdx:BSD-3-Clause"],
+    license_text = "example_license.txt",
+    visibility = ["//visibility:private"],
+)
+
+fake_validation_target(
+    name = "example_validation_with_unlicensed_input",
+    testonly = True,
+    non_exec_input = "@bazel_skylib//:LICENSE",
+    package_metadata = [],
+)
+
+fake_validation_target(
+    name = "example_validation_with_extra_license",
+    testonly = True,
+    package_metadata = [":example_validation_only_license"],
+)
+
+resource(
+    name = "example_resource_with_unlicensed_validation",
+    testonly = True,
+    src = "example_license.txt",
+    dest = "data/license_isolated.txt",
+    validations = [
+        ":example_validation_with_extra_license",
+        ":example_validation_with_unlicensed_input",
+    ],
+)
+
+resource_group(
+    name = "example_resource_group_with_unlicensed_validation",
+    testonly = True,
+    files = [
+        {
+            "source": "example_license.txt",
+            "dest": "data/group_license_isolated.txt",
+        },
+    ],
+    validations = [
+        ":example_validation_with_extra_license",
+        ":example_validation_with_unlicensed_input",
+    ],
+)
+
+fx_package(
+    name = "example_package_with_unlicensed_validation",
+    testonly = True,
+    resources = [
+        ":example_resource_group_with_unlicensed_validation",
+        ":example_resource_with_unlicensed_validation",
+    ],
+)
+
+resource_license_isolation_test(
+    name = "verify_validation_fixture_triggers_unlicensed_target_control",
+    expect_unlicensed_targets = True,
+    target_under_test = ":example_validation_with_unlicensed_input",
+)
+
+resource_license_isolation_test(
+    name = "verify_validation_fixture_carries_extra_license_control",
+    expected_license_package_names = ["Validation Only License"],
+    target_under_test = ":example_validation_with_extra_license",
+)
+
+resource_license_isolation_test(
+    name = "verify_resource_ignores_validations_for_licenses",
+    expect_unlicensed_targets = False,
+    forbidden_license_package_names = ["Validation Only License"],
+    target_under_test = ":example_resource_with_unlicensed_validation",
+)
+
+resource_license_isolation_test(
+    name = "verify_resource_group_ignores_validations_for_licenses",
+    expect_unlicensed_targets = False,
+    forbidden_license_package_names = ["Validation Only License"],
+    target_under_test = ":example_resource_group_with_unlicensed_validation",
+)
+
+resource_license_isolation_test(
+    name = "verify_package_ignores_resource_validations_for_licenses",
+    expect_unlicensed_targets = False,
+    forbidden_license_package_names = ["Validation Only License"],
+    target_under_test = ":example_package_with_unlicensed_validation",
+)
+
+fx_package(
+    name = "example_validated_resources_package",
+    testonly = True,
+    resources = [
+        ":example_fuchsia_package_resource_group_with_validations",
+        ":example_resource_group_files_with_validations",
+        ":example_resource_with_validations",
+    ],
+)
+
+fx_component(
+    name = "example_validated_resource_component",
+    testonly = True,
+    compiled_manifest = ":example_helper_manifest",
+    deps = [":example_resource_with_validations"],
+)
+
+fx_package(
+    name = "example_validated_resource_component_package",
+    testonly = True,
+    components = [":example_validated_resource_component"],
+)
+
+fx_unittest_package(
+    name = "example_validated_resource_unittest_package",
+    resources = [":example_resource_with_validations"],
+    tags = ["manual"],
+    unit_tests = [":example_test_bin"],
+)
+
+fx_bootfs_files_package(
+    name = "example_validated_resource_bootfs_package",
+    testonly = True,
+    resources = [":example_resource_with_validations"],
+)
+
+resource_validations_test(
+    name = "verify_resource_without_validations",
+    expected_resource_dests = ["data/unvalidated.txt"],
+    expected_validation_basenames = [],
+    target_under_test = ":example_resource_without_validations",
+)
+
+resource_validations_test(
+    name = "verify_resource_with_validations",
+    expected_resource_dests = ["config/validated.json5"],
+    expected_validation_basenames = [
+        "example_resource_both_validation.default.stamp",
+        "example_resource_both_validation.validation.stamp",
+        "example_resource_default_validation.default.stamp",
+        "example_resource_group_validation.validation.stamp",
+        "example_resource_valid_json5_validation.json5_validated",
+    ],
+    target_under_test = ":example_resource_with_validations",
+)
+
+resource_validations_test(
+    name = "verify_resource_sources_with_select_validations",
+    expected_resource_dests = ["config/example_resource_validation_valid.json5"],
+    expected_validation_basenames = [
+        "example_resource_default_validation.default.stamp",
+    ],
+    target_under_test = ":example_resource_sources_with_select_validations",
+)
+
+resource_validations_test(
+    name = "verify_resource_group_files_with_validations",
+    expected_resource_dests = ["data/group_files/example_license.txt"],
+    expected_validation_basenames = [
+        "example_resource_default_validation.default.stamp",
+        "example_resource_group_validation.validation.stamp",
+    ],
+    target_under_test = ":example_resource_group_files_with_validations",
+)
+
+resource_validations_test(
+    name = "verify_fuchsia_package_resource_group_with_validations",
+    expected_resource_dests = ["data/group_srcs/example_license.txt"],
+    expected_validation_basenames = [
+        "example_resource_group_validation.validation.stamp",
+    ],
+    target_under_test = ":example_fuchsia_package_resource_group_with_validations",
+)
+
+package_resource_validation_isolation_test(
+    name = "verify_validated_resources_package_isolation",
+    expected_dests = [
+        "config/validated.json5",
+        "data/group_files/example_license.txt",
+        "data/group_srcs/example_license.txt",
+    ],
+    forbidden_dests = ["data/leaked_from_validation.txt"],
+    forbidden_packaged_basenames = [
+        "example_resource_both_validation.default.stamp",
+        "example_resource_both_validation.validation.stamp",
+        "example_resource_default_validation.default.stamp",
+        "example_resource_default_validation.leaked.txt",
+        "example_resource_group_validation.validation.stamp",
+        "example_resource_valid_json5_validation.json5_validated",
+    ],
+    target_under_test = ":example_validated_resources_package",
+)
+
+package_resource_validation_isolation_test(
+    name = "verify_validated_resource_component_package_isolation",
+    expected_dests = [
+        "config/validated.json5",
+        "meta/example_helper.cm",
+    ],
+    forbidden_dests = ["data/leaked_from_validation.txt"],
+    forbidden_packaged_basenames = [
+        "example_resource_default_validation.default.stamp",
+        "example_resource_default_validation.leaked.txt",
+        "example_resource_valid_json5_validation.json5_validated",
+    ],
+    target_under_test = ":example_validated_resource_component_package",
+)
+
+# Negative validation-failure fixtures (manual): building any of these targets
+# directly must fail at execution time because of the attached resource
+# validation.
+validate_json5(
+    name = "example_resource_invalid_json5_validation",
+    testonly = True,
+    data = ":example_resource_validation_invalid_json5",
+    schema = ":example_resource_validation_schema",
+    tags = ["manual"],
+)
+
+fake_validation_target(
+    name = "example_resource_failing_validation_group",
+    testonly = True,
+    failure_message = "expected validation_group failure",
+    mode = "validation_group",
+    should_fail = True,
+    tags = ["manual"],
+)
+
+resource(
+    name = "example_resource_with_invalid_json5",
+    testonly = True,
+    src = ":example_resource_validation_invalid_json5",
+    dest = "config/invalid.json5",
+    tags = ["manual"],
+    validations = [":example_resource_invalid_json5_validation"],
+)
+
+resource(
+    name = "example_resource_with_failing_validation_group",
+    testonly = True,
+    src = "example_license.txt",
+    dest = "data/failing_validation_group.txt",
+    tags = ["manual"],
+    validations = [":example_resource_failing_validation_group"],
+)
+
+fx_package(
+    name = "example_package_with_invalid_json5_resource",
+    testonly = True,
+    resources = [":example_resource_with_invalid_json5"],
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "example_package_with_failing_validation_group_resource",
+    testonly = True,
+    resources = [":example_resource_with_failing_validation_group"],
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "example_unittest_package_with_invalid_json5_resource",
+    resources = [":example_resource_with_invalid_json5"],
+    tags = ["manual"],
+    unit_tests = [":example_test_bin"],
+)
+
+fx_component(
+    name = "example_component_with_invalid_json5_resource",
+    testonly = True,
+    compiled_manifest = ":example_helper_manifest",
+    tags = ["manual"],
+    deps = [":example_resource_with_invalid_json5"],
+)
+
+fx_package(
+    name = "example_component_package_with_invalid_json5_resource",
+    testonly = True,
+    components = [":example_component_with_invalid_json5_resource"],
+    tags = ["manual"],
+)
+
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":verify_fuchsia_package_resource_group_with_validations",
+        ":verify_package_ignores_resource_validations_for_licenses",
+        ":verify_resource_group_files_with_validations",
+        ":verify_resource_group_ignores_validations_for_licenses",
+        ":verify_resource_ignores_validations_for_licenses",
+        ":verify_resource_sources_with_select_validations",
+        ":verify_resource_with_validations",
+        ":verify_resource_without_validations",
+        ":verify_validated_resource_component_package_isolation",
+        ":verify_validated_resources_package_isolation",
+        ":verify_validation_fixture_carries_extra_license_control",
+        ":verify_validation_fixture_triggers_unlicensed_target_control",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
 )

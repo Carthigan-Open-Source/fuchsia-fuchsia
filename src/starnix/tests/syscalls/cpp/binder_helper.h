@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -144,19 +145,41 @@ inline BinderReadResult WriteRead(const fbl::unique_fd& binder, const void* writ
   return WriteRead(binder.get(), write_buffer, write_size);
 }
 
-// Reads from `binder_fd` until `command` or a transaction failure has been returned, returning all
-// accumulated commands starting with `result`.
+// Reads from `binder_fd` until any command in `commands` or a transaction failure has been
+// returned, returning all accumulated commands starting with `result`.
 BinderReadResult ReadUntil(int binder_fd, BinderReadResult result,
-                           binder_driver_return_protocol command);
+                           std::initializer_list<binder_driver_return_protocol> commands);
 inline BinderReadResult ReadUntil(const fbl::unique_fd& binder, BinderReadResult result,
-                                  binder_driver_return_protocol command) {
-  return ReadUntil(binder.get(), std::move(result), command);
+                                  std::initializer_list<binder_driver_return_protocol> commands) {
+  return ReadUntil(binder.get(), std::move(result), commands);
 }
 
-BinderReadResult ReadUntil(int binder_fd, binder_driver_return_protocol command);
+inline BinderReadResult ReadUntil(int binder_fd,
+                                  std::initializer_list<binder_driver_return_protocol> commands) {
+  return ReadUntil(binder_fd, BinderReadResult(), commands);
+}
+inline BinderReadResult ReadUntil(const fbl::unique_fd& binder,
+                                  std::initializer_list<binder_driver_return_protocol> commands) {
+  return ReadUntil(binder.get(), commands);
+}
+
+// Reads from `binder_fd` until `command` or a transaction failure has been returned, returning all
+// accumulated commands starting with `result`.
+inline BinderReadResult ReadUntil(int binder_fd, BinderReadResult result,
+                                  binder_driver_return_protocol command) {
+  return ReadUntil(binder_fd, std::move(result), {command});
+}
+inline BinderReadResult ReadUntil(const fbl::unique_fd& binder, BinderReadResult result,
+                                  binder_driver_return_protocol command) {
+  return ReadUntil(binder.get(), std::move(result), {command});
+}
+
+inline BinderReadResult ReadUntil(int binder_fd, binder_driver_return_protocol command) {
+  return ReadUntil(binder_fd, {command});
+}
 inline BinderReadResult ReadUntil(const fbl::unique_fd& binder,
                                   binder_driver_return_protocol command) {
-  return ReadUntil(binder.get(), command);
+  return ReadUntil(binder.get(), {command});
 }
 
 // Frees a received binder transaction buffer via `BC_FREE_BUFFER`.

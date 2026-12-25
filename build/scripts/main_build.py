@@ -132,7 +132,9 @@ _ENV_FX_BUILD_LOGDIR = "FX_BUILD_LOGDIR"
 # LINT.ThenChange(//build/bazel/wrapper.bazel.sh:fx_build_logdir)
 NINJA_LOGS_DIR = "ninja_logs"
 NINJA_ACTION_METRICS_JSON = "ninja_action_metrics.json"
+NINJA_DIRTY_SOURCES_LOG = "ninja_dirty_sources.log"
 NINJA_ERRORS_JSON = "ninja_errors.json"
+INVOCATION_ID_FILE = "invocation_id"
 TIMEOUT_LOGS_DIR = pathlib.Path("timeout_logs")
 BUILD_TIMEOUT_SCRIPT = pathlib.Path("build/scripts/build_timeout.py")
 FINT_BUILD_PY_RELATIVE_PATH = pathlib.Path(
@@ -1490,20 +1492,25 @@ class BuildInvocation(object):
             metadata["timeout"] = timeout_metadata.to_dict()
 
         if self.wrap_context.tui:
-            unsuccessful_actions_path = self.wrap_context.tui.artifacts.get(
-                "unsuccessful_actions"
-            )
-            if unsuccessful_actions_path and unsuccessful_actions_path.exists():
-                metadata["unsuccessful_actions"] = str(
-                    unsuccessful_actions_path.resolve()
+            for artifact_key, metadata_key in (
+                (
+                    top_build_wrap.ARTIFACT_UNSUCCESSFUL_ACTIONS,
+                    "unsuccessful_actions",
+                ),
+                (
+                    top_build_wrap.ARTIFACT_FAILURE_SUMMARY,
+                    "failure_summary",
+                ),
+            ):
+                artifact_path = self.wrap_context.tui.artifacts.get(
+                    artifact_key
                 )
-            failure_summary_path = self.wrap_context.tui.artifacts.get(
-                "failure_summary"
-            )
-            if failure_summary_path and failure_summary_path.exists():
-                metadata["failure_summary"] = str(
-                    failure_summary_path.resolve()
-                )
+                if (
+                    artifact_path
+                    and artifact_path.is_file()
+                    and artifact_path.stat().st_size > 0
+                ):
+                    metadata[metadata_key] = str(artifact_path.resolve())
         try:
             mkdir(output_path.parent)
             output_path.write_text(json.dumps(metadata, indent=2) + "\n")
@@ -1520,7 +1527,7 @@ class BuildInvocation(object):
         has_timeout = bool(
             timeout_metadata and timeout_metadata.active_processes
         )
-        has_failure_summary = bool("failure_summary" in metadata)
+        has_failure_summary = "failure_summary" in metadata
         if has_timeout or has_failure_summary:
             self._run_fint_ingest_metadata(output_path)
 
@@ -1562,6 +1569,15 @@ class BuildInvocation(object):
                 file=sys.stderr,
             )
 
+    def generate_failure_summary(self) -> pathlib.Path | None:
+        """Renders failure_summary.txt from unsuccessful_actions.json if enabled."""
+        if (
+            self.context.config.dry_run
+            or not self.context.config.summarize_failures
+        ):
+            return None
+        return self.wrap_context.render_failure_summary()
+
     @functools.cached_property
     def build_uuid(self) -> str:
         """Generates a unique ID for this build or inherits an existing outer UUID."""
@@ -1587,7 +1603,7 @@ class BuildInvocation(object):
                 self.context.env[_ENV_FX_BUILD_LOGDIR]
             ).resolve()
         else:
-            logs_root = self.context.out_dir / "_build_logs"
+            logs_root = self.context.out_dir / top_build_wrap.BUILD_LOGS_DIR
             build_dir_name = self.context.build_dir.name
             log_dir_base = logs_root / build_dir_name
             if self._create_log_dir:
@@ -1602,7 +1618,7 @@ class BuildInvocation(object):
             mkdir(log_dir)
 
             # Record the invocation Id
-            write_text(log_dir / "invocation_id", self.build_uuid + "\n")
+            write_text(log_dir / INVOCATION_ID_FILE, self.build_uuid + "\n")
         return log_dir
 
     # LINT.ThenChange(//tools/devshell/lib/vars.sh:build_log_dir_structure)
@@ -1640,6 +1656,11 @@ class BuildInvocation(object):
         return build_env
 
     @property
+    def ninja_log_dir(self) -> pathlib.Path:
+        """The directory where Ninja-specific logs and metrics are recorded."""
+        return self.log_dir / NINJA_LOGS_DIR
+
+    @property
     def ninja_errors_path(self) -> pathlib.Path:
         """The path where Ninja-specific structured action failures are recorded."""
         return self.log_dir / NINJA_ERRORS_JSON
@@ -1647,7 +1668,12 @@ class BuildInvocation(object):
     @property
     def ninja_action_metrics_path(self) -> pathlib.Path:
         """The path where Ninja action metrics are recorded."""
-        return self.log_dir / NINJA_LOGS_DIR / NINJA_ACTION_METRICS_JSON
+        return self.ninja_log_dir / NINJA_ACTION_METRICS_JSON
+
+    @property
+    def ninja_dirty_sources_path(self) -> pathlib.Path:
+        """The path where Ninja records inputs that triggered build actions."""
+        return self.ninja_log_dir / NINJA_DIRTY_SOURCES_LOG
 
     @property
     def timeout_log_dir(self) -> pathlib.Path:
@@ -1663,11 +1689,10 @@ class BuildInvocation(object):
             args_gn = context.args_gn
             if exists(args_gn):
                 pre_build_uploads.append(args_gn)
-            ninja_log_dir = self.log_dir / "ninja_logs"
             post_build_uploads.extend(
                 [
-                    ninja_log_dir / "ninja_action_metrics.json",
-                    ninja_log_dir / "ninja_dirty_sources.log",
+                    self.ninja_action_metrics_path,
+                    self.ninja_dirty_sources_path,
                     context.ninja_edge_weights_csv,
                     context.ninja_build_trace_path,
                 ]
@@ -1820,11 +1845,10 @@ class BuildInvocation(object):
         build_command: list[str],
     ) -> list[str]:
         """Return new build command with Ninja-specific flags injected in the right place."""
-        ninja_log_dir = self.log_dir / "ninja_logs"
-        mkdir(ninja_log_dir)
+        mkdir(self.ninja_log_dir)
 
         # Record the set of inputs that triggered build actions.
-        dirty_sources = ninja_log_dir / "ninja_dirty_sources.log"
+        dirty_sources = self.ninja_dirty_sources_path
         # Record action count metrics.
         action_metrics = self.ninja_action_metrics_path
         # Record structured action failures
@@ -1946,6 +1970,8 @@ class BuildCommandExecution(object):
                 f"Build command execution completed with status {return_code}",
                 config.verbose,
             )
+            if self.is_build and return_code != 0:
+                self.invocation.generate_failure_summary()
 
         if self.is_build and return_code == 0:
             pruned_count = debug_symbols.prune_unreferenced_build_id_files(

@@ -1201,61 +1201,27 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
                     "expected_error": ffx_errors.FfxTimeoutError,
                 },
             ),
+            (
+                {
+                    "label": "device_not_connected_error",
+                    "error": errors.DeviceNotConnectedError("not connected"),
+                    "expected_error": errors.DeviceNotConnectedError,
+                },
+            ),
         ],
         name_func=_custom_test_name_func,
     )
     def test_wait_for_fuchsia_mode_ffx_errors_propagate(
         self, parameterized_dict: dict[str, Any]
     ) -> None:
-        """Test case for Fastboot.wait_for_fuchsia_mode() propagating
-        FfxCommandError and FfxTimeoutError unchanged when timeout is set."""
+        """Test case for Fastboot.wait_for_fuchsia_mode() propagating FFX
+        errors unchanged."""
         self.ffx_obj.wait_for_rcs_connection.side_effect = parameterized_dict[
             "error"
         ]
 
         with self.assertRaises(parameterized_dict["expected_error"]):
             self.fastboot_obj.wait_for_fuchsia_mode(timeout=30)
-
-    @parameterized.expand(
-        [
-            (
-                {
-                    "label": "with_timeout",
-                    "timeout": 30,
-                    "expected_error": errors.HoneydewTimeoutError,
-                },
-            ),
-            (
-                {
-                    "label": "without_timeout",
-                    "timeout": None,
-                    "expected_error": errors.DeviceNotConnectedError,
-                },
-            ),
-            (
-                {
-                    "label": "positive_infinity_timeout",
-                    "timeout": float("inf"),
-                    "expected_error": errors.DeviceNotConnectedError,
-                },
-            ),
-        ],
-        name_func=_custom_test_name_func,
-    )
-    def test_wait_for_fuchsia_mode_not_connected(
-        self, parameterized_dict: dict[str, Any]
-    ) -> None:
-        """Test case for Fastboot.wait_for_fuchsia_mode() when the device does
-        not connect: an expired timeout is reported as HoneydewTimeoutError,
-        and other errors propagate unchanged."""
-        self.ffx_obj.wait_for_rcs_connection.side_effect = (
-            errors.DeviceNotConnectedError("not connected")
-        )
-
-        with self.assertRaises(parameterized_dict["expected_error"]):
-            self.fastboot_obj.wait_for_fuchsia_mode(
-                timeout=parameterized_dict["timeout"]
-            )
 
     def test_wait_for_fuchsia_mode_non_positive_timeout_fails_fast(
         self,

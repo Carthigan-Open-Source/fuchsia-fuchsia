@@ -18,6 +18,7 @@ from honeydew.transports.ffx import ffx as ffx_interface
 from honeydew.transports.ffx import ffx_impl, ffx_with_monitor
 from honeydew.transports.ffx.types import MonitorTargetInfo
 from honeydew.typing import custom_types
+from honeydew.utils import deadline as deadline_utils
 from honeydew.utils import host_shell
 from parameterized import parameterized
 
@@ -161,7 +162,7 @@ class FfxWithMonitorTests(unittest.TestCase):
             self.ffx_monitor_obj, timeout=None
         )
 
-    @mock.patch.object(ffx_with_monitor, "time", autospec=True)
+    @mock.patch.object(deadline_utils, "time", autospec=True)
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
         "wait_for_rcs_connection",
@@ -180,7 +181,7 @@ class FfxWithMonitorTests(unittest.TestCase):
         mock_time: mock.Mock,
     ) -> None:
         """Verify check_connection() subtracts monitor check time before waiting for RCS."""
-        mock_time.monotonic.side_effect = (50.0, 53.0)
+        mock_time.monotonic.side_effect = (50.0, 50.0, 53.0)
         self.ffx_monitor_obj.check_connection(timeout=20.0)
         mock_check_running_monitor.assert_called_once_with(
             self.ffx_monitor_obj, timeout=20.0
@@ -195,7 +196,7 @@ class FfxWithMonitorTests(unittest.TestCase):
             ("monitor_returned_false_on_timeout", False),
         ]
     )
-    @mock.patch.object(ffx_with_monitor, "time", autospec=True)
+    @mock.patch.object(deadline_utils, "time", autospec=True)
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
         "wait_for_rcs_connection",
@@ -214,14 +215,17 @@ class FfxWithMonitorTests(unittest.TestCase):
         mock_wait_for_rcs_connection: mock.Mock,
         mock_time: mock.Mock,
     ) -> None:
-        """Verify check_connection() raises FfxTimeoutError when monitor check exhausts budget."""
+        """Verify check_connection() raises FfxConnectionError when monitor check exhausts budget."""
         mock_check_running_monitor.return_value = monitor_running
-        mock_time.monotonic.side_effect = (50.0, 70.0)
+        mock_time.monotonic.side_effect = (50.0, 50.0, 70.0)
         with self.assertRaisesRegex(
-            ffx_errors.FfxTimeoutError,
+            ffx_errors.FfxConnectionError,
             rf"20\.0s.*{_TARGET_NAME}",
-        ):
+        ) as cm:
             self.ffx_monitor_obj.check_connection(timeout=20.0)
+        self.assertNotIsInstance(
+            cm.exception, ffx_errors.FfxMonitorNotRunningError
+        )
         mock_check_running_monitor.assert_called_once_with(
             self.ffx_monitor_obj, timeout=20.0
         )
@@ -369,16 +373,90 @@ class FfxWithMonitorTests(unittest.TestCase):
         return_value=MonitorTargetInfo(),
         autospec=True,
     )
+    @mock.patch.object(deadline_utils, "time", autospec=True)
     @mock.patch.object(ffx_with_monitor, "time", autospec=True)
     def test_wait_for_rcs_connection_with_timeout_raises(
-        self, mock_time: mock.Mock, mock_get_target_status: mock.Mock
+        self,
+        mock_time: mock.Mock,
+        mock_deadline_time: mock.Mock,
+        mock_get_target_status: mock.Mock,
     ) -> None:
         """Test case for wait_for_rcs_connection() giving up once the timeout
         expires while the target is not connected."""
-        mock_time.monotonic.side_effect = [0.0, 0.0, 5.0, 5.0, 10.0]
-        with self.assertRaises(errors.DeviceNotConnectedError):
+        now = 0.0
+
+        def _sleep(secs: float) -> None:
+            nonlocal now
+            now += secs
+
+        mock_deadline_time.monotonic.side_effect = lambda: now
+        mock_time.sleep.side_effect = _sleep
+        with self.assertRaisesRegex(
+            ffx_errors.FfxTimeoutError,
+            f"{_TARGET_NAME} did not connect to host within 1 seconds",
+        ):
+            self.ffx_monitor_obj.wait_for_rcs_connection(timeout=1)
+        # Polls at 0s and 0.5s, each bounded by the time left.
+        self.assertEqual(
+            [
+                c.kwargs["timeout"]
+                for c in mock_get_target_status.call_args_list
+            ],
+            [1.0, 0.5],
+        )
+
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor,
+        "_get_target_status_from_monitor",
+        side_effect=ffx_errors.FfxTimeoutError("monitor status timed out"),
+        autospec=True,
+    )
+    def test_wait_for_rcs_connection_poll_timeout_raises_timeout(
+        self, mock_get_target_status: mock.Mock
+    ) -> None:
+        """Verify a monitor poll that uses up the timeout raises
+        FfxTimeoutError naming the wait, chained to the poll's error."""
+        with self.assertRaisesRegex(
+            ffx_errors.FfxTimeoutError,
+            f"{_TARGET_NAME} did not connect to host within 10 seconds",
+        ) as cm:
             self.ffx_monitor_obj.wait_for_rcs_connection(timeout=10)
-        self.assertEqual(mock_get_target_status.call_count, 2)
+        self.assertIsInstance(
+            cm.exception.__cause__, ffx_errors.FfxTimeoutError
+        )
+        mock_get_target_status.assert_called_once()
+
+    @parameterized.expand(
+        [
+            ("zero", 0),
+            ("negative", -1.0),
+            ("nan", float("nan")),
+        ]
+    )
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor,
+        "_get_target_status_from_monitor",
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "wait_for_rcs_disconnection",
+        autospec=True,
+    )
+    def test_wait_for_rcs_invalid_timeout_raises_value_error(
+        self,
+        _: str,
+        timeout: float,
+        mock_ffx_impl_wait_for_rcs_disconnection: mock.Mock,
+        mock_get_target_status: mock.Mock,
+    ) -> None:
+        """Verify wait_for_rcs_(dis)connection() reject timeout <= 0 or NaN."""
+        with self.assertRaises(ValueError):
+            self.ffx_monitor_obj.wait_for_rcs_connection(timeout=timeout)
+        with self.assertRaises(ValueError):
+            self.ffx_monitor_obj.wait_for_rcs_disconnection(timeout=timeout)
+        mock_get_target_status.assert_not_called()
+        mock_ffx_impl_wait_for_rcs_disconnection.assert_not_called()
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
@@ -386,12 +464,16 @@ class FfxWithMonitorTests(unittest.TestCase):
         return_value=MonitorTargetInfo(**_FFX_TARGET_INFO),
         autospec=True,
     )
+    @mock.patch.object(deadline_utils, "time", autospec=True)
     @mock.patch.object(ffx_with_monitor, "time", autospec=True)
     def test_wait_for_rcs_connection_passes_remaining_timeout(
-        self, mock_time: mock.Mock, mock_get_target_status: mock.Mock
+        self,
+        mock_time: mock.Mock,
+        mock_deadline_time: mock.Mock,
+        mock_get_target_status: mock.Mock,
     ) -> None:
         """Verifies wait_for_rcs_connection passes remaining timeout."""
-        mock_time.monotonic.side_effect = [0.0, 2.5]
+        mock_deadline_time.monotonic.side_effect = [0.0, 2.5]
         self.ffx_monitor_obj.wait_for_rcs_connection(timeout=10.0)
         mock_get_target_status.assert_called_once_with(
             self.ffx_monitor_obj, timeout=7.5
@@ -407,37 +489,25 @@ class FfxWithMonitorTests(unittest.TestCase):
         ],
         autospec=True,
     )
+    @mock.patch.object(deadline_utils, "time", autospec=True)
     @mock.patch.object(ffx_with_monitor, "time", autospec=True)
     def test_wait_for_rcs_connection_caps_sleep_to_remaining(
-        self, mock_time: mock.Mock, mock_get_target_status: mock.Mock
+        self,
+        mock_time: mock.Mock,
+        mock_deadline_time: mock.Mock,
+        mock_get_target_status: mock.Mock,
     ) -> None:
         """Verifies wait_for_rcs_connection caps sleep to remaining time."""
-        mock_time.monotonic.side_effect = [0.0, 0.0, 9.75, 9.75]
+        mock_deadline_time.monotonic.side_effect = [0.0, 0.0, 9.75, 9.75]
         self.ffx_monitor_obj.wait_for_rcs_connection(timeout=10.0)
         mock_time.sleep.assert_called_once_with(0.25)
-        self.assertEqual(mock_get_target_status.call_count, 2)
         self.assertEqual(
-            mock_get_target_status.call_args_list[0].kwargs["timeout"], 10.0
+            [
+                c.kwargs["timeout"]
+                for c in mock_get_target_status.call_args_list
+            ],
+            [10.0, 0.25],
         )
-        self.assertEqual(
-            mock_get_target_status.call_args_list[1].kwargs["timeout"], 0.25
-        )
-
-    @mock.patch.object(
-        ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status_from_monitor",
-        autospec=True,
-    )
-    @mock.patch.object(ffx_with_monitor, "time", autospec=True)
-    def test_wait_for_rcs_connection_expired_before_poll(
-        self, mock_time: mock.Mock, mock_get_target_status: mock.Mock
-    ) -> None:
-        """Verifies immediate failure when deadline expires before polling."""
-        mock_time.monotonic.side_effect = [10.0, 10.0]
-        with self.assertRaises(errors.DeviceNotConnectedError):
-            self.ffx_monitor_obj.wait_for_rcs_connection(timeout=0.0)
-        mock_get_target_status.assert_not_called()
-        mock_time.sleep.assert_not_called()
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
@@ -445,32 +515,17 @@ class FfxWithMonitorTests(unittest.TestCase):
         return_value=MonitorTargetInfo(),
         autospec=True,
     )
+    @mock.patch.object(deadline_utils, "time", autospec=True)
     @mock.patch.object(ffx_with_monitor, "time", autospec=True)
     def test_wait_for_rcs_connection_expires_after_poll_no_sleep(
-        self, mock_time: mock.Mock, mock_get_target_status: mock.Mock
+        self,
+        mock_time: mock.Mock,
+        mock_deadline_time: mock.Mock,
+        mock_get_target_status: mock.Mock,
     ) -> None:
         """Verifies deadline expiry after poll raises without sleeping."""
-        mock_time.monotonic.side_effect = [0.0, 0.0, 10.0]
-        with self.assertRaises(errors.DeviceNotConnectedError):
-            self.ffx_monitor_obj.wait_for_rcs_connection(timeout=10.0)
-        mock_get_target_status.assert_called_once_with(
-            self.ffx_monitor_obj, timeout=10.0
-        )
-        mock_time.sleep.assert_not_called()
-
-    @mock.patch.object(
-        ffx_with_monitor.FFXWithMonitor,
-        "_get_target_status_from_monitor",
-        side_effect=ffx_errors.FfxTimeoutError("timed out"),
-        autospec=True,
-    )
-    @mock.patch.object(ffx_with_monitor, "time", autospec=True)
-    def test_wait_for_rcs_connection_expires_on_ffx_timeout(
-        self, mock_time: mock.Mock, mock_get_target_status: mock.Mock
-    ) -> None:
-        """Verifies FfxTimeoutError at deadline raises without sleeping."""
-        mock_time.monotonic.side_effect = [0.0, 0.0, 10.0]
-        with self.assertRaises(errors.DeviceNotConnectedError):
+        mock_deadline_time.monotonic.side_effect = [0.0, 0.0, 10.0]
+        with self.assertRaises(ffx_errors.FfxTimeoutError):
             self.ffx_monitor_obj.wait_for_rcs_connection(timeout=10.0)
         mock_get_target_status.assert_called_once_with(
             self.ffx_monitor_obj, timeout=10.0
@@ -523,23 +578,69 @@ class FfxWithMonitorTests(unittest.TestCase):
         "wait_for_rcs_disconnection",
         autospec=True,
     )
+    @mock.patch.object(deadline_utils, "time", autospec=True)
     @mock.patch.object(ffx_with_monitor, "time", autospec=True)
     def test_wait_for_rcs_disconnection_with_timeout(
         self,
         mock_time: mock.Mock,
+        mock_deadline_time: mock.Mock,
         mock_ffx_impl_wait_for_rcs_disconnection: mock.Mock,
         mock_get_target_status: mock.Mock,
     ) -> None:
         """Verify wait_for_rcs_disconnection(timeout=...) forwards timeout to
         FfxImpl and bounds the monitor polling by the remaining timeout."""
-        mock_time.monotonic.side_effect = [0.0, 2.0, 6.0, 10.0]
+        mock_deadline_time.monotonic.side_effect = [
+            0.0,  # Deadline created.
+            2.0,  # Monitor deadline created after FfxImpl's wait.
+            2.0,  # First poll.
+            6.0,  # Sleep after the first poll.
+            6.0,  # Second poll.
+            10.0,  # Time is up after the second poll.
+        ]
         with self.assertLogs(ffx_with_monitor._LOGGER, level="WARNING") as cm:
             self.ffx_monitor_obj.wait_for_rcs_disconnection(timeout=10.0)
         mock_ffx_impl_wait_for_rcs_disconnection.assert_called_once_with(
             self.ffx_monitor_obj, timeout=10.0
         )
-        self.assertEqual(mock_get_target_status.call_count, 2)
-        self.assertTrue(any("8.0 seconds" in msg for msg in cm.output))
+        # Each monitor poll only gets the time left.
+        self.assertEqual(
+            [
+                c.kwargs["timeout"]
+                for c in mock_get_target_status.call_args_list
+            ],
+            [8.0, 4.0],
+        )
+        mock_time.sleep.assert_called_once_with(
+            ffx_with_monitor._MONITOR_CONNECTION_POLL_INTERVAL_SECS
+        )
+        self.assertTrue(any("did not observe" in msg for msg in cm.output))
+
+    @mock.patch.object(
+        ffx_with_monitor.FFXWithMonitor,
+        "_get_target_status_from_monitor",
+        side_effect=ffx_errors.FfxTimeoutError("monitor status timed out"),
+        autospec=True,
+    )
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "wait_for_rcs_disconnection",
+        autospec=True,
+    )
+    @mock.patch.object(ffx_with_monitor, "time", autospec=True)
+    def test_wait_for_rcs_disconnection_monitor_poll_timeout_warns(
+        self,
+        mock_time: mock.Mock,
+        mock_ffx_impl_wait_for_rcs_disconnection: mock.Mock,
+        mock_get_target_status: mock.Mock,
+    ) -> None:
+        """Verify a monitor poll that times out after the target already
+        disconnected logs a warning instead of raising."""
+        with self.assertLogs(ffx_with_monitor._LOGGER, level="WARNING") as cm:
+            self.ffx_monitor_obj.wait_for_rcs_disconnection(timeout=10.0)
+        mock_ffx_impl_wait_for_rcs_disconnection.assert_called_once()
+        mock_get_target_status.assert_called_once()
+        mock_time.sleep.assert_not_called()
+        self.assertTrue(any("did not observe" in msg for msg in cm.output))
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,
@@ -605,21 +706,38 @@ class FfxWithMonitorTests(unittest.TestCase):
         "wait_for_rcs_disconnection",
         autospec=True,
     )
+    @mock.patch.object(deadline_utils, "time", autospec=True)
     @mock.patch.object(ffx_with_monitor, "time", autospec=True)
     def test_wait_for_rcs_disconnection_monitor_timeout(
         self,
         mock_time: mock.Mock,
+        mock_deadline_time: mock.Mock,
         mock_ffx_impl_wait_for_rcs_disconnection: mock.Mock,
         mock_get_target_status: mock.Mock,
     ) -> None:
         """Verify wait_for_rcs_disconnection() gives up waiting for the
         monitor once the timeout expires, without raising."""
         timeout = ffx_with_monitor._MONITOR_DISCONNECTION_TIMEOUT_SECS
-        mock_time.monotonic.side_effect = [0.0, timeout / 2, timeout]
+        now = 0.0
+
+        def _poll(*_: Any, **__: Any) -> MonitorTargetInfo:
+            nonlocal now
+            now += timeout / 2
+            return MonitorTargetInfo(**_FFX_TARGET_INFO)
+
+        mock_deadline_time.monotonic.side_effect = lambda: now
+        mock_get_target_status.side_effect = _poll
         with self.assertLogs(ffx_with_monitor._LOGGER, level="WARNING"):
             self.ffx_monitor_obj.wait_for_rcs_disconnection()
         mock_ffx_impl_wait_for_rcs_disconnection.assert_called_once()
-        self.assertEqual(mock_get_target_status.call_count, 2)
+        # Each poll only gets the time left of the monitor wait.
+        self.assertEqual(
+            [
+                c.kwargs["timeout"]
+                for c in mock_get_target_status.call_args_list
+            ],
+            [timeout, timeout / 2],
+        )
 
     @mock.patch.object(
         host_shell, "run", return_value='{"targets": []}', autospec=True

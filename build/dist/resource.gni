@@ -210,7 +210,7 @@ template("resource") {
 #   allow_binary_output_dir
 #     See resource()
 #
-#   testonly, visibility
+#   testonly, validations, visibility
 template("resource_group") {
   if (invoker.files != []) {
     _label = get_label_info(":$target_name", "label_with_toolchain")
@@ -238,6 +238,7 @@ template("resource_group") {
                              "data_deps",
                              "deps",
                              "testonly",
+                             "validations",
                              "visibility",
                            ])
     metadata = {

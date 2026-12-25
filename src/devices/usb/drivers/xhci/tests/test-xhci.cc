@@ -7,12 +7,23 @@
 // implemented in the test file itself.
 
 #include <lib/driver/component/cpp/driver_export.h>
+#include <zircon/assert.h>
 
 #include <fake-dma-buffer/fake-dma-buffer.h>
 
 #include "src/devices/usb/drivers/xhci/tests/test-env.h"
 
 namespace usb_xhci {
+namespace {
+
+// RequireHci() and DeviceState::DeviceState() mirror xhci-device-state.cc,
+// which these test binaries do not link; keep them in sync.
+UsbXhci* RequireHci(UsbXhci* hci) {
+  ZX_ASSERT(hci != nullptr);
+  return hci;
+}
+
+}  // namespace
 
 // Static Default Implementations
 zx::result<> UsbXhci::TestInit(void* test_harness) {
@@ -30,10 +41,7 @@ void UsbXhci::Stop(fdf::StopCompleter completer) { completer(zx::ok()); }
 
 void UsbXhci::AbortPendingCommands() {}
 
-UsbXhci::~UsbXhci() {
-  (void)TakeAllDeviceStates();
-  interrupters_.reset();
-}
+UsbXhci::~UsbXhci() { FinalizeTeardown(); }
 
 void UsbXhci::ConnectToEndpoint(ConnectToEndpointRequest& request,
                                 ConnectToEndpointCompleter::Sync& completer) {
@@ -82,6 +90,12 @@ zx_status_t UsbXhci::UsbHciResetDevice(uint32_t hub_address, uint32_t device_id)
 size_t UsbXhci::UsbHciGetMaxTransferSize(uint32_t device_id, uint8_t ep_address) { return 0; }
 
 size_t UsbXhci::UsbHciGetRequestSize() { return Request::RequestSize(sizeof(usb_request_t)); }
+
+DeviceState::DeviceState(uint32_t device_id, UsbXhci* hci)
+    : device_id_(device_id),
+      hci_(RequireHci(hci)),
+      hci_alive_(hci_->alive_token()),
+      tr_(hci_, device_id, 0) {}
 
 DeviceState::~DeviceState() = default;
 

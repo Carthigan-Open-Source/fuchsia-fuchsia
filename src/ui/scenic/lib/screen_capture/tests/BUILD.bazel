@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Mock renderer expectations for the readback fallback, shared with the
+# screen_capture2 tests.
+fx_cc_library(
+    name = "fallback_expectations",
+    testonly = True,
+    hdrs = ["fallback_expectations.h"],
+    visibility = ["//src/ui/scenic/lib/screen_capture2/tests:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/syslog/cpp",
+        "//src/ui/scenic/lib/allocation",
+        "//src/ui/scenic/lib/flatland/renderer",
+        "//src/ui/scenic/tests:promise",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)

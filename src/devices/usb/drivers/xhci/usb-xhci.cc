@@ -34,6 +34,7 @@
 #include <zircon/types.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -1277,8 +1278,7 @@ void UsbXhci::CleanupFailedInit() {
     (void)outgoing()->RemoveService<fuchsia_hardware_usb_hci::UsbHciService>();
   }
   stopped_cleanly_.store(true, std::memory_order_release);
-  (void)TakeAllDeviceStates();
-  interrupters_.reset();
+  FinalizeTeardown();
   phy_ = {};
 }
 
@@ -1353,6 +1353,7 @@ UsbXhci::~UsbXhci() {
   sync_completion_signal(&bringup_);
   if (!mmio_.has_value() || !HasDeviceState()) {
     ShutdownDdkInteractionDispatcher();
+    FinalizeTeardown();
     return;
   }
   if (stopped_cleanly_.load(std::memory_order_acquire)) {
@@ -1360,8 +1361,7 @@ UsbXhci::~UsbXhci() {
     // phy_ to signal host teardown; skip further MMIO accesses because the PHY
     // may already have gated clocks or powered down the controller.
     ShutdownDdkInteractionDispatcher();
-    (void)TakeAllDeviceStates();
-    interrupters_.reset();
+    FinalizeTeardown();
     return;
   }
 
@@ -1371,8 +1371,7 @@ UsbXhci::~UsbXhci() {
       "destruction",
       /*wait_for_halt=*/!hardware_removed && (cmd.ENABLE() || !IsControllerHalted()),
       /*remask_after_stop=*/!hardware_removed);
-  (void)TakeAllDeviceStates();
-  interrupters_.reset();
+  FinalizeTeardown();
 }
 
 // USB HCI protocol implementation.
@@ -2976,12 +2975,14 @@ void UsbXhci::Control(ControlRequest& request, ControlCompleter::Sync& completer
 
   struct ControlContext {
     ControlCompleter::Async completer;
+    std::shared_ptr<const std::atomic<bool>> alive_token;
     uint32_t device_id;
     bool is_in;
     uint16_t length;
   };
   auto* ctx = new ControlContext{
       .completer = completer.ToAsync(),
+      .alive_token = alive_token_,
       .device_id = device_id,
       .is_in = is_in,
       .length = length,
@@ -2992,13 +2993,18 @@ void UsbXhci::Control(ControlRequest& request, ControlCompleter::Sync& completer
         OwnedRequest owned_req(completed_req, Request::RequestSize(sizeof(usb_request_t)));
         const zx_status_t status = owned_req.request()->response.status;
         if (status != ZX_OK) {
-          if (status == ZX_ERR_IO_REFUSED || status == ZX_ERR_CANCELED ||
-              status == ZX_ERR_IO_NOT_PRESENT) {
-            fdf::debug("Control(device_id={}): transfer completed with status: {}", ctx->device_id,
-                       zx_status_get_string(status));
-          } else {
-            fdf::error("Control(device_id={}): transfer completed with error: {}", ctx->device_id,
-                       zx_status_get_string(status));
+          // Skip global logging once UsbXhci is torn down: ~DriverBase2() may
+          // have cleared the global logger before an outliving DeviceState runs
+          // this callback.
+          if (ctx->alive_token->load(std::memory_order_acquire)) {
+            if (status == ZX_ERR_IO_REFUSED || status == ZX_ERR_CANCELED ||
+                status == ZX_ERR_IO_NOT_PRESENT) {
+              fdf::debug("Control(device_id={}): transfer completed with status: {}",
+                         ctx->device_id, zx_status_get_string(status));
+            } else {
+              fdf::error("Control(device_id={}): transfer completed with error: {}", ctx->device_id,
+                         zx_status_get_string(status));
+            }
           }
           ctx->completer.Reply(fit::as_error(status));
           return;

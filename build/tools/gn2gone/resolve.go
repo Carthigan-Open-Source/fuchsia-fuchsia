@@ -258,12 +258,12 @@ func (r *Resolver) Resolve(l *Literal) []Ref {
 // ResolveAs resolves `l` as if it appeared in `target`'s `attr` attribute
 // (so bare directory labels in `deps`, `public_deps`, and `data_deps` resolve
 // to the directory's default target), without recording unattributed dynamic
-// strings.
+// strings or applying whole-file bare-directory list resolution.
 func (r *Resolver) ResolveAs(l *Literal, target *Target, attr string) []Ref {
 	return r.resolve(l, target, attr, false)
 }
 
-func (r *Resolver) resolve(l *Literal, target *Target, attr string, recordUnattributed bool) []Ref {
+func (r *Resolver) resolve(l *Literal, target *Target, attr string, inPlace bool) []Ref {
 	s := l.Value
 	if s == "" || strings.ContainsAny(s, " \t") {
 		return nil
@@ -296,7 +296,7 @@ func (r *Resolver) resolve(l *Literal, target *Target, attr string, recordUnattr
 	}
 	// Labels with a dynamic part: "$x" interpolation, or an operand of `+`.
 	if strings.IndexByte(s, '$') >= 0 || l.InConcat {
-		return r.resolveDynamic(l, s, srcDir, relativeOK, recordUnattributed)
+		return r.resolveDynamic(l, s, srcDir, relativeOK, inPlace)
 	}
 	if !labelChars.MatchString(s) {
 		return nil
@@ -312,7 +312,7 @@ func (r *Resolver) resolve(l *Literal, target *Target, attr string, recordUnattr
 			return nil
 		}
 		if !hasColon {
-			t = bareDirNameAs(l, target, attr, d)
+			return r.resolveBareDir(l, target, attr, d, how, inPlace, false)
 		}
 		return []Ref{r.ref(l, d, how, t)}
 	case !relativeOK:
@@ -329,11 +329,9 @@ func (r *Resolver) resolve(l *Literal, target *Target, attr string, recordUnattr
 		return nil
 	}
 	if !hasColon {
-		t = bareDirNameAs(l, target, attr, nd)
+		return r.resolveBareDir(l, target, attr, nd, HowRelative, inPlace, nd == srcDir)
 	}
-	// Same-directory labels such as ".:target", "../<this dir>:target" and
-	// deps = [ "." ] are real references; a bare "." elsewhere (e.g.
-	// include_dirs = [ "." ]) is a path, not a label.
+	// Reject an empty target after ":" on the same directory (e.g. ".:").
 	if nd == srcDir && t == "" {
 		return nil
 	}
@@ -559,13 +557,56 @@ func bareDirName(l *Literal, dir string) string {
 }
 
 func bareDirNameAs(l *Literal, target *Target, attr, dir string) string {
-	if target != nil && l.InnerAttr == "" {
-		switch attr {
-		case "deps", "public_deps", "data_deps":
-			return path.Base(dir)
-		}
+	if target != nil && l.InnerAttr == "" && isDepAttr(attr) {
+		return path.Base(dir)
 	}
 	return ""
+}
+
+// resolveBareDir resolves a label without ":" ("//dir" or "dir") in `dir`.
+// Direct target dep attributes mean the directory's default target. When
+// `useListVars` is true, entries of a tracked file-scope literal-list variable
+// in the same BUILD.gn (see FileIndex.bareDirTargets) resolve to the union of
+// target names the variable's uses actually form. Otherwise it falls back
+// conservatively to TierDir (or nil for a same-directory bare label such as
+// `include_dirs = [ "." ]`).
+func (r *Resolver) resolveBareDir(l *Literal, target *Target, attr, dir string, how How, useListVars, sameDir bool) []Ref {
+	if t := bareDirNameAs(l, target, attr, dir); t != "" {
+		return []Ref{r.ref(l, dir, how, t)}
+	}
+	var names []string
+	var ok bool
+	if useListVars {
+		names, ok = r.files[l.File].bareDirTargets(l, dir)
+	}
+	if !ok {
+		if sameDir {
+			return nil
+		}
+		return []Ref{r.ref(l, dir, how, "")}
+	}
+	type refKey struct {
+		tier   Tier
+		target string
+		side   Region
+	}
+	var refs []Ref
+	seen := make(map[refKey]int, len(names))
+	for _, name := range names {
+		ref := r.ref(l, dir, how, name)
+		k := refKey{ref.Tier, ref.Target, ref.Side}
+		if idx, ok := seen[k]; ok {
+			// Prefer a non-test subtarget over a test subtarget so
+			// dual-test checks still see that GN builds the target.
+			if isSubTestRef(refs[idx]) && !isSubTestRef(ref) {
+				refs[idx] = ref
+			}
+			continue
+		}
+		seen[k] = len(refs)
+		refs = append(refs, ref)
+	}
+	return refs
 }
 
 // relativeStatic turns the static start of a relative label into a

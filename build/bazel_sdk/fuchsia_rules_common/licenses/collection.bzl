@@ -150,7 +150,7 @@ def _visit_target(target, ctx, policy):
 
     def visit_attributes(attribute_names):
         ignore_attrs_by_rule = policy.rule_attributes[ctx.rule.kind] if ctx.rule.kind in policy.rule_attributes else []
-        ignore_attrs = bool_dict(ignore_attrs_by_rule + [_APPLICABLE_LICENSES_ATTR, _PACKAGE_METADATA_ATTR] + [e for e in dir(ctx.rule.executable)])
+        ignore_attrs = policy.attributes | bool_dict(ignore_attrs_by_rule + [_APPLICABLE_LICENSES_ATTR, _PACKAGE_METADATA_ATTR] + [e for e in dir(ctx.rule.executable)])
 
         for attr_name in attribute_names:
             if attr_name in ignore_attrs:
