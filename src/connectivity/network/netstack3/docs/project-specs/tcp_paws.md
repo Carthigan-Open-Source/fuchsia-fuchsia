@@ -50,13 +50,6 @@ acceptability checks.
   https://fxbug.dev/597812928.
 - **Configuring local `TSopt` enablement:** Making `IS_TS_OPT_LOCALLY_ENABLED`
   configurable is tracked separately under https://fxbug.dev/436529062.
-- **Fixing IxANVL `TCP-HIGHPERF:4.18`:** Although `tcp_highperf.go` and
-  `tcp_highperf_v6.go` currently reference https://fxbug.dev/438961717 on
-  `{4, 18}`, that case fails because ANVL sends an unacknowledged segment
-  `65537` bytes ahead of `RCV.NXT` with `ACK=0`, which falls inside Netstack3's
-  scaled (>64 KiB) receive window and is silently dropped for lacking `ACK`,
-  unrelated to PAWS. We will re-annotate `{4, 18}` rather than change scaled
-  window or ACK-bit handling.
 
 ## Background
 
@@ -106,19 +99,24 @@ All protocol changes are localized to `netstack3_tcp` (`core/tcp/src/`):
    three call sites: `Listen::on_segment`, and both the active-open and
    simultaneous-open branches in `SynSent::on_segment`) and initialize
    `updated_at = now`. Add `TimestampOptionState::check_paws(&self, now: I,
-   received_option: Option<RxTimestampOption>) -> PawsCheckResult` returning
-   `Accept` or `Reject`:
+   received_option: Option<RxTimestampOption>, replay_window:
+   PawsReplayWindow) -> PawsCheckResult` returning `Accept` or `Reject`:
    - If timestamps are `Disabled` or `received_option` is `None`, return
      `Accept`.
-   - Allow a 1-tick replay window (matching Linux's `TCP_PAWS_WINDOW = 1`): let
-     `delta = ts_recent.value.get().wrapping_sub(ts_val.get())`. If
-     `delta <= 1 || delta >= (1 << 31)`, return `Accept` without inspecting
-     `updated_at` (fast path).
-   - Otherwise (`1 < delta < 2^31`, i.e., `SEG.TSval` trails `TS.Recent` by more
-     than 1 tick), check whether
+   - Use a state-dependent replay window (`PawsReplayWindow`): `Zero` (0 ticks,
+     strict `SEG.TSval >= TS.Recent`) in `SynRcvd` and `TimeWait`, and `OneTick`
+     (1 tick, matching Linux's `TCP_PAWS_WINDOW = 1`) in all other synchronized
+     states (`Established`, `FinWait1`, `FinWait2`, `CloseWait`, `Closing`,
+     `LastAck`).
+   - If `SEG.TSval >= TS.Recent` (using `Timestamp`'s modular 32-bit `Ord`
+     implementation), return `Accept` without inspecting `updated_at` (fast
+     path).
+   - Otherwise, check whether
      `now.saturating_duration_since(ts_recent.updated_at) > PAWS_IDLE_THRESHOLD`
-     (`2147` seconds, matching Linux's `TCP_PAWS_WRAP`). If outdated, return
-     `Accept` without mutating `ts_recent`; otherwise return `Reject`.
+     (`2147` seconds, matching Linux's `TCP_PAWS_WRAP`) or
+     `ts_recent.value.get().wrapping_sub(ts_val.get()) <= replay_window.ticks()`.
+     If either holds, return `Accept` without mutating `ts_recent`; otherwise
+     return `Reject`.
    Update `TimestampOptionState::update_recent_timestamp` to take `now: I` and
    refresh `RecentTimestamp { value: ts_val, updated_at: now }` whenever
    `(ts_val >= ts_recent.value || is_outdated) && seq.before_or_eq(*last_ack_sent)`.
@@ -133,7 +131,7 @@ All protocol changes are localized to `netstack3_tcp` (`core/tcp/src/`):
    ```text
    incoming segment (synchronized state)
      |
-     +-> [NEW] !is_rst && rcv.ts_opt().check_paws(now, rx_ts_opt) == Reject
+     +-> [NEW] !is_rst && rcv.ts_opt().check_paws(now, rx_ts_opt, replay_window) == Reject
      |     +-> increment counters.paws_rejected
      |         rcv.reset_quickacks()
      |         return Some(make_ack(snd_max, now))  (drop segment)
@@ -199,10 +197,12 @@ protected by the existing TCP socket lock, and `paws_rejected` uses lock-free
 - **On the wire:**
   - In all synchronized states (`SYN-RECEIVED` through `TIME-WAIT`) when `TSopt`
     was negotiated, any non-`<RST>` segment (data, pure `<ACK>`, `<FIN>`, or
-    duplicate `<SYN>`) whose `SEG.TSval` trails `TS.Recent` by more than 1 tick
-    (while `TS.Recent` is within the 2147-second idle window) is dropped and
-    answered with `<SEQ=SND.MAX><ACK=RCV.NXT><CTL=ACK>` carrying `TSopt`
-    (`TSecr = TS.Recent`) and updating `Last.ACK.sent`.
+    duplicate `<SYN>`) whose `SEG.TSval` trails `TS.Recent` by more than the
+    state's replay window (0 ticks in `SYN-RECEIVED` and `TIME-WAIT`; 1 tick in
+    all other synchronized states, while `TS.Recent` is within the 2147-second
+    idle window) is dropped and answered with
+    `<SEQ=SND.MAX><ACK=RCV.NXT><CTL=ACK>` carrying `TSopt` (`TSecr = TS.Recent`)
+    and updating `Last.ACK.sent`.
   - Defunct `TIME-WAIT` sockets no longer reopen on stale `<SYN>` segments that
     fail PAWS; they reply with `<ACK>` instead.
   - Closing and `TIME-WAIT` states (and `FIN-WAIT-1`/`FIN-WAIT-2` with receive
@@ -311,32 +311,46 @@ No changes.
   middleboxes, whereas accepting them matches Linux and prioritizes
   open-Internet robustness.
 
-### RFC deviation: 1-tick replay window (`TCP_PAWS_WINDOW = 1`)
+### RFC deviation: 1-tick replay window in data-transfer states
 
 - **Selected approach:** Deviate from [RFC 7323 Section 5.3] (inspired by Linux)
-  by tolerating segments whose `SEG.TSval` trails `TS.Recent` by 1 tick
-  (`1 < (TS.Recent - SEG.TSval) < 2^31` for rejection), while keeping
-  `TS.Recent` updates strictly monotonic (`SEG.TSval >= TS.Recent` or outdated,
-  matching Linux's `tcp_replace_ts_recent`).
+  in active data-transfer states (`Established`, `FinWait1`, `FinWait2`,
+  `CloseWait`, `Closing`, `LastAck`) by tolerating segments whose `SEG.TSval`
+  trails `TS.Recent` by 1 tick, while using a strict 0-tick replay window
+  (`SEG.TSval >= TS.Recent`) in `SynRcvd` and `TimeWait` (matching both [RFC
+  7323 Section 5.3] and Linux's `tcp_paws_reject` in `tcp_minisocks.c`), and
+  keeping `TS.Recent` updates strictly monotonic (`SEG.TSval >= TS.Recent` or
+  outdated, matching Linux's `tcp_replace_ts_recent`).
 - **Linux behavior and rationale:** Linux (`include/net/tcp.h`,
   `tcp_paws_check` called from `tcp_paws_discard` with `TCP_PAWS_WINDOW = 1`)
   accepts segments with `(s32)(ts_recent - rcv_tsval) <= 1` on established
-  connections. While [RFC 7323 Section 4.3]'s `SEG.SEQ <= Last.ACK.sent` rule
-  prevents simple out-of-order segments from advancing `TS.Recent` before a gap
-  is filled, reordering combined with retransmission (for example, a Fast
-  Retransmit stamped at tick `T` filling a hole and advancing `TS.Recent` to `T`
-  just before a slightly delayed original segment stamped at `T - 1` arrives)
-  causes strict PAWS to drop valid in-flight segments and stall until another
-  retransmission. Linux notes that a 1-tick tolerance still protects up to
-  ~18 Gbps even with a 1 Hz peer clock (and ~18 Tbps with 1 ms clocks).
-- **Alternatives considered:** Strictly rejecting any `SEG.TSval < TS.Recent`
-  per [RFC 7323 Section 5.3].
-- **Trade-offs and rationale:** A 1-tick replay window substantially improves
-  resilience under reordering without meaningfully weakening PAWS protection
-  against wrapped sequences, and remains compatible with IxANVL
-  `TCP-HIGHPERF:{4.17, 5.20}` (which decrement `TSval` by 10 to 100). Keeping
-  `update_recent_timestamp` monotonic (`ts_val >= ts_recent.value`) ensures the
-  1-tick tolerance cannot walk `TS.Recent` backwards.
+  connections, while using a 0-tick window (`tcp_paws_reject`) in passive
+  `SYN-RECEIVED` and `TIME-WAIT`. While [RFC 7323 Section 4.3]'s
+  `SEG.SEQ <= Last.ACK.sent` rule prevents simple out-of-order segments from
+  advancing `TS.Recent` before a gap is filled, reordering combined with
+  retransmission (for example, a Fast Retransmit stamped at tick `T` filling a
+  hole and advancing `TS.Recent` to `T` just before a slightly delayed original
+  segment stamped at `T - 1` arrives) causes strict PAWS to drop valid in-flight
+  segments and stall until another retransmission. Linux notes that a 1-tick
+  tolerance still protects up to ~18 Gbps even with a 1 Hz peer clock (and ~18
+  Tbps with 1 ms clocks). In `SynRcvd` (where only the peer's `<SYN>` has been
+  seen) and `TimeWait` (where the peer's `<FIN>` has already been ACKed),
+  in-flight data reordering combined with Fast Retransmit cannot occur, so a
+  0-tick window provides maximum protection (especially for `TIME-WAIT` reuse).
+- **Alternatives considered:**
+  1. Strictly rejecting any `SEG.TSval < TS.Recent` in all states per [RFC 7323
+     Section 5.3].
+  2. Applying the 1-tick replay window uniformly across all synchronized states,
+     including `SynRcvd` and `TimeWait`.
+- **Trade-offs and rationale:** Using a 1-tick replay window during data
+  transfer substantially improves resilience under reordering without
+  meaningfully weakening PAWS protection against wrapped sequences (and remains
+  compatible with IxANVL `TCP-HIGHPERF:{4.17, 5.20}`, which decrement `TSval` by
+  10 to 100), while keeping a strict 0-tick window in `SynRcvd` and `TimeWait`
+  preserves full cross-incarnation protection where data reordering cannot
+  occur. Keeping `update_recent_timestamp` monotonic
+  (`ts_val >= ts_recent.value`) ensures the 1-tick tolerance cannot walk
+  `TS.Recent` backwards.
 
 ### RFC deviation: Microsecond-safe idle invalidation window (`TCP_PAWS_WRAP` vs. 24 days)
 
@@ -470,7 +484,7 @@ PAWS correctness will be validated by:
 - **IxANVL `tcp_highperf` and `tcp_highperf_v6` conformance suites:** Updating
   `src/connectivity/network/testing/conformance/expectation/tcp_highperf.go` and
   `tcp_highperf_v6.go` to flip `{4, 17}` and `{5, 20}` from `Fail` to `Pass`
-  (confirming `{5, 21}` remains `Pass`), and re-annotating `{4, 18}`.
+  (confirming `{5, 21}` remains `Pass`).
 
 [RFC 4963]: https://datatracker.ietf.org/doc/html/rfc4963
 [RFC 6191]: https://datatracker.ietf.org/doc/html/rfc6191

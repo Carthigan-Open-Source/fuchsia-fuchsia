@@ -41,7 +41,9 @@ use crate::internal::counters::TcpCountersRefs;
 use crate::internal::drs::{RecvDrs, SendDrs};
 use crate::internal::rtt::{Estimator, MeasuredSampler, Rto, SamplingStrategy};
 use crate::internal::settings::TcpSettings;
-use crate::internal::timestamp::{TimestampOptionNegotiationState, TimestampOptionState};
+use crate::internal::timestamp::{
+    PawsCheckResult, PawsReplayWindow, TimestampOptionNegotiationState, TimestampOptionState,
+};
 
 /// Per RFC 793 (https://tools.ietf.org/html/rfc793#page-81):
 /// MSL
@@ -2975,6 +2977,24 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
         *self = new_state;
         newly_closed
     }
+
+    /// Returns the PAWS replay window to apply in the current TCP state.
+    fn paws_replay_window(&self) -> PawsReplayWindow {
+        match self {
+            State::Closed(_)
+            | State::Listen(_)
+            | State::SynSent(_)
+            | State::SynRcvd(_)
+            | State::TimeWait(_) => PawsReplayWindow::Zero,
+            State::Established(_)
+            | State::CloseWait(_)
+            | State::LastAck(_)
+            | State::Closing(_)
+            | State::FinWait1(_)
+            | State::FinWait2(_) => PawsReplayWindow::OneTick,
+        }
+    }
+
     /// Processes an incoming segment and advances the state machine.
     ///
     /// Returns a segment if one needs to be sent; if a passive open connection
@@ -3009,6 +3029,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
         let mut passive_open = None;
         let mut data_acked = DataAcked::No;
         let (seg, newly_closed) = (|| {
+            let paws_replay_window = self.paws_replay_window();
             let (mut rcv, snd_max, rst_on_new_data) = match self {
                 State::Closed(closed) => return (closed.on_segment(&incoming), NewlyClosed::No),
                 State::Listen(listen) => {
@@ -3154,6 +3175,36 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
             // SYN_SENT and LISTEN, so it is impossible to have the above states
             // past this line.
 
+            let is_rst = incoming.header().control == Some(Control::RST);
+            let make_unacceptable_ack = |mut rcv: CalculatedRecvParams<'_, I, R>| {
+                // Enter quickacks when we receive an unacceptable segment.
+                rcv.reset_quickacks();
+                RecvSegmentArgumentsProvider::from(rcv).make_ack(snd_max, now)
+            };
+
+            // Per RFC 7323 Sections 5.2 and 5.3, run PAWS on every non-RST
+            // segment in a synchronized state before sequence-number
+            // acceptability checks (and before `rst_on_new_data`).
+            //
+            // Note: RFC 7323 Section 3.2 recommends silently dropping non-RST
+            // segments lacking TSopt once timestamps are negotiated. Inspired
+            // by Linux, we intentionally deviate from that SHOULD and accept
+            // such segments for robustness against middleboxes that strip TSopt
+            // on the open Internet.
+            if !is_rst {
+                match rcv.ts_opt().check_paws(
+                    now,
+                    incoming.header().options.timestamp().map(RxTimestampOption::from),
+                    paws_replay_window,
+                ) {
+                    PawsCheckResult::Accept => {}
+                    PawsCheckResult::Reject => {
+                        counters.increment(|c| &c.paws_rejected);
+                        return (Some(make_unacceptable_ack(rcv)), NewlyClosed::No);
+                    }
+                }
+            }
+
             // Reset the connection if we receive new data while the socket is being closed
             // and the receiver has been shut down.
             if rst_on_new_data && (incoming.header().seq + incoming.data().len()).after(rcv.nxt()) {
@@ -3174,29 +3225,8 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                 );
             }
 
-            // NOTE: RFC 7323, section 3.2 states that:
-            //   If a non-<RST> segment is received without a TSopt, a TCP
-            //   SHOULD silently drop the segment.
-            //
-            // This recommendation is relevant for implementations that support
-            // PAWS, as it's impossible for the PAWS algorithm to verify a
-            // segment that lacks the timestamp option.
-            //
-            // We choose not to abide by the recommendation for two reasons:
-            //   1) We don't yet support PAWS, and
-            //   2) Other platforms in the industry do not abide by it. Linux,
-            //      for example, does not drop such segments (even though it
-            //      does implement PAWS).
-            //
-            // Future readers may find this email thread from the RFC's authors
-            // useful for understanding the rationale behind this RFC text:
-            // https://mailarchive.ietf.org/arch/msg/tcpm/a9WVwj7s8jR0zCOFgKWQLzHZpGw/
-            // TODO(https://fxbug.dev/438961717): Revisit this decision when
-            // implementing PAWS.
-
             // Per RFC 793 (https://tools.ietf.org/html/rfc793#page-69):
             //   first check sequence number
-            let is_rst = incoming.header().control == Some(Control::RST);
             // pure ACKs (empty segments) don't need to be ack'ed.
             let pure_ack = incoming.len() == 0;
             let needs_ack = !pure_ack;
@@ -3210,14 +3240,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                     //     <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
                     //   After sending the acknowledgment, drop the unacceptable segment
                     //   and return.
-                    let segment = if is_rst {
-                        None
-                    } else {
-                        // Enter quickacks when we receive a segment out of
-                        // the window.
-                        rcv.reset_quickacks();
-                        Some(RecvSegmentArgumentsProvider::from(rcv).make_ack(snd_max, now))
-                    };
+                    let segment = if is_rst { None } else { Some(make_unacceptable_ack(rcv)) };
 
                     return (segment, NewlyClosed::No);
                 }
@@ -4559,7 +4582,7 @@ mod test {
     use crate::internal::rtt::{MeasuredSampler, TimestampSampler};
     use crate::internal::state::info::SendInfo;
     use crate::internal::timestamp::{
-        RecentTimestamp, TS_ECHO_REPLY_FOR_NON_ACKS, TimestampValueState,
+        PAWS_IDLE_THRESHOLD, RecentTimestamp, TS_ECHO_REPLY_FOR_NON_ACKS, TimestampValueState,
     };
 
     const TEST_IRS: SeqNum = SeqNum::new(100);
@@ -12423,5 +12446,404 @@ mod test {
         );
         assert_eq!(established.rcv.wnd_scale, WindowScale::ZERO);
         assert_eq!(established.rcv.last_window_update, (TEST_IRS + 1, WindowSize::DEFAULT));
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum SynchronizedStateKind {
+        SynRcvd,
+        Established,
+        FinWait1Open,
+        FinWait1RcvClosed,
+        FinWait2Open,
+        FinWait2RcvClosed,
+        CloseWait,
+        Closing,
+        LastAck,
+        TimeWait,
+    }
+
+    fn make_synchronized_state(
+        kind: SynchronizedStateKind,
+        now: FakeInstant,
+    ) -> (State<FakeInstant, RingBuffer, NullBuffer, ()>, SeqNum, SeqNum, UnscaledWindowSize) {
+        let open_rcv = || Recv {
+            ts_opt: default_ts_opt_state_at(TEST_IRS + 1, now),
+            ..Recv::default_for_test(RingBuffer::new(BUFFER_SIZE))
+        };
+        let closed_rcv_buf = || Recv {
+            buffer: RecvBufferState::Closed {
+                buffer_size: usize::from(WindowSize::DEFAULT),
+                nxt: TEST_IRS + 1,
+            },
+            ..open_rcv()
+        };
+        let closed_params = || RecvParams {
+            ack: TEST_IRS + 1,
+            wnd: WindowSize::DEFAULT,
+            wnd_scale: WindowScale::ZERO,
+            ts_opt: default_ts_opt_state_at(TEST_IRS + 1, now),
+            last_ack_recv: None,
+        };
+        let buf_wnd = UnscaledWindowSize::from_usize(BUFFER_SIZE);
+        let default_wnd = UnscaledWindowSize::from(u16::MAX);
+        let (state, wnd) = match kind {
+            SynchronizedStateKind::SynRcvd => (State::new_syn_rcvd(now), default_wnd),
+            SynchronizedStateKind::Established => (
+                State::Established(Established {
+                    snd: Send::default_for_test(NullBuffer).into(),
+                    rcv: open_rcv().into(),
+                }),
+                buf_wnd,
+            ),
+            SynchronizedStateKind::FinWait1Open => (
+                State::FinWait1(FinWait1 {
+                    snd: Send::default_for_test(NullBuffer).into(),
+                    rcv: open_rcv().into(),
+                }),
+                buf_wnd,
+            ),
+            SynchronizedStateKind::FinWait1RcvClosed => (
+                State::FinWait1(FinWait1 {
+                    snd: Send::default_for_test(NullBuffer).into(),
+                    rcv: closed_rcv_buf().into(),
+                }),
+                default_wnd,
+            ),
+            SynchronizedStateKind::FinWait2Open => (
+                State::FinWait2(FinWait2 {
+                    last_seq: TEST_ISS + 1,
+                    rcv: open_rcv(),
+                    timeout_at: None,
+                    snd_info: SendInfo::default(),
+                }),
+                buf_wnd,
+            ),
+            SynchronizedStateKind::FinWait2RcvClosed => (
+                State::FinWait2(FinWait2 {
+                    last_seq: TEST_ISS + 1,
+                    rcv: closed_rcv_buf(),
+                    timeout_at: None,
+                    snd_info: SendInfo::default(),
+                }),
+                default_wnd,
+            ),
+            SynchronizedStateKind::CloseWait => (
+                State::CloseWait(CloseWait {
+                    snd: Send::default_for_test(NullBuffer).into(),
+                    closed_rcv: closed_params(),
+                }),
+                default_wnd,
+            ),
+            SynchronizedStateKind::Closing => (
+                State::Closing(Closing {
+                    snd: Send::default_for_test(NullBuffer),
+                    closed_rcv: closed_params(),
+                }),
+                default_wnd,
+            ),
+            SynchronizedStateKind::LastAck => (
+                State::LastAck(LastAck {
+                    snd: Send::default_for_test(NullBuffer),
+                    closed_rcv: closed_params(),
+                }),
+                default_wnd,
+            ),
+            SynchronizedStateKind::TimeWait => (
+                State::TimeWait(TimeWait {
+                    last_seq: TEST_ISS + 1,
+                    expiry: now + MSL * 2,
+                    closed_rcv: closed_params(),
+                    snd_info: SendInfo::default(),
+                }),
+                default_wnd,
+            ),
+        };
+        (state, TEST_ISS + 1, TEST_IRS + 1, wnd)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum StaleSegmentKind {
+        Data,
+        OutOfWindowAck,
+        Syn,
+        Fin,
+    }
+
+    #[test_case(SynchronizedStateKind::SynRcvd, StaleSegmentKind::Data; "syn_rcvd")]
+    #[test_case(SynchronizedStateKind::Established, StaleSegmentKind::Data; "established")]
+    #[test_case(SynchronizedStateKind::FinWait1Open, StaleSegmentKind::Data; "fin_wait_1_open")]
+    #[test_case(
+        SynchronizedStateKind::FinWait1RcvClosed, StaleSegmentKind::Data;
+        "fin_wait_1_rcv_closed"
+    )]
+    #[test_case(SynchronizedStateKind::FinWait2Open, StaleSegmentKind::Data; "fin_wait_2_open")]
+    #[test_case(
+        SynchronizedStateKind::FinWait2RcvClosed, StaleSegmentKind::Data;
+        "fin_wait_2_rcv_closed"
+    )]
+    #[test_case(SynchronizedStateKind::CloseWait, StaleSegmentKind::Data; "close_wait")]
+    #[test_case(SynchronizedStateKind::Closing, StaleSegmentKind::Data; "closing")]
+    #[test_case(SynchronizedStateKind::LastAck, StaleSegmentKind::Data; "last_ack")]
+    #[test_case(SynchronizedStateKind::TimeWait, StaleSegmentKind::Data; "time_wait")]
+    #[test_case(
+        SynchronizedStateKind::Established, StaleSegmentKind::OutOfWindowAck;
+        "established_oow_ack"
+    )]
+    #[test_case(SynchronizedStateKind::Established, StaleSegmentKind::Syn; "established_syn")]
+    #[test_case(SynchronizedStateKind::Established, StaleSegmentKind::Fin; "established_fin")]
+    fn paws_rejects_stale_segment(kind: SynchronizedStateKind, seg_kind: StaleSegmentKind) {
+        let clock = FakeInstantCtx::default();
+        let counters = FakeTcpCounters::default();
+        let (mut state, expected_snd_max, expected_rcv_nxt, expected_wnd) =
+            make_synchronized_state(kind, clock.now());
+        let initial_discriminant = core::mem::discriminant(&state);
+        let ts_offset = state.paws_replay_window().ticks() + 1;
+        let stale_ts = Timestamp::new(DEFAULT_TIMESTAMP.get().wrapping_sub(ts_offset));
+        let incoming: Segment<&[u8]> = match seg_kind {
+            StaleSegmentKind::Data => Segment::with_data(
+                expected_rcv_nxt,
+                expected_snd_max,
+                UnscaledWindowSize::from(u16::MAX),
+                default_segment_options(stale_ts, DEFAULT_TIMESTAMP),
+                TEST_BYTES,
+            ),
+            StaleSegmentKind::OutOfWindowAck => Segment::ack(
+                expected_rcv_nxt + BUFFER_SIZE + 100,
+                expected_snd_max,
+                UnscaledWindowSize::from(u16::MAX),
+                default_segment_options(stale_ts, DEFAULT_TIMESTAMP),
+            ),
+            StaleSegmentKind::Syn => Segment::syn(
+                expected_rcv_nxt,
+                UnscaledWindowSize::from(u16::MAX),
+                HandshakeOptions {
+                    timestamp: Some(TimestampOption::new(stale_ts, TS_ECHO_REPLY_FOR_NON_ACKS)),
+                    ..Default::default()
+                },
+            ),
+            StaleSegmentKind::Fin => Segment::fin(
+                expected_rcv_nxt,
+                expected_snd_max,
+                UnscaledWindowSize::from(u16::MAX),
+                default_segment_options(stale_ts, DEFAULT_TIMESTAMP),
+            ),
+        };
+
+        let (seg, passive_open, data_acked, newly_closed) = state
+            .on_segment::<_, ClientlessBufferProvider>(
+                &FakeStateMachineDebugId::default(),
+                &counters.refs(),
+                incoming,
+                clock.now(),
+                &SocketOptions::default_for_state_tests(),
+                &TcpSettings::default(),
+                false,
+            );
+        assert_eq!(passive_open, None);
+        assert_eq!(data_acked, DataAcked::No);
+        assert_eq!(newly_closed, NewlyClosed::No);
+        assert_eq!(
+            seg,
+            Some(Segment::ack(
+                expected_snd_max,
+                expected_rcv_nxt,
+                expected_wnd,
+                DEFAULT_SEGMENT_OPTIONS,
+            ))
+        );
+        assert_eq!(core::mem::discriminant(&state), initial_discriminant);
+        CounterExpectations { paws_rejected: 1, ..Default::default() }.assert_counters(&counters);
+    }
+
+    #[test_case(SynchronizedStateKind::SynRcvd, PawsCheckResult::Reject; "syn_rcvd")]
+    #[test_case(SynchronizedStateKind::Established, PawsCheckResult::Accept; "established")]
+    #[test_case(
+        SynchronizedStateKind::FinWait1Open, PawsCheckResult::Accept;
+        "fin_wait_1_open"
+    )]
+    #[test_case(
+        SynchronizedStateKind::FinWait1RcvClosed, PawsCheckResult::Accept;
+        "fin_wait_1_rcv_closed"
+    )]
+    #[test_case(
+        SynchronizedStateKind::FinWait2Open, PawsCheckResult::Accept;
+        "fin_wait_2_open"
+    )]
+    #[test_case(
+        SynchronizedStateKind::FinWait2RcvClosed, PawsCheckResult::Accept;
+        "fin_wait_2_rcv_closed"
+    )]
+    #[test_case(SynchronizedStateKind::CloseWait, PawsCheckResult::Accept; "close_wait")]
+    #[test_case(SynchronizedStateKind::Closing, PawsCheckResult::Accept; "closing")]
+    #[test_case(SynchronizedStateKind::LastAck, PawsCheckResult::Accept; "last_ack")]
+    #[test_case(SynchronizedStateKind::TimeWait, PawsCheckResult::Reject; "time_wait")]
+    fn paws_one_tick_replay_window(kind: SynchronizedStateKind, expected_result: PawsCheckResult) {
+        let clock = FakeInstantCtx::default();
+        let counters = FakeTcpCounters::default();
+        let (mut state, expected_snd_max, expected_rcv_nxt, expected_wnd) =
+            make_synchronized_state(kind, clock.now());
+        let one_tick_behind = Timestamp::new(DEFAULT_TIMESTAMP.get().wrapping_sub(1));
+        let (seg, passive_open) = state
+            .on_segment_with_default_options::<_, ClientlessBufferProvider>(
+                Segment::<()>::ack(
+                    expected_rcv_nxt,
+                    expected_snd_max,
+                    UnscaledWindowSize::from(u16::MAX),
+                    default_segment_options(one_tick_behind, DEFAULT_TIMESTAMP),
+                ),
+                clock.now(),
+                &counters.refs(),
+            );
+        assert_eq!(passive_open, None);
+        match expected_result {
+            PawsCheckResult::Reject => {
+                assert_eq!(
+                    seg,
+                    Some(Segment::ack(
+                        expected_snd_max,
+                        expected_rcv_nxt,
+                        expected_wnd,
+                        DEFAULT_SEGMENT_OPTIONS,
+                    ))
+                );
+                CounterExpectations { paws_rejected: 1, ..Default::default() }
+                    .assert_counters(&counters);
+            }
+            PawsCheckResult::Accept => {
+                assert_eq!(seg, None);
+                CounterExpectations::default().assert_counters(&counters);
+            }
+        }
+    }
+
+    #[test_case(SynchronizedStateKind::SynRcvd; "syn_rcvd")]
+    #[test_case(SynchronizedStateKind::Established; "established")]
+    #[test_case(SynchronizedStateKind::FinWait1Open; "fin_wait_1_open")]
+    #[test_case(SynchronizedStateKind::FinWait1RcvClosed; "fin_wait_1_rcv_closed")]
+    #[test_case(SynchronizedStateKind::FinWait2Open; "fin_wait_2_open")]
+    #[test_case(SynchronizedStateKind::FinWait2RcvClosed; "fin_wait_2_rcv_closed")]
+    #[test_case(SynchronizedStateKind::CloseWait; "close_wait")]
+    #[test_case(SynchronizedStateKind::Closing; "closing")]
+    #[test_case(SynchronizedStateKind::LastAck; "last_ack")]
+    #[test_case(SynchronizedStateKind::TimeWait; "time_wait")]
+    fn paws_exempts_rst_segments(kind: SynchronizedStateKind) {
+        let clock = FakeInstantCtx::default();
+        let counters = FakeTcpCounters::default();
+        let (mut state, _snd_max, expected_rcv_nxt, _wnd) =
+            make_synchronized_state(kind, clock.now());
+        let stale_ts = Timestamp::new(DEFAULT_TIMESTAMP.get().wrapping_sub(100));
+
+        // Per RFC 7323 Section 5.2, RST segments MUST NOT be subjected to PAWS
+        // even when carrying an old TSval.
+        let (seg, passive_open, data_acked, newly_closed) = state
+            .on_segment::<_, ClientlessBufferProvider>(
+                &FakeStateMachineDebugId::default(),
+                &counters.refs(),
+                Segment::<()>::rst(
+                    expected_rcv_nxt,
+                    ResetOptions {
+                        timestamp: Some(TimestampOption::new(stale_ts, TS_ECHO_REPLY_FOR_NON_ACKS)),
+                    },
+                ),
+                clock.now(),
+                &SocketOptions::default_for_state_tests(),
+                &TcpSettings::default(),
+                false,
+            );
+        assert_eq!(seg, None);
+        assert_eq!(passive_open, None);
+        assert_eq!(data_acked, DataAcked::No);
+        assert_eq!(
+            newly_closed,
+            NewlyClosed::Yes { from_time_wait: matches!(kind, SynchronizedStateKind::TimeWait) }
+        );
+        assert_matches!(
+            state,
+            State::Closed(Closed { reason: Some(ConnectionError::ConnectionReset) })
+        );
+        let was_established = !matches!(kind, SynchronizedStateKind::SynRcvd);
+        CounterExpectations {
+            established_closed: u64::from(was_established),
+            established_resets: u64::from(was_established),
+            ..Default::default()
+        }
+        .assert_counters(&counters);
+    }
+
+    #[test]
+    fn paws_idle_invalidation_and_off_path_protection() {
+        let mut clock = FakeInstantCtx::default();
+        let counters = FakeTcpCounters::default();
+        let (mut state, expected_snd_max, expected_rcv_nxt, expected_wnd) =
+            make_synchronized_state(SynchronizedStateKind::Established, clock.now());
+
+        let mut send_data = |seq: SeqNum, ts_val: Timestamp<Unitless>, now: FakeInstant| {
+            let (seg, passive_open) = state
+                .on_segment_with_default_options::<_, ClientlessBufferProvider>(
+                    Segment::with_data(
+                        seq,
+                        expected_snd_max,
+                        UnscaledWindowSize::from(u16::MAX),
+                        default_segment_options(ts_val, DEFAULT_TIMESTAMP),
+                        TEST_BYTES,
+                    ),
+                    now,
+                    &counters.refs(),
+                );
+            assert_eq!(passive_open, None);
+            seg
+        };
+
+        clock.sleep(PAWS_IDLE_THRESHOLD + Duration::from_millis(1));
+
+        // 1. A below-window segment satisfies `seq <= last_ack_sent` and passes
+        // PAWS once idle, but `overlap()` must drop it before
+        // `update_recent_timestamp` can poison `TS.Recent`.
+        let wrapped_ts = Timestamp::new(DEFAULT_TIMESTAMP.get().wrapping_sub(100));
+        assert_eq!(
+            send_data(
+                expected_rcv_nxt - u32::try_from(TEST_BYTES.len() + 1).unwrap(),
+                wrapped_ts,
+                clock.now(),
+            ),
+            Some(Segment::ack(
+                expected_snd_max,
+                expected_rcv_nxt,
+                expected_wnd,
+                default_segment_options(timestamp_now(&clock), DEFAULT_TIMESTAMP),
+            ))
+        );
+        CounterExpectations::default().assert_counters(&counters);
+
+        // 2. An in-window, in-order segment refreshes `TS.Recent` and resets
+        // `updated_at = now`.
+        let refreshed_ts = Timestamp::new(DEFAULT_TIMESTAMP.get().wrapping_sub(50));
+        assert_eq!(
+            send_data(expected_rcv_nxt, refreshed_ts, clock.now()),
+            Some(Segment::ack(
+                expected_snd_max,
+                expected_rcv_nxt + TEST_BYTES.len(),
+                UnscaledWindowSize::from_usize(BUFFER_SIZE - TEST_BYTES.len()),
+                default_segment_options(timestamp_now(&clock), refreshed_ts),
+            ))
+        );
+        CounterExpectations::default().assert_counters(&counters);
+
+        // 3. Immediately after refresh, PAWS is active again relative to
+        // `refreshed_ts`.
+        assert_eq!(
+            send_data(
+                expected_rcv_nxt + TEST_BYTES.len(),
+                Timestamp::new(refreshed_ts.get().wrapping_sub(2)),
+                clock.now(),
+            ),
+            Some(Segment::ack(
+                expected_snd_max,
+                expected_rcv_nxt + TEST_BYTES.len(),
+                UnscaledWindowSize::from_usize(BUFFER_SIZE - TEST_BYTES.len()),
+                default_segment_options(timestamp_now(&clock), refreshed_ts),
+            ))
+        );
+        CounterExpectations { paws_rejected: 1, ..Default::default() }.assert_counters(&counters);
     }
 }

@@ -39,8 +39,7 @@ var tcpHighperfExpectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseNum
 	{3, 30}: Fail,
 	{3, 31}: Pass,
 	{3, 32}: Pass,
-	// TODO(https://fxbug.dev/438961717): Support TCP PAWS.
-	{4, 17}: Fail,
+	{4, 17}: Pass,
 	{4, 18}: Pass,
 	{4, 19}: Pass,
 	// This test verifies that TCP timestamps use a clock speed no-faster than
@@ -52,8 +51,7 @@ var tcpHighperfExpectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseNum
 	{4, 20}: Flaky,
 	{5, 18}: Pass,
 	{5, 19}: Pass,
-	// TODO(https://fxbug.dev/438961717): Support TCP PAWS.
-	{5, 20}: Fail,
+	{5, 20}: Pass,
 	{5, 21}: Pass,
 	{6, 17}: Pass,
 	{6, 18}: Pass,
