@@ -4,6 +4,9 @@
 
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/task.h>
+#include <lib/async/receiver.h>
+#include <lib/async/time.h>
+#include <lib/async/wait.h>
 #include <lib/driver/testing/cpp/driver_runtime.h>
 #include <lib/fdf/cpp/env.h>
 #include <lib/fdf/env.h>
@@ -3612,6 +3615,198 @@ TEST_F(NetworkDeviceTest, PendingSetActiveAfterPortDestroyedIsNoop) {
                 ZX_ERR_TIMED_OUT);
   EXPECT_FALSE(port_impl.active());
 }
+
+namespace {
+
+// Wraps a real async_dispatcher_t so that once |run_inline| is enabled, async::PostTask runs the
+// posted task synchronously before returning. This deterministically simulates the worst-case
+// unsynchronized dispatcher scheduling where |on_teardown_| runs and destroys |DevicePort| before
+// |async::PostTask| returns.
+class InlinePostTaskDispatcher : public async_dispatcher_t {
+ public:
+  explicit InlinePostTaskDispatcher(async_dispatcher_t* inner)
+      : async_dispatcher_t{&kOps}, inner_(inner) {}
+
+  void set_run_inline(bool run_inline) {
+    fbl::AutoLock lock(&lock_);
+    run_inline_ = run_inline;
+  }
+
+ private:
+  static InlinePostTaskDispatcher* From(async_dispatcher_t* dispatcher) {
+    return static_cast<InlinePostTaskDispatcher*>(dispatcher);
+  }
+
+  static zx_time_t Now(async_dispatcher_t* dispatcher) {
+    return async_now(From(dispatcher)->inner_);
+  }
+  static zx_status_t BeginWait(async_dispatcher_t* dispatcher, async_wait_t* wait) {
+    return async_begin_wait(From(dispatcher)->inner_, wait);
+  }
+  static zx_status_t CancelWait(async_dispatcher_t* dispatcher, async_wait_t* wait) {
+    return async_cancel_wait(From(dispatcher)->inner_, wait);
+  }
+  static zx_status_t PostTask(async_dispatcher_t* dispatcher, async_task_t* task) {
+    InlinePostTaskDispatcher* self = From(dispatcher);
+    {
+      fbl::AutoLock lock(&self->lock_);
+      if (!self->run_inline_) {
+        return async_post_task(self->inner_, task);
+      }
+    }
+    task->handler(dispatcher, task, ZX_OK);
+    return ZX_OK;
+  }
+  static zx_status_t CancelTask(async_dispatcher_t* dispatcher, async_task_t* task) {
+    return async_cancel_task(From(dispatcher)->inner_, task);
+  }
+  static zx_status_t QueuePacket(async_dispatcher_t* dispatcher, async_receiver_t* receiver,
+                                 const zx_packet_user_t* data) {
+    return async_queue_packet(From(dispatcher)->inner_, receiver, data);
+  }
+  static zx_status_t SetGuestBellTrap(async_dispatcher_t* dispatcher, async_guest_bell_trap_t* trap,
+                                      zx_handle_t guest, zx_vaddr_t addr, size_t length) {
+    return ZX_ERR_NOT_SUPPORTED;
+  }
+
+  static constexpr async_ops_t kOps = {
+      .version = ASYNC_OPS_V1,
+      .reserved = 0,
+      .v1 = {
+          .now = &Now,
+          .begin_wait = &BeginWait,
+          .cancel_wait = &CancelWait,
+          .post_task = &PostTask,
+          .cancel_task = &CancelTask,
+          .queue_packet = &QueuePacket,
+          .set_guest_bell_trap = &SetGuestBellTrap,
+      },
+  };
+
+  async_dispatcher_t* const inner_;
+  fbl::Mutex lock_;
+  bool run_inline_ __TA_GUARDED(lock_) = false;
+};
+
+}  // namespace
+
+enum class DevicePortTeardownPath {
+  kImmediate,
+  kStatusWatcherUnbind,
+  kPortBindingUnbind,
+  kMacTeardown,
+};
+
+class DevicePortTeardownTest : public NetworkDeviceTest,
+                               public ::testing::WithParamInterface<DevicePortTeardownPath> {};
+
+std::string DevicePortTeardownPathToString(
+    const ::testing::TestParamInfo<DevicePortTeardownPath>& info) {
+  switch (info.param) {
+    case DevicePortTeardownPath::kImmediate:
+      return "Immediate";
+    case DevicePortTeardownPath::kStatusWatcherUnbind:
+      return "StatusWatcherUnbind";
+    case DevicePortTeardownPath::kPortBindingUnbind:
+      return "PortBindingUnbind";
+    case DevicePortTeardownPath::kMacTeardown:
+      return "MacTeardown";
+  }
+}
+
+TEST_P(DevicePortTeardownTest, ReleasesLockBeforeDispatchingCallback) {
+  ASSERT_OK(CreateDevice());
+  auto* dev_iface = static_cast<internal::DeviceInterface*>(device_.get());
+  const DevicePortTeardownPath path = GetParam();
+
+  async::Loop port_loop(&kAsyncLoopConfigNeverAttachToThread);
+  InlinePostTaskDispatcher dispatcher(port_loop.dispatcher());
+
+  zx::result endpoints = fdf::CreateEndpoints<netdriver::NetworkPort>();
+  ASSERT_OK(endpoints);
+  FakeNetworkPortImpl port_impl;
+  if (path == DevicePortTeardownPath::kMacTeardown) {
+    port_impl.SetMac(mac_impl_.Bind(impl_dispatcher_.get()));
+  }
+
+  libsync::Completion port_impl_unbound;
+  fdf::BindServer(
+      impl_dispatcher_.get(), std::move(endpoints->server), &port_impl,
+      [&port_impl_unbound](fdf::WireServer<netdriver::NetworkPort>*, fidl::UnbindInfo,
+                           fdf::ServerEnd<netdriver::NetworkPort>) { port_impl_unbound.Signal(); });
+  fdf::WireSharedClient<netdriver::NetworkPort> port_client(std::move(endpoints->client),
+                                                            port_dispatcher_.get());
+
+  libsync::Completion created;
+  libsync::Completion teardown_done;
+  std::shared_ptr<internal::DevicePort> port;
+  auto cleanup = fit::defer([&port, &port_impl_unbound]() {
+    port = nullptr;
+    port_impl_unbound.Wait();
+  });
+
+  internal::DevicePort::Create(
+      dev_iface, &dispatcher, {.base = kPort13, .salt = 0}, std::move(port_client),
+      impl_dispatcher_.get(),
+      [&port, &teardown_done](internal::DevicePort& p) {
+        // Verify DevicePort::lock_ is not held when the teardown callback runs (Teardown() is a
+        // no-op once started, but re-acquires lock_ and traps on same-thread re-entry if lock_
+        // is still held), then drop the final reference immediately inside the callback.
+        p.Teardown();
+        port = nullptr;
+        teardown_done.Signal();
+      },
+      [&port, &created](zx::result<std::shared_ptr<internal::DevicePort>> result) {
+        EXPECT_OK(result);
+        if (result.is_ok()) {
+          port = std::move(result.value());
+        }
+        created.Signal();
+      });
+  ASSERT_OK(created.Wait(TEST_DEADLINE));
+  ASSERT_NE(port, nullptr);
+
+  fidl::ClientEnd<netdev::Port> port_client_end;
+  fidl::ClientEnd<netdev::StatusWatcher> watcher_client_end;
+  if (path == DevicePortTeardownPath::kPortBindingUnbind ||
+      path == DevicePortTeardownPath::kStatusWatcherUnbind) {
+    auto [client_end, server_end] = fidl::Endpoints<netdev::Port>::Create();
+    port->Bind(std::move(server_end));
+    ASSERT_OK(port_loop.RunUntilIdle());
+    if (path == DevicePortTeardownPath::kStatusWatcherUnbind) {
+      auto [watcher_client, watcher_server] = fidl::Endpoints<netdev::StatusWatcher>::Create();
+      ASSERT_OK(
+          fidl::WireCall(client_end)->GetStatusWatcher(std::move(watcher_server), 1).status());
+      ASSERT_OK(port_loop.RunUntilIdle());
+      watcher_client_end = std::move(watcher_client);
+      // Close the port binding first so the StatusWatcher is the sole remaining resource.
+      client_end.reset();
+      ASSERT_OK(port_loop.RunUntilIdle());
+    } else {
+      port_client_end = std::move(client_end);
+    }
+  }
+
+  if (path == DevicePortTeardownPath::kImmediate) {
+    dispatcher.set_run_inline(true);
+    port->Teardown();
+  } else {
+    port->Teardown();
+    dispatcher.set_run_inline(true);
+    ASSERT_OK(port_loop.RunUntilIdle());
+  }
+
+  ASSERT_OK(teardown_done.Wait(TEST_DEADLINE));
+  EXPECT_EQ(port, nullptr);
+  port_impl.WaitForPortRemoval();
+}
+
+INSTANTIATE_TEST_SUITE_P(NetworkDeviceTest, DevicePortTeardownTest,
+                         ::testing::Values(DevicePortTeardownPath::kImmediate,
+                                           DevicePortTeardownPath::kStatusWatcherUnbind,
+                                           DevicePortTeardownPath::kPortBindingUnbind,
+                                           DevicePortTeardownPath::kMacTeardown),
+                         DevicePortTeardownPathToString);
 
 // This test guards against a regression where a dangling session would prevent device teardown from
 // completing.
