@@ -78,7 +78,6 @@ class OtRadioDevice : public DeviceType {
   zx_status_t Bind();
   zx_status_t Start();
   void StartRadioThread();
-  static bool RunUnitTests(void* ctx, zx_device_t* parent, zx_handle_t channel);
   zx_status_t Init();
 
   void DdkRelease();
@@ -90,8 +89,6 @@ class OtRadioDevice : public DeviceType {
   zx_status_t Reset();
   void HandleResetRetry();
   zx_status_t GetNCPVersion();
-  zx_status_t DriverUnitTestGetNCPVersion();
-  zx_status_t DriverUnitTestGetResetEvent();
   uint32_t GetTimeoutMs();
   void BeginResetRetryTimer();
   bool ShouldRetryReset();
@@ -106,8 +103,8 @@ class OtRadioDevice : public DeviceType {
   fidl::WireSyncClient<fuchsia_hardware_spi::Device> spi_;
   sync_completion_t spi_rx_complete_;
 
-  // Mutex to protect spi_rx_buffer_ and spi_rx_buffer_len_, as a public member
-  // for being able to use in the test code.
+  // Mutex to protect spi_rx_buffer_ and spi_rx_buffer_len_ (public for
+  // OtRadioDeviceBootloader access).
   fbl::Mutex spi_rx_lock_;
   uint8_t spi_rx_buffer_[kMaxFrameSize] __TA_GUARDED(spi_rx_lock_);
 

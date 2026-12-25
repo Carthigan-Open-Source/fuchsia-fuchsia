@@ -11,7 +11,6 @@
 #include <lib/ddk/driver.h>
 #include <lib/ddk/metadata.h>
 #include <lib/ddk/platform-defs.h>
-#include <lib/driver-unit-test/utils.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
