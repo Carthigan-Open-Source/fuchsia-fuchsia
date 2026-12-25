@@ -287,9 +287,9 @@ impl BufferSizes {
         BufferLimits { capacity: *receive, len: 0 }
     }
 
-    pub(crate) fn rwnd(&self) -> WindowSize {
+    pub(crate) fn rwnd(&self, wnd_scale: WindowScale) -> WindowSize {
         let Self { send: _, receive } = *self;
-        WindowSize::new(receive).unwrap_or(WindowSize::MAX)
+        WindowSize::new(receive).unwrap_or(WindowSize::MAX).min(wnd_scale.max_window_size())
     }
 
     /// Computes the receive window scale needed to express receive buffer

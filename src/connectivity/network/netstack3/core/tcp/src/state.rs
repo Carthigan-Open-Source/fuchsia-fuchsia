@@ -695,7 +695,10 @@ impl<I: Instant + 'static, ActiveOpen> SynSent<I, ActiveOpen> {
                                     timer: None,
                                     mss: smss,
                                     wnd_scale: rcv_wnd_scale,
-                                    last_window_update: (initial_ack_sent, buffer_sizes.rwnd()),
+                                    last_window_update: (
+                                        initial_ack_sent,
+                                        buffer_sizes.rwnd(rcv_wnd_scale),
+                                    ),
                                     sack_permitted,
                                     ts_opt,
                                     drs: RecvDrs::new(now, initial_rcv_rtt),
@@ -1368,6 +1371,7 @@ impl<I: Instant, R: ReceiveBuffer> Recv<I, R> {
             // in the last advertisement.
             unused_window
         };
+        let window_size = window_size.min(wnd_scale.max_window_size());
         WindowSizeCalculation { rcv_nxt, window_size, threshold }
     }
 
@@ -3389,7 +3393,10 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                                         buffer_sizes.rcv_limits(),
                                         *smss,
                                     ),
-                                    last_window_update: (rcv_next, buffer_sizes.rwnd()),
+                                    last_window_update: (
+                                        rcv_next,
+                                        buffer_sizes.rwnd(rcv_wnd_scale),
+                                    ),
                                     sack_permitted: *sack_permitted,
                                     ts_opt: rcv.ts_opt.clone(),
                                     drs: RecvDrs::new(now, initial_rcv_rtt),
@@ -4187,7 +4194,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                         remaining_quickacks: quickack_counter(buffer_sizes.rcv_limits(), *smss),
                         last_segment_at: None,
                         wnd_scale: rcv_wnd_scale,
-                        last_window_update: (*irs + 1, buffer_sizes.rwnd()),
+                        last_window_update: (*irs + 1, buffer_sizes.rwnd(rcv_wnd_scale)),
                         sack_permitted: *sack_permitted,
                         ts_opt: ts_opt.clone(),
                         drs: RecvDrs::default(),
@@ -9509,7 +9516,7 @@ mod test {
     fn window_scale_otw_seq(receive_buf_size: usize, otw_seg: impl Into<Segment<&'static [u8]>>) {
         let counters = FakeTcpCounters::default();
         let buffer_sizes = BufferSizes { send: 0, receive: receive_buf_size };
-        let rcv_wnd_scale = buffer_sizes.rwnd().scale();
+        let rcv_wnd_scale = WindowSize::new(receive_buf_size).unwrap().scale();
         let rcv = RecvParams {
             ack: TEST_IRS + 1,
             wnd_scale: WindowScale::default(),
@@ -12271,5 +12278,150 @@ mod test {
             ..Default::default()
         }
         .assert_counters(&counters);
+    }
+
+    #[test_case(
+        256 * 1024, 0 => u32::from(u16::MAX);
+        "unscaled_clamped_to_u16_max"
+    )]
+    #[test_case(
+        256 * 1024, 1 => u32::from(u16::MAX) << 1;
+        "scale_1_clamped"
+    )]
+    #[test_case(
+        256 * 1024, 2 => u32::from(u16::MAX) << 2;
+        "scale_2_clamped"
+    )]
+    #[test_case(
+        256 * 1024, 3 => 256 * 1024;
+        "scale_3_unclamped"
+    )]
+    fn calculate_window_size_clamped_to_max_wire_window(capacity: usize, wnd_scale: u8) -> u32 {
+        let wnd_scale = WindowScale::new(wnd_scale).unwrap();
+        let rcv = Recv {
+            wnd_scale,
+            last_window_update: (TEST_IRS + 1, WindowSize::ZERO),
+            ..Recv::default_for_test(RingBuffer::new(capacity))
+        };
+        u32::from(rcv.calculate_window_size().window_size)
+    }
+
+    #[test]
+    fn unscaled_large_buffer_rejects_segment_past_u16_max() {
+        const LARGE_BUF: usize = 256 * 1024;
+        let clock = FakeInstantCtx::default();
+        let counters = FakeTcpCounters::default();
+        let buffer_sizes = BufferSizes { send: BUFFER_SIZE, receive: LARGE_BUF };
+        let mut state: State<_, RingBuffer, RingBuffer, ()> =
+            State::Listen(Closed::<Initial>::listen(
+                TEST_ISS,
+                TIMESTAMP_OFFSET,
+                buffer_sizes,
+                NonZeroUsize::new(LARGE_BUF).unwrap(),
+                DEVICE_MAXIMUM_SEGMENT_SIZE,
+                Mss::DEFAULT_IPV4,
+                &SocketOptions::default_for_state_tests(),
+            ));
+
+        // Passive handshake where peer omits Window Scale, so the negotiated
+        // receive window scale falls back to zero and SYN-ACK advertises
+        // u16::MAX without a Window Scale option.
+        let (seg, _passive_open) = state
+            .on_segment_with_default_options::<_, ClientlessBufferProvider>(
+                Segment::<()>::syn(
+                    TEST_IRS,
+                    UnscaledWindowSize::from(u16::MAX),
+                    HandshakeOptions {
+                        timestamp: Some(DEFAULT_NON_ACK_TS_OPT),
+                        ..Default::default()
+                    },
+                ),
+                clock.now(),
+                &counters.refs(),
+            );
+        let syn_ack = seg.expect("must reply with SYN-ACK");
+        assert_eq!(syn_ack.header().control, Some(Control::SYN));
+        assert_eq!(syn_ack.header().wnd, UnscaledWindowSize::from(u16::MAX));
+        assert_eq!(syn_ack.header().options.window_scale(), None);
+
+        let (seg, _passive_open) = state
+            .on_segment_with_default_options::<_, ClientlessBufferProvider>(
+                Segment::<()>::ack(
+                    TEST_IRS + 1,
+                    TEST_ISS + 1,
+                    UnscaledWindowSize::from(u16::MAX),
+                    DEFAULT_SEGMENT_OPTIONS,
+                ),
+                clock.now(),
+                &counters.refs(),
+            );
+        assert_eq!(seg, None);
+        assert_eq!(
+            state.recv_mut().unwrap().last_window_update,
+            (TEST_IRS + 1, WindowSize::DEFAULT),
+        );
+
+        // A segment at RCV.NXT + 65537 with ACK=0 lies beyond the advertised
+        // 65,535-byte unscaled window and must elicit an unacceptable-segment
+        // ACK reply rather than being treated as in-window and silently dropped.
+        let (seg, _passive_open) = state
+            .on_segment_with_default_options::<_, ClientlessBufferProvider>(
+                Segment::new_assert_no_discard(
+                    SegmentHeader {
+                        seq: TEST_IRS + 1 + u32::from(u16::MAX) + 2,
+                        ack: None,
+                        wnd: UnscaledWindowSize::from(u16::MAX),
+                        control: None,
+                        options: Options::Segment(DEFAULT_SEGMENT_OPTIONS),
+                        push: false,
+                    },
+                    &TEST_BYTES[..],
+                ),
+                clock.now(),
+                &counters.refs(),
+            );
+        assert_eq!(
+            seg,
+            Some(Segment::ack(
+                TEST_ISS + 1,
+                TEST_IRS + 1,
+                UnscaledWindowSize::from(u16::MAX),
+                DEFAULT_SEGMENT_OPTIONS,
+            ))
+        );
+    }
+
+    #[test]
+    fn active_open_unscaled_large_buffer_clamps_initial_window() {
+        const LARGE_BUF: usize = 256 * 1024;
+        let clock = FakeInstantCtx::default();
+        let buffer_sizes = BufferSizes { send: BUFFER_SIZE, receive: LARGE_BUF };
+        let (syn_sent, _syn_seg) = Closed::<Initial>::connect(
+            TEST_ISS,
+            TIMESTAMP_OFFSET,
+            clock.now(),
+            (),
+            buffer_sizes,
+            NonZeroUsize::new(LARGE_BUF).unwrap(),
+            DEVICE_MAXIMUM_SEGMENT_SIZE,
+            Mss::DEFAULT_IPV4,
+            &SocketOptions::default_for_state_tests(),
+        );
+        // Peer replies with SYN-ACK omitting Window Scale.
+        let disposition = syn_sent.on_segment(
+            Segment::<()>::syn_ack(
+                TEST_IRS,
+                TEST_ISS + 1,
+                UnscaledWindowSize::from(u16::MAX),
+                HandshakeOptions::default(),
+            ),
+            clock.now(),
+        );
+        let established = assert_matches!(
+            disposition,
+            SynSentOnSegmentDisposition::SendAckAndEnterEstablished(e) => e
+        );
+        assert_eq!(established.rcv.wnd_scale, WindowScale::ZERO);
+        assert_eq!(established.rcv.last_window_update, (TEST_IRS + 1, WindowSize::DEFAULT));
     }
 }

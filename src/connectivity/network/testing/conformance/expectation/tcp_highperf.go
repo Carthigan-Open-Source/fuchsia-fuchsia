@@ -41,8 +41,7 @@ var tcpHighperfExpectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseNum
 	{3, 32}: Pass,
 	// TODO(https://fxbug.dev/438961717): Support TCP PAWS.
 	{4, 17}: Fail,
-	// TODO(https://fxbug.dev/438961717): Support TCP PAWS.
-	{4, 18}: Fail,
+	{4, 18}: Pass,
 	{4, 19}: Pass,
 	// This test verifies that TCP timestamps use a clock speed no-faster than
 	// 1 tick per millisecond. It times the difference between two TCP segments

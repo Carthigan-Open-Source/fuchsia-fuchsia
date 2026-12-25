@@ -302,6 +302,12 @@ impl WindowScale {
         let Self(ws) = self;
         *ws
     }
+
+    /// Returns the largest window size representable on the wire for this
+    /// [`WindowScale`].
+    pub fn max_window_size(self) -> WindowSize {
+        UnscaledWindowSize::from(u16::MAX) << self
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
