@@ -28,6 +28,31 @@ pub const IS_TS_OPT_LOCALLY_ENABLED: bool = true;
 ///   segment SHOULD set the TSecr field to zero.
 pub(super) const TS_ECHO_REPLY_FOR_NON_ACKS: Timestamp<Unitless> = Timestamp::new(0);
 
+/// The maximum backwards timestamp difference (in peer timestamp ticks) that
+/// PAWS tolerates before rejecting a segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PawsReplayWindow {
+    /// Strict RFC 7323 Section 5.3 check (`SEG.TSval >= TS.Recent`).
+    ///
+    /// Used in `SynRcvd` and `TimeWait`, where in-flight data reordering
+    /// combined with retransmission cannot occur and strict checking maximizes
+    /// protection against old duplicates and cross-incarnation reuse.
+    Zero,
+    /// Tolerate segments trailing `TS.Recent` by 1 tick (inspired by Linux's
+    /// `TCP_PAWS_WINDOW = 1`) to avoid dropping valid in-flight segments under
+    /// minor reordering combined with retransmission during data transfer.
+    OneTick,
+}
+
+impl PawsReplayWindow {
+    pub(super) const fn ticks(self) -> u32 {
+        match self {
+            PawsReplayWindow::Zero => 0,
+            PawsReplayWindow::OneTick => 1,
+        }
+    }
+}
+
 /// The idle duration after which `TS.Recent` is considered outdated and
 /// bypassed by PAWS (`2147` seconds, ~35.8 minutes).
 ///
@@ -49,6 +74,15 @@ impl<I: Instant> RecentTimestamp<I> {
     pub(super) fn is_outdated(&self, now: I) -> bool {
         now.saturating_duration_since(self.updated_at) > PAWS_IDLE_THRESHOLD
     }
+}
+
+/// Outcome of a PAWS check on an incoming segment (RFC 7323 Section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PawsCheckResult {
+    /// The segment passed PAWS (or timestamps are disabled / absent).
+    Accept,
+    /// The segment failed PAWS and must be dropped with an ACK reply.
+    Reject,
 }
 
 /// State used to calculate the `ts_val` to populate in timestamp options.
@@ -208,7 +242,50 @@ impl<I> TimestampOptionState<I> {
 }
 
 impl<I: Instant> TimestampOptionState<I> {
-    /// On reception of a new in-window non-`<RST>` segment, update our internal
+    /// Checks an incoming non-RST segment's timestamp against PAWS (RFC 7323
+    /// Section 5).
+    ///
+    /// Callers must not invoke this check on RST segments (RFC 7323 Section
+    /// 5.2). Segments missing `TSopt` are accepted (deviating from RFC 7323
+    /// Section 3.2's `SHOULD`, inspired by Linux, for middlebox robustness).
+    pub(super) fn check_paws(
+        &self,
+        now: I,
+        received_option: Option<RxTimestampOption>,
+        replay_window: PawsReplayWindow,
+    ) -> PawsCheckResult {
+        match (self, received_option) {
+            (TimestampOptionState::Disabled, _) | (_, None) => PawsCheckResult::Accept,
+            (
+                TimestampOptionState::Enabled { ts_recent, last_ack_sent: _, ts_val: _ },
+                Some(RxTimestampOption { ts_val, ts_echo_reply: _ }),
+            ) => {
+                // Per RFC 7323 section 5.3:
+                //   R1)  If there is a Timestamps option in the arriving
+                //        segment, SEG.TSval < TS.Recent, TS.Recent is valid
+                //        (see later discussion), and if the RST bit is not
+                //        set, then treat the arriving segment as not
+                //        acceptable:
+                //
+                //           Send an acknowledgment in reply as specified in
+                //           Section 3.9 of [RFC0793], page 69, and drop the
+                //           segment.
+                //
+                // When `replay_window` is `OneTick`, also accept segments whose
+                // `TSval` trails `TS.Recent` by at most 1 tick.
+                if ts_val >= ts_recent.value
+                    || ts_recent.is_outdated(now)
+                    || ts_recent.value.get().wrapping_sub(ts_val.get()) <= replay_window.ticks()
+                {
+                    PawsCheckResult::Accept
+                } else {
+                    PawsCheckResult::Reject
+                }
+            }
+        }
+    }
+
+    /// On reception of a new in-window non-RST segment, update our internal
     /// cached `ts_recent` and its update instant.
     pub(super) fn update_recent_timestamp(
         &mut self,
@@ -461,6 +538,112 @@ mod test {
             state,
             TimestampOptionState::Enabled { ts_recent, .. } => ts_recent
         )
+    }
+
+    #[test_case(
+        100, Some(100), Duration::ZERO, PawsReplayWindow::Zero
+        => PawsCheckResult::Accept;
+        "equal"
+    )]
+    #[test_case(
+        100, Some(101), Duration::ZERO, PawsReplayWindow::Zero
+        => PawsCheckResult::Accept;
+        "newer"
+    )]
+    #[test_case(
+        100, Some(99), Duration::ZERO, PawsReplayWindow::OneTick
+        => PawsCheckResult::Accept;
+        "one_tick_behind_accepted_with_one_tick_window"
+    )]
+    #[test_case(
+        100, Some(99), Duration::ZERO, PawsReplayWindow::Zero
+        => PawsCheckResult::Reject;
+        "one_tick_behind_rejected_with_zero_window"
+    )]
+    #[test_case(
+        100, Some(98), Duration::ZERO, PawsReplayWindow::OneTick
+        => PawsCheckResult::Reject;
+        "two_ticks_behind_rejected_with_one_tick_window"
+    )]
+    #[test_case(
+        100, None, Duration::ZERO, PawsReplayWindow::Zero
+        => PawsCheckResult::Accept;
+        "missing_ts_opt_accepted"
+    )]
+    #[test_case(
+        0, Some(u32::MAX), Duration::ZERO, PawsReplayWindow::OneTick
+        => PawsCheckResult::Accept;
+        "wrap_zero_one_tick_behind_one_tick_window"
+    )]
+    #[test_case(
+        0, Some(u32::MAX), Duration::ZERO, PawsReplayWindow::Zero
+        => PawsCheckResult::Reject;
+        "wrap_zero_one_tick_behind_zero_window"
+    )]
+    #[test_case(
+        0, Some(u32::MAX - 1), Duration::ZERO, PawsReplayWindow::OneTick
+        => PawsCheckResult::Reject;
+        "wrap_zero_two_ticks_behind_not_exempt"
+    )]
+    #[test_case(
+        u32::MAX, Some(0), Duration::ZERO, PawsReplayWindow::Zero
+        => PawsCheckResult::Accept;
+        "wrap_u32_max_to_zero"
+    )]
+    #[test_case(
+        0, Some(1 << 31), Duration::ZERO, PawsReplayWindow::Zero
+        => PawsCheckResult::Accept;
+        "half_space_boundary_accept"
+    )]
+    #[test_case(
+        0, Some((1 << 31) + 1), Duration::ZERO, PawsReplayWindow::Zero
+        => PawsCheckResult::Reject;
+        "half_space_boundary_reject"
+    )]
+    #[test_case(
+        100, Some(50), PAWS_IDLE_THRESHOLD, PawsReplayWindow::Zero
+        => PawsCheckResult::Reject;
+        "stale_at_idle_threshold"
+    )]
+    #[test_case(
+        100, Some(50), PAWS_IDLE_THRESHOLD + Duration::from_millis(1), PawsReplayWindow::Zero
+        => PawsCheckResult::Accept;
+        "stale_past_idle_threshold"
+    )]
+    fn check_paws(
+        ts_recent: u32,
+        incoming_ts_val: Option<u32>,
+        elapsed: Duration,
+        replay_window: PawsReplayWindow,
+    ) -> PawsCheckResult {
+        let state = TimestampOptionState::Enabled {
+            ts_recent: RecentTimestamp {
+                value: Timestamp::new(ts_recent),
+                updated_at: INITIAL_NOW,
+            },
+            last_ack_sent: INITIAL_ACK,
+            ts_val: TS_VAL,
+        };
+        let rx_opt = incoming_ts_val.map(|ts_val| RxTimestampOption {
+            ts_val: Timestamp::new(ts_val),
+            ts_echo_reply: Timestamp::new(0),
+        });
+        state.check_paws(INITIAL_NOW + elapsed, rx_opt, replay_window)
+    }
+
+    #[test]
+    fn check_paws_disabled() {
+        assert_eq!(
+            TimestampOptionState::<FakeInstant>::Disabled.check_paws(
+                INITIAL_NOW,
+                Some(RxTimestampOption {
+                    ts_val: Timestamp::new(1),
+                    ts_echo_reply: Timestamp::new(0),
+                }),
+                PawsReplayWindow::Zero,
+            ),
+            PawsCheckResult::Accept
+        );
     }
 
     #[test]

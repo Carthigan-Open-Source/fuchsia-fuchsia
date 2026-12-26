@@ -261,9 +261,15 @@ void DevicePort::GetStatusWatcher(GetStatusWatcherRequestView request,
 
   zx_status_t status =
       n_watcher->Bind(dispatcher_, std::move(request->watcher), [this](StatusWatcher* watcher) {
-        fbl::AutoLock lock(&lock_);
-        watchers_.erase(*watcher);
-        MaybeFinishTeardown();
+        TeardownCallback teardown_cb;
+        {
+          fbl::AutoLock lock(&lock_);
+          watchers_.erase(*watcher);
+          teardown_cb = MaybeFinishTeardown();
+        }
+        if (teardown_cb) {
+          DispatchTeardown(std::move(teardown_cb));
+        }
       });
 
   if (status != ZX_OK) {
@@ -276,14 +282,18 @@ void DevicePort::GetStatusWatcher(GetStatusWatcherRequestView request,
   watchers_.push_back(std::move(n_watcher));
 }
 
-bool DevicePort::MaybeFinishTeardown() {
+DevicePort::TeardownCallback DevicePort::MaybeFinishTeardown() {
   if (teardown_started_ && on_teardown_ && watchers_.is_empty() && !mac_ && bindings_.is_empty()) {
-    // Always finish teardown on dispatcher to evade deadlock opportunity on DeviceInterface ports
-    // lock.
-    async::PostTask(dispatcher_, [this, call = std::move(on_teardown_)]() mutable { call(*this); });
-    return true;
+    return std::move(on_teardown_);
   }
-  return false;
+  return nullptr;
+}
+
+void DevicePort::DispatchTeardown(TeardownCallback call) {
+  ZX_DEBUG_ASSERT(call);
+  // Always finish teardown on dispatcher to evade deadlock opportunity on DeviceInterface ports
+  // lock.
+  async::PostTask(dispatcher_, [this, call = std::move(call)]() mutable { call(*this); });
 }
 
 void DevicePort::Teardown() {
@@ -293,25 +303,34 @@ void DevicePort::Teardown() {
   }
   teardown_started_ = true;
   // Attempt to conclude the teardown immediately if we have no live resources.
-  if (MaybeFinishTeardown()) {
-    return;
-  }
-  for (auto& watcher : watchers_) {
-    watcher.Unbind();
-  }
-  for (auto& binding : bindings_) {
-    binding.Unbind();
-  }
-  if (mac_) {
-    mac_->Teardown([this]() {
-      // Always dispatch mac teardown callback to our dispatcher.
-      async::PostTask(dispatcher_, [this]() {
-        fbl::AutoLock lock(&lock_);
-        // Dispose of mac entirely on teardown complete.
-        mac_ = nullptr;
-        MaybeFinishTeardown();
+  if (TeardownCallback teardown_cb = MaybeFinishTeardown(); teardown_cb) {
+    lock.release();
+    DispatchTeardown(std::move(teardown_cb));
+  } else {
+    for (auto& watcher : watchers_) {
+      watcher.Unbind();
+    }
+    for (auto& binding : bindings_) {
+      binding.Unbind();
+    }
+    if (mac_) {
+      mac_->Teardown([this]() {
+        // Always dispatch mac teardown callback to our dispatcher.
+        async::PostTask(dispatcher_, [this]() {
+          TeardownCallback teardown_cb;
+          {
+            fbl::AutoLock lock(&lock_);
+            // Dispose of mac entirely on teardown complete.
+            mac_ = nullptr;
+            teardown_cb = MaybeFinishTeardown();
+          }
+          if (teardown_cb) {
+            DispatchTeardown(std::move(teardown_cb));
+          }
+        });
       });
-    });
+    }
+    lock.release();
   }
 }
 
@@ -401,9 +420,15 @@ void DevicePort::Bind(fidl::ServerEnd<netdev::Port> req) {
                                    // Always complete unbind later to avoid deadlock in case bind
                                    // fails synchronously.
                                    async::PostTask(port->dispatcher_, [port, binding_ptr]() {
-                                     fbl::AutoLock lock(&port->lock_);
-                                     port->bindings_.erase(*binding_ptr);
-                                     port->MaybeFinishTeardown();
+                                     TeardownCallback teardown_cb;
+                                     {
+                                       fbl::AutoLock lock(&port->lock_);
+                                       port->bindings_.erase(*binding_ptr);
+                                       teardown_cb = port->MaybeFinishTeardown();
+                                     }
+                                     if (teardown_cb) {
+                                       port->DispatchTeardown(std::move(teardown_cb));
+                                     }
                                    });
                                  }));
 

@@ -127,11 +127,15 @@ class DevicePort : public fidl::WireServer<netdev::Port>,
   void GetInitialStatus(fit::callback<void(zx_status_t)>&& on_complete);
   void GetInitialPowerDependencyToken(fit::callback<void(zx_status_t)>&& on_complete);
 
-  // Concludes an ongoing teardown if it is ongoing and all internal resources are released.
+  // Returns the teardown callback if teardown is ongoing and all internal resources are released.
   //
-  // Returns true if teardown callback was dispatched.
-  // Callers must assume the port is destroyed immediately if this function returns true.
-  bool MaybeFinishTeardown() __TA_REQUIRES(lock_);
+  // Callers must release |lock_| before passing a non-empty callback to |DispatchTeardown| so that
+  // |on_teardown_| cannot destroy |this| (and |lock_|) while |lock_| is still held.
+  [[nodiscard]] TeardownCallback MaybeFinishTeardown() __TA_REQUIRES(lock_);
+  // Dispatches |call| on |dispatcher_| after |lock_| has been released.
+  //
+  // Callers must assume the port is destroyed immediately once this function is called.
+  void DispatchTeardown(TeardownCallback call) __TA_EXCLUDES(lock_);
   // Applies the current port status to the network port implementation.
   void ApplyPortStatus() __TA_REQUIRES(lock_);
 

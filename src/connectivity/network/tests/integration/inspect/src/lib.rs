@@ -246,6 +246,7 @@ async fn inspect_tcp_sockets<I: Ip>(name: &str, socket_state: TcpSocketState) {
                                 "Errors": {
                                     ListenerQueueOverflow: 0u64,
                                     PassiveOpenNoRouteErrors: 0u64,
+                                    PawsRejected: 0u64,
                                 },
                             },
                             "Tx": {
@@ -305,6 +306,7 @@ async fn inspect_tcp_sockets<I: Ip>(name: &str, socket_state: TcpSocketState) {
                                 "Errors": {
                                     ListenerQueueOverflow: 0u64,
                                     PassiveOpenNoRouteErrors: 0u64,
+                                    PawsRejected: 0u64,
                                 },
                             },
                             "Tx": {
@@ -370,6 +372,7 @@ async fn inspect_tcp_sockets<I: Ip>(name: &str, socket_state: TcpSocketState) {
                                 "Errors": {
                                     ListenerQueueOverflow: 0u64,
                                     PassiveOpenNoRouteErrors: 0u64,
+                                    PawsRejected: 0u64,
                                 },
                             },
                             "Tx": {
@@ -430,6 +433,7 @@ async fn inspect_tcp_sockets<I: Ip>(name: &str, socket_state: TcpSocketState) {
                                 "Errors": {
                                     ListenerQueueOverflow: 0u64,
                                     PassiveOpenNoRouteErrors: 0u64,
+                                    PawsRejected: 0u64,
                                 },
                             },
                             "Tx": {
@@ -489,6 +493,7 @@ async fn inspect_tcp_sockets<I: Ip>(name: &str, socket_state: TcpSocketState) {
                                 "Errors": {
                                     ListenerQueueOverflow: 0u64,
                                     PassiveOpenNoRouteErrors: 0u64,
+                                    PawsRejected: 0u64,
                                 },
                             },
                             "Tx": {
@@ -548,6 +553,7 @@ async fn inspect_tcp_sockets<I: Ip>(name: &str, socket_state: TcpSocketState) {
                                 "Errors": {
                                     ListenerQueueOverflow: 0u64,
                                     PassiveOpenNoRouteErrors: 0u64,
+                                    PawsRejected: 0u64,
                                 },
                             },
                             "Tx": {
@@ -613,6 +619,7 @@ async fn inspect_tcp_sockets<I: Ip>(name: &str, socket_state: TcpSocketState) {
                                 "Errors": {
                                     ListenerQueueOverflow: 0u64,
                                     PassiveOpenNoRouteErrors: 0u64,
+                                    PawsRejected: 0u64,
                                 },
                             },
                             "Tx": {
@@ -673,6 +680,7 @@ async fn inspect_tcp_sockets<I: Ip>(name: &str, socket_state: TcpSocketState) {
                                 "Errors": {
                                     ListenerQueueOverflow: 0u64,
                                     PassiveOpenNoRouteErrors: 0u64,
+                                    PawsRejected: 0u64,
                                 },
                             },
                             "Tx": {
@@ -3167,6 +3175,7 @@ async fn inspect_counters(name: &str) {
                             ReceivedSegmentsNoDispatch: 0u64,
                             ListenerQueueOverflow: 0u64,
                             PassiveOpenNoRouteErrors: 0u64,
+                            PawsRejected: 0u64,
                         },
                     },
                     "Tx": {
@@ -3212,6 +3221,7 @@ async fn inspect_counters(name: &str) {
                             ReceivedSegmentsNoDispatch: 0u64,
                             ListenerQueueOverflow: 0u64,
                             PassiveOpenNoRouteErrors: 0u64,
+                            PawsRejected: 0u64,
                         },
                     },
                     "Tx": {
