@@ -941,17 +941,23 @@ TEST_F(EngineDriverClientFidlTest, SetVsyncEnabledUnknownMethodIgnored) {
       engine_dispatcher_->get(),
       fdf::ServerEnd<fuchsia_hardware_display_engine::EngineListener>(server_end.TakeChannel()),
       &unknown_server,
-      [&server_unbound](UnknownMethodServer*, fidl::UnbindInfo,
-                        fdf::ServerEnd<fuchsia_hardware_display_engine::EngineListener>) {
+      [&server_unbound](
+          UnknownMethodServer*, fidl::UnbindInfo,
+          fdf::ServerEnd<fuchsia_hardware_display_engine::EngineListener> unbound_server_end) {
+        unbound_server_end.reset();
         server_unbound.Signal();
       });
 
-  EngineDriverClientFidl client(std::move(client_end),
-                                driver_runtime_.GetForegroundDispatcher()->borrow());
-  client.SetVsyncEnabled(kDisplayId, /*enabled=*/true);
+  std::optional<EngineDriverClientFidl> client;
+  client.emplace(std::move(client_end), driver_runtime_.GetForegroundDispatcher());
+  client->SetVsyncEnabled(kDisplayId, /*enabled=*/true);
   unknown_server.WaitForUnknownMethod();
   binding.Unbind();
   server_unbound.Wait();
+
+  // Destroy `client` on its foreground dispatcher so teardown is serialized
+  // against any peer-closed callback delivered from `engine_dispatcher_`.
+  RunOnClientDispatcher([&] { client.reset(); });
 }
 
 }  // namespace
