@@ -87,17 +87,10 @@ AnnotationManager::AnnotationManager(
       cached_async_providers_(cached_async_providers) {
   for (const std::string& k : allowlist_) {
     // Count the number of providers in |providers| that collect |k|.
-    // Because a provider can be more than one type of Provider, only count
-    // keys from providers we have not seen yet.
-    std::set<AnnotationProvider*> seen;
-    auto Count = [&k, &seen](const auto& providers) {
+    auto Count = [&k](const auto& providers) {
       size_t count{0u};
-      for (auto* p : providers) {
-        if (seen.contains(p)) {
-          continue;
-        }
+      for (const auto* p : providers) {
         count += p->GetKeys().count(k);
-        seen.insert(p);
       }
 
       return count;
