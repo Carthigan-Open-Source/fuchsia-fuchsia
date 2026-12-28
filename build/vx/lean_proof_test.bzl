@@ -23,6 +23,7 @@ load("//build/vx:lean_roles.bzl", "check_lean_role")
 visibility([
     "//build/vx/...",
     "//sdk/vx/...",
+    "//src/power/broker/verification/...",
     "//tools/fidl/fidlgen_curry/...",
 ])
 
