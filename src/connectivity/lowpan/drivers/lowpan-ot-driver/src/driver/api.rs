@@ -638,6 +638,28 @@ where
             .collect::<Vec<_>>())
     }
 
+    async fn set_srp_server_enabled(&self, enabled: bool) -> ZxResult<()> {
+        self.driver_state.lock().ot_instance.srp_server_set_enabled(enabled);
+        Ok(())
+    }
+
+    async fn set_srp_server_lease_config(
+        &self,
+        config: DeviceTestSetSrpServerLeaseConfigRequest,
+    ) -> ZxResult<()> {
+        let ot_config = ot::SrpServerLeaseConfig::new(
+            config.min_lease_secs,
+            config.max_lease_secs,
+            config.min_key_lease_secs,
+            config.max_key_lease_secs,
+        );
+        self.driver_state
+            .lock()
+            .ot_instance
+            .srp_server_set_lease_config(&ot_config)
+            .map_err(|err| ZxStatus::from(ErrorAdapter(err)))
+    }
+
     async fn get_counters(&self) -> ZxResult<AllCounters> {
         let mut ret = AllCounters::default();
         let driver_state = self.driver_state.lock();
@@ -976,13 +998,23 @@ where
                 ),
                 ..Default::default()
             };
-            // Ensure the number of registered host dump entries does not exceed the limit (64).
-            if srp_server_hosts.len() <= 64 {
+            // Ensure the number of registered host dump entries does not exceed the FIDL limit.
+            if srp_server_hosts.len()
+                < fidl_fuchsia_lowpan_experimental::MAX_SRP_INSPECT_ENTRIES as usize
+            {
                 srp_server_hosts.push(host.clone());
             }
 
             for srp_service in srp_host.services() {
                 let mut service = fidl_fuchsia_lowpan_experimental::SrpServerService::default();
+                service.instance_name = Some(match srp_service.instance_name_cstr().to_str() {
+                    Ok(name) => name.to_string(),
+                    Err(err) => {
+                        warn!(tag = "api", err:?; "fail to convert the UTF-8 instance name");
+                        format!("invalid instance name: {:?}", srp_service.instance_name_cstr())
+                    }
+                });
+                service.host = Some(host.clone());
                 if srp_service.is_deleted() {
                     *services_registration.deleted_count.get_or_insert(0) += 1;
                     service.deleted = Some(true);
@@ -998,14 +1030,6 @@ where
                         lease_info.remaining_lease().into_nanos();
                     *services_registration.remaining_key_lease_time_total.get_or_insert(0) +=
                         lease_info.remaining_key_lease().into_nanos();
-                    // SRP service dump info.
-                    service.instance_name = Some(match srp_service.instance_name_cstr().to_str() {
-                        Ok(name) => name.to_string(),
-                        Err(e) => {
-                            warn!(tag = "api"; "fail to convert the UTF-8 instance name {:?}.", e);
-                            format!("invalid instance name: {:?}", srp_service.instance_name_cstr())
-                        }
-                    });
                     service.deleted = Some(false);
                     service.subtypes = Some(
                         srp_service
@@ -1072,9 +1096,12 @@ where
                             })
                             .collect(),
                     );
-                    service.host = Some(host.clone());
                 }
-                srp_server_services.push(service);
+                if srp_server_services.len()
+                    < fidl_fuchsia_lowpan_experimental::MAX_SRP_INSPECT_ENTRIES as usize
+                {
+                    srp_server_services.push(service);
+                }
             }
         }
 

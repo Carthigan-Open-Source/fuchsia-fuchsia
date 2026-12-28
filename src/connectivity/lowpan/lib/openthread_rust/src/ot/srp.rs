@@ -381,6 +381,10 @@ pub trait SrpServer {
     fn srp_server_set_enabled(&self, enabled: bool);
 
     /// Functional equivalent of
+    /// [`otsys::otSrpServerSetLeaseConfig`](crate::otsys::otSrpServerSetLeaseConfig).
+    fn srp_server_set_lease_config(&self, config: &SrpServerLeaseConfig) -> Result;
+
+    /// Functional equivalent of
     /// [`otsys::otSrpServerSetEnabled`](crate::otsys::otSrpServerSetAutoEnableMode).
     fn srp_server_set_auto_enable_mode(&self, enabled: bool);
 
@@ -459,6 +463,10 @@ impl<T: SrpServer + Boxable> SrpServer for ot::Box<T> {
         self.as_ref().srp_server_set_enabled(enabled)
     }
 
+    fn srp_server_set_lease_config(&self, config: &SrpServerLeaseConfig) -> Result {
+        self.as_ref().srp_server_set_lease_config(config)
+    }
+
     fn srp_server_is_enabled(&self) -> bool {
         self.as_ref().srp_server_is_enabled()
     }
@@ -534,6 +542,13 @@ impl SrpServer for Instance {
 
     fn srp_server_set_enabled(&self, enabled: bool) {
         unsafe { otSrpServerSetEnabled(self.as_ot_ptr(), enabled) }
+    }
+
+    fn srp_server_set_lease_config(&self, config: &SrpServerLeaseConfig) -> Result {
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer and `config.as_ot_ptr()`
+        // points to a valid `otSrpServerLeaseConfig`.
+        Error::from(unsafe { otSrpServerSetLeaseConfig(self.as_ot_ptr(), config.as_ot_ptr()) })
+            .into()
     }
 
     fn srp_server_is_enabled(&self) -> bool {
@@ -702,5 +717,31 @@ impl SrpServer for Instance {
 
         // SAFETY: `bytes` is guaranteed to be zero terminated because of the size of the array.
         Ok(unsafe { CStr::from_ptr(&bytes as *const c_char) }.to_owned())
+    }
+}
+
+/// Represents the SRP server lease and key-lease bounds (in seconds).
+///
+/// Functional equivalent of
+/// [`otsys::otSrpServerLeaseConfig`](crate::otsys::otSrpServerLeaseConfig).
+#[derive(Debug, Default, Copy, Clone)]
+#[repr(transparent)]
+pub struct SrpServerLeaseConfig(pub otSrpServerLeaseConfig);
+impl_ot_castable!(SrpServerLeaseConfig, otSrpServerLeaseConfig);
+
+impl SrpServerLeaseConfig {
+    /// Creates a new SRP server lease configuration with bounds in seconds.
+    pub fn new(
+        min_lease_secs: u32,
+        max_lease_secs: u32,
+        min_key_lease_secs: u32,
+        max_key_lease_secs: u32,
+    ) -> Self {
+        Self(otSrpServerLeaseConfig {
+            mMinLease: min_lease_secs,
+            mMaxLease: max_lease_secs,
+            mMinKeyLease: min_key_lease_secs,
+            mMaxKeyLease: max_key_lease_secs,
+        })
     }
 }

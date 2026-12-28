@@ -104,6 +104,38 @@ closed protocol DeviceTest {
     strict GetNeighborTable() -> (struct {
         neighbor_table vector<NeighborInfo>:MAX_NEIGHBORS;
     });
+
+    /// Manually enables or disables the SRP server.
+    ///
+    /// Calling this method puts the SRP server under manual control: the
+    /// Border Router will no longer automatically start or stop it, regardless
+    /// of whether `enabled` is true or false. When `enabled` is true, the
+    /// server may wait asynchronously for Network Data publication before
+    /// starting, so it may not be `RUNNING` yet when this call returns.
+    strict SetSrpServerEnabled(struct {
+        enabled bool;
+    }) -> ();
+
+    /// Sets the SRP server lease and key-lease bounds.
+    ///
+    /// Valid requests satisfy:
+    ///
+    /// * `min_lease_secs <= max_lease_secs`
+    /// * `min_key_lease_secs <= max_key_lease_secs`
+    /// * `min_lease_secs <= min_key_lease_secs`
+    /// * `max_lease_secs <= max_key_lease_secs`
+    /// * `max_key_lease_secs` fits within the underlying stack's maximum timer
+    ///   delay (currently 2,147,483 seconds in OpenThread).
+    ///
+    /// ## Error
+    ///
+    /// * `ZX_ERR_INVALID_ARGS`: The request violates any of the bounds above.
+    strict SetSrpServerLeaseConfig(struct {
+        min_lease_secs uint32;
+        max_lease_secs uint32;
+        min_key_lease_secs uint32;
+        max_key_lease_secs uint32;
+    }) -> () error zx.Status;
 };
 
 /// An item in the MAC filter list.
