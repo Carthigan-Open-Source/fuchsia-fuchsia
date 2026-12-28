@@ -4,7 +4,6 @@
 
 #include <fidl/fuchsia.hardware.usb.dci/cpp/test_base.h>
 #include <fidl/fuchsia.hardware.usb.hci/cpp/test_base.h>
-#include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/sync/completion.h>
 #include <lib/zx/pager.h>
