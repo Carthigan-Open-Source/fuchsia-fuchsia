@@ -1424,3 +1424,420 @@ fn test_timer_due_before_later_command_runs_first() {
     assert!(attached < detached, "expected Attached before Detached: {events:?}");
     assert_eq!(tcpc.port_type(), PortType::Sink);
 }
+
+/// Verifies that `IrqHandler::next_aux_deadline` and `IrqHandler::handle_aux_timer` schedule
+/// driver-owned auxiliary timers on the single-task actor, interleave IRQ yields, queued commands
+/// (`enqueued_at` cutoff), and `TypecPort` timers in deadline order, and stay excluded from
+/// `wait_for_debounce`.
+#[fuchsia::test]
+fn test_irq_handler_aux_timer_scheduling_and_ordering() {
+    const AUX_DELAY: zx::BootDuration = zx::BootDuration::from_millis(30);
+    const LATE_AUX_DELAY: zx::BootDuration = zx::BootDuration::from_millis(50);
+    const CC_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(100);
+
+    struct AuxIrqHandler {
+        deadline: Arc<Mutex<Option<fasync::BootInstant>>>,
+        arm_in_irq: Arc<Mutex<Option<zx::BootDuration>>>,
+        irq_gate: Gate,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl IrqHandler<FakeTcpcDriver> for AuxIrqHandler {
+        type Error = Error;
+
+        fn clone_error(err: &Self::Error) -> Self::Error {
+            err.clone_error()
+        }
+
+        async fn handle_irq(
+            &mut self,
+            controller: &mut FakeTcpcDriver,
+            port: &mut TypecPort,
+            wake_lease: Option<&zx::EventPair>,
+        ) -> crate::Result<()> {
+            if let Some(delay) = self.arm_in_irq.lock().take() {
+                *self.deadline.lock() = Some(fasync::BootInstant::after(delay));
+            }
+            self.irq_gate.pass().await;
+            self.log.lock().push("irq");
+            port.handle_cc_status(controller, wake_lease).await
+        }
+
+        fn next_aux_deadline(&self, _controller: &FakeTcpcDriver) -> Option<fasync::BootInstant> {
+            *self.deadline.lock()
+        }
+
+        async fn handle_aux_timer(
+            &mut self,
+            _controller: &mut FakeTcpcDriver,
+            port: &mut TypecPort,
+        ) {
+            *self.deadline.lock() = None;
+            let status = port.status();
+            let tag = match (status.state, status.port_type) {
+                (TypecState::AttachWaitSnk, _) => "aux_saw_attach_wait",
+                (TypecState::AttachedSnk, PortType::Drp(_)) => "aux_saw_attached_drp",
+                (_, PortType::Sink) => "aux_saw_sink_type",
+                _ => "aux_timer",
+            };
+            self.log.lock().push(tag);
+        }
+    }
+
+    let mut exec = fasync::TestExecutor::new_with_fake_time();
+    exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+    let scope = fasync::Scope::new();
+    let config =
+        FakeTcpc::default_config().with_port_type(PortType::Sink).with_cc_debounce(CC_DEBOUNCE);
+    let hw = FakeTcpcHw::new(&config, SNK_CC1);
+    let deadline = Arc::new(Mutex::new(None));
+    let arm_in_irq = Arc::new(Mutex::new(None));
+    let irq_gate = Gate::new();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let irq = AuxIrqHandler {
+        deadline: Arc::clone(&deadline),
+        arm_in_irq: Arc::clone(&arm_in_irq),
+        irq_gate: irq_gate.clone(),
+        log: Arc::clone(&log),
+    };
+    let handle = PortActorSetup::new(config, |_| FakeTcpcDriver(Arc::clone(&hw)))
+        .spawn_with_irq(&scope.to_handle(), irq);
+
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(handle.sync_initial_state(None))),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(handle.status().state, TypecState::AttachedSnk);
+    log.lock().clear();
+
+    // Arm an aux timer from `handle_irq` and confirm `wait_for_debounce()` completes immediately
+    // without blocking on the armed aux deadline.
+    *arm_in_irq.lock() = Some(AUX_DELAY);
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(handle.service_irq(None))),
+        Poll::Ready(Ok(()))
+    );
+    log.lock().clear();
+    assert_matches!(exec.run_until_stalled(&mut pin!(handle.wait_for_debounce())), Poll::Ready(()));
+    assert!(log.lock().is_empty());
+
+    // Advance past `AUX_DELAY`; `select_biased!` wakes the idle loop and dispatches `handle_aux_timer`.
+    exec.set_fake_time(exec.now() + fasync::MonotonicDuration::from_nanos(AUX_DELAY.into_nanos()));
+    assert!(exec.wake_expired_timers());
+    let _ = exec.run_until_stalled(&mut std::future::pending::<()>());
+    assert_eq!(*log.lock(), vec!["aux_saw_sink_type"]);
+
+    // 1a. Arm an aux timer due BEFORE a later-enqueued policy command (`set_port_type`) while the
+    //     actor is stalled mid-turn on `cc_read` (modeling a `PortController` callback updating the
+    //     deadline before the turn ends), and verify the aux timer runs ahead of `set_port_type`
+    //     (observing `PortType::Sink`, before `set_port_type(Drp)` changes it).
+    log.lock().clear();
+    let (cc_hold, mut cmd_a) = stall_via_cc_read(&mut exec, &hw.cc_read, &handle);
+    *deadline.lock() = Some(fasync::BootInstant::after(AUX_DELAY));
+    exec.set_fake_time(
+        exec.now() + fasync::MonotonicDuration::from_nanos((AUX_DELAY * 2).into_nanos()),
+    );
+    let mut cmd_b = pin!(handle.set_port_type(PortType::Drp(TryRole::None), None));
+    assert!(exec.run_until_stalled(&mut cmd_b).is_pending());
+    drop(cc_hold);
+    assert_matches!(exec.run_until_stalled(&mut cmd_a), Poll::Ready(Ok(())));
+    assert_matches!(exec.run_until_stalled(&mut cmd_b), Poll::Ready(Ok(())));
+    assert_eq!(*log.lock(), vec!["aux_saw_sink_type"]);
+    assert_eq!(handle.status().port_type, PortType::Drp(TryRole::None));
+
+    // 1b. Arm an aux timer due AFTER `cmd_d` (`set_port_type(Sink)`) was enqueued (`LATE_AUX_DELAY`
+    //     after `cmd_d.enqueued_at`) while `cmd_c` stalls mid-turn on `cc_read` (modeling a
+    //     callback setting the deadline before the turn finishes), then advance past both; verify
+    //     `cmd_d` runs ahead of the aux timer (aux observes `PortType::Sink`, not `PortType::Drp`).
+    log.lock().clear();
+    let (cc_hold, mut cmd_c) = stall_via_cc_read(&mut exec, &hw.cc_read, &handle);
+    let mut cmd_d = pin!(handle.set_port_type(PortType::Sink, None));
+    assert!(exec.run_until_stalled(&mut cmd_d).is_pending());
+    *deadline.lock() = Some(fasync::BootInstant::after(LATE_AUX_DELAY));
+    exec.set_fake_time(
+        exec.now() + fasync::MonotonicDuration::from_nanos((LATE_AUX_DELAY * 2).into_nanos()),
+    );
+    drop(cc_hold);
+    assert_matches!(exec.run_until_stalled(&mut cmd_c), Poll::Ready(Ok(())));
+    assert_matches!(exec.run_until_stalled(&mut cmd_d), Poll::Ready(Ok(())));
+    let _ = exec.run_until_stalled(&mut std::future::pending::<()>());
+    assert_eq!(*log.lock(), vec!["aux_saw_sink_type"]);
+
+    // 2. Anti-starvation IRQ yield to a due aux timer: while `irq_a` holds `irq_gate`, arm an
+    //    aux timer on `handle_irq` entry, advance fake time past it before releasing `irq_gate`,
+    //    and queue `irq_b` together with the completion of `irq_a`. The actor must yield between
+    //    `irq_a` and `irq_b` to service `handle_aux_timer`.
+    log.lock().clear();
+    let (irq_hold, mut irq_started) = arm_gate_now(&mut exec, &irq_gate);
+    *arm_in_irq.lock() = Some(AUX_DELAY);
+    let mut irq_a = pin!(handle.service_irq(None));
+    assert!(exec.run_until_stalled(&mut irq_a).is_pending());
+    assert_matches!(irq_started.try_recv(), Ok(Some(())));
+    exec.set_fake_time(
+        exec.now() + fasync::MonotonicDuration::from_nanos((AUX_DELAY * 2).into_nanos()),
+    );
+    drop(irq_hold);
+    let mut irq_b = pin!(handle.service_irq(None));
+    assert_matches!(exec.run_until_stalled(&mut irq_a), Poll::Ready(Ok(())));
+    assert_matches!(exec.run_until_stalled(&mut irq_b), Poll::Ready(Ok(())));
+    assert_eq!(*log.lock(), vec!["irq", "aux_saw_sink_type", "irq"]);
+
+    // 3. Arm an aux timer (`30 ms`) due BEFORE a later `TypecPort` `tCCDebounce` timer (`100 ms`)
+    //    via `handle_irq`, jump past both deadlines at once (simulating suspend/resume wake), and
+    //    verify the earlier aux timer runs ahead of the later `TypecPort` debounce timer.
+    log.lock().clear();
+    hw.hw().raw_cc = OPEN;
+    hw.hw().vbus.partner_drives_vbus = false;
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(handle.handle_vbus_change(None))),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(handle.status().state, TypecState::UnattachedSnk);
+
+    hw.hw().raw_cc = SNK_CC1;
+    hw.hw().vbus.partner_drives_vbus = true;
+    *arm_in_irq.lock() = Some(AUX_DELAY);
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(handle.service_irq(None))),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(handle.status().state, TypecState::AttachWaitSnk);
+    log.lock().clear();
+    exec.set_fake_time(
+        exec.now() + fasync::MonotonicDuration::from_nanos(CC_DEBOUNCE.into_nanos()),
+    );
+    assert!(exec.wake_expired_timers());
+    assert_matches!(exec.run_until_stalled(&mut pin!(handle.wait_for_debounce())), Poll::Ready(()));
+    assert_eq!(*log.lock(), vec!["aux_saw_attach_wait"]);
+    assert_eq!(handle.status().state, TypecState::AttachedSnk);
+    log.lock().clear();
+
+    // 4a. Arm an aux timer (`CC_DEBOUNCE + AUX_DELAY`) due AFTER `TypecPort`'s `tCCDebounce` timer
+    //     (`CC_DEBOUNCE`) via `handle_irq`, jump past both deadlines at once, and verify the earlier
+    //     `TypecPort` debounce timer runs first (aux observes `Attached.SNK`).
+    hw.hw().raw_cc = OPEN;
+    hw.hw().vbus.partner_drives_vbus = false;
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(handle.handle_vbus_change(None))),
+        Poll::Ready(Ok(()))
+    );
+    hw.hw().raw_cc = SNK_CC1;
+    hw.hw().vbus.partner_drives_vbus = true;
+    *arm_in_irq.lock() = Some(CC_DEBOUNCE + AUX_DELAY);
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(handle.service_irq(None))),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(handle.status().state, TypecState::AttachWaitSnk);
+    log.lock().clear();
+    exec.set_fake_time(
+        exec.now() + fasync::MonotonicDuration::from_nanos((CC_DEBOUNCE + AUX_DELAY).into_nanos()),
+    );
+    assert!(exec.wake_expired_timers());
+    assert_matches!(exec.run_until_stalled(&mut pin!(handle.wait_for_debounce())), Poll::Ready(()));
+    assert_eq!(*log.lock(), vec!["aux_saw_sink_type"]);
+    assert_eq!(handle.status().state, TypecState::AttachedSnk);
+
+    // 4b. Equal deadlines: when an aux deadline matches `TypecPort`'s `tCCDebounce` (`CC_DEBOUNCE`),
+    //     `TypecPort`'s timer runs first (aux observes `Attached.SNK`).
+    log.lock().clear();
+    hw.hw().raw_cc = OPEN;
+    hw.hw().vbus.partner_drives_vbus = false;
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(handle.handle_vbus_change(None))),
+        Poll::Ready(Ok(()))
+    );
+    hw.hw().raw_cc = SNK_CC1;
+    hw.hw().vbus.partner_drives_vbus = true;
+    *arm_in_irq.lock() = Some(CC_DEBOUNCE);
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(handle.service_irq(None))),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(handle.status().state, TypecState::AttachWaitSnk);
+    log.lock().clear();
+    exec.set_fake_time(
+        exec.now() + fasync::MonotonicDuration::from_nanos(CC_DEBOUNCE.into_nanos()),
+    );
+    assert!(exec.wake_expired_timers());
+    assert_matches!(exec.run_until_stalled(&mut pin!(handle.wait_for_debounce())), Poll::Ready(()));
+    assert_eq!(*log.lock(), vec!["aux_saw_sink_type"]);
+    assert_eq!(handle.status().state, TypecState::AttachedSnk);
+    log.lock().clear();
+
+    drop(cmd_a);
+    drop(cmd_c);
+    drop(handle);
+    assert_matches!(exec.run_until_stalled(&mut pin!(scope.on_no_tasks())), Poll::Ready(()));
+}
+
+/// Verifies that `PortActor` wakes pending `set_enabled(true)` waiters with
+/// `Error::EnableCancelled` when an `IrqHandler::handle_aux_timer` turn calls
+/// `port.set_enabled(false)`.
+#[fuchsia::test]
+fn test_aux_timer_ending_enable_hold_wakes_set_enabled_waiters() {
+    const AUX_DELAY: zx::BootDuration = zx::BootDuration::from_millis(5);
+    const TEST_ENABLE_HOLD: zx::BootDuration = zx::BootDuration::from_millis(100);
+
+    struct CancelHoldAuxHandler {
+        deadline: Arc<Mutex<Option<fasync::BootInstant>>>,
+    }
+
+    impl IrqHandler<FakeTcpcDriver> for CancelHoldAuxHandler {
+        type Error = Error;
+
+        fn clone_error(err: &Self::Error) -> Self::Error {
+            err.clone_error()
+        }
+
+        async fn handle_irq(
+            &mut self,
+            controller: &mut FakeTcpcDriver,
+            port: &mut TypecPort,
+            wake_lease: Option<&zx::EventPair>,
+        ) -> crate::Result<()> {
+            port.handle_cc_status(controller, wake_lease).await
+        }
+
+        fn next_aux_deadline(&self, _controller: &FakeTcpcDriver) -> Option<fasync::BootInstant> {
+            *self.deadline.lock()
+        }
+
+        async fn handle_aux_timer(
+            &mut self,
+            controller: &mut FakeTcpcDriver,
+            port: &mut TypecPort,
+        ) {
+            *self.deadline.lock() = None;
+            let _ = port.set_enabled(controller, false, None).await;
+        }
+    }
+
+    let mut exec = fasync::TestExecutor::new_with_fake_time();
+    exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+    let scope = fasync::Scope::new();
+    let config = FakeTcpc::default_config()
+        .with_port_type(PortType::Drp(TryRole::None))
+        .with_error_recovery(TEST_ENABLE_HOLD);
+    let hw = FakeTcpcHw::new(&config, OPEN);
+    let deadline = Arc::new(Mutex::new(None));
+    let handle = PortActorSetup::new(config, |_| FakeTcpcDriver(Arc::clone(&hw))).spawn_with_irq(
+        &scope.to_handle(),
+        CancelHoldAuxHandler { deadline: Arc::clone(&deadline) },
+    );
+
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(handle.set_enabled(false, None))),
+        Poll::Ready(Ok(()))
+    );
+    let mut wait_enable = pin!(handle.set_enabled(true, None));
+    assert_matches!(exec.run_until_stalled(&mut wait_enable), Poll::Pending);
+
+    // Arm aux deadline via `with_controller` and advance past `AUX_DELAY` before `tErrorRecovery`.
+    let d = Arc::clone(&deadline);
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(handle.with_controller(move |_| {
+            Box::pin(async move {
+                *d.lock() = Some(fasync::BootInstant::after(AUX_DELAY));
+            })
+        }))),
+        Poll::Ready(Ok(()))
+    );
+    exec.set_fake_time(exec.now() + fasync::MonotonicDuration::from_nanos(AUX_DELAY.into_nanos()));
+    assert!(exec.wake_expired_timers());
+    assert_matches!(
+        exec.run_until_stalled(&mut wait_enable),
+        Poll::Ready(Err(Error::EnableCancelled))
+    );
+    assert!(handle.status().is_disabled());
+
+    drop(handle);
+    assert_matches!(exec.run_until_stalled(&mut pin!(scope.on_no_tasks())), Poll::Ready(()));
+}
+
+/// Verifies that if `IrqHandler::handle_aux_timer` leaves its expired aux deadline armed without
+/// advancing it, `PortActor` parks that deadline after one servicing instead of spinning forever,
+/// continues servicing `PortHandle` commands, and unparks after a non-aux turn.
+#[fuchsia::test(logging = false)]
+fn test_sticky_aux_deadline_parks_without_spinning_and_unparks_on_turn() {
+    const AUX_DELAY: zx::BootDuration = zx::BootDuration::from_millis(10);
+
+    struct StickyAuxHandler {
+        deadline: Arc<Mutex<Option<fasync::BootInstant>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl IrqHandler<FakeTcpcDriver> for StickyAuxHandler {
+        type Error = Error;
+
+        fn clone_error(err: &Self::Error) -> Self::Error {
+            err.clone_error()
+        }
+
+        async fn handle_irq(
+            &mut self,
+            controller: &mut FakeTcpcDriver,
+            port: &mut TypecPort,
+            wake_lease: Option<&zx::EventPair>,
+        ) -> crate::Result<()> {
+            port.handle_cc_status(controller, wake_lease).await
+        }
+
+        fn next_aux_deadline(&self, _controller: &FakeTcpcDriver) -> Option<fasync::BootInstant> {
+            *self.deadline.lock()
+        }
+
+        async fn handle_aux_timer(
+            &mut self,
+            _controller: &mut FakeTcpcDriver,
+            _port: &mut TypecPort,
+        ) {
+            // Deliberately leave `*self.deadline` unchanged without clearing or advancing it.
+            let count = self.calls.fetch_add(1, Ordering::SeqCst);
+            assert!(count < 2, "sticky aux deadline spun without parking ({count} calls)");
+        }
+    }
+
+    let mut exec = fasync::TestExecutor::new_with_fake_time();
+    exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+    let scope = fasync::Scope::new();
+    let config = FakeTcpc::default_config().with_port_type(PortType::Sink);
+    let hw = FakeTcpcHw::new(&config, OPEN);
+    let deadline = Arc::new(Mutex::new(Some(fasync::BootInstant::after(AUX_DELAY))));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let irq = StickyAuxHandler { deadline: Arc::clone(&deadline), calls: Arc::clone(&calls) };
+    let handle = PortActorSetup::new(config, |_| FakeTcpcDriver(Arc::clone(&hw)))
+        .spawn_with_irq(&scope.to_handle(), irq);
+
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(handle.sync_initial_state(None))),
+        Poll::Ready(Ok(()))
+    );
+
+    // Advance past `AUX_DELAY`: `handle_aux_timer` runs once and parks instead of pinning the loop.
+    exec.set_fake_time(exec.now() + fasync::MonotonicDuration::from_nanos(AUX_DELAY.into_nanos()));
+    assert!(exec.wake_expired_timers());
+    let _ = exec.run_until_stalled(&mut std::future::pending::<()>());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // `refresh_role_control()` clears `aux_parked`, so the still-past deadline fires once more on
+    // the next loop pass and re-parks cleanly without starving `wait_for_debounce`.
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(handle.refresh_role_control())),
+        Poll::Ready(Ok(()))
+    );
+    assert_matches!(exec.run_until_stalled(&mut pin!(handle.wait_for_debounce())), Poll::Ready(()));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Clear the deadline, run an unparking turn (`refresh_role_control`), and confirm no extra call.
+    *deadline.lock() = None;
+    assert_matches!(
+        exec.run_until_stalled(&mut pin!(handle.refresh_role_control())),
+        Poll::Ready(Ok(()))
+    );
+    assert_matches!(exec.run_until_stalled(&mut pin!(handle.wait_for_debounce())), Poll::Ready(()));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    drop(handle);
+    assert_matches!(exec.run_until_stalled(&mut pin!(scope.on_no_tasks())), Poll::Ready(()));
+}
