@@ -2782,7 +2782,12 @@ fn dispatch_receive_ipv4_packet<
         return Ok(());
     };
 
-    core_ctx.deliver_packet_to_raw_ip_sockets(bindings_ctx, &packet, &device);
+    core_ctx.deliver_packet_to_raw_ip_sockets(
+        bindings_ctx,
+        &packet,
+        &device,
+        packet_metadata.gso_info(),
+    );
 
     // Check if the early demux result is still valid.
     let early_demux_socket = early_demux_result.and_then(|result| result.take_socket(&packet));
@@ -2925,7 +2930,12 @@ fn dispatch_receive_ipv6_packet<
         return Ok(());
     };
 
-    core_ctx.deliver_packet_to_raw_ip_sockets(bindings_ctx, &packet, &device);
+    core_ctx.deliver_packet_to_raw_ip_sockets(
+        bindings_ctx,
+        &packet,
+        &device,
+        packet_metadata.gso_info(),
+    );
 
     // Check if the early demux result is still valid.
     let early_demux_socket = early_demux_result.and_then(|result| result.take_socket(&packet));
