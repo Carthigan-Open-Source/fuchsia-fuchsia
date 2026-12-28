@@ -46,6 +46,12 @@ use vfs::{ObjectRequest, ObjectRequestRef, ProtocolsExt, ToObjectRequest, attrib
 // We use the top-bit of `open_count` to indicate that the directory needs to be purged.
 const TO_BE_PURGED: u64 = 1 << 63;
 
+/// Returns the on-disk case-preserved UTF-8 name when present, or `fallback` if the entry did not
+/// exist. A UTF-8 `fuchsia.io` request cannot match a non-UTF-8 stored entry.
+fn case_preserved_utf8_name(stored: Option<&[u8]>, fallback: &str) -> String {
+    stored.and_then(|b| std::str::from_utf8(b).ok()).unwrap_or(fallback).to_owned()
+}
+
 struct ReplaceWithPurgeResult<'a> {
     transaction: Transaction<'a>,
     truncate_guard: Option<TruncateGuard<'static>>,
@@ -507,7 +513,7 @@ impl FxDirectory {
         }
 
         let mut transaction = replace_context.transaction;
-        let actual_dst_name = replace_context.dst_name.as_deref().unwrap_or(name).to_owned();
+        let actual_dst_name = case_preserved_utf8_name(replace_context.dst_name.as_deref(), name);
 
         if let Some((dst_id, dst_descriptor)) = replace_context.dst_id_and_descriptor.as_ref() {
             if !matches!(dst_descriptor, ObjectDescriptor::File | ObjectDescriptor::Symlink) {
@@ -679,7 +685,7 @@ impl FxDirectory {
             let replace_context = self
                 .directory
                 .acquire_context_for_replace(
-                    src.map(|(dir, name)| (dir.directory(), name)),
+                    src.map(|(dir, name)| (dir.directory(), name.as_bytes())),
                     dst,
                     borrow_metadata_space,
                     &[],
@@ -768,7 +774,7 @@ impl FxDirectory {
                 // Use name from the replace_context if available (which preserves case-folding
                 // info). `src_name` comes from user supplied name which may have different case.
                 let actual_src_name =
-                    replace_context.src_name.as_deref().unwrap_or(src_name).to_owned();
+                    case_preserved_utf8_name(replace_context.src_name.as_deref(), src_name);
                 (Some(moved_node), actual_src_name)
             } else {
                 let (_child_id, object_descriptor) =
@@ -782,7 +788,8 @@ impl FxDirectory {
 
             // Use name from the replace_context if available (which preserves case-folding info).
             // `dst` is user supplied name and may have different case.
-            let actual_dst_name = replace_context.dst_name.as_deref().unwrap_or(dst).to_owned();
+            let actual_dst_name =
+                case_preserved_utf8_name(replace_context.dst_name.as_deref(), dst);
 
             // Closed files (flushed on close via `SyncMode::PreClose`), symlinks, and empty
             // directories typically have their last strong `Arc<dyn FxNode>` held by
@@ -804,7 +811,7 @@ impl FxDirectory {
             let mut transaction = replace_context.transaction;
             let replace_result = directory::replace_child_with_purge(
                 &mut transaction,
-                src.map(|(dir, name)| (dir.directory(), name)),
+                src.map(|(dir, name)| (dir.directory(), name.as_bytes())),
                 (self.directory(), dst),
                 can_purge,
             )
@@ -1356,24 +1363,31 @@ impl VfsDirectory for FxDirectory {
                 ObjectDescriptor::Volume => return Err(zx::Status::IO_DATA_INTEGRITY),
             };
 
-            let info = EntryInfo::new(object_id, entry_type);
-            match sink.append(&info, &name) {
-                AppendResult::Ok(new_sink) => sink = new_sink,
-                AppendResult::Sealed(sealed) => {
-                    // We did *not* add the current entry to the sink (e.g. because the sink was
-                    // full), so mark |name| as the next position so that it's the first entry we
-                    // process on a subsequent call of read_dirents.
-                    // Note that entries inserted between the previous entry and this entry before
-                    // the next call to read_dirents would not be included in the results (but
-                    // there's no requirement to include them anyways).
-                    return Ok((
-                        iter.traversal_position(
-                            |name| TraversalPosition::Name(name.to_string()),
-                            |bytes| TraversalPosition::Bytes(bytes),
-                        )
-                        .unwrap(),
-                        sealed,
-                    ));
+            // `fuchsia.io` directory entries must be valid UTF-8; skip raw non-UTF-8 entries
+            // when served over legacy `fuchsia.io`.
+            if let Ok(name_str) = std::str::from_utf8(name) {
+                let info = EntryInfo::new(object_id, entry_type);
+                match sink.append(&info, name_str) {
+                    AppendResult::Ok(new_sink) => sink = new_sink,
+                    AppendResult::Sealed(sealed) => {
+                        // We did *not* add the current entry to the sink (e.g. because the sink
+                        // was full), so mark |name| as the next position so that it's the first
+                        // entry we process on a subsequent call of read_dirents.
+                        // Note that entries inserted between the previous entry and this entry
+                        // before the next call to read_dirents would not be included in the
+                        // results (but there's no requirement to include them anyways).
+                        return Ok((
+                            iter.traversal_position(
+                                |pos_name| {
+                                    debug_assert_eq!(pos_name, name_str.as_bytes());
+                                    TraversalPosition::Name(name_str.to_string())
+                                },
+                                |bytes| TraversalPosition::Bytes(bytes),
+                            )
+                            .unwrap(),
+                            sealed,
+                        ));
+                    }
                 }
             }
             iter.advance().await.map_err(map_to_status)?;
@@ -1421,8 +1435,11 @@ impl VfsDirectory for FxDirectory {
                     return;
                 }
                 while let Some((name, _, _)) = iter.get() {
-                    if !controller.send_event(&mut SingleNameEventProducer::existing(name)) {
-                        return;
+                    if let Ok(name_str) = std::str::from_utf8(name) {
+                        if !controller.send_event(&mut SingleNameEventProducer::existing(name_str))
+                        {
+                            return;
+                        }
                     }
                     if let Err(e) = iter.advance().await {
                         error!(error:? = e; "Failed to iterate directory for watch");
@@ -1466,9 +1483,9 @@ mod tests {
     use fuchsia_fs::file;
     use futures::{StreamExt, join};
     use fxfs::filesystem::SyncOptions;
-    use fxfs::object_store::transaction::{LockKey, Mutation, Options, lock_keys};
+    use fxfs::object_store::transaction::{LockKey, Mutation, Options, TransactionSink, lock_keys};
     use fxfs::object_store::{
-        MAX_INLINE_XATTR_SIZE, ObjectDescriptor, ObjectKey, ObjectValue, Timestamp,
+        Directory, MAX_INLINE_XATTR_SIZE, ObjectDescriptor, ObjectKey, ObjectValue, Timestamp,
     };
     use fxfs_crypt_common::CryptBase;
     use fxfs_crypto::{FSCRYPT_PADDING, WrappingKeyId};
@@ -8495,6 +8512,136 @@ mod tests {
         assert_eq!(store.graveyard_count(), 0);
         assert!(!fixture.volume().volume().cache().contains_key(symlink_id));
 
+        fixture.close().await;
+    }
+
+    /// Inserts child files with arbitrary raw byte names directly into Fxfs (bypassing UTF-8-only
+    /// `fuchsia.io`) for tests that verify how legacy `fuchsia.io` handles non-UTF-8 entries.
+    async fn create_raw_child_files(
+        fixture: &TestFixture,
+        dir_proxy: &fio::DirectoryProxy,
+        names: &[&[u8]],
+    ) {
+        let (_, immutable) = dir_proxy
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let dir_id = immutable.id.unwrap();
+        let store = fixture.volume().volume().store();
+        let dir = Directory::open(store, dir_id).await.expect("open dir failed");
+        let mut txn = fixture
+            .fs()
+            .clone()
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), dir_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        for name in names {
+            dir.create_child_file(&mut txn, *name).await.expect("create non-utf8 child failed");
+        }
+        txn.commit().await.expect("commit failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_read_dirents_skips_non_utf8() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let parent = open_dir_checked(
+            &root,
+            "mixed",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_DIRECTORY,
+            Default::default(),
+        )
+        .await;
+
+        for name in ["a", "c", "e"] {
+            let file = open_file_checked(
+                &parent,
+                name,
+                fio::Flags::FLAG_MAYBE_CREATE | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            close_file_checked(file).await;
+        }
+
+        create_raw_child_files(&fixture, &parent, &[b"b\xff", b"d\xfe", b"z\xff"]).await;
+
+        // Each call fits two 1-byte names, forcing pagination across skipped non-UTF-8 entries.
+        const BUFFER_SIZE: u64 = fio::DIRENT_HEADER_SIZE + 2;
+        let parse_entries = |buf: &[u8]| {
+            fuchsia_fs::directory::parse_dir_entries(buf)
+                .into_iter()
+                .map(|res| res.expect("Failed to parse entry"))
+                .collect::<Vec<_>>()
+        };
+
+        let (status, buf) = parent.read_dirents(2 * BUFFER_SIZE).await.expect("FIDL call failed");
+        zx::Status::ok(status).expect("read_dirents failed");
+        assert_eq!(
+            parse_entries(&buf),
+            vec![
+                DirEntry { name: ".".to_owned(), kind: DirentKind::Directory },
+                DirEntry { name: "a".to_owned(), kind: DirentKind::File },
+            ]
+        );
+
+        let (status, buf) = parent.read_dirents(2 * BUFFER_SIZE).await.expect("FIDL call failed");
+        zx::Status::ok(status).expect("read_dirents failed");
+        assert_eq!(
+            parse_entries(&buf),
+            vec![
+                DirEntry { name: "c".to_owned(), kind: DirentKind::File },
+                DirEntry { name: "e".to_owned(), kind: DirentKind::File },
+            ]
+        );
+
+        let (status, buf) = parent.read_dirents(2 * BUFFER_SIZE).await.expect("FIDL call failed");
+        zx::Status::ok(status).expect("read_dirents failed");
+        assert_eq!(parse_entries(&buf), Vec::<DirEntry>::new());
+
+        // `register_watcher` must also skip non-UTF-8 entries on `WatchMask::EXISTING`.
+        let mut watcher = Watcher::new(&parent).await.expect("Watcher::new failed");
+        assert_watch_event(&mut watcher, WatchEvent::EXISTING, ".").await;
+        assert_watch_event(&mut watcher, WatchEvent::EXISTING, "a").await;
+        assert_watch_event(&mut watcher, WatchEvent::EXISTING, "c").await;
+        assert_watch_event(&mut watcher, WatchEvent::EXISTING, "e").await;
+        assert_watch_event(&mut watcher, WatchEvent::IDLE, "").await;
+        drop(watcher);
+
+        // A directory holding only non-UTF-8 entries looks empty over `fuchsia.io`, yet unlinking
+        // it must still fail with `NOT_EMPTY`.
+        let non_utf8_only = open_dir_checked(
+            &root,
+            "non_utf8_only",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_DIRECTORY,
+            Default::default(),
+        )
+        .await;
+        create_raw_child_files(&fixture, &non_utf8_only, &[b"only\xff"]).await;
+        assert_eq!(
+            fuchsia_fs::directory::readdir(&non_utf8_only).await.expect("readdir failed"),
+            Vec::<DirEntry>::new()
+        );
+        close_dir_checked(non_utf8_only).await;
+        assert_eq!(
+            root.unlink("non_utf8_only", &fio::UnlinkOptions::default())
+                .await
+                .expect("FIDL call failed")
+                .map_err(zx::Status::err_from_raw),
+            Err(zx::Status::NOT_EMPTY)
+        );
+
+        close_dir_checked(parent).await;
         fixture.close().await;
     }
 }

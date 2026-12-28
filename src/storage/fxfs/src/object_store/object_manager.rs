@@ -1711,8 +1711,8 @@ mod tests {
             let mut iter = root_dir.iter(&mut merger).await.expect("iter failed");
             let mut files = Vec::new();
             while let Some((name, object_id, _)) = iter.get() {
-                if name != "filler" {
-                    files.push((name.to_string(), object_id));
+                if name != b"filler" {
+                    files.push((std::str::from_utf8(name).unwrap().to_string(), object_id));
                 }
                 iter.advance().await.expect("advance failed");
             }

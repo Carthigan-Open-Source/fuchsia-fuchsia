@@ -543,6 +543,8 @@ pub async fn extract_blobs(image: PathBuf, out_dir: PathBuf) -> anyhow::Result<(
 
     while let Some((name, object_id, descriptor)) = iter.get() {
         if *descriptor == fxfs::object_store::ObjectDescriptor::File {
+            let name = std::str::from_utf8(name)
+                .map_err(|_| anyhow!("Invalid non-UTF-8 blob name: {name:?}"))?;
             let handle = fxfs::object_store::ObjectStore::open_object(
                 root_dir.owner(),
                 object_id,
@@ -609,9 +611,9 @@ mod tests {
     use fxfs::blob_metadata::FxfsBlobMetadataExt;
     use fxfs::errors::FxfsError;
     use fxfs::filesystem::FxFilesystem;
-    use fxfs::object_store::StoreOptions;
     use fxfs::object_store::directory::Directory;
     use fxfs::object_store::volume::root_volume;
+    use fxfs::object_store::{Mutation, ObjectDescriptor, ObjectKey, ObjectValue, StoreOptions};
     use sparse::reader::SparseReader;
     use std::fs::File;
     use std::io::{Seek as _, SeekFrom, Write};
@@ -895,7 +897,7 @@ mod tests {
                 let mut iter = directory.iter(&mut merger).await.expect("iter failed");
                 let mut entries = vec![];
                 while let Some((name, _, _)) = iter.get() {
-                    entries.push(name.to_string());
+                    entries.push(std::str::from_utf8(name).unwrap().to_string());
                     iter.advance().await.expect("advance failed");
                 }
                 entries
@@ -1037,14 +1039,27 @@ mod tests {
         )];
         let mut transaction =
             blob_directory.store().new_transaction(keys, Default::default()).await.unwrap();
-        let handle = blob_directory
-            .create_child_file_with_options(
-                &mut transaction,
-                malicious_name,
-                HandleOptions { skip_checksums: true, ..Default::default() },
-            )
-            .await
-            .unwrap();
+        // Insert the malicious directory entry directly because `Directory` write APIs reject
+        // names containing `/`.
+        let handle = super::ObjectStore::create_object(
+            &vol,
+            &mut transaction,
+            HandleOptions { skip_checksums: true, ..Default::default() },
+            None,
+        )
+        .await
+        .unwrap();
+        transaction.add(
+            vol.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::child(
+                    blob_directory.object_id(),
+                    malicious_name,
+                    blob_directory.dir_type(),
+                ),
+                ObjectValue::child(handle.object_id(), ObjectDescriptor::File),
+            ),
+        );
         transaction.commit().await.unwrap();
 
         // Write some placeholder data.

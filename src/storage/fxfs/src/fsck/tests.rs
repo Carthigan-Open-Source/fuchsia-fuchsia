@@ -5196,7 +5196,7 @@ async fn test_bad_casefold_hash() {
         .expect("create_object failed");
 
         let cipher = dir.get_fscrypt_key().await.expect("get_key").into_cipher().expect("cipher");
-        let name = "bar";
+        let name = b"bar";
         let encrypted_name = encrypt_filename(cipher.as_ref(), dir.object_id(), name).unwrap();
         let correct_hash = cipher.hash_code_casefold(name);
         let bad_hash = correct_hash.wrapping_add(1);
@@ -5230,6 +5230,203 @@ async fn test_bad_casefold_hash() {
         .await
         .expect_err("Fsck should fail");
     assert_matches!(test.errors()[..], [FsckIssue::Error(FsckError::BadCasefoldHash(..)), ..]);
+}
+
+async fn create_root_casefold_dir(test: &FsckTest, name: &str) -> Directory<ObjectStore> {
+    let fs = test.filesystem();
+    let store = fs.root_store();
+    let root_directory =
+        Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+    let mut transaction = store
+        .new_transaction(
+            lock_keys![LockKey::object(store.store_object_id(), root_directory.object_id())],
+            Options::default(),
+        )
+        .await
+        .expect("new_transaction failed");
+    let dir = root_directory
+        .create_child_dir(&mut transaction, name)
+        .await
+        .expect("create_child_dir failed");
+    transaction.commit().await.expect("commit failed");
+    dir.set_casefold(true).await.expect("set_casefold failed");
+    dir
+}
+
+#[fuchsia::test]
+async fn test_non_utf8_casefold_hash_fsck() {
+    // Part 1: A valid non-UTF-8 child in an unencrypted casefold directory passes fsck.
+    {
+        let mut test = FsckTest::new().await;
+        {
+            let dir = create_root_casefold_dir(&test, "casefold_non_utf8").await;
+            let store = test.filesystem().root_store();
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            dir.create_child_file(&mut transaction, b"Valid_\xff.txt")
+                .await
+                .expect("create_child_file failed");
+            transaction.commit().await.expect("commit failed");
+        }
+        test.remount().await.expect("Remount failed");
+        test.run(TestOptions::default())
+            .await
+            .expect("valid non-UTF-8 casefold entry must pass fsck");
+    }
+
+    // Part 2: A non-UTF-8 CasefoldChild with a corrupted hash fails fsck with BadCasefoldHash.
+    {
+        let mut test = FsckTest::new().await;
+        let (store_id, dir_id, bad_file_id, expected_hash, bad_hash) = {
+            let dir = create_root_casefold_dir(&test, "casefold_non_utf8").await;
+            let store = test.filesystem().root_store();
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let bad_file = ObjectStore::create_object(
+                &store,
+                &mut transaction,
+                HandleOptions::default(),
+                None,
+            )
+            .await
+            .expect("create_object failed");
+            let bad_name = b"Bad_\xfe.txt";
+            let expected_hash = fscrypt::direntry::casefold_tea_hash_filename_bytes(bad_name);
+            let bad_hash = expected_hash.wrapping_add(1);
+            transaction.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey {
+                        object_id: dir.object_id(),
+                        data: ObjectKeyData::CasefoldChild {
+                            hash_code: bad_hash,
+                            name: bad_name.to_vec(),
+                        },
+                    },
+                    ObjectValue::child(bad_file.object_id(), ObjectDescriptor::File),
+                ),
+            );
+            transaction.commit().await.expect("commit failed");
+            (
+                store.store_object_id(),
+                dir.object_id(),
+                bad_file.object_id(),
+                expected_hash,
+                bad_hash,
+            )
+        };
+
+        test.remount().await.expect("Remount failed");
+        test.run(TestOptions::default())
+            .await
+            .expect_err("corrupted non-UTF-8 hash must fail fsck");
+        assert_eq!(
+            test.errors(),
+            &[FsckIssue::Error(FsckError::BadCasefoldHash(
+                store_id,
+                dir_id,
+                bad_file_id,
+                expected_hash,
+                bad_hash,
+            ))]
+        );
+    }
+}
+
+#[fuchsia::test]
+async fn test_non_utf8_encrypted_casefold_hash_fsck() {
+    // Part 1: A valid non-UTF-8 child in an encrypted casefold directory passes fsck.
+    {
+        let mut test = FsckTest::new().await;
+        let store_id = {
+            let (store, root_dir) = create_encrypted_volume(&mut test).await;
+            let fs = test.filesystem();
+            test.get_crypt().add_wrapping_key(WRAPPING_KEY_ID, [0; 32]).unwrap();
+            let dir = create_sorted_encrypted_casefold_dirs(
+                fs.as_ref(),
+                &store,
+                &root_dir,
+                &[WRAPPING_KEY_ID],
+                1,
+            )
+            .await
+            .pop()
+            .unwrap();
+
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            dir.create_child_file(&mut transaction, b"EncValid_\xff.txt")
+                .await
+                .expect("create_child_file failed");
+            transaction.commit().await.expect("commit failed");
+            store.store_object_id()
+        };
+
+        test.remount().await.expect("Remount failed");
+        test.run(TestOptions { volume_store_id: Some(store_id), ..Default::default() })
+            .await
+            .expect("valid non-UTF-8 encrypted casefold entry must pass fsck");
+    }
+
+    // Part 2: A non-UTF-8 EncryptedCasefoldChild with a corrupted hash fails fsck.
+    {
+        let mut test = FsckTest::new().await;
+        let (store_id, dir_id, bad_file_id, expected_hash, bad_hash) = {
+            let (store, root_dir) = create_encrypted_volume(&mut test).await;
+            let fs = test.filesystem();
+            test.get_crypt().add_wrapping_key(WRAPPING_KEY_ID, [0; 32]).unwrap();
+            let dir = create_sorted_encrypted_casefold_dirs(
+                fs.as_ref(),
+                &store,
+                &root_dir,
+                &[WRAPPING_KEY_ID],
+                1,
+            )
+            .await
+            .pop()
+            .unwrap();
+            let (bad_file_id, expected_hash, bad_hash) = insert_bad_casefold_child(
+                fs.as_ref(),
+                &store,
+                &dir,
+                WRAPPING_KEY_ID,
+                b"EncBad_\xfe.txt",
+            )
+            .await;
+            (store.store_object_id(), dir.object_id(), bad_file_id, expected_hash, bad_hash)
+        };
+
+        test.remount().await.expect("Remount failed");
+        test.run(TestOptions { volume_store_id: Some(store_id), ..Default::default() })
+            .await
+            .expect_err("corrupted non-UTF-8 encrypted hash must fail fsck");
+        assert_eq!(
+            test.errors(),
+            &[FsckIssue::Error(FsckError::BadCasefoldHash(
+                store_id,
+                dir_id,
+                bad_file_id,
+                expected_hash,
+                bad_hash,
+            ))]
+        );
+    }
 }
 
 /// A `Crypt` wrapper which counts `unwrap_key` calls made per owner object ID, and can optionally
@@ -5399,8 +5596,9 @@ async fn insert_bad_casefold_child(
     store: &Arc<ObjectStore>,
     dir: &Directory<ObjectStore>,
     wrapping_key_id: WrappingKeyId,
-    bad_name: &str,
+    bad_name: impl AsRef<[u8]>,
 ) -> (u64, u32, u32) {
+    let bad_name = bad_name.as_ref();
     let cipher = dir.get_fscrypt_key().await.expect("get_key").into_cipher().expect("cipher");
     let mut transaction = fs
         .root_store()
@@ -5543,7 +5741,7 @@ async fn test_casefold_cached_cipher_detects_bad_hash() {
         // `(hash_code, name)` `ObjectKey` order and populate `Some((dir_id, Some(cipher)))`.
         let valid_name = (0..)
             .map(|i| format!("valid_file_{i}"))
-            .find(|name| cipher.hash_code_casefold(name) < u32::MAX - 1)
+            .find(|name| cipher.hash_code_casefold(name.as_bytes()) < u32::MAX - 1)
             .unwrap();
         let mut transaction = fs
             .root_store()

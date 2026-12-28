@@ -56,7 +56,7 @@ pub async fn print_ls(dir: &Directory<ObjectStore>) -> Result<(), Error> {
                     "-rwx------    1 nobody   nogroup    {:>8} {:>12} {}",
                     size,
                     mtime.format(DATE_FMT),
-                    name
+                    String::from_utf8_lossy(name)
                 );
             }
             ObjectDescriptor::Directory => {
@@ -64,7 +64,7 @@ pub async fn print_ls(dir: &Directory<ObjectStore>) -> Result<(), Error> {
                 println!(
                     "d---------    1 nobody   nogroup           0 {:>12} {}",
                     mtime.format(DATE_FMT),
-                    name
+                    String::from_utf8_lossy(name)
                 );
             }
             ObjectDescriptor::Volume => unimplemented!(),
@@ -74,7 +74,7 @@ pub async fn print_ls(dir: &Directory<ObjectStore>) -> Result<(), Error> {
                 println!(
                     "l---------    1 nobody   nogroup           0 {:>12} {} -> {}",
                     mtime.format(DATE_FMT),
-                    name,
+                    String::from_utf8_lossy(name),
                     String::from_utf8_lossy(&link),
                 );
             }

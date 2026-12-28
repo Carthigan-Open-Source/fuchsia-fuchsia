@@ -37,7 +37,7 @@ use crate::object_store::journal::writer::JournalWriter;
 use crate::object_store::journal::{BLOCK_SIZE, JournalCheckpoint, JournalCheckpointV32};
 use crate::object_store::object_record::{
     ObjectItem, ObjectItemV56, ObjectItemV59, ObjectItemV62, ObjectItemV63, ObjectItemV65,
-    ObjectItemV66, ObjectItemV68, ObjectItemV69, ObjectItemV70,
+    ObjectItemV66, ObjectItemV68, ObjectItemV69, ObjectItemV70, ObjectItemV71,
 };
 use crate::object_store::transaction::{AssocObj, Options, ReservationOptions};
 use crate::object_store::tree::MajorCompactable;
@@ -253,20 +253,30 @@ impl<'de> Deserialize<'de> for UuidWrapper {
     }
 }
 
-pub type SuperBlockRecord = SuperBlockRecordV70;
+pub type SuperBlockRecord = SuperBlockRecordV71;
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Serialize, Deserialize, TypeFingerprint, Versioned)]
-pub enum SuperBlockRecordV70 {
+pub enum SuperBlockRecordV71 {
     // When reading the super-block we know the initial extent, but not subsequent extents, so these
     // records need to exist to allow us to completely read the super-block.
     Extent(Range<u64>),
 
     // Following the super-block header are ObjectItem records that are to be replayed into the root
     // parent object store.
-    ObjectItem(ObjectItemV70),
+    ObjectItem(ObjectItemV71),
 
     // Marks the end of the full super-block.
+    End,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Migrate, Serialize, Deserialize, TypeFingerprint, Versioned)]
+#[migrate_to_version(SuperBlockRecordV71)]
+#[migrate_nodefault]
+pub enum SuperBlockRecordV70 {
+    Extent(Range<u64>),
+    ObjectItem(ObjectItemV70),
     End,
 }
 

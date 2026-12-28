@@ -8,9 +8,10 @@ pub use legacy::{DirTypeV54, ObjectKeyDataV54, ObjectKindV54};
 pub use legacy::{
     DirTypeV59, EncryptionKeyV56, EncryptionKeyV69, EncryptionKeysV56, EncryptionKeysV69,
     FscryptDirInfoV59, ObjectAttributesV49, ObjectItemV56, ObjectItemV59, ObjectItemV62,
-    ObjectItemV63, ObjectItemV65, ObjectItemV66, ObjectItemV68, ObjectItemV69, ObjectKeyDataV63,
-    ObjectKeyV54, ObjectKeyV63, ObjectKindV59, ObjectKindV62, ObjectValueV56, ObjectValueV59,
-    ObjectValueV62, ObjectValueV65, ObjectValueV66, ObjectValueV68, ObjectValueV69,
+    ObjectItemV63, ObjectItemV65, ObjectItemV66, ObjectItemV68, ObjectItemV69, ObjectItemV70,
+    ObjectKeyDataV63, ObjectKeyDataV68, ObjectKeyV54, ObjectKeyV63, ObjectKeyV68, ObjectKindV59,
+    ObjectKindV62, ObjectValueV56, ObjectValueV59, ObjectValueV62, ObjectValueV65, ObjectValueV66,
+    ObjectValueV68, ObjectValueV69,
 };
 
 // TODO(https://fxbug.dev/294069602): need validation after deserialization.
@@ -104,7 +105,7 @@ pub enum PosixOwnerV63 {
     Group(u32),
 }
 
-pub type ObjectKeyData = ObjectKeyDataV68;
+pub type ObjectKeyData = ObjectKeyDataV71;
 
 /// The key-specific payload of an [`ObjectKey`].
 ///
@@ -125,7 +126,7 @@ pub type ObjectKeyData = ObjectKeyDataV68;
     SerializeKey,
 )]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum ObjectKeyDataV68 {
+pub enum ObjectKeyDataV71 {
     /// A generic, untyped object.  This must come first and sort before all other keys for a given
     /// object because it's also used as a tombstone and it needs to merge with all following keys.
     ///
@@ -148,7 +149,10 @@ pub enum ObjectKeyDataV68 {
     ///
     /// Values: `ObjectValue::Child` (`ObjectDescriptor::Volume` in root store only) or
     /// `ObjectValue::None`.
-    Child { name: String },
+    Child {
+        #[serde(with = "crate::zerocopy_serialization")]
+        name: Vec<u8>,
+    },
     /// A graveyard entry for an entire object (on the store's `graveyard_directory_object_id`
     /// only).
     ///
@@ -197,7 +201,11 @@ pub enum ObjectKeyDataV68 {
     ///
     /// Values: `ObjectValue::Child` (`ObjectDescriptor::Volume` in root store only) or
     /// `ObjectValue::None`.
-    CasefoldChild { hash_code: u32, name: String },
+    CasefoldChild {
+        hash_code: u32,
+        #[serde(with = "crate::zerocopy_serialization")]
+        name: Vec<u8>,
+    },
     /// Storage usage tracked for a POSIX user or group id.  Like `Project`, these records are only
     /// ever attached to the volume's root node, and their values are deltas that the merger sums.
     ///
@@ -298,7 +306,7 @@ pub enum AttributeKeyV32 {
 }
 
 /// ObjectKey is a key in the object store.
-pub type ObjectKey = ObjectKeyV68;
+pub type ObjectKey = ObjectKeyV71;
 
 #[derive(
     Clone,
@@ -315,11 +323,11 @@ pub type ObjectKey = ObjectKeyV68;
     Versioned,
 )]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub struct ObjectKeyV68 {
+pub struct ObjectKeyV71 {
     /// The ID of the object referred to.
     pub object_id: u64,
     /// The type and data of the key.
-    pub data: ObjectKeyDataV68,
+    pub data: ObjectKeyDataV71,
 }
 // LINT.ThenChange(//src/storage/fxfs/src/object_store/extent_record.rs)
 
@@ -366,23 +374,37 @@ impl ObjectKey {
         }
     }
 
-    /// Creates an ObjectKey for a child.
+    /// Creates an ObjectKey for a UTF-8 child name.
     pub fn child(object_id: u64, name: &str, dir_type: DirType) -> Self {
+        Self::try_child(object_id, name.as_bytes(), dir_type)
+            .expect("valid UTF-8 name always succeeds")
+    }
+
+    /// Creates an ObjectKey for a raw byte child name, returning `None` if `dir_type` is
+    /// [`DirType::LegacyCasefold`] and `name` is not valid UTF-8.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dir_type` is [`DirType::Encrypted`] or [`DirType::EncryptedCasefold`]; use
+    /// [`ObjectKey::encrypted_child`] instead.
+    pub fn try_child(object_id: u64, name: &[u8], dir_type: DirType) -> Option<Self> {
         match dir_type {
             DirType::Casefold => {
-                let cf = fxfs_unicode::CasefoldStr::new(name);
-                let casefolded = cf.casefold_normalized_chars().flat_map(fxfs_unicode::utf8_bytes);
-                let hash_code = fscrypt::direntry::tea_hash_filename(casefolded);
-                Self {
+                let hash_code = fscrypt::direntry::casefold_tea_hash_filename_bytes(name);
+                Some(Self {
                     object_id,
-                    data: ObjectKeyData::CasefoldChild { hash_code, name: name.into() },
-                }
+                    data: ObjectKeyData::CasefoldChild { hash_code, name: name.to_vec() },
+                })
             }
-            DirType::LegacyCasefold => Self {
+            DirType::LegacyCasefold => Some(Self {
                 object_id,
-                data: ObjectKeyData::LegacyCasefoldChild(CasefoldString::new(name.into())),
-            },
-            DirType::Normal => Self { object_id, data: ObjectKeyData::Child { name: name.into() } },
+                data: ObjectKeyData::LegacyCasefoldChild(CasefoldString::new(
+                    std::str::from_utf8(name).ok()?.to_string(),
+                )),
+            }),
+            DirType::Normal => {
+                Some(Self { object_id, data: ObjectKeyData::Child { name: name.to_vec() } })
+            }
             DirType::Encrypted(_) | DirType::EncryptedCasefold(_) => {
                 // These shouldn't be used directly; encrypted_child should be used instead.
                 panic!("Encrypted modes require an encrypted name");
@@ -1566,9 +1588,9 @@ impl ObjectValue {
     }
 }
 
-pub type ObjectItem = ObjectItemV70;
+pub type ObjectItem = ObjectItemV71;
 
-pub type ObjectItemV70 = Item<ObjectKeyV68, ObjectValueV70>;
+pub type ObjectItemV71 = Item<ObjectKeyV71, ObjectValueV70>;
 
 impl ObjectItem {
     pub fn is_tombstone(&self) -> bool {

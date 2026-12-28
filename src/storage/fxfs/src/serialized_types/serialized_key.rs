@@ -493,15 +493,12 @@ mod tests {
         keys.push(ObjectKey::object(0x0fff_ffff));
         keys.push(ObjectKey::object(0x1000_0000));
 
-        // String edge cases
-        keys.push(ObjectKey { object_id: 1, data: ObjectKeyData::Child { name: "".to_string() } });
-        keys.push(ObjectKey { object_id: 1, data: ObjectKeyData::Child { name: "a".to_string() } });
-        keys.push(ObjectKey { object_id: 1, data: ObjectKeyData::Child { name: "b".to_string() } });
-        keys.push(ObjectKey {
-            object_id: 1,
-            data: ObjectKeyData::Child { name: "aa".to_string() },
-        });
-        keys.push(ObjectKey { object_id: 1, data: ObjectKeyData::Child { name: "a".repeat(300) } });
+        // Byte slice / filename edge cases
+        keys.push(ObjectKey { object_id: 1, data: ObjectKeyData::Child { name: Vec::new() } });
+        keys.push(ObjectKey { object_id: 1, data: ObjectKeyData::Child { name: b"a".to_vec() } });
+        keys.push(ObjectKey { object_id: 1, data: ObjectKeyData::Child { name: b"b".to_vec() } });
+        keys.push(ObjectKey { object_id: 1, data: ObjectKeyData::Child { name: b"aa".to_vec() } });
+        keys.push(ObjectKey { object_id: 1, data: ObjectKeyData::Child { name: vec![b'a'; 300] } });
 
         // Extent edge cases
         keys.push(ObjectKey::extent(1, AttributeId::TEST_ID, 100 * 512..200 * 512));

@@ -92,6 +92,33 @@ pub fn casefold_encrypt_hash_filename(filename: &CasefoldStr, dirhash_key: &[u8;
     hasher.finish() as u32
 }
 
+/// Like [`casefold_encrypt_hash_filename`], accepting raw filename bytes. Valid UTF-8 is
+/// casefolded and NFD-normalized; invalid UTF-8 falls back to hashing the raw bytes directly
+/// (matching Linux ext4/f2fs behavior for non-UTF-8 filenames in casefolded directories).
+pub fn casefold_encrypt_hash_filename_bytes(filename: &[u8], dirhash_key: &[u8; 16]) -> u32 {
+    if filename.is_empty() {
+        return 0;
+    }
+    if let Ok(s) = std::str::from_utf8(filename) {
+        return casefold_encrypt_hash_filename(s.into(), dirhash_key);
+    }
+    let mut hasher = SipHasher::new_with_key(dirhash_key);
+    hasher.write(filename);
+    hasher.finish() as u32
+}
+
+/// Computes the TEA directory hash for an unencrypted casefolded filename. Valid UTF-8 is
+/// casefolded and NFD-normalized; invalid UTF-8 falls back to hashing the raw bytes directly.
+pub fn casefold_tea_hash_filename_bytes(filename: &[u8]) -> u32 {
+    if let Ok(s) = std::str::from_utf8(filename) {
+        let cf = CasefoldStr::new(s);
+        let casefolded = cf.casefold_normalized_chars().flat_map(fxfs_unicode::utf8_bytes);
+        tea_hash_filename(casefolded)
+    } else {
+        tea_hash_filename(filename.iter().copied())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,7 +134,38 @@ mod tests {
     fn test_casefold_encrypt_hash_empty_filename() {
         let key = [0u8; 16];
         assert_eq!(casefold_encrypt_hash_filename("".into(), &key), 0);
+        assert_eq!(casefold_encrypt_hash_filename_bytes(b"", &key), 0);
         // Verify non-empty still works
         assert_ne!(casefold_encrypt_hash_filename("a".into(), &key), 0);
+        assert_eq!(
+            casefold_encrypt_hash_filename_bytes(b"AbC", &key),
+            casefold_encrypt_hash_filename_bytes(b"abc", &key)
+        );
+        // Invalid UTF-8 falls back to exact raw bytes (distinct ASCII case does not fold).
+        assert_ne!(
+            casefold_encrypt_hash_filename_bytes(b"AbC\xff", &key),
+            casefold_encrypt_hash_filename_bytes(b"abc\xff", &key)
+        );
+        assert_eq!(
+            casefold_tea_hash_filename_bytes(b"AbC"),
+            casefold_tea_hash_filename_bytes(b"abc")
+        );
+        assert_eq!(
+            casefold_tea_hash_filename_bytes(b"AbC\xff"),
+            tea_hash_filename(b"AbC\xff".iter().copied())
+        );
+        // Verify SipHash on invalid UTF-8 matches raw-byte SipHash-2-4 directly (and matches
+        // byte-by-byte feeding used for valid UTF-8).
+        let mut expected_sip = SipHasher::new_with_key(&key);
+        for &b in b"AbC\xff" {
+            expected_sip.write_u8(b);
+        }
+        assert_eq!(
+            casefold_encrypt_hash_filename_bytes(b"AbC\xff", &key),
+            expected_sip.finish() as u32
+        );
+        // Pinned regression vectors to catch accidental hash drift on invalid UTF-8 inputs.
+        assert_eq!(casefold_tea_hash_filename_bytes(b"AbC\xff"), 0x2570_1a97);
+        assert_eq!(casefold_encrypt_hash_filename_bytes(b"AbC\xff", &key), 0xa296_6a62);
     }
 }

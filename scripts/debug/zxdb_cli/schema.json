@@ -2,7 +2,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "zxdb-cli Protocol Schema",
     "description": "JSON schema for requests and responses in the zxdb-cli UDS protocol",
-    "version": 25,
+    "version": 26,
     "requests": {
         "$defs": {
             "AspaceRequest": {
@@ -742,7 +742,7 @@
                 "type": "object"
             },
             "HandlesRequest": {
-                "description": "Request the Zircon handle table for a target process.",
+                "description": "Request handle table information for a process.",
                 "properties": {
                     "command": {
                         "const": "handles",
@@ -786,21 +786,25 @@
                         "default": null,
                         "title": "Pid"
                     },
-                    "type": {
+                    "handle": {
                         "anyOf": [
                             {
-                                "type": "string"
+                                "exclusiveMinimum": 0,
+                                "maximum": 9223372036854775807,
+                                "type": "integer"
                             },
                             {
                                 "type": "null"
                             }
                         ],
                         "default": null,
-                        "title": "Type"
+                        "title": "Handle"
                     },
                     "koid": {
                         "anyOf": [
                             {
+                                "exclusiveMinimum": 0,
+                                "maximum": 9223372036854775807,
                                 "type": "integer"
                             },
                             {
@@ -810,15 +814,17 @@
                         "default": null,
                         "title": "Koid"
                     },
-                    "hex": {
-                        "default": true,
-                        "title": "Hex",
-                        "type": "boolean"
-                    },
-                    "detail": {
-                        "default": false,
-                        "title": "Detail",
-                        "type": "boolean"
+                    "filter": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Filter"
                     }
                 },
                 "title": "HandlesRequest",
@@ -2616,30 +2622,143 @@
                 "title": "HandleEntry",
                 "type": "object"
             },
-            "HandlesResponse": {
+            "HandleInfo": {
                 "additionalProperties": false,
-                "description": "Structured response for the handles command.",
+                "description": "Information about a single handle or mapped VMO in a process.",
                 "properties": {
-                    "pid": {
+                    "handle_value": {
+                        "title": "Handle Value",
+                        "type": "integer"
+                    },
+                    "type": {
+                        "title": "Type",
+                        "type": "string"
+                    },
+                    "koid": {
+                        "title": "Koid",
+                        "type": "integer"
+                    },
+                    "related_koid": {
+                        "default": 0,
+                        "title": "Related Koid",
+                        "type": "integer"
+                    },
+                    "peer_owner_koid": {
+                        "default": 0,
+                        "title": "Peer Owner Koid",
+                        "type": "integer"
+                    },
+                    "rights": {
+                        "items": {
+                            "type": "string"
+                        },
+                        "title": "Rights",
+                        "type": "array"
+                    },
+                    "vmo": {
                         "anyOf": [
                             {
-                                "type": "integer"
+                                "$ref": "#/$defs/HandleVmoInfo"
                             },
                             {
                                 "type": "null"
                             }
                         ],
-                        "default": null,
-                        "title": "Pid"
+                        "default": null
+                    }
+                },
+                "required": [
+                    "handle_value",
+                    "type",
+                    "koid"
+                ],
+                "title": "HandleInfo",
+                "type": "object"
+            },
+            "HandleVmoInfo": {
+                "additionalProperties": false,
+                "description": "VMO-specific metadata for a Zircon handle or mapped VMO.",
+                "properties": {
+                    "name": {
+                        "default": "",
+                        "title": "Name",
+                        "type": "string"
+                    },
+                    "size_bytes": {
+                        "default": 0,
+                        "title": "Size Bytes",
+                        "type": "integer"
+                    },
+                    "parent_koid": {
+                        "default": 0,
+                        "title": "Parent Koid",
+                        "type": "integer"
+                    },
+                    "num_children": {
+                        "default": 0,
+                        "title": "Num Children",
+                        "type": "integer"
+                    },
+                    "num_mappings": {
+                        "default": 0,
+                        "title": "Num Mappings",
+                        "type": "integer"
+                    },
+                    "share_count": {
+                        "default": 0,
+                        "title": "Share Count",
+                        "type": "integer"
+                    },
+                    "flags": {
+                        "items": {
+                            "type": "string"
+                        },
+                        "title": "Flags",
+                        "type": "array"
+                    },
+                    "committed_bytes": {
+                        "default": 0,
+                        "title": "Committed Bytes",
+                        "type": "integer"
+                    },
+                    "cache_policy": {
+                        "default": "",
+                        "title": "Cache Policy",
+                        "type": "string"
+                    },
+                    "metadata_bytes": {
+                        "default": 0,
+                        "title": "Metadata Bytes",
+                        "type": "integer"
+                    },
+                    "committed_change_events": {
+                        "default": 0,
+                        "title": "Committed Change Events",
+                        "type": "integer"
+                    }
+                },
+                "title": "HandleVmoInfo",
+                "type": "object"
+            },
+            "HandlesResponse": {
+                "additionalProperties": false,
+                "description": "Response containing open handles and mapped VMOs for a process.",
+                "properties": {
+                    "process_id": {
+                        "title": "Process Id",
+                        "type": "integer"
                     },
                     "handles": {
                         "items": {
-                            "$ref": "#/$defs/HandleEntry"
+                            "$ref": "#/$defs/HandleInfo"
                         },
                         "title": "Handles",
                         "type": "array"
                     }
                 },
+                "required": [
+                    "process_id"
+                ],
                 "title": "HandlesResponse",
                 "type": "object"
             },

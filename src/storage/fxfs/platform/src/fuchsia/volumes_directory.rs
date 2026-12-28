@@ -687,8 +687,9 @@ impl VolumesDirectory {
         let mut iter = me.root_volume.volume_directory().iter(&mut merger).await?;
         while let Some((name, store_id, object_descriptor)) = iter.get() {
             ensure!(*object_descriptor == ObjectDescriptor::Volume, FxfsError::Inconsistent);
+            let name = std::str::from_utf8(name).map_err(|_| FxfsError::Inconsistent)?;
 
-            me.add_directory_entry(&name, store_id);
+            me.add_directory_entry(name, store_id);
 
             iter.advance().await?;
         }

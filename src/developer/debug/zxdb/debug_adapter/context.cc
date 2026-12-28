@@ -37,6 +37,7 @@
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_data_breakpoint.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_evaluate.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_function_breakpoint.h"
+#include "src/developer/debug/zxdb/debug_adapter/handlers/request_handles.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_launch.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_next.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_pause.h"
@@ -381,6 +382,14 @@ void DebugAdapterContext::Init() {
         << "ZxdbSetTracepointsRequest received";
     return OnRequestZxdbSetTracepoints(this, req);
   });
+
+  dap_->registerHandler(
+      [this, func](const dap::ZxdbHandlesRequest& req,
+                   std::function<void(dap::ResponseOrError<dap::ZxdbHandlesResponse>)> callback) {
+        DEBUG_LOG_WITH_LOCATION(DebugAdapter, debug::FileLineFunction(__FILE__, __LINE__, func))
+            << "ZxdbHandlesRequest received";
+        OnRequestZxdbHandles(this, req, std::move(callback));
+      });
 
   dap_->registerHandler([this, func](const dap::DisconnectRequest& req) {
     DEBUG_LOG_WITH_LOCATION(DebugAdapter, debug::FileLineFunction(__FILE__, __LINE__, func))

@@ -86,7 +86,7 @@ impl ChildPosition {
     /// Returns whether `iter` is on the child at this position.
     fn matches(&self, iter: &DirectoryIterator<'_, '_>) -> bool {
         iter.traversal_position(
-            |name| matches!(self, Self::Name(last) if last == name),
+            |name| matches!(self, Self::Name(last) if last.as_bytes() == name),
             |bytes| matches!(self, Self::Bytes(last) if *last == bytes),
         )
         .unwrap_or(false)
@@ -206,18 +206,20 @@ impl RemoteDirectory {
                     }
                     let mut batch_bytes = 0;
                     while let Some((name, object_id, descriptor)) = iter.get() {
-                        let position_bytes = iter
-                            .traversal_position(|_| None, Some)
-                            .expect("iterator is on a child");
-                        batch_bytes += size_of::<BufferedEntry>()
-                            + name.len()
-                            + position_bytes.as_deref().map_or(0, |b| b.len());
-                        batch.push(BufferedEntry {
-                            object_id,
-                            descriptor: *descriptor,
-                            name: name.to_owned(),
-                            position_bytes,
-                        });
+                        if let Ok(name_str) = std::str::from_utf8(name) {
+                            let position_bytes = iter
+                                .traversal_position(|_| None, Some)
+                                .expect("iterator is on a child");
+                            batch_bytes += size_of::<BufferedEntry>()
+                                + name_str.len()
+                                + position_bytes.as_deref().map_or(0, |b| b.len());
+                            batch.push(BufferedEntry {
+                                object_id,
+                                descriptor: *descriptor,
+                                name: name_str.to_owned(),
+                                position_bytes,
+                            });
+                        }
                         iter.advance().await?;
                         if batch_bytes >= READDIR_BATCH_BYTES {
                             break;

@@ -162,11 +162,11 @@ stopping the daemon.
 
 12. **Inspect Zircon handles** (`handles`):
    ```bash
-   fx debug cli handles -p 12345 --type channel --detail
+   fx debug cli handles -p 1234
    ```
    Output:
    ```
-   {"success": true, "body": {"pid": 12345, "handles": [{"handle_value": "0x10", "type": "channel", "koid": 100, "related_koid": 101, "peer_owner_koid": 200, "rights": ["transfer", "read", "write"], "vmo_name": null, "vmo_size_bytes": null, "cache_policy": null}]}}
+   {"success": true, "body": {"process_id": 1234, "handles": [{"handle_value": 3, "type": "ZX_OBJ_TYPE_CHANNEL", "koid": 100, "related_koid": 101, "peer_owner_koid": 200, "rights": ["ZX_RIGHT_READ", "ZX_RIGHT_WRITE"], "vmo": null}]}}
    ```
 
 13. **Read memory** (`mem-read`):
@@ -310,11 +310,11 @@ For programmatic environments or agents, the same operations can be invoked via 
 
 12. **Inspect Zircon handles**:
    ```bash
-   fx debug cli --json '{"command": "handles", "pid": 12345, "type": "channel", "detail": true}'
+   fx debug cli --json '{"command": "handles", "pid": 1234}'
    ```
    Output:
    ```
-   {"success": true, "body": {"pid": 12345, "handles": [{"handle_value": "0x10", "type": "channel", "koid": 100, "related_koid": 101, "peer_owner_koid": 200, "rights": ["transfer", "read", "write"], "vmo_name": null, "vmo_size_bytes": null, "cache_policy": null}]}}
+   {"success": true, "body": {"process_id": 1234, "handles": [{"handle_value": 3, "type": "ZX_OBJ_TYPE_CHANNEL", "koid": 100, "related_koid": 101, "peer_owner_koid": 200, "rights": ["ZX_RIGHT_READ", "ZX_RIGHT_WRITE"], "vmo": null}]}}
    ```
 
 13. **Read memory**:
@@ -373,7 +373,7 @@ For programmatic environments or agents, the same operations can be invoked via 
 | `stack-trace` | `stack-trace (-t <id> \| -p <pid>) [-r] [--force-remote-unwind] [--unwinder <name>]` | `stack-trace` |
 | `modules` | `modules [-p <pid>] [-f <filter>] [-r]` | `modules` |
 | `aspace` | `aspace [<addr>] [-p <pid>] [-f <filter>]` | `aspace` |
-| `handles` | `handles [-p <pid>] [--type <t>] [-k <koid>] [--detail]` | `handles` |
+| `handles` | `handles [-p <pid>] [-f <filter>] [--handle <val> \| -k <koid>]` | `handles` |
 | `mem-read` | `mem-read <addr> [-s <size>] [-p <pid>] [-t <id>]` | `mem-read` |
 | `tracepoint` | `tracepoint (<target> \| --list \| --clear \| --enable <id> \| --disable <id> \| <id> -d)` | `tracepoint` |
 

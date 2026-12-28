@@ -4,7 +4,7 @@
 
 use crate::fuse_attr::{create_file_attr, to_fxfs_time};
 use crate::fuse_errors::{FuseErrorParser, FxfsResult};
-use crate::fuse_fs::{FuseFs, FuseStrParser};
+use crate::fuse_fs::FuseFs;
 use fidl_fuchsia_io_common as fio;
 use fuchsia as _;
 use fuse3::Result;
@@ -35,7 +35,7 @@ impl FuseFs {
     /// Return NotFound if `parent` does not exist or `name` is not found under `parent`.
     async fn lookup_fxfs(&self, parent: u64, name: &OsStr) -> FxfsResult<ReplyEntry> {
         let dir = self.open_dir(parent).await?;
-        let object = dir.lookup(name.osstr_to_str()?).await?;
+        let object = dir.lookup(name.as_bytes()).await?;
 
         if let Some((object_id, object_descriptor, _)) = object {
             Ok(ReplyEntry {
@@ -56,7 +56,7 @@ impl FuseFs {
     async fn mkdir_fxfs(&self, parent: u64, name: &OsStr) -> FxfsResult<ReplyEntry> {
         let dir = self.open_dir(parent).await?;
 
-        if dir.lookup(name.osstr_to_str()?).await?.is_none() {
+        if dir.lookup(name.as_bytes()).await?.is_none() {
             let mut transaction = self
                 .fs
                 .root_store()
@@ -69,7 +69,7 @@ impl FuseFs {
                 )
                 .await?;
 
-            let child_dir = dir.create_child_dir(&mut transaction, name.osstr_to_str()?).await?;
+            let child_dir = dir.create_child_dir(&mut transaction, name.as_bytes()).await?;
             transaction.commit().await?;
 
             Ok(ReplyEntry {
@@ -93,7 +93,7 @@ impl FuseFs {
         let dir = self.open_dir(parent).await?;
 
         let replace_context =
-            dir.acquire_context_for_replace(None, name.osstr_to_str()?, true, &[]).await?;
+            dir.acquire_context_for_replace(None, name.as_bytes(), true, &[]).await?;
         let mut transaction = replace_context.transaction;
 
         let object_descriptor = match replace_context.dst_id_and_descriptor {
@@ -103,7 +103,7 @@ impl FuseFs {
         match object_descriptor {
             ObjectDescriptor::File | ObjectDescriptor::Symlink => {
                 let replaced_child =
-                    replace_child(&mut transaction, None, (&dir, name.osstr_to_str()?)).await?;
+                    replace_child(&mut transaction, None, (&dir, name.as_bytes())).await?;
                 transaction.commit().await?;
 
                 // If the object has no remaining links, immediately tombstones it in the graveyard.
@@ -135,7 +135,7 @@ impl FuseFs {
         let dir = self.open_dir(parent).await?;
 
         let replace_context =
-            dir.acquire_context_for_replace(None, name.osstr_to_str()?, true, &[]).await?;
+            dir.acquire_context_for_replace(None, name.as_bytes(), true, &[]).await?;
         let mut transaction = replace_context.transaction;
         let object_descriptor = match replace_context.dst_id_and_descriptor {
             Some((_, object_descriptor)) => object_descriptor,
@@ -144,7 +144,7 @@ impl FuseFs {
         match object_descriptor {
             ObjectDescriptor::Directory => {
                 let replaced_child =
-                    replace_child(&mut transaction, None, (&dir, name.osstr_to_str()?)).await?;
+                    replace_child(&mut transaction, None, (&dir, name.as_bytes())).await?;
                 transaction.commit().await?;
                 if let ReplacedChild::Object(object_id) = replaced_child {
                     self.fs
@@ -179,8 +179,8 @@ impl FuseFs {
             self.open_dir(new_parent).await?;
         let replace_context = new_dir
             .acquire_context_for_replace(
-                Some((&old_dir, name.osstr_to_str()?)),
-                new_name.osstr_to_str()?,
+                Some((&old_dir, name.as_bytes())),
+                new_name.as_bytes(),
                 true,
                 &[],
             )
@@ -188,10 +188,14 @@ impl FuseFs {
         let mut transaction = replace_context.transaction;
 
         if replace_context.src_id_and_descriptor.is_some() {
+            if old_dir.object_id() == new_dir.object_id() && name.as_bytes() == new_name.as_bytes()
+            {
+                return Ok(());
+            }
             let replaced_child = replace_child(
                 &mut transaction,
-                Some((&old_dir, name.osstr_to_str()?)),
-                (&new_dir, new_name.osstr_to_str()?),
+                Some((&old_dir, name.as_bytes())),
+                (&new_dir, new_name.as_bytes()),
             )
             .await?;
 
@@ -371,7 +375,7 @@ impl FuseFs {
     /// Return AlreadyExists if `name` already exists under `parent`.
     async fn create_fxfs(&self, parent: u64, name: &OsStr, flags: u32) -> FxfsResult<ReplyCreated> {
         let dir = self.open_dir(parent).await?;
-        if dir.lookup(name.osstr_to_str()?).await?.is_none() {
+        if dir.lookup(name.as_bytes()).await?.is_none() {
             let mut transaction = self
                 .fs
                 .root_store()
@@ -384,7 +388,7 @@ impl FuseFs {
                 )
                 .await?;
 
-            let child_file = dir.create_child_file(&mut transaction, name.osstr_to_str()?).await?;
+            let child_file = dir.create_child_file(&mut transaction, name.as_bytes()).await?;
             transaction.commit().await?;
             let child_id = child_file.object_id();
 
@@ -467,7 +471,12 @@ impl FuseFs {
                     ObjectDescriptor::Volume => FileType::Directory,
                 };
 
-                pre_children.push((object_id, file_type, OsString::from(name), entry_ofs));
+                pre_children.push((
+                    object_id,
+                    file_type,
+                    OsStr::from_bytes(name).to_os_string(),
+                    entry_ofs,
+                ));
                 entry_ofs += 1;
                 iter.advance().await?;
             }
@@ -522,7 +531,7 @@ impl FuseFs {
                 pre_children.push((
                     object_id,
                     file_type,
-                    OsString::from(name),
+                    OsStr::from_bytes(name).to_os_string(),
                     child_attr,
                     entry_ofs,
                 ));
@@ -644,7 +653,7 @@ impl FuseFs {
             .await?;
 
         let symlink_id =
-            dir.create_symlink(&mut transaction, link.as_bytes(), name.osstr_to_str()?).await?;
+            dir.create_symlink(&mut transaction, link.as_bytes(), name.as_bytes()).await?;
 
         transaction.commit().await?;
         Ok(ReplyEntry {
@@ -680,10 +689,10 @@ impl FuseFs {
                     Options::default(),
                 )
                 .await?;
-            if dir.lookup(new_name.osstr_to_str()?).await?.is_none() {
+            if dir.lookup(new_name.as_bytes()).await?.is_none() {
                 dir.insert_child(
                     &mut transaction,
-                    new_name.osstr_to_str()?,
+                    new_name.as_bytes(),
                     inode,
                     ObjectDescriptor::File,
                 )
@@ -1153,7 +1162,7 @@ impl FuseFilesystem for FuseFs {
 
 #[cfg(test)]
 mod tests {
-    use crate::fuse_fs::{FuseFs, FuseStrParser};
+    use crate::fuse_fs::FuseFs;
     use fuse3::raw::prelude::{DirectoryEntry, DirectoryEntryPlus};
     use fuse3::raw::{Filesystem, Request};
     use fuse3::{Errno, FileType, Result, SetAttr, Timestamp};
@@ -1161,6 +1170,7 @@ mod tests {
     use fxfs::errors::FxfsError;
     use fxfs::object_store::{ObjectDescriptor, ObjectKey};
     use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
 
     const DEFAULT_FILE_MODE: u32 = 0o755;
     const DEFAULT_FLAG: u32 = 0;
@@ -1182,8 +1192,7 @@ mod tests {
             .mkdir(new_fake_request(), dir.object_id(), OsStr::new("foo"), DEFAULT_FILE_MODE, 0)
             .await
             .expect("mkdir failed");
-        let (foo_id, foo_descriptor, _) =
-            dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap().unwrap();
+        let (foo_id, foo_descriptor, _) = dir.lookup("foo").await.unwrap().unwrap();
         assert_eq!(foo_descriptor, ObjectDescriptor::Directory);
         assert_eq!(mkdir_reply.attr.ino, foo_id);
         assert_eq!(mkdir_reply.attr.kind, FileType::Directory);
@@ -1193,8 +1202,7 @@ mod tests {
             .await
             .expect("mkdir failed");
         let child_dir = fs.open_dir(foo_id).await.expect("open_dir failed");
-        let (bar_id, bar_descriptor, _) =
-            child_dir.lookup(OsStr::new("bar").osstr_to_str().unwrap()).await.unwrap().unwrap();
+        let (bar_id, bar_descriptor, _) = child_dir.lookup("bar").await.unwrap().unwrap();
         assert_eq!(bar_descriptor, ObjectDescriptor::Directory);
         assert_eq!(_mkdir_reply.attr.ino, bar_id);
         assert_eq!(_mkdir_reply.attr.kind, FileType::Directory);
@@ -1212,7 +1220,7 @@ mod tests {
             .await;
         assert_eq!(mkdir_res, Err(libc::ENOENT.into()));
 
-        let lookup_res = dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap();
+        let lookup_res = dir.lookup("foo").await.unwrap();
         assert_eq!(lookup_res, None);
         fs.fs.close().await.expect("failed to close filesystem");
     }
@@ -1263,15 +1271,14 @@ mod tests {
         fs.mkdir(new_fake_request(), dir.object_id(), OsStr::new("foo"), DEFAULT_FILE_MODE, 0)
             .await
             .expect("mkdir failed");
-        let (child_id, child_descriptor, _) =
-            dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap().unwrap();
+        let (child_id, child_descriptor, _) = dir.lookup("foo").await.unwrap().unwrap();
         assert_eq!(child_descriptor, ObjectDescriptor::Directory);
         assert_ne!(child_id, dir.object_id());
 
         fs.rmdir(new_fake_request(), dir.object_id(), OsStr::new("foo"))
             .await
             .expect("rmdir failed");
-        let result = dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap();
+        let result = dir.lookup("foo").await.unwrap();
         assert_eq!(result, None);
         assert_eq!(dir.store().graveyard_count(), 0);
         assert!(!dir.store().tree().exists(&ObjectKey::object(child_id)).await.unwrap());
@@ -1286,16 +1293,14 @@ mod tests {
         fs.mkdir(new_fake_request(), dir.object_id(), OsStr::new("foo"), DEFAULT_FILE_MODE, 0)
             .await
             .expect("mkdir failed");
-        let (child_id, _, _) =
-            dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap().unwrap();
+        let (child_id, _, _) = dir.lookup("foo").await.unwrap().unwrap();
         fs.mkdir(new_fake_request(), child_id, OsStr::new("bar"), DEFAULT_FILE_MODE, 0)
             .await
             .expect("mkdir failed");
 
         let rmdir_res = fs.rmdir(new_fake_request(), dir.object_id(), OsStr::new("foo")).await;
         assert_eq!(rmdir_res, Err(libc::ENOTEMPTY.into()));
-        let (_child_id, child_descriptor, _) =
-            dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap().unwrap();
+        let (_child_id, child_descriptor, _) = dir.lookup("foo").await.unwrap().unwrap();
         assert_eq!(child_id, _child_id);
         assert_eq!(child_descriptor, ObjectDescriptor::Directory);
 
@@ -1432,7 +1437,7 @@ mod tests {
             .await
             .expect("create file failed");
         let unlink_res = fs.unlink(new_fake_request(), dir.object_id(), OsStr::new("foo")).await;
-        let lookup_res = dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap();
+        let lookup_res = dir.lookup("foo").await.unwrap();
         assert!(FxfsError::NotFound.matches(
             &fs.get_object_type(file_reply.attr.ino).await.expect_err("get_object_type succeeded")
         ));
@@ -1453,7 +1458,7 @@ mod tests {
             .expect("symlink failed");
 
         let unlink_res = fs.unlink(new_fake_request(), dir.object_id(), OsStr::new("link")).await;
-        let lookup_res = dir.lookup(OsStr::new("link").osstr_to_str().unwrap()).await.unwrap();
+        let lookup_res = dir.lookup("link").await.unwrap();
         assert!(
             FxfsError::NotFound.matches(
                 &fs.get_object_type(symlin_reply.attr.ino)
@@ -1501,8 +1506,7 @@ mod tests {
             .create(new_fake_request(), dir.object_id(), OsStr::new("foo"), DEFAULT_FILE_MODE, 0)
             .await
             .expect("mkdir failed");
-        let (child_id, child_descriptor, _) =
-            dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap().unwrap();
+        let (child_id, child_descriptor, _) = dir.lookup("foo").await.unwrap().unwrap();
         assert_eq!(child_descriptor, ObjectDescriptor::File);
         assert_eq!(create_reply.attr.ino, child_id);
         assert_eq!(create_reply.attr.kind, FileType::RegularFile);
@@ -1520,7 +1524,7 @@ mod tests {
             .await;
         assert_eq!(create_res, Err(libc::ENOENT.into()));
 
-        let lookup_res = dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap();
+        let lookup_res = dir.lookup("foo").await.unwrap();
         assert_eq!(lookup_res, None);
         fs.fs.close().await.expect("failed to close filesystem");
     }
@@ -1592,18 +1596,12 @@ mod tests {
             .await
             .expect("rename failed");
         let bar_child_dir = fs.open_dir(dst_dir).await.expect("open_dir failed");
-        let bar_lookup_res = bar_child_dir
-            .lookup(OsStr::new("new").osstr_to_str().unwrap())
-            .await
-            .expect("lookup failed");
+        let bar_lookup_res = bar_child_dir.lookup("new").await.expect("lookup failed");
         assert_eq!(bar_lookup_res.is_some(), true);
         assert_eq!(bar_lookup_res.unwrap().1, ObjectDescriptor::File);
 
         let foo_child_dir = fs.open_dir(src_dir).await.expect("open_dir failed");
-        let foo_lookup_res = foo_child_dir
-            .lookup(OsStr::new("old").osstr_to_str().unwrap())
-            .await
-            .expect("lookup failed");
+        let foo_lookup_res = foo_child_dir.lookup("old").await.expect("lookup failed");
         assert_eq!(foo_lookup_res, None);
 
         fs.fs.close().await.expect("failed to close filesystem");
@@ -1627,17 +1625,11 @@ mod tests {
             .await
             .expect("rename failed");
         let child_dir = fs.open_dir(new_dir).await.expect("open_dir failed");
-        let lookup_res = child_dir
-            .lookup(OsStr::new("new").osstr_to_str().unwrap())
-            .await
-            .expect("lookup failed");
+        let lookup_res = child_dir.lookup("new").await.expect("lookup failed");
         assert_eq!(lookup_res.is_some(), true);
         assert_eq!(lookup_res.unwrap().1, ObjectDescriptor::File);
 
-        let _lookup_res = child_dir
-            .lookup(OsStr::new("old").osstr_to_str().unwrap())
-            .await
-            .expect("lookup failed");
+        let _lookup_res = child_dir.lookup("old").await.expect("lookup failed");
         assert_eq!(_lookup_res, None);
 
         fs.fs.close().await.expect("failed to close filesystem");
@@ -1746,18 +1738,12 @@ mod tests {
             .await
             .expect("rename failed");
         let bar_child_dir = fs.open_dir(dst_dir).await.expect("open_dir failed");
-        let bar_lookup_res = bar_child_dir
-            .lookup(OsStr::new("new").osstr_to_str().unwrap())
-            .await
-            .expect("lookup failed");
+        let bar_lookup_res = bar_child_dir.lookup("new").await.expect("lookup failed");
         assert_eq!(bar_lookup_res.is_some(), true);
         assert_eq!(bar_lookup_res.unwrap().1, ObjectDescriptor::File);
 
         let foo_child_dir = fs.open_dir(src_dir).await.expect("open_dir failed");
-        let foo_lookup_res = foo_child_dir
-            .lookup(OsStr::new("old").osstr_to_str().unwrap())
-            .await
-            .expect("lookup failed");
+        let foo_lookup_res = foo_child_dir.lookup("old").await.expect("lookup failed");
         assert_eq!(foo_lookup_res, None);
 
         fs.fs.close().await.expect("failed to close filesystem");
@@ -1786,18 +1772,12 @@ mod tests {
             .await
             .expect("rename failed");
         let bar_child_dir = fs.open_dir(dst_dir).await.expect("open_dir failed");
-        let bar_lookup_res = bar_child_dir
-            .lookup(OsStr::new("new").osstr_to_str().unwrap())
-            .await
-            .expect("lookup failed");
+        let bar_lookup_res = bar_child_dir.lookup("new").await.expect("lookup failed");
         assert_eq!(bar_lookup_res.is_some(), true);
         assert_eq!(bar_lookup_res.unwrap().1, ObjectDescriptor::Directory);
 
         let foo_child_dir = fs.open_dir(src_dir).await.expect("open_dir failed");
-        let foo_lookup_res = foo_child_dir
-            .lookup(OsStr::new("old").osstr_to_str().unwrap())
-            .await
-            .expect("lookup failed");
+        let foo_lookup_res = foo_child_dir.lookup("old").await.expect("lookup failed");
         assert_eq!(foo_lookup_res, None);
 
         fs.fs.close().await.expect("failed to close filesystem");
@@ -1836,6 +1816,41 @@ mod tests {
         );
         assert_eq!(dir.store().graveyard_count(), 0);
         assert!(!dir.store().tree().exists(&ObjectKey::object(dst_id)).await.unwrap());
+
+        fs.fs.close().await.expect("failed to close filesystem");
+    }
+
+    #[fuchsia::test]
+    async fn test_rename_same_name_in_directory_is_noop() {
+        let fs = FuseFs::new_in_memory(String::new()).await;
+        let dir = fs.root_dir().await.expect("root_dir failed");
+
+        let name = OsStr::from_bytes(b"same_\xff");
+        let created = fs
+            .create(new_fake_request(), dir.object_id(), name, DEFAULT_FILE_MODE, DEFAULT_FLAG)
+            .await
+            .expect("create failed");
+        let file_id = created.attr.ino;
+
+        fs.rename(new_fake_request(), dir.object_id(), name, dir.object_id(), name)
+            .await
+            .expect("self-rename should succeed as a no-op");
+
+        assert_eq!(
+            dir.lookup(name.as_bytes())
+                .await
+                .expect("lookup failed")
+                .map(|(id, desc, _)| (id, desc)),
+            Some((file_id, ObjectDescriptor::File))
+        );
+        assert!(dir.store().tree().exists(&ObjectKey::object(file_id)).await.unwrap());
+        assert_eq!(dir.store().graveyard_count(), 0);
+
+        let missing = OsStr::from_bytes(b"missing_\xfe");
+        assert_eq!(
+            fs.rename(new_fake_request(), dir.object_id(), missing, dir.object_id(), missing).await,
+            Err(libc::ENOENT.into())
+        );
 
         fs.fs.close().await.expect("failed to close filesystem");
     }
@@ -3988,8 +4003,7 @@ mod tests {
             .mkdir(new_fake_request(), dir.object_id(), OsStr::new("foo"), DEFAULT_FILE_MODE, 0)
             .await
             .expect("mkdir failed");
-        let (child_id, child_descriptor, _) =
-            dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap().unwrap();
+        let (child_id, child_descriptor, _) = dir.lookup("foo").await.unwrap().unwrap();
         assert_eq!(child_descriptor, ObjectDescriptor::Directory);
         assert_eq!(mkdir_reply.attr.ino, child_id);
         assert_eq!(mkdir_reply.attr.kind, FileType::Directory);
@@ -3999,8 +4013,7 @@ mod tests {
         let fs = FuseFs::open_file_backed("/tmp/fuse_dir_test", String::new()).await;
         let dir = fs.root_dir().await.expect("root_dir failed");
 
-        let (_child_id, _child_descriptor, _) =
-            dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap().unwrap();
+        let (_child_id, _child_descriptor, _) = dir.lookup("foo").await.unwrap().unwrap();
         assert_eq!(_child_descriptor, ObjectDescriptor::Directory);
 
         fs.fs.close().await.expect("failed to close filesystem");
@@ -4015,8 +4028,7 @@ mod tests {
             .create(new_fake_request(), dir.object_id(), OsStr::new("foo"), DEFAULT_FILE_MODE, 0)
             .await
             .expect("open_file failed");
-        let (child_id, child_descriptor, _) =
-            dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap().unwrap();
+        let (child_id, child_descriptor, _) = dir.lookup("foo").await.unwrap().unwrap();
         assert_eq!(child_descriptor, ObjectDescriptor::File);
         assert_eq!(create_reply.attr.ino, child_id);
         assert_eq!(create_reply.attr.kind, FileType::RegularFile);
@@ -4026,8 +4038,7 @@ mod tests {
         let fs = FuseFs::open_file_backed("/tmp/fuse_file_test", String::new()).await;
         let dir = fs.root_dir().await.expect("root_dir failed");
 
-        let (_child_id, child_descriptor, _) =
-            dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap().unwrap();
+        let (_child_id, child_descriptor, _) = dir.lookup("foo").await.unwrap().unwrap();
         assert_eq!(child_descriptor, ObjectDescriptor::File);
 
         fs.fs.close().await.expect("failed to close filesystem");

@@ -72,7 +72,11 @@ async fn fxfs_volume_fsck_error_reports_once_from_fxfs() {
     let mut buf = vec![0u8; err_attachment.value.size as usize];
     err_attachment.value.vmo.read(&mut buf, 0).expect("vmo read failed");
     let text = std::str::from_utf8(&buf).expect("invalid utf8");
-    assert!(text.contains("Layer file"), "unexpected attachment: {text}");
+    assert!(
+        text.contains("Filter for layer files is invalid")
+            || text.contains("contains out-of-order records"),
+        "unexpected attachment: {text}"
+    );
     assert!(
         !text.contains("corrupt_unencrypted_layer_marker"),
         "unexpected marker leaked in attachment: {text}"

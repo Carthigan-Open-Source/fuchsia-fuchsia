@@ -86,12 +86,12 @@ impl Cipher for FscryptInoLblk64DirCipher {
         decrypt_filename_cts(&self.cts_key, &iv, buffer, MAX_SYMLINK_LEN)
     }
 
-    fn hash_code(&self, _raw_filename: &[u8], _filename: &str) -> Option<u32> {
+    fn hash_code(&self, _raw_filename: &[u8], _filename: &[u8]) -> Option<u32> {
         None
     }
 
-    fn hash_code_casefold(&self, filename: &str) -> u32 {
-        fscrypt::direntry::casefold_encrypt_hash_filename(filename.into(), &self.dir_hash_key)
+    fn hash_code_casefold(&self, filename: &[u8]) -> u32 {
+        fscrypt::direntry::casefold_encrypt_hash_filename_bytes(filename, &self.dir_hash_key)
     }
 
     fn supports_inline_encryption(&self) -> bool {
@@ -194,12 +194,12 @@ impl Cipher for FscryptInoLblk64Hctr2DirCipher {
         fscrypt::decrypt_filename_hctr2(&self.hctr2, &tweak, buffer, MAX_SYMLINK_LEN)
     }
 
-    fn hash_code(&self, _raw_filename: &[u8], _filename: &str) -> Option<u32> {
+    fn hash_code(&self, _raw_filename: &[u8], _filename: &[u8]) -> Option<u32> {
         None
     }
 
-    fn hash_code_casefold(&self, filename: &str) -> u32 {
-        fscrypt::direntry::casefold_encrypt_hash_filename(filename.into(), &self.dir_hash_key)
+    fn hash_code_casefold(&self, filename: &[u8]) -> u32 {
+        fscrypt::direntry::casefold_encrypt_hash_filename_bytes(filename, &self.dir_hash_key)
     }
 
     fn supports_inline_encryption(&self) -> bool {
@@ -286,12 +286,12 @@ impl Cipher for FscryptInoLblk64FileCipher {
         Err(e.context("decrypt_symlink not supported for InoLblk64File"))
     }
 
-    fn hash_code(&self, _raw_filename: &[u8], _filename: &str) -> Option<u32> {
+    fn hash_code(&self, _raw_filename: &[u8], _filename: &[u8]) -> Option<u32> {
         debug_assert!(false, "hash_code called on file cipher");
         None
     }
 
-    fn hash_code_casefold(&self, _filename: &str) -> u32 {
+    fn hash_code_casefold(&self, _filename: &[u8]) -> u32 {
         debug_assert!(false, "hash_code_casefold called on file cipher");
         0
     }

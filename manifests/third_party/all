@@ -286,7 +286,7 @@
     <project name="llvm-project/libc"
              path="third_party/llvm-libc/src"
              remote="https://llvm.googlesource.com/llvm-project/libc"
-             revision="03f5b31ed8218dddd4bfb365216afeb7c9d3a053"/>
+             revision="203004ca4cdf8eb2c930ef680e501a3841ab5d80"/>
     <project name="third_party/luci-go"
              path="third_party/luci-go"
              revision="08cf78a72edb46eb528fd9b223105276b4116a44"
@@ -401,12 +401,12 @@
              path="third_party/perfetto/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/perfetto"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="da20a771b1383c926a598cb1f16f10a1f7543654" />
+             revision="7e86efa66417f88aac4d9d92ad495165ffbe1b42" />
     <project name="third_party/pigweed"
              path="third_party/pigweed/src"
              remote="https://fuchsia.googlesource.com/third_party/pigweed.googlesource.com/pigweed/pigweed"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="b241aa12e2161f15e3dd0c7aa32c6e6ae47242cc"/>
+             revision="320ab14a6145fbf1f38bc3b6521f00c0fe949f2a"/>
     <project name="third_party/github.com/google/python_portpicker"
              path="third_party/python_portpicker/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/python_portpicker"
