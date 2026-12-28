@@ -1,0 +1,168 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "power-framework-benchmarks",
+    testonly = True,
+    srcs = [
+        "src/daemon_work.rs",
+        "src/main.rs",
+        "src/sag_work.rs",
+    ],
+    binary_name = "power_framework_microbenchmarks",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "power_framework_microbenchmarks",
+    edition = "2024",
+    rustc_flags = ["--cfg=benchmark"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//sdk/fidl/fuchsia.power.topology.test:fuchsia.power.topology.test_rust",
+        "//sdk/rust/zx",
+        "//src/developer/fuchsia-criterion",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:criterion",
+        "//third_party/rust_crates/vendor:rand",
+    ],
+)
+
+fx_packaged_binary(
+    name = "power_framework_microbenchmarks_packaged_bin",
+    testonly = True,
+    binary = ":power-framework-benchmarks",
+    binary_name = "power_framework_microbenchmarks",
+)
+
+fx_component_manifest(
+    name = "power_framework_microbenchmarks_manifest",
+    testonly = True,
+    component_name = "power_framework_microbenchmarks",
+    includes = [
+        "meta/share.cml",
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+        "//src/power/system-activity-governor:no_suspender_for_test_sag_shard",
+        "//src/power/system-activity-governor:no_suspending_token_for_test_sag_shard",
+    ],
+    manifest = "meta/power-framework-microbenchmarks.cml",
+)
+
+fx_component(
+    name = "power_framework_microbenchmarks_component",
+    testonly = True,
+    compiled_manifest = ":power_framework_microbenchmarks_manifest",
+    deps = [":power_framework_microbenchmarks_packaged_bin"],
+)
+
+fx_package(
+    name = "power_framework_microbenchmarks",
+    testonly = True,
+    components = [
+        ":power_framework_microbenchmarks_component",
+        "//src/power/broker:component",
+        "//src/power/system-activity-governor:component",
+        "//src/power/testing/fake-shutdown-shim",
+        "//src/power/testing/topology-test-daemon:component",
+    ],
+    subpackages = [
+        "//src/power/system-activity-governor:config-no-suspender",
+    ],
+)
+
+rustc_test(
+    name = "integration",
+    srcs = [
+        "src/daemon_work.rs",
+        "src/lib.rs",
+        "src/sag_work.rs",
+    ],
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//sdk/fidl/fuchsia.power.topology.test:fuchsia.power.topology.test_rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/hierarchy/rust:diagnostics-hierarchy",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:rand",
+    ],
+)
+
+fx_packaged_binary(
+    name = "integration_packaged",
+    testonly = True,
+    binary = ":integration",
+    binary_name = "integration",
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    testonly = True,
+    component_name = "integration",
+    includes = [
+        "meta/share.cml",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+        "//src/power/system-activity-governor:no_suspender_for_test_sag_shard",
+        "//src/power/system-activity-governor:no_suspending_token_for_test_sag_shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/integration.cml",
+)
+
+fx_test_component(
+    name = "component",
+    compiled_manifest = ":component_manifest",
+    deps = [":integration_packaged"],
+)
+
+# Run with `fx test power-framework-bench-integration-tests`.
+fx_package(
+    name = "package",
+    package_name = "power-framework-bench-integration-tests",
+    components = [
+        "//src/power/broker:component",
+        "//src/power/system-activity-governor:component",
+        "//src/power/testing/fake-shutdown-shim",
+        "//src/power/testing/topology-test-daemon:component",
+    ],
+    subpackages = [
+        "//src/power/system-activity-governor:config-no-suspender",
+    ],
+    test_components = [":component"],
+)
+
+fx_test(
+    name = "package_test",
+    package = ":package",
+)
