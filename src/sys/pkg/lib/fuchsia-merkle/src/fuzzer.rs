@@ -9,6 +9,17 @@ use fuchsia_merkle::{
 use fuzz::fuzz;
 use storage_ptr_slice::PtrByteSlice;
 
+/// Number of child hashes per internal Merkle tree block (`BLOCK_SIZE / HASH_SIZE = 256`).
+const HASHES_PER_BLOCK: usize = BLOCK_SIZE / HASH_SIZE;
+
+/// Maximum fuzzed payload size: just past two full level-1 hash blocks (`2 * 256 * 8 KiB = 4 MiB`).
+/// This covers single-block blobs, single-level trees (`<= 2 MiB`), and two-level trees with
+/// multiple level-1 blocks (`> 2 MiB` and `> 4 MiB`) without triggering ASan timeouts or OOMs.
+const MAX_DATA_SIZE: usize = BLOCK_SIZE * HASHES_PER_BLOCK * 2 + 20;
+
+/// Maximum `ReadSizedMerkleVerifier` read chunk size in blocks (`32 * 8 KiB = 256 KiB`).
+const MAX_READ_SIZE_BLOCKS: usize = 32;
+
 #[derive(Debug)]
 struct RandomMerkleVerifierInput {
     data_size: usize,
@@ -20,7 +31,13 @@ struct RandomMerkleVerifierInput {
 
 impl<'a> Arbitrary<'a> for RandomMerkleVerifierInput {
     fn arbitrary(u: &mut Unstructured<'a>) -> Result<Self> {
-        let data_size: usize = u.int_in_range(1..=512 * 1024 * 1024 + 20)?;
+        // Sample `data_size` log-uniformly across power-of-two buckets in `1..=MAX_DATA_SIZE` so
+        // small and block/page-boundary sizes are heavily exercised alongside multi-level trees.
+        let shift = u.int_in_range(0..=MAX_DATA_SIZE.ilog2())?;
+        let min_size = 1usize << shift;
+        let max_size = (min_size.saturating_mul(2) - 1).min(MAX_DATA_SIZE);
+        let data_size = u.int_in_range(min_size..=max_size)?;
+
         let leaf_hash_bytes = data_size.div_ceil(BLOCK_SIZE) * HASH_SIZE;
         Ok(Self {
             data_size,
@@ -28,21 +45,23 @@ impl<'a> Arbitrary<'a> for RandomMerkleVerifierInput {
             hash_byte_to_corrupt: u.int_in_range(0..=leaf_hash_bytes - 1)?,
             root_byte_to_corrupt: u.int_in_range(0..=HASH_SIZE - 1)?,
             // Read sizes from 8KiB to 256KiB.
-            read_size: 8192 * u.int_in_range(1..=32)?,
+            read_size: BLOCK_SIZE * u.int_in_range(1..=MAX_READ_SIZE_BLOCKS)?,
         })
     }
 
     fn size_hint(_depth: usize) -> (usize, Option<usize>) {
         arbitrary::size_hint::and_all(&[
-            // `data_size` is always less than 2^30.
-            (1, Some(4)),
-            // `data_byte_to_corrupt` matches `data_size`.
-            (1, Some(4)),
-            // `hash_byte_to_corrupt` is 1/256th of `data_size` so it's always less than 2^22.
-            (1, Some(3)),
-            // `root_byte_to_corrupt` will always consume 1 byte.
+            // `shift` in `0..=22` always consumes 1 byte.
             (1, Some(1)),
-            // `read_size` will always consume 1 byte.
+            // Each `data_size` bucket spans `<= 2^21 - 1` (3 bytes max); `shift == 0` consumes 0.
+            (0, Some(3)),
+            // `data_byte_to_corrupt` matches `data_size` (`data_size == 1` consumes 0 bytes).
+            (0, Some(3)),
+            // `hash_byte_to_corrupt` is in `0..16416` (< 2^15).
+            (1, Some(2)),
+            // `root_byte_to_corrupt` always consumes 1 byte.
+            (1, Some(1)),
+            // `read_size` always consumes 1 byte.
             (1, Some(1)),
         ])
     }
