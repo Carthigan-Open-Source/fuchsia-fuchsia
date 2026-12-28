@@ -16,20 +16,26 @@ void TriggerBacktrace() {
 }
 }  // namespace
 
-DiagnosticsService::DiagnosticsService()
-    : loop_(&kAsyncLoopConfigNeverAttachToThread), trigger_stack_trace_(TriggerBacktrace) {}
+DiagnosticsService::Server::Server(fit::function<void()> trigger_stack_trace)
+    : trigger_stack_trace_(std::move(trigger_stack_trace)) {}
 
-void DiagnosticsService::LogDebugInfoToSyslog(LogDebugInfoToSyslogCompleter::Sync& completer) {
+void DiagnosticsService::Server::LogDebugInfoToSyslog(
+    LogDebugInfoToSyslogCompleter::Sync& completer) {
   trigger_stack_trace_();
   completer.Reply();
 }
+
+DiagnosticsService::DiagnosticsService()
+    : server_(TriggerBacktrace), loop_(&kAsyncLoopConfigNeverAttachToThread) {}
+
+DiagnosticsService::~DiagnosticsService() { loop_.Shutdown(); }
 
 void DiagnosticsService::Bind(fidl::ServerEnd<netdev::Diagnostics> server_end) {
   if (!thread_started_.exchange(true)) {
     // Lazily start a thread to serve diagnostics.
     loop_.StartThread("network-device-diagnostics");
   }
-  fidl::BindServer(loop_.dispatcher(), std::move(server_end), this);
+  fidl::BindServer(loop_.dispatcher(), std::move(server_end), &server_);
 }
 
 }  // namespace network
