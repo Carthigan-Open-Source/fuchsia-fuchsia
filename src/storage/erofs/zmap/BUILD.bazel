@@ -37,6 +37,9 @@ rustc_test(
     crate = ":zmap",
     edition = "2024",
     tags = ["manual"],
+    deps = [
+        "//third_party/rust_crates/vendor:test-case",
+    ],
 )
 
 wrap_host_rust_test(

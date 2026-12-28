@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! EROFS compressed inode zmap format definitions and entry decoding.
+//! EROFS compressed inode zmap decoding, parent-run planning, and window decompression.
 //!
 //! This crate is shared across:
 //! - `//src/storage/erofs` (filesystem parsing and synchronous reads),
@@ -27,15 +27,32 @@ pub use wire::{
     encode_window_metadata, prepare_window_metadata, serialized_metadata_len,
 };
 
-/// Inline capacity of [`ResolvedExtents`].
+/// Inline capacity of [`ResolvedExtents`] and [`PlannedWindowExtents`].
 ///
-/// 34 inline extents (~1 KiB on stack) cover a full 128 KiB read-ahead window at 4 KiB EROFS
-/// blocks (32 blocks plus up to 2 partial boundary extents) without heap allocation, spilling to
-/// the heap only for larger or denser windows.
+/// 34 inline extents cover a full 128 KiB read-ahead window at 4 KiB EROFS blocks (32 blocks plus
+/// up to 2 partial boundary extents) without heap allocation, spilling to the heap only for larger
+/// or denser windows.
 pub const INLINE_RESOLVED_EXTENTS: usize = 34;
+
+/// Inline capacity of [`PlannedParentRuns`].
+///
+/// 8 inline runs (128 B on stack) cover typical coalesced parent reads without heap allocation.
+pub const INLINE_PARENT_RUNS: usize = 8;
 
 /// Stack-backed extent list returned by [`ErofsZmapSpec::resolve_window`].
 pub type ResolvedExtents = SmallVec<[ResolvedExtent; INLINE_RESOLVED_EXTENTS]>;
+
+/// Stack-backed parent run list produced by [`plan_parent_runs`].
+pub type PlannedParentRuns = SmallVec<[RawParentRun; INLINE_PARENT_RUNS]>;
+
+/// Stack-backed wire extent list produced by [`plan_parent_runs`].
+pub type PlannedWindowExtents = SmallVec<[RawWindowExtent; INLINE_RESOLVED_EXTENTS]>;
+
+/// Stack-backed sub-window list returned by [`ErofsZmapSpec::plan_compressed_windows`].
+///
+/// Non-split windows (the common case) emit a single [`PlannedSubWindow`] inline with zero heap
+/// allocations.
+pub type PlannedSubWindows = SmallVec<[PlannedSubWindow; 1]>;
 
 /// The bit width of the low value field in compact cluster index entries (`clusterofs` / `delta0`).
 /// This is fixed at 12 bits for all supported EROFS block sizes (`512..=4096`).
@@ -49,6 +66,10 @@ pub const MAX_BLOCK_SIZE: u32 = 4096;
 
 /// Size in bytes of the trailing metadata page placed in `delivery_vmo` for `ChildCompressedData`.
 pub const METADATA_PAGE_SIZE: usize = 4096;
+
+/// Maximum combined parent run bytes planned for a single compressed child sub-window (bounds the
+/// `delivery_vmo` reservation and worker verification buffer).
+pub const MAX_COMPRESSED_WINDOW_PARENT_BYTES: usize = 512 * 1024;
 
 /// Upper bound on the uncompressed byte length of a single LZ4-compressed physical cluster.
 ///
@@ -348,7 +369,7 @@ impl ErofsZmapSpec {
     /// Resolves the single unclipped EROFS extent containing `logical_offset`.
     ///
     /// Primarily intended for legacy single-extent lookups and unit tests; paging callers should
-    /// use [`Self::resolve_window`].
+    /// use [`Self::plan_compressed_windows`] or [`Self::resolve_window`].
     pub fn extent_at<R: ZmapReader>(
         &self,
         reader: R,
@@ -361,6 +382,112 @@ impl ErofsZmapSpec {
         }
         let mut buffered = BufferedZmapReader::new(&reader, self)?;
         buffered.resolve_extent_at(logical_offset, parent_len)
+    }
+
+    /// Plans one or more page-aligned [`PlannedSubWindow`]s covering `logical_window`.
+    ///
+    /// Normally produces a single sub-window covering all of `logical_window`. If a multi-page
+    /// window with many scattered deduplicated pclusters or small (`512 B`) blocks would exceed
+    /// `config.max_parent_bytes` or `config.max_metadata_bytes` (typically [`METADATA_PAGE_SIZE`]),
+    /// halves the sub-window down to `config.page_size`.
+    ///
+    /// `config.max_metadata_bytes` is a hard limit: if even a single `config.page_size` window
+    /// exceeds it, returns [`ZmapError::InvalidWireFormat`]. `config.max_parent_bytes` is a soft
+    /// budget for multi-page windows: a single `config.page_size` window that cannot be split
+    /// further is still emitted even if alignment amplification causes its runs to exceed
+    /// `config.max_parent_bytes`.
+    pub fn plan_compressed_windows<R: ZmapReader>(
+        &self,
+        reader: R,
+        logical_window: Range<u64>,
+        config: &WindowPlanConfig,
+    ) -> Result<PlannedSubWindows, ResolveError<R::Error>> {
+        self.validate(config.parent_len)?;
+        if config.page_size == 0 || !config.page_size.is_power_of_two() {
+            return Err(ZmapError::InvalidSpec("page_size must be a power of two").into());
+        }
+        if config.parent_align == 0 {
+            return Err(ZmapError::InvalidSpec("parent_align must be non-zero").into());
+        }
+        let page_shift = config.page_size.trailing_zeros();
+        let page_mask = config.page_size - 1;
+        if (logical_window.start & page_mask) != 0 || (logical_window.end & page_mask) != 0 {
+            return Err(ZmapError::InvalidSpec("logical_window must be page-aligned").into());
+        }
+        if logical_window.is_empty() {
+            return Ok(PlannedSubWindows::new());
+        }
+
+        let mut buffered = BufferedZmapReader::new(&reader, self)?;
+        let mut sub_windows = PlannedSubWindows::new();
+        let mut cur_start = logical_window.start;
+
+        // Each outer iteration first attempts to plan the entire remaining `logical_window` in one
+        // shot, so in the common case (no budget split) `plan_parent_runs` coalesces all parent
+        // ranges across the whole window together and produces a single `PlannedSubWindow`.
+        //
+        // Multiple sub-windows are emitted only when the already-coalesced runs for the full
+        // window still exceed `max_parent_bytes` or `max_metadata_bytes`. Because each resulting
+        // `PlannedSubWindow` becomes an independent bounded delivery (with its own payload
+        // reservation and metadata page), adjacent split sub-windows cannot be coalesced back
+        // together even if they reference overlapping or deduplicated parent blocks.
+        while cur_start < logical_window.end {
+            let mut cur_len = logical_window.end - cur_start;
+            loop {
+                let sub_range = cur_start..cur_start + cur_len;
+                let resolved = buffered.resolve_window(sub_range.clone(), config.parent_len)?;
+                let (runs, extents, total_runs_bytes) = plan_parent_runs(
+                    &resolved,
+                    config.parent_len,
+                    config.parent_align,
+                    config.page_size,
+                )?;
+
+                if runs.is_empty() {
+                    sub_windows.push(PlannedSubWindow {
+                        logical_range: sub_range,
+                        runs,
+                        extents: PlannedWindowExtents::new(),
+                        first_extent_logical_start: 0,
+                        total_runs_bytes: 0,
+                    });
+                    break;
+                }
+
+                let meta_len = serialized_metadata_len(runs.len(), extents.len())
+                    .ok_or(ZmapError::Overflow)?;
+                let fits_meta = meta_len <= config.max_metadata_bytes
+                    && runs.len() <= usize::from(u16::MAX)
+                    && extents.len() <= usize::from(u16::MAX);
+                let fits_parent = total_runs_bytes <= config.max_parent_bytes;
+
+                // A single page's parent runs can exceed `max_parent_bytes` when small EROFS
+                // blocks straddle large alignment boundaries; allow it through so the page can
+                // still be serviced rather than deadlocking.
+                if fits_meta && (fits_parent || cur_len <= config.page_size) {
+                    sub_windows.push(PlannedSubWindow {
+                        logical_range: sub_range,
+                        runs,
+                        extents,
+                        first_extent_logical_start: resolved[0].logical_start,
+                        total_runs_bytes,
+                    });
+                    break;
+                }
+                if cur_len <= config.page_size {
+                    return Err(ZmapError::InvalidWireFormat(
+                        "single page window exceeds metadata page capacity",
+                    )
+                    .into());
+                }
+
+                let half_pages = (cur_len >> page_shift) >> 1;
+                cur_len = half_pages.max(1) << page_shift;
+            }
+            cur_start += cur_len;
+        }
+
+        Ok(sub_windows)
     }
 }
 
@@ -1258,10 +1385,260 @@ pub struct ResolvedExtent {
     pub kind: ResolvedExtentKind,
 }
 
+/// Alignment, bounds, and budget parameters for [`ErofsZmapSpec::plan_compressed_windows`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlanConfig {
+    pub parent_len: u64,
+    pub parent_align: u64,
+    pub page_size: u64,
+    pub max_parent_bytes: usize,
+    pub max_metadata_bytes: usize,
+}
+
+/// Planned parent runs and wire extents for one page-aligned compressed child sub-window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedSubWindow {
+    /// Page-aligned logical range in the child VMO covered by this sub-window.
+    pub logical_range: Range<u64>,
+    /// Coalesced `parent_align`-aligned parent runs to read. Empty iff the entire sub-window is
+    /// sparse (or past `file_size`), in which case the caller can supply zeroes without block I/O.
+    pub runs: PlannedParentRuns,
+    /// Wire extent descriptors referencing offsets within the concatenated `runs` buffer.
+    pub extents: PlannedWindowExtents,
+    /// Logical byte offset of the start of `extents[0]` (`0` when `runs` is empty).
+    pub first_extent_logical_start: u64,
+    /// Sum of `run.length()` across `runs`.
+    pub total_runs_bytes: usize,
+}
+
+impl PlannedSubWindow {
+    /// Returns the [`CompressedWindowHeader`] for this sub-window.
+    pub fn header(&self, zero_padding: bool) -> Result<CompressedWindowHeader, ZmapError> {
+        let run_count = u16::try_from(self.runs.len())
+            .map_err(|_| ZmapError::InvalidWireFormat("too many runs"))?;
+        let extent_count = u16::try_from(self.extents.len())
+            .map_err(|_| ZmapError::InvalidWireFormat("too many extents"))?;
+        Ok(CompressedWindowHeader::new(
+            run_count,
+            extent_count,
+            zero_padding,
+            self.first_extent_logical_start,
+        ))
+    }
+
+    /// Returns `true` if this sub-window requires no parent reads (all sparse or past EOF).
+    pub fn is_sparse(&self) -> bool {
+        self.runs.is_empty()
+    }
+}
+
+/// Compact O(n log n) heapsort by `Range::start` used when out-of-order parent intervals need
+/// sorting, avoiding `core::slice::sort::unstable`'s ~3.5 KiB monomorphization across every
+/// bootfs block driver.
+fn sort_intervals_by_start(intervals: &mut [Range<u64>]) {
+    let n = intervals.len();
+    if n <= 1 {
+        return;
+    }
+    fn sift_down(s: &mut [Range<u64>], mut root: usize, end: usize) {
+        loop {
+            let left = 2 * root + 1;
+            if left >= end {
+                break;
+            }
+            let mut max = root;
+            if s[left].start > s[max].start {
+                max = left;
+            }
+            let right = left + 1;
+            if right < end && s[right].start > s[max].start {
+                max = right;
+            }
+            if max == root {
+                break;
+            }
+            s.swap(root, max);
+            root = max;
+        }
+    }
+    for start in (0..n / 2).rev() {
+        sift_down(intervals, start, n);
+    }
+    for end in (1..n).rev() {
+        intervals.swap(0, end);
+        sift_down(intervals, 0, end);
+    }
+}
+
+/// Coalesces the parent byte ranges referenced by `extents` into sorted, disjoint,
+/// `parent_align`-aligned [`RawParentRun`]s (clamped to `page_size`-aligned `parent_len`) and maps
+/// each extent to its exact byte `data_offset` within the concatenated runs buffer.
+///
+/// Uses stack-backed [`SmallVec`] buffers for intermediate intervals, merged runs, and output
+/// descriptors so typical page-fault windows incur zero heap allocations.
+#[inline(never)]
+pub fn plan_parent_runs(
+    extents: &[ResolvedExtent],
+    parent_len: u64,
+    parent_align: u64,
+    page_size: u64,
+) -> Result<(PlannedParentRuns, PlannedWindowExtents, usize), ZmapError> {
+    if parent_align == 0 || page_size == 0 || !page_size.is_power_of_two() {
+        return Err(ZmapError::InvalidSpec("invalid alignment or page size"));
+    }
+    let page_aligned_parent_len =
+        parent_len.checked_next_multiple_of(page_size).ok_or(ZmapError::Overflow)?;
+    let align_pow2 = parent_align.is_power_of_two();
+    let align_mask = parent_align - 1;
+
+    let mut intervals: SmallVec<[Range<u64>; INLINE_RESOLVED_EXTENTS]> = SmallVec::new();
+    let mut is_sorted = true;
+    for ext in extents {
+        if ext.logical_len == 0 {
+            return Err(ZmapError::InvalidSpec("extent logical_len must be non-zero"));
+        }
+        let (parent_start, parent_extent_len) = match ext.kind {
+            ResolvedExtentKind::Sparse => continue,
+            ResolvedExtentKind::Plain { parent_offset } => {
+                (parent_offset, u64::from(ext.logical_len))
+            }
+            ResolvedExtentKind::CompressedLz4 { parent_offset, stored_len } => {
+                if stored_len == 0 {
+                    return Err(ZmapError::InvalidSpec(
+                        "compressed extent stored_len must be non-zero",
+                    ));
+                }
+                (parent_offset, u64::from(stored_len))
+            }
+        };
+        let parent_end = parent_start.checked_add(parent_extent_len).ok_or(ZmapError::Overflow)?;
+        if parent_end > parent_len {
+            return Err(ZmapError::ExtentOutOfBounds);
+        }
+        let (aligned_start, aligned_end_unclamped) = if align_pow2 {
+            (
+                parent_start & !align_mask,
+                parent_end.checked_add(align_mask).ok_or(ZmapError::Overflow)? & !align_mask,
+            )
+        } else {
+            (
+                (parent_start / parent_align) * parent_align,
+                parent_end.checked_next_multiple_of(parent_align).ok_or(ZmapError::Overflow)?,
+            )
+        };
+        let aligned_end = aligned_end_unclamped.min(page_aligned_parent_len);
+        if let Some(prev) = intervals.last()
+            && aligned_start < prev.start
+        {
+            is_sorted = false;
+        }
+        intervals.push(aligned_start..aligned_end);
+    }
+
+    if intervals.is_empty() {
+        return Ok((PlannedParentRuns::new(), PlannedWindowExtents::new(), 0));
+    }
+
+    if !is_sorted {
+        sort_intervals_by_start(&mut intervals);
+    }
+
+    // Coalesce overlapping or adjacent parent intervals in-place to avoid a second buffer.
+    let mut merged_len = 0usize;
+    for i in 0..intervals.len() {
+        let interval = intervals[i].clone();
+        if merged_len > 0 && interval.start <= intervals[merged_len - 1].end {
+            if interval.end > intervals[merged_len - 1].end {
+                intervals[merged_len - 1].end = interval.end;
+            }
+        } else {
+            intervals[merged_len] = interval;
+            merged_len += 1;
+        }
+    }
+    intervals.truncate(merged_len);
+
+    let mut runs = PlannedParentRuns::new();
+    let mut run_buf_offsets: SmallVec<[usize; INLINE_PARENT_RUNS]> = SmallVec::new();
+    let mut total_runs_bytes = 0usize;
+    for run in &intervals {
+        let len_u64 = run.end.checked_sub(run.start).ok_or(ZmapError::Overflow)?;
+        let len_u32 = u32::try_from(len_u64).map_err(|_| ZmapError::Overflow)?;
+        run_buf_offsets.push(total_runs_bytes);
+        total_runs_bytes =
+            total_runs_bytes.checked_add(len_u32 as usize).ok_or(ZmapError::Overflow)?;
+        runs.push(RawParentRun::new(run.start, len_u32));
+    }
+
+    let mut wire_extents = PlannedWindowExtents::new();
+    for ext in extents {
+        match ext.kind {
+            ResolvedExtentKind::Sparse => {
+                wire_extents.push(RawWindowExtent::sparse(ext.logical_len));
+            }
+            ResolvedExtentKind::Plain { parent_offset } => {
+                let data_offset = locate_in_runs(
+                    &runs,
+                    &run_buf_offsets,
+                    parent_offset,
+                    u64::from(ext.logical_len),
+                )?;
+                wire_extents.push(RawWindowExtent::plain(ext.logical_len, data_offset));
+            }
+            ResolvedExtentKind::CompressedLz4 { parent_offset, stored_len } => {
+                let data_offset =
+                    locate_in_runs(&runs, &run_buf_offsets, parent_offset, u64::from(stored_len))?;
+                wire_extents.push(RawWindowExtent::compressed_lz4(
+                    ext.logical_len,
+                    data_offset,
+                    stored_len,
+                ));
+            }
+        }
+    }
+
+    Ok((runs, wire_extents, total_runs_bytes))
+}
+
+/// Translates a parent-file byte range `[parent_offset .. parent_offset + len)` into its starting
+/// byte offset within the concatenated parent-runs payload buffer.
+///
+/// `runs` must be sorted by `parent_offset` and mutually disjoint, with `run_buf_offsets[i]`
+/// holding the starting byte offset of `runs[i]` inside the concatenated runs buffer. Binary
+/// searches for the unique run enclosing `parent_offset`, validates that the entire `len`-byte
+/// span lies inside that run, and returns `run_buf_offsets[run_idx] + (parent_offset - run_start)`.
+fn locate_in_runs(
+    runs: &[RawParentRun],
+    run_buf_offsets: &[usize],
+    parent_offset: u64,
+    len: u64,
+) -> Result<u32, ZmapError> {
+    let run_idx = if runs.len() == 1 {
+        0
+    } else {
+        let idx = runs.partition_point(|r| r.parent_offset() <= parent_offset);
+        if idx == 0 {
+            return Err(ZmapError::ExtentOutOfBounds);
+        }
+        idx - 1
+    };
+    let run = &runs[run_idx];
+    let run_start = run.parent_offset();
+    let run_end = run_start.checked_add(u64::from(run.length())).ok_or(ZmapError::Overflow)?;
+    let parent_end = parent_offset.checked_add(len).ok_or(ZmapError::Overflow)?;
+    if parent_offset < run_start || parent_end > run_end {
+        return Err(ZmapError::ExtentOutOfBounds);
+    }
+    let in_run = (parent_offset - run_start) as usize;
+    let data_offset = run_buf_offsets[run_idx].checked_add(in_run).ok_or(ZmapError::Overflow)?;
+    u32::try_from(data_offset).map_err(|_| ZmapError::Overflow)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use test_case::test_case;
 
     struct CountingSliceReader<'a> {
         data: &'a [u8],
@@ -2190,5 +2567,563 @@ mod tests {
         decompress_window(&header, &extents, &pcluster, 0..4096, 4096, &mut dest, &mut scratch)
             .unwrap();
         assert_eq!(dest.as_slice(), data.as_slice());
+    }
+
+    fn write_lz4_pcluster(
+        image: &mut [u8],
+        block_addr: u32,
+        block_size: usize,
+        uncompressed: &[u8],
+        zero_padding: bool,
+    ) {
+        let compressed = lz4::compress(uncompressed);
+        assert!(
+            compressed.len() <= block_size,
+            "test data did not compress into one {block_size}B pcluster (got {}B)",
+            compressed.len()
+        );
+        let blk_start = block_addr as usize * block_size;
+        let dst = &mut image[blk_start..blk_start + block_size];
+        dst.fill(0);
+        if zero_padding {
+            let start = block_size - compressed.len();
+            dst[start..].copy_from_slice(&compressed);
+        } else {
+            dst[..compressed.len()].copy_from_slice(&compressed);
+        }
+    }
+
+    fn execute_planned_window(
+        parent: &[u8],
+        spec: &ErofsZmapSpec,
+        window: Range<u64>,
+        parent_align: u64,
+        page_size: u64,
+        max_parent_bytes: usize,
+        max_metadata_bytes: usize,
+    ) -> (Vec<u8>, PlannedSubWindows) {
+        let config = WindowPlanConfig {
+            parent_len: parent.len() as u64,
+            parent_align,
+            page_size,
+            max_parent_bytes,
+            max_metadata_bytes,
+        };
+        let sub_windows = spec
+            .plan_compressed_windows(parent, window.clone(), &config)
+            .expect("plan_compressed_windows failed");
+
+        let mut output = vec![0xCCu8; (window.end - window.start) as usize];
+        let mut scratch = Vec::new();
+        let mut meta_page = [0u8; METADATA_PAGE_SIZE];
+
+        for sub in &sub_windows {
+            let dest_start = (sub.logical_range.start - window.start) as usize;
+            let dest_end = (sub.logical_range.end - window.start) as usize;
+            let dest_slice = &mut output[dest_start..dest_end];
+
+            if sub.is_sparse() {
+                dest_slice.fill(0);
+                continue;
+            }
+
+            let header = sub.header(spec.zero_padding).expect("header");
+            encode_window_metadata(&header, &sub.runs, &sub.extents, &mut meta_page)
+                .expect("encode_window_metadata");
+
+            let (dec_header, dec_runs, dec_extents) =
+                decode_window_metadata(&meta_page).expect("decode_window_metadata");
+            assert_eq!(dec_header, header);
+            assert_eq!(dec_runs, sub.runs.as_slice());
+            assert_eq!(dec_extents, sub.extents.as_slice());
+
+            let mut runs_bytes = Vec::with_capacity(sub.total_runs_bytes);
+            for run in dec_runs {
+                let start = run.parent_offset() as usize;
+                let len = run.length() as usize;
+                let valid_end = std::cmp::min(start + len, parent.len());
+                runs_bytes.extend_from_slice(&parent[start..valid_end]);
+                if valid_end < start + len {
+                    runs_bytes.resize(runs_bytes.len() + (start + len - valid_end), 0);
+                }
+            }
+
+            decompress_window(
+                &dec_header,
+                dec_extents,
+                &runs_bytes,
+                sub.logical_range.clone(),
+                spec.file_size,
+                dest_slice,
+                &mut scratch,
+            )
+            .expect("decompress_window failed");
+        }
+
+        (output, sub_windows)
+    }
+
+    #[test_case(512 ; "512B blocks")]
+    #[test_case(1024 ; "1KiB blocks")]
+    #[test_case(2048 ; "2KiB blocks")]
+    #[test_case(4096 ; "4KiB blocks")]
+    fn test_full_layout_all_block_sizes_mixed_extents(block_size: u32) {
+        let bs = block_size as usize;
+        let ext0_len = bs * 2 + 123;
+        let ext1_len = bs;
+        let ext2_len = bs * 2;
+        let ext3_len = bs * 2 + 14;
+        let file_size = (ext0_len + ext1_len + ext2_len + ext3_len) as u64;
+
+        let mut expected = Vec::with_capacity(file_size as usize);
+        let mut ext0_data = vec![0u8; ext0_len];
+        for (i, b) in ext0_data.iter_mut().enumerate() {
+            *b = ((i / 64) as u8).wrapping_mul(7).wrapping_add((i % 16) as u8);
+        }
+        expected.extend_from_slice(&ext0_data);
+        let mut ext1_data = vec![0u8; ext1_len];
+        for (i, b) in ext1_data.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) ^ (i >> 3)) as u8;
+        }
+        expected.extend_from_slice(&ext1_data);
+        expected.resize(expected.len() + ext2_len, 0);
+        let mut ext3_data = vec![0u8; ext3_len];
+        for (i, b) in ext3_data.iter_mut().enumerate() {
+            *b = 0xA0u8.wrapping_add(((i / 128) % 16) as u8);
+        }
+        expected.extend_from_slice(&ext3_data);
+
+        let total_lclusters = file_size.div_ceil(u64::from(block_size));
+        let image_offset = 4096u64;
+        let zmap_rel_offset = 64u64;
+        let zmap_len = (total_lclusters * 8) as u32;
+
+        let num_image_blocks = 20usize;
+        let mut parent = vec![0u8; image_offset as usize + num_image_blocks * bs];
+        let image = &mut parent[image_offset as usize..];
+
+        write_lz4_pcluster(image, 10, bs, &ext0_data, true);
+        image[11 * bs..11 * bs + ext1_len].copy_from_slice(&ext1_data);
+        write_lz4_pcluster(image, 13, bs, &ext3_data, true);
+
+        let extents_meta = [
+            (0usize, LClusterType::Head1, 10u32),
+            (ext0_len, LClusterType::Plain, 11u32),
+            (ext0_len + ext1_len, LClusterType::Plain, 0u32),
+            (ext0_len + ext1_len + ext2_len, LClusterType::Head1, 13u32),
+        ];
+
+        let mut entries = vec![LClusterIndex::new_zeroed(); total_lclusters as usize];
+        let mut head_by_lcn = vec![None; total_lclusters as usize];
+        for &(start, ty, blk) in &extents_meta {
+            let lcn = start / bs;
+            let ofs = (start % bs) as u16;
+            assert!(head_by_lcn[lcn].is_none(), "two heads in same lcn");
+            head_by_lcn[lcn] = Some((ty, ofs, blk));
+        }
+
+        let mut last_head_lcn = 0usize;
+        for lcn in 0..total_lclusters as usize {
+            if let Some((ty, ofs, blk)) = head_by_lcn[lcn] {
+                let ty_u16: u16 = match ty {
+                    LClusterType::Plain => 0,
+                    LClusterType::Head1 => 1,
+                    LClusterType::NonHead => 2,
+                    LClusterType::Head2 => 3,
+                };
+                entries[lcn] = LClusterIndex {
+                    advisory_flags: LEU16::new(ty_u16),
+                    extent_start_offset: LEU16::new(ofs),
+                    data_union: blk.to_le_bytes(),
+                };
+                last_head_lcn = lcn;
+            } else {
+                let delta0 = (lcn - last_head_lcn) as u16;
+                let mut du = [0u8; 4];
+                du[0..2].copy_from_slice(&delta0.to_le_bytes());
+                entries[lcn] = LClusterIndex {
+                    advisory_flags: LEU16::new(2),
+                    extent_start_offset: LEU16::new(0),
+                    data_union: du,
+                };
+            }
+        }
+
+        image[zmap_rel_offset as usize..zmap_rel_offset as usize + zmap_len as usize]
+            .copy_from_slice(entries.as_bytes());
+
+        let spec = ErofsZmapSpec {
+            image_offset,
+            zmap_offset: image_offset + zmap_rel_offset,
+            zmap_length: zmap_len,
+            file_size,
+            block_size,
+            layout: ZmapLayout::Full,
+            zero_padding: true,
+        };
+        spec.validate(parent.len() as u64).expect("spec should validate");
+
+        let page_size = 4096u64;
+        let aligned_end = file_size.next_multiple_of(page_size);
+
+        for parent_align in [4096u64, 32768u64] {
+            let (full_out, _) = execute_planned_window(
+                &parent,
+                &spec,
+                0..aligned_end,
+                parent_align,
+                page_size,
+                MAX_COMPRESSED_WINDOW_PARENT_BYTES,
+                METADATA_PAGE_SIZE,
+            );
+            assert_eq!(&full_out[..file_size as usize], expected.as_slice());
+            assert!(full_out[file_size as usize..].iter().all(|&b| b == 0));
+
+            for page_start in (0..aligned_end).step_by(page_size as usize) {
+                let (page_out, _) = execute_planned_window(
+                    &parent,
+                    &spec,
+                    page_start..page_start + page_size,
+                    parent_align,
+                    page_size,
+                    MAX_COMPRESSED_WINDOW_PARENT_BYTES,
+                    METADATA_PAGE_SIZE,
+                );
+                let valid = std::cmp::min(file_size.saturating_sub(page_start), page_size) as usize;
+                assert_eq!(
+                    &page_out[..valid],
+                    &expected[page_start as usize..page_start as usize + valid],
+                    "mismatch at page {page_start} block_size={block_size} align={parent_align}"
+                );
+                assert!(page_out[valid..].iter().all(|&b| b == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn test_compact_2b_and_compact_4b_planned_windows() {
+        let bs = 4096usize;
+        let total_lclusters = 19u64;
+        let file_size = total_lclusters * bs as u64 - 500;
+        let image_offset = 8192u64;
+        let table_offset = 24u64;
+
+        let mut parent = vec![0u8; image_offset as usize + 32 * bs];
+        let image = &mut parent[image_offset as usize..];
+
+        let p0 = pack_4b((LClusterType::Head1, 0), (LClusterType::NonHead, 0), 3);
+        let mut mid_entries = [(LClusterType::NonHead, 1u16); 16];
+        for i in 0..8 {
+            mid_entries[i * 2] = (LClusterType::Head1, 0);
+            mid_entries[i * 2 + 1] = (LClusterType::NonHead, 1);
+        }
+        let p1 = pack_2b(&mid_entries, 4);
+        let p2 = pack_4b((LClusterType::Head1, 0), (LClusterType::Plain, 0), 12);
+
+        let zmap_bytes: Vec<u8> = [p0.as_slice(), p1.as_slice(), p2.as_slice()].concat();
+        image[table_offset as usize..table_offset as usize + zmap_bytes.len()]
+            .copy_from_slice(&zmap_bytes);
+
+        let mut expected = Vec::with_capacity(file_size as usize);
+        for ext_idx in 0..9usize {
+            let mut chunk = vec![0u8; 2 * bs];
+            for (i, b) in chunk.iter_mut().enumerate() {
+                *b = (ext_idx as u8).wrapping_mul(17).wrapping_add((i / 256) as u8);
+            }
+            write_lz4_pcluster(image, 4 + ext_idx as u32, bs, &chunk, true);
+            expected.extend_from_slice(&chunk);
+        }
+        let tail_len = file_size as usize - 18 * bs;
+        let tail_chunk: Vec<u8> =
+            (0..tail_len).map(|i| 0x50u8.wrapping_add((i / 64) as u8)).collect();
+        write_lz4_pcluster(image, 13, bs, &tail_chunk, true);
+        expected.extend_from_slice(&tail_chunk);
+
+        let spec = ErofsZmapSpec {
+            image_offset,
+            zmap_offset: image_offset + table_offset,
+            zmap_length: zmap_bytes.len() as u32,
+            file_size,
+            block_size: 4096,
+            layout: ZmapLayout::Compact2B,
+            zero_padding: true,
+        };
+        let counting_reader = CountingSliceReader::new(&parent);
+        let resolved =
+            spec.resolve_window(&counting_reader, 0..19 * 4096, parent.len() as u64).unwrap();
+        assert_eq!(resolved.len(), 10);
+        assert_eq!(counting_reader.read_count(), 1);
+
+        let (out, sub_windows) = execute_planned_window(
+            &parent,
+            &spec,
+            0..19 * 4096,
+            32768,
+            4096,
+            MAX_COMPRESSED_WINDOW_PARENT_BYTES,
+            METADATA_PAGE_SIZE,
+        );
+        assert_eq!(sub_windows.len(), 1);
+        assert_eq!(sub_windows[0].runs.len(), 1);
+        assert_eq!(&out[..file_size as usize], expected.as_slice());
+        assert!(out[file_size as usize..].iter().all(|&b| b == 0));
+
+        // Compact4B layout (2 entries per 8-byte pack, base_pblk in last 4 bytes).
+        let mut parent_4b = vec![0u8; 16 * bs];
+        let zmap_offset_4b = 4096usize;
+        let mut expected_4b = vec![0u8; 4 * bs];
+        for cluster in 0..4usize {
+            let fill = 0x30u8 + cluster as u8;
+            expected_4b[cluster * bs..(cluster + 1) * bs].fill(fill);
+            write_lz4_pcluster(
+                &mut parent_4b,
+                2 + cluster as u32,
+                bs,
+                &expected_4b[cluster * bs..(cluster + 1) * bs],
+                true,
+            );
+        }
+        for pack_index in 0..2usize {
+            let p = pack_4b(
+                (LClusterType::Head1, 0),
+                (LClusterType::Head1, 0),
+                1 + (pack_index as u32) * 2,
+            );
+            parent_4b[zmap_offset_4b + pack_index * 8..zmap_offset_4b + (pack_index + 1) * 8]
+                .copy_from_slice(&p);
+        }
+        let spec_4b = ErofsZmapSpec {
+            image_offset: 0,
+            zmap_offset: zmap_offset_4b as u64,
+            zmap_length: 16,
+            file_size: (4 * bs) as u64,
+            block_size: bs as u32,
+            layout: ZmapLayout::Compact4B,
+            zero_padding: true,
+        };
+        let (out_4b, subs_4b) = execute_planned_window(
+            &parent_4b,
+            &spec_4b,
+            0..4 * bs as u64,
+            4096,
+            4096,
+            MAX_COMPRESSED_WINDOW_PARENT_BYTES,
+            METADATA_PAGE_SIZE,
+        );
+        assert_eq!(subs_4b.len(), 1);
+        assert_eq!(out_4b, expected_4b);
+    }
+
+    #[test]
+    fn test_scattered_dedupe_multi_run_and_subwindow_splitting() {
+        let bs = 4096usize;
+        // 6 clusters with:
+        //   - deduplicated physical block 40 (referenced at lcn 0 and lcn 2),
+        //   - same-bucket physical blocks 8 and 10 (both in the 32 KiB bucket [8..16)),
+        //   - out-of-order scattered buckets at 72 and 24.
+        // At `parent_align = 32768`, all 6 extents must coalesce into 4 sorted runs.
+        let pblks = [40u32, 8u32, 40u32, 10u32, 72u32, 24u32];
+        let file_size = (pblks.len() * bs) as u64;
+        let mut parent = vec![0u8; 80 * bs];
+        let mut expected = Vec::new();
+
+        let mut entries = Vec::new();
+        for &blk in &pblks {
+            let data: Vec<u8> =
+                (0..bs).map(|j| (blk as u8).wrapping_add((j / 256) as u8)).collect();
+            write_lz4_pcluster(&mut parent, blk, bs, &data, true);
+            expected.extend_from_slice(&data);
+            entries.push(LClusterIndex {
+                advisory_flags: LEU16::new(1),
+                extent_start_offset: LEU16::new(0),
+                data_union: blk.to_le_bytes(),
+            });
+        }
+        let zmap_offset = 4096u64;
+        let zmap_len = entries.len() * 8;
+        parent[zmap_offset as usize..zmap_offset as usize + zmap_len]
+            .copy_from_slice(entries.as_bytes());
+
+        let spec = ErofsZmapSpec {
+            image_offset: 0,
+            zmap_offset,
+            zmap_length: zmap_len as u32,
+            file_size,
+            block_size: 4096,
+            layout: ZmapLayout::Full,
+            zero_padding: true,
+        };
+
+        let (out1, subs1) = execute_planned_window(
+            &parent,
+            &spec,
+            0..file_size,
+            32768,
+            4096,
+            MAX_COMPRESSED_WINDOW_PARENT_BYTES,
+            METADATA_PAGE_SIZE,
+        );
+        assert_eq!(subs1.len(), 1);
+        assert_eq!(subs1[0].extents.len(), 6);
+        // 6 logical clusters (including duplicate block 40 and same-bucket blocks 8 & 10)
+        // coalesce into 4 sorted 32 KiB runs.
+        assert_eq!(subs1[0].runs.len(), 4);
+        assert_eq!(
+            subs1[0].runs.iter().map(|r| r.parent_offset()).collect::<Vec<_>>(),
+            vec![8 * 4096, 24 * 4096, 40 * 4096, 72 * 4096]
+        );
+        assert_eq!(subs1[0].total_runs_bytes, 4 * 32768);
+        assert_eq!(out1, expected);
+
+        // `max_parent_bytes = 64 KiB` forces splitting:
+        //   - 0..12288 (pblks [40, 8, 40]) coalesces into 2 runs (64 KiB) and fits,
+        //   - 12288..16384 (pblk [10]) -> 1 run (32 KiB),
+        //   - 16384..24576 (pblks [72, 24]) -> 2 runs (64 KiB).
+        let (out2, subs2) = execute_planned_window(
+            &parent,
+            &spec,
+            0..file_size,
+            32768,
+            4096,
+            64 * 1024,
+            METADATA_PAGE_SIZE,
+        );
+        assert_eq!(subs2.len(), 3);
+        assert_eq!(subs2[0].logical_range, 0..12288);
+        assert_eq!(subs2[0].runs.len(), 2);
+        assert_eq!(subs2[1].logical_range, 12288..16384);
+        assert_eq!(subs2[2].logical_range, 16384..24576);
+        assert_eq!(out2, expected);
+
+        // Single-page soft-budget fallback: when `max_parent_bytes` (16 KiB) is smaller than one
+        // 32 KiB aligned run, a single-page window must still be emitted rather than failing.
+        let (out3, subs3) = execute_planned_window(
+            &parent,
+            &spec,
+            0..4096,
+            32768,
+            4096,
+            16 * 1024,
+            METADATA_PAGE_SIZE,
+        );
+        assert_eq!(subs3.len(), 1);
+        assert_eq!(subs3[0].logical_range, 0..4096);
+        assert_eq!(subs3[0].total_runs_bytes, 32768);
+        assert_eq!(out3, expected[..4096]);
+
+        // Empty windows must still reject `parent_align == 0`.
+        let zero_align_config = WindowPlanConfig {
+            parent_len: parent.len() as u64,
+            parent_align: 0,
+            page_size: 4096,
+            max_parent_bytes: MAX_COMPRESSED_WINDOW_PARENT_BYTES,
+            max_metadata_bytes: METADATA_PAGE_SIZE,
+        };
+        assert_eq!(
+            spec.plan_compressed_windows(parent.as_slice(), 0..0, &zero_align_config),
+            Err(ResolveError::Zmap(ZmapError::InvalidSpec("parent_align must be non-zero")))
+        );
+    }
+
+    #[test]
+    fn test_all_sparse_window_and_zero_length_extent_rejection() {
+        let bs = 4096usize;
+        let mut parent = vec![0u8; 4 * bs];
+        let entry = LClusterIndex {
+            advisory_flags: LEU16::new(0),
+            extent_start_offset: LEU16::new(0),
+            data_union: 0u32.to_le_bytes(),
+        };
+        parent[4096..4104].copy_from_slice(entry.as_bytes());
+        let spec = ErofsZmapSpec {
+            image_offset: 0,
+            zmap_offset: 4096,
+            zmap_length: 8,
+            file_size: 4096,
+            block_size: 4096,
+            layout: ZmapLayout::Full,
+            zero_padding: false,
+        };
+
+        let config = WindowPlanConfig {
+            parent_len: parent.len() as u64,
+            parent_align: 32768,
+            page_size: 4096,
+            max_parent_bytes: MAX_COMPRESSED_WINDOW_PARENT_BYTES,
+            max_metadata_bytes: METADATA_PAGE_SIZE,
+        };
+        let subs = spec.plan_compressed_windows(parent.as_slice(), 0..4096, &config).unwrap();
+        assert_eq!(subs.len(), 1);
+        assert!(!subs.spilled());
+        assert!(subs[0].is_sparse());
+
+        let zero_logical = [ResolvedExtent {
+            logical_start: 0,
+            logical_len: 0,
+            kind: ResolvedExtentKind::Plain { parent_offset: 0 },
+        }];
+        assert_eq!(
+            plan_parent_runs(&zero_logical, 8192, 4096, 4096),
+            Err(ZmapError::InvalidSpec("extent logical_len must be non-zero"))
+        );
+        let zero_stored = [ResolvedExtent {
+            logical_start: 0,
+            logical_len: 4096,
+            kind: ResolvedExtentKind::CompressedLz4 { parent_offset: 0, stored_len: 0 },
+        }];
+        assert_eq!(
+            plan_parent_runs(&zero_stored, 8192, 4096, 4096),
+            Err(ZmapError::InvalidSpec("compressed extent stored_len must be non-zero"))
+        );
+    }
+
+    #[test]
+    fn test_metadata_budget_splitting_and_single_page_rejection() {
+        let block_size = 4096usize;
+        let mut parent = vec![0u8; 16 * block_size];
+        let zmap_offset = 4096usize;
+        for index in 0..4usize {
+            let pblk = 2 + index;
+            let entry = LClusterIndex {
+                advisory_flags: LEU16::new(1),
+                extent_start_offset: LEU16::new(0),
+                data_union: (pblk as u32).to_le_bytes(),
+            };
+            parent[zmap_offset + index * 8..zmap_offset + (index + 1) * 8]
+                .copy_from_slice(entry.as_bytes());
+        }
+        let spec = ErofsZmapSpec {
+            image_offset: 0,
+            zmap_offset: zmap_offset as u64,
+            zmap_length: 32,
+            file_size: (4 * block_size) as u64,
+            block_size: block_size as u32,
+            layout: ZmapLayout::Full,
+            zero_padding: true,
+        };
+
+        let split_config = WindowPlanConfig {
+            parent_len: parent.len() as u64,
+            parent_align: 4096,
+            page_size: 4096,
+            max_parent_bytes: MAX_COMPRESSED_WINDOW_PARENT_BYTES,
+            max_metadata_bytes: 80,
+        };
+        let subs = spec
+            .plan_compressed_windows(parent.as_slice(), 0..4 * 4096, &split_config)
+            .expect("metadata budget split should succeed");
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].logical_range, 0..8192);
+        assert_eq!(subs[1].logical_range, 8192..16384);
+        assert!(!subs[0].runs.spilled());
+        assert!(!subs[0].extents.spilled());
+
+        let tiny_meta_config = WindowPlanConfig { max_metadata_bytes: 40, ..split_config };
+        assert_eq!(
+            spec.plan_compressed_windows(parent.as_slice(), 0..4096, &tiny_meta_config),
+            Err(ResolveError::Zmap(ZmapError::InvalidWireFormat(
+                "single page window exceeds metadata page capacity"
+            )))
+        );
     }
 }

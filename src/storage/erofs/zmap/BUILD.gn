@@ -65,12 +65,12 @@ rustc_test("zmap_test") {
   ]
   edition = "2024"
   deps = [
-    "//third_party/lz4/rust:lz4",
-    "//third_party/rust_crates:smallvec",
-    "//third_party/rust_crates:static_assertions",
-    "//third_party/rust_crates:thiserror",
-    "//third_party/rust_crates:zerocopy",
-  ]
+           "//third_party/lz4/rust:lz4",
+           "//third_party/rust_crates:smallvec",
+           "//third_party/rust_crates:static_assertions",
+           "//third_party/rust_crates:thiserror",
+           "//third_party/rust_crates:zerocopy",
+         ] + [ "//third_party/rust_crates:test-case" ]
 }
 
 fuchsia_unittest_package("erofs-zmap-tests") {
