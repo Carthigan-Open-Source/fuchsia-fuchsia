@@ -10,7 +10,7 @@ use super::{
     DirTypeV70, EncryptedCasefoldChild, EncryptedChild, EncryptionKeyV70, EncryptionKeysV70,
     ExtendedAttributeValueV32, ExtentValueV38, ExtentValueV65, FscryptDirInfoV70,
     FscryptFilenamesModeV70, FscryptPolicyFlags, FsverityMetadataV50, Item, ObjectAttributesV68,
-    ObjectKeyDataV68, ObjectKeyV68, ObjectKindV70, ObjectValueV70, PosixAttributesV32, ProjectId,
+    ObjectKeyDataV71, ObjectKeyV71, ObjectKindV70, ObjectValueV70, PosixAttributesV32, ProjectId,
     ProjectPropertyV32, TimestampV49,
 };
 use crate::serialized_types::{Migrate, Versioned, migrate_nodefault, migrate_to_version};
@@ -324,6 +324,76 @@ pub enum ObjectValueV68 {
     AllocatedSize(u64),
 }
 
+#[derive(
+    Migrate, Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint, SerializeKey,
+)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+#[migrate_to_version(ObjectKeyDataV71)]
+pub enum ObjectKeyDataV68 {
+    Object,
+    Keys,
+    Attribute(AttributeId, AttributeKeyV32),
+    Child {
+        name: String,
+    },
+    GraveyardEntry {
+        object_id: u64,
+    },
+    Project {
+        project_id: ProjectId,
+        property: ProjectPropertyV32,
+    },
+    ExtendedAttribute {
+        #[serde(with = "crate::zerocopy_serialization")]
+        name: Vec<u8>,
+    },
+    GraveyardAttributeEntry {
+        object_id: u64,
+        attribute_id: AttributeId,
+    },
+    EncryptedCasefoldChild(EncryptedCasefoldChild),
+    LegacyCasefoldChild(CasefoldString),
+    EncryptedChild(EncryptedChild),
+    CasefoldChild {
+        hash_code: u32,
+        name: String,
+    },
+    PosixOwner {
+        owner: super::PosixOwnerV63,
+    },
+    GraveyardTrimEntry {
+        object_id: u64,
+    },
+    AllocatedSize,
+}
+
+#[derive(
+    Migrate,
+    Clone,
+    Debug,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    SerializeKey,
+    TypeFingerprint,
+    Versioned,
+)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+#[migrate_to_version(ObjectKeyV71)]
+#[migrate_nodefault]
+pub struct ObjectKeyV68 {
+    object_id: u64,
+    data: ObjectKeyDataV68,
+}
+
+pub type ObjectItemV70 = Item<ObjectKeyV68, super::ObjectValueV70>;
+
+impl From<ObjectItemV70> for super::ObjectItemV71 {
+    fn from(item: ObjectItemV70) -> Self {
+        Self { key: item.key.into(), value: item.value }
+    }
+}
+
 pub type ObjectItemV68 = Item<ObjectKeyV68, ObjectValueV68>;
 
 impl From<ObjectItemV68> for ObjectItemV69 {
@@ -332,7 +402,7 @@ impl From<ObjectItemV68> for ObjectItemV69 {
     }
 }
 
-impl From<ObjectItemV69> for super::ObjectItemV70 {
+impl From<ObjectItemV69> for ObjectItemV70 {
     fn from(item: ObjectItemV69) -> Self {
         Self { key: item.key, value: item.value.into() }
     }

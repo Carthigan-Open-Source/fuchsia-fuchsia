@@ -1410,7 +1410,9 @@ impl FxFilesystem {
         let mut iter = volume_directory.iter(&mut merger).await?;
         while let Some((name, id, _)) = iter.get() {
             if let Some(store) = object_manager.store(id) {
-                root.record_child(name.to_string(), |n| store.record_data(n));
+                root.record_child(String::from_utf8_lossy(name).into_owned(), |n| {
+                    store.record_data(n)
+                });
             }
             iter.advance().await?;
         }

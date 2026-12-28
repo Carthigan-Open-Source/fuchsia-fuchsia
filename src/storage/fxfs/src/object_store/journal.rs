@@ -49,7 +49,7 @@ use crate::object_store::object_record::{AttributeKey, ObjectKey, ObjectKeyData,
 use crate::object_store::transaction::{
     AllocatorMutation, LockKey, Mutation, MutationV56, MutationV57, MutationV59, MutationV61,
     MutationV62, MutationV63, MutationV65, MutationV66, MutationV68, MutationV69, MutationV70,
-    ObjectMutationIterator, ObjectStoreMutation, Options, ReservationOptions,
+    MutationV71, ObjectMutationIterator, ObjectStoreMutation, Options, ReservationOptions,
     TRANSACTION_MAX_JOURNAL_USAGE, Transaction, lock_keys,
 };
 use crate::object_store::{
@@ -196,16 +196,16 @@ pub struct JournalCheckpointV32 {
     pub version: Version,
 }
 
-pub type JournalRecord = JournalRecordV70;
+pub type JournalRecord = JournalRecordV71;
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize, TypeFingerprint, Versioned)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum JournalRecordV70 {
+pub enum JournalRecordV71 {
     EndBlock,
     Mutation {
         object_id: u64,
-        mutation: MutationV70,
+        mutation: MutationV71,
     },
 
     /// Commits records in the transaction.
@@ -237,6 +237,20 @@ pub enum JournalRecordV70 {
 
     /// Commits records in a transaction that borrows metadata space, recording the total bytes
     /// currently held in `ObjectManager::metadata_reservation` (`M_total`).
+    CommitBorrowed(u64),
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Migrate, Serialize, Deserialize, TypeFingerprint, Versioned)]
+#[migrate_to_version(JournalRecordV71)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub enum JournalRecordV70 {
+    EndBlock,
+    Mutation { object_id: u64, mutation: MutationV70 },
+    Commit,
+    Discard(u64),
+    DidFlushDevice(u64),
+    DataChecksums(u64, Range<u64>, crate::checksum::ChecksumsV38, bool),
     CommitBorrowed(u64),
 }
 

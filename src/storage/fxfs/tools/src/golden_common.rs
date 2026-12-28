@@ -23,6 +23,11 @@ pub const NON_INLINE_SYMLINK_PATH: &str = "some/non_inline_symlink";
 pub const FSCRYPT_NON_INLINE_SYMLINK_PATH: &str = "fscrypt/non_inline_symlink";
 pub const NON_INLINE_SYMLINK_TARGET: &[u8; 300] = &[b'a'; 300];
 pub const OVERWRITE_PARTIAL_FILE_PATH: &str = "some/overwrite_partial.bin";
+pub const NON_UTF8_DIRECTORY_PATH: &str = "non_utf8";
+pub const NON_UTF8_FILE_NAME: &[u8] = b"file_\xff.txt";
+pub const NON_UTF8_CASEFOLD_DIRECTORY_PATH: &str = "non_utf8_casefold";
+pub const NON_UTF8_CASEFOLD_FILE_NAME: &[u8] = b"Case_\xfe.txt";
+pub const FSCRYPT_NON_UTF8_FILE_NAME: &[u8] = b"Crypt_\xfd.txt";
 pub const WRAPPING_KEY_ID: WrappingKeyId = u128::to_le_bytes(2);
 pub const LARGE_ATTR_PREFIX: &str = "user.large_attr";
 

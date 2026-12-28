@@ -3412,7 +3412,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                    replace_child(&mut transaction, Some((&dir, "foo")), (&dir, &i.to_string()))
+                    replace_child(&mut transaction, Some((&dir, b"foo")), (&dir, &i.to_string()))
                         .await
                         .expect("Replace old profile.");
                     transaction.commit().await.unwrap();

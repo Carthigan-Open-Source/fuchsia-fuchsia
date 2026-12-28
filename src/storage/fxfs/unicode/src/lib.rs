@@ -69,6 +69,17 @@ pub fn casefold_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a_it.cmp(b_it)
 }
 
+/// Returns whether two raw filename byte slices are equal under Unicode casefolding + NFD
+/// normalization when both are valid UTF-8, or exact byte equality when both are invalid UTF-8
+/// (returning `false` if only one is valid UTF-8, matching Linux ext4/f2fs `generic_ci_match`).
+pub fn casefold_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    match (std::str::from_utf8(a), std::str::from_utf8(b)) {
+        (Ok(sa), Ok(sb)) => casefold_cmp(sa, sb) == std::cmp::Ordering::Equal,
+        (Err(_), Err(_)) => a == b,
+        _ => false,
+    }
+}
+
 // A simple wrapper around String that provides casefolding comparison.
 #[derive(arbitrary::Arbitrary, Clone, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct CasefoldString(String);
@@ -335,5 +346,15 @@ mod test {
         // "\u{2126}" -> \u{03c9} (omega lowercase in NFD)
         let expected_str = "hello world\u{03c9}";
         assert_eq!(normalized_chars, expected_str);
+    }
+
+    #[test]
+    fn test_casefold_eq_bytes() {
+        assert!(casefold_eq_bytes(b"Hello", b"hello"));
+        assert!(casefold_eq_bytes("Stra\u{00df}e".as_bytes(), b"STRASSE"));
+        assert!(casefold_eq_bytes(b"bad\xff", b"bad\xff"));
+        assert!(!casefold_eq_bytes(b"Bad\xff", b"bad\xff"));
+        assert!(!casefold_eq_bytes(b"bad", b"bad\xff"));
+        assert!(!casefold_eq_bytes(b"bad\xff", b"bad"));
     }
 }

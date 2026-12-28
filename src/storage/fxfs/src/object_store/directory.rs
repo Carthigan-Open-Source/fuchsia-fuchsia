@@ -22,6 +22,7 @@ use crate::object_store::{
 };
 use anyhow::{Error, anyhow, bail, ensure};
 use fidl_fuchsia_io as fio;
+use fscrypt::MAX_FILENAME_LEN;
 use fscrypt::proxy_filename::ProxyFilename;
 use fuchsia_sync::Mutex;
 use fxfs_crypto::{
@@ -49,8 +50,8 @@ pub struct ReplaceContext<'a> {
     pub truncate_guard: Option<TruncateGuard<'static>>,
     pub src_id_and_descriptor: Option<(u64, ObjectDescriptor)>,
     pub dst_id_and_descriptor: Option<(u64, ObjectDescriptor)>,
-    pub src_name: Option<String>,
-    pub dst_name: Option<String>,
+    pub src_name: Option<Vec<u8>>,
+    pub dst_name: Option<Vec<u8>>,
 }
 
 pub struct LookupEntry {
@@ -135,26 +136,44 @@ async fn directory_has_children(
     Ok(false)
 }
 
-/// Encrypts a unicode `name` into a sequence of bytes using the fscrypt key.
+/// Validates a single directory entry name component before writing it into a directory.
+///
+/// Rejects empty names, `.`, and `..`, as well as names containing `/` or `\0` (which also cannot
+/// round-trip through fscrypt's trailing-zero padding).
+fn validate_child_name(name: &[u8]) -> Result<(), FxfsError> {
+    if name.is_empty()
+        || name == b"."
+        || name == b".."
+        || name.iter().any(|&b| b == b'/' || b == b'\0')
+    {
+        return Err(FxfsError::InvalidArgs);
+    }
+    Ok(())
+}
+
+/// Encrypts a filename `name` into a sequence of bytes using the fscrypt key.
 pub(crate) fn encrypt_filename(
     key: &dyn Cipher,
     object_id: u64,
-    name: &str,
+    name: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    let mut name_bytes = name.as_bytes().to_vec();
+    // fscrypt pads plaintexts with trailing zero bytes and strips all trailing zeroes on decrypt,
+    // so names containing NUL cannot round-trip.
+    ensure!(!name.contains(&0), FxfsError::InvalidArgs);
+    let mut name_bytes = name.to_vec();
     key.encrypt_filename(object_id, &mut name_bytes)?;
     Ok(name_bytes)
 }
 
-/// Decrypts a unicode `name` from a sequence of bytes using the fscrypt key.
+/// Decrypts a filename from a sequence of bytes using the fscrypt key.
 pub(crate) fn decrypt_filename(
     key: &dyn Cipher,
     object_id: u64,
     data: &[u8],
-) -> Result<String, Error> {
+) -> Result<Vec<u8>, Error> {
     let mut raw = data.to_vec();
     key.decrypt_filename(object_id, &mut raw)?;
-    Ok(String::from_utf8(raw)?)
+    Ok(raw)
 }
 
 #[fxfs_trace::trace]
@@ -176,11 +195,11 @@ impl<S: HandleOwner> Directory<S> {
     /// If the object is encrypted and is not unlocked, we will return `None`.
     /// The caller should ensure that `None` is handled correctly -- for example by using the
     /// `ProxyFilename` for things like `did_remove()` and readdir entry fields.
-    pub async fn get_case_preserved_name(&self, key: ObjectKey) -> Result<Option<String>, Error> {
+    pub async fn get_case_preserved_name(&self, key: ObjectKey) -> Result<Option<Vec<u8>>, Error> {
         match key.data {
             ObjectKeyData::Child { name } => Ok(Some(name)),
             ObjectKeyData::CasefoldChild { name, .. } => Ok(Some(name)),
-            ObjectKeyData::LegacyCasefoldChild(name) => Ok(Some(name.to_string())),
+            ObjectKeyData::LegacyCasefoldChild(name) => Ok(Some(name.to_string().into_bytes())),
             ObjectKeyData::EncryptedChild(crate::object_store::object_record::EncryptedChild(
                 name,
             )) => {
@@ -273,7 +292,10 @@ impl<S: HandleOwner> Directory<S> {
     /// also returns a boolean indicating whether or not the parent directory was locked during the
     /// lookup.
     #[trace]
-    pub async fn lookup(&self, name: &str) -> Result<Option<(u64, ObjectDescriptor, bool)>, Error> {
+    pub async fn lookup(
+        &self,
+        name: impl AsRef<[u8]>,
+    ) -> Result<Option<(u64, ObjectDescriptor, bool)>, Error> {
         Ok(self
             .lookup_ext(name)
             .await?
@@ -282,7 +304,11 @@ impl<S: HandleOwner> Directory<S> {
 
     /// Like lookup, but also returns the key that was found.
     #[trace]
-    pub async fn lookup_ext(&self, name: &str) -> Result<Option<LookupEntry>, Error> {
+    pub async fn lookup_ext(&self, name: impl AsRef<[u8]>) -> Result<Option<LookupEntry>, Error> {
+        self.lookup_ext_inner(name.as_ref()).await
+    }
+
+    async fn lookup_ext_inner(&self, name: &[u8]) -> Result<Option<LookupEntry>, Error> {
         let _measure =
             crate::metrics::DurationMeasureScope::new(&crate::metrics::directory_metrics().lookup);
         if self.is_deleted() {
@@ -320,6 +346,9 @@ impl<S: HandleOwner> Directory<S> {
                             false,
                         )
                     } else {
+                        if name.is_empty() || name.contains(&0) || name.len() > MAX_FILENAME_LEN {
+                            return Ok(None);
+                        }
                         let encrypted_name =
                             encrypt_filename(cipher.as_ref(), self.object_id(), name)?;
                         let hash_code = cipher.hash_code(encrypted_name.as_bytes(), name);
@@ -331,7 +360,10 @@ impl<S: HandleOwner> Directory<S> {
                     }
                 }
                 CipherHolder::Unavailable => {
-                    proxy_name = match ProxyFilename::try_from(name) {
+                    let Ok(name_str) = std::str::from_utf8(name) else {
+                        return Ok(None);
+                    };
+                    proxy_name = match ProxyFilename::try_from(name_str) {
                         Ok(name) => name,
                         Err(_) => return Ok(None),
                     };
@@ -343,17 +375,14 @@ impl<S: HandleOwner> Directory<S> {
         } else {
             match self.dir_type() {
                 DirType::Casefold => {
-                    let target_key = ObjectKey::child(self.object_id(), name, DirType::Casefold);
-                    let target_hash_code = match &target_key.data {
-                        ObjectKeyData::CasefoldChild { hash_code, .. } => *hash_code,
-                        _ => unreachable!(),
-                    };
+                    let target_hash_code =
+                        fscrypt::direntry::casefold_tea_hash_filename_bytes(name);
                     (
                         ObjectKey {
                             object_id: self.object_id(),
                             data: ObjectKeyData::CasefoldChild {
                                 hash_code: target_hash_code,
-                                name: "".to_string(),
+                                name: Vec::new(),
                             },
                         },
                         Some(Box::new(casefold_predicate(
@@ -365,7 +394,11 @@ impl<S: HandleOwner> Directory<S> {
                     )
                 }
                 DirType::LegacyCasefold | DirType::Normal => {
-                    (ObjectKey::child(self.object_id(), name, self.dir_type()), None, false)
+                    let Some(key) = ObjectKey::try_child(self.object_id(), name, self.dir_type())
+                    else {
+                        return Ok(None);
+                    };
+                    (key, None, false)
                 }
                 DirType::Encrypted(_) | DirType::EncryptedCasefold(_) => {
                     unreachable!("is_encrypted() was already checked")
@@ -570,11 +603,21 @@ impl<S: HandleOwner> Directory<S> {
     pub async fn iter_from<'a, 'b>(
         &self,
         merger: &'a mut Merger<'b, ObjectKey, ObjectValue>,
-        from: &str,
+        from: impl AsRef<[u8]>,
+    ) -> Result<DirectoryIterator<'a, 'b>, Error> {
+        self.iter_from_inner(merger, from.as_ref()).await
+    }
+
+    async fn iter_from_inner<'a, 'b>(
+        &self,
+        merger: &'a mut Merger<'b, ObjectKey, ObjectValue>,
+        from: &[u8],
     ) -> Result<DirectoryIterator<'a, 'b>, Error> {
         debug_assert!(!self.dir_type().is_encrypted());
 
-        self.iter_from_key(merger, &ObjectKey::child(self.object_id(), from, self.dir_type())).await
+        let key = ObjectKey::try_child(self.object_id(), from, self.dir_type())
+            .ok_or(FxfsError::InvalidArgs)?;
+        self.iter_from_key(merger, &key).await
     }
 
     /// Like "iter_from", but takes bytes which is expected to be a serialized ObjectKey.  This will
@@ -586,7 +629,6 @@ impl<S: HandleOwner> Directory<S> {
         from: &[u8],
     ) -> Result<DirectoryIterator<'a, 'b>, Error> {
         debug_assert!(self.dir_type().is_encrypted());
-
         self.iter_from_key(merger, &bincode::deserialize(&from).unwrap()).await
     }
 }
@@ -806,8 +848,19 @@ impl<S: LocalHandleOwner> Directory<S> {
     /// If src exists, we also need to lock |src.0| and |src.1|. This is to update their timestamps.
     pub async fn acquire_context_for_replace(
         &self,
-        src: Option<(&Directory<S>, &str)>,
-        dst: &str,
+        src: Option<(&Directory<S>, &[u8])>,
+        dst: impl AsRef<[u8]>,
+        borrow_metadata_space: bool,
+        extra_keys: &[LockKey],
+    ) -> Result<ReplaceContext<'_>, Error> {
+        self.acquire_context_for_replace_inner(src, dst.as_ref(), borrow_metadata_space, extra_keys)
+            .await
+    }
+
+    async fn acquire_context_for_replace_inner(
+        &self,
+        src: Option<(&Directory<S>, &[u8])>,
+        dst: &[u8],
         borrow_metadata_space: bool,
         extra_keys: &[LockKey],
     ) -> Result<ReplaceContext<'_>, Error> {
@@ -882,7 +935,7 @@ impl<S: LocalHandleOwner> Directory<S> {
                                 src_dir
                                     .get_case_preserved_name(entry.key)
                                     .await?
-                                    .unwrap_or_else(|| src_name.to_string()),
+                                    .unwrap_or_else(|| src_name.to_vec()),
                             );
                         }
                         _ => bail!(FxfsError::Inconsistent),
@@ -906,7 +959,7 @@ impl<S: LocalHandleOwner> Directory<S> {
                         dst_name_out = Some(
                             self.get_case_preserved_name(entry.key)
                                 .await?
-                                .unwrap_or_else(|| dst.to_string()),
+                                .unwrap_or_else(|| dst.to_vec()),
                         );
                         Some((entry.object_id, entry.descriptor.clone()))
                     }
@@ -943,17 +996,25 @@ impl<S: LocalHandleOwner> Directory<S> {
     pub async fn create_child_dir(
         &self,
         transaction: &mut Transaction<'_>,
-        name: &str,
+        name: impl AsRef<[u8]>,
+    ) -> Result<Directory<S>, Error> {
+        self.create_child_dir_inner(transaction, name.as_ref()).await
+    }
+
+    async fn create_child_dir_inner(
+        &self,
+        transaction: &mut Transaction<'_>,
+        name: &[u8],
     ) -> Result<Directory<S>, Error> {
         ensure!(!self.is_deleted(), FxfsError::Deleted);
+        validate_child_name(name)?;
 
         let handle =
             Directory::create_with_options(transaction, self.owner(), self.dir_type()).await?;
         if self.dir_type().is_encrypted() {
             let fscrypt_key =
                 self.get_fscrypt_key().await?.into_cipher().ok_or(FxfsError::NoKey)?;
-            let encrypted_name =
-                encrypt_filename(&*fscrypt_key, self.object_id(), name).expect("encrypt_filename");
+            let encrypted_name = encrypt_filename(&*fscrypt_key, self.object_id(), name)?;
             let hash_code = if self.dir_type().is_casefold() {
                 Some(fscrypt_key.hash_code_casefold(name))
             } else {
@@ -967,10 +1028,12 @@ impl<S: LocalHandleOwner> Directory<S> {
                 ),
             );
         } else {
+            let key = ObjectKey::try_child(self.object_id(), name, self.dir_type())
+                .ok_or(FxfsError::InvalidArgs)?;
             transaction.add(
                 self.store().store_object_id(),
                 Mutation::replace_or_insert_object(
-                    ObjectKey::child(self.object_id(), &name, self.dir_type()),
+                    key,
                     ObjectValue::child(handle.object_id(), ObjectDescriptor::Directory),
                 ),
             );
@@ -994,15 +1057,24 @@ impl<S: LocalHandleOwner> Directory<S> {
     pub async fn add_child_file<'a>(
         &self,
         transaction: &mut Transaction<'a>,
-        name: &str,
+        name: impl AsRef<[u8]>,
+        handle: &DataObjectHandle<S>,
+    ) -> Result<(), Error> {
+        self.add_child_file_inner(transaction, name.as_ref(), handle).await
+    }
+
+    async fn add_child_file_inner<'a>(
+        &self,
+        transaction: &mut Transaction<'a>,
+        name: &[u8],
         handle: &DataObjectHandle<S>,
     ) -> Result<(), Error> {
         ensure!(!self.is_deleted(), FxfsError::Deleted);
+        validate_child_name(name)?;
         if self.dir_type().is_encrypted() {
             let fscrypt_key =
                 self.get_fscrypt_key().await?.into_cipher().ok_or(FxfsError::NoKey)?;
-            let encrypted_name =
-                encrypt_filename(&*fscrypt_key, self.object_id(), name).expect("encrypt_filename");
+            let encrypted_name = encrypt_filename(&*fscrypt_key, self.object_id(), name)?;
             let hash_code = if self.dir_type().is_casefold() {
                 Some(fscrypt_key.hash_code_casefold(name))
             } else {
@@ -1016,10 +1088,12 @@ impl<S: LocalHandleOwner> Directory<S> {
                 ),
             );
         } else {
+            let key = ObjectKey::try_child(self.object_id(), name, self.dir_type())
+                .ok_or(FxfsError::InvalidArgs)?;
             transaction.add(
                 self.store().store_object_id(),
                 Mutation::replace_or_insert_object(
-                    ObjectKey::child(self.object_id(), &name, self.dir_type()),
+                    key,
                     ObjectValue::child(handle.object_id(), ObjectDescriptor::File),
                 ),
             );
@@ -1074,7 +1148,7 @@ impl<S: LocalHandleOwner> Directory<S> {
     pub async fn create_child_file<'a>(
         &self,
         transaction: &mut Transaction<'a>,
-        name: &str,
+        name: impl AsRef<[u8]>,
     ) -> Result<DataObjectHandle<S>, Error> {
         self.create_child_file_with_options(transaction, name, HandleOptions::default()).await
     }
@@ -1082,14 +1156,16 @@ impl<S: LocalHandleOwner> Directory<S> {
     pub async fn create_child_file_with_options<'a>(
         &self,
         transaction: &mut Transaction<'a>,
-        name: &str,
+        name: impl AsRef<[u8]>,
         options: HandleOptions,
     ) -> Result<DataObjectHandle<S>, Error> {
         ensure!(!self.is_deleted(), FxfsError::Deleted);
+        let name = name.as_ref();
+        validate_child_name(name)?;
         let fscrypt_info = self.fscrypt_info();
         let handle =
             ObjectStore::create_object(self.owner(), transaction, options, fscrypt_info).await?;
-        self.add_child_file(transaction, name, &handle).await?;
+        self.add_child_file_inner(transaction, name, &handle).await?;
         self.inherit_project_id_in_txn(transaction, handle.object_id()).await?;
         Ok(handle)
     }
@@ -1120,10 +1196,20 @@ impl<S: LocalHandleOwner> Directory<S> {
         &self,
         transaction: &mut Transaction<'_>,
         link: &[u8],
-        name: &str,
+        name: impl AsRef<[u8]>,
+    ) -> Result<u64, Error> {
+        self.create_symlink_inner(transaction, link, name.as_ref()).await
+    }
+
+    async fn create_symlink_inner(
+        &self,
+        transaction: &mut Transaction<'_>,
+        link: &[u8],
+        name: &[u8],
     ) -> Result<u64, Error> {
         ensure!(!self.is_deleted(), FxfsError::Deleted);
         ensure!(link.len() <= MAX_SYMLINK_LEN, FxfsError::BadPath);
+        validate_child_name(name)?;
         let store = self.store();
         let store_id = store.store_object_id();
         let reserved_symlink_id = store.get_next_object_id(transaction).await?;
@@ -1272,10 +1358,12 @@ impl<S: LocalHandleOwner> Directory<S> {
                         )
                         .await?;
                 }
+                let key = ObjectKey::try_child(self.object_id(), name, self.dir_type())
+                    .ok_or(FxfsError::InvalidArgs)?;
                 transaction.add(
                     store_id,
                     Mutation::replace_or_insert_object(
-                        ObjectKey::child(self.object_id(), &name, self.dir_type()),
+                        key,
                         ObjectValue::child(symlink_id, ObjectDescriptor::Symlink),
                     ),
                 );
@@ -1360,7 +1448,7 @@ impl<S: LocalHandleOwner> Directory<S> {
     pub async fn insert_child<'a>(
         &self,
         transaction: &mut Transaction<'a>,
-        name: &str,
+        name: impl AsRef<[u8]>,
         object_id: u64,
         descriptor: ObjectDescriptor,
     ) -> Result<(), Error> {
@@ -1374,12 +1462,31 @@ impl<S: LocalHandleOwner> Directory<S> {
     pub async fn insert_child_with_timestamp<'a>(
         &self,
         transaction: &mut Transaction<'a>,
-        name: &str,
+        name: impl AsRef<[u8]>,
+        object_id: u64,
+        descriptor: ObjectDescriptor,
+        timestamp: Timestamp,
+    ) -> Result<(), Error> {
+        self.insert_child_with_timestamp_inner(
+            transaction,
+            name.as_ref(),
+            object_id,
+            descriptor,
+            timestamp,
+        )
+        .await
+    }
+
+    async fn insert_child_with_timestamp_inner<'a>(
+        &self,
+        transaction: &mut Transaction<'a>,
+        name: &[u8],
         object_id: u64,
         descriptor: ObjectDescriptor,
         timestamp: Timestamp,
     ) -> Result<(), Error> {
         ensure!(!self.is_deleted(), FxfsError::Deleted);
+        validate_child_name(name)?;
         let sub_dirs_delta = if descriptor == ObjectDescriptor::Directory { 1 } else { 0 };
         if self.dir_type().is_encrypted() {
             let fscrypt_key =
@@ -1398,12 +1505,11 @@ impl<S: LocalHandleOwner> Directory<S> {
                 ),
             );
         } else {
+            let key = ObjectKey::try_child(self.object_id(), name, self.dir_type())
+                .ok_or(FxfsError::InvalidArgs)?;
             transaction.add(
                 self.store().store_object_id(),
-                Mutation::replace_or_insert_object(
-                    ObjectKey::child(self.object_id(), &name, self.dir_type()),
-                    ObjectValue::child(object_id, descriptor),
-                ),
+                Mutation::replace_or_insert_object(key, ObjectValue::child(object_id, descriptor)),
             );
         }
         self.update_dir_attributes_internal(
@@ -1546,7 +1652,7 @@ fn encrypted_casefold_predicate<'a>(
     cipher: &'a dyn Cipher,
     object_id: u64,
     target_hash_code: u32,
-    name: &'a str,
+    name: &'a [u8],
 ) -> impl Fn(&ObjectKey) -> ControlFlow<bool> + 'a {
     move |key| match key {
         ObjectKey {
@@ -1560,9 +1666,7 @@ fn encrypted_casefold_predicate<'a>(
             let decrypted_name = decrypt_filename(cipher, object_id, encrypted_name);
             match decrypted_name {
                 Ok(decrypted_name) => {
-                    if fxfs_unicode::casefold_cmp(name, &decrypted_name)
-                        == std::cmp::Ordering::Equal
-                    {
+                    if fxfs_unicode::casefold_eq_bytes(name, &decrypted_name) {
                         ControlFlow::Break(true)
                     } else {
                         ControlFlow::Continue(())
@@ -1578,14 +1682,14 @@ fn encrypted_casefold_predicate<'a>(
 fn casefold_predicate(
     object_id: u64,
     target_hash_code: u32,
-    name: &str,
+    name: &[u8],
 ) -> impl Fn(&ObjectKey) -> ControlFlow<bool> + '_ {
     move |key| match key {
         ObjectKey {
             object_id: oid,
             data: ObjectKeyData::CasefoldChild { hash_code, name: actual_name },
         } if *oid == object_id && *hash_code == target_hash_code => {
-            if fxfs_unicode::casefold_cmp(name, actual_name) == std::cmp::Ordering::Equal {
+            if fxfs_unicode::casefold_eq_bytes(name, actual_name) {
                 ControlFlow::Break(true)
             } else {
                 ControlFlow::Continue(())
@@ -1650,7 +1754,7 @@ pub struct DirectoryIterator<'a, 'b> {
     iter: MergerIterator<'a, 'b, ObjectKey, ObjectValue>,
     cipher: Option<Arc<dyn Cipher>>,
     // Holds decrypted or proxy filenames so we can return a reference from get().
-    filename: Option<String>,
+    filename: Option<Vec<u8>>,
 }
 
 impl<'a, 'b> DirectoryIterator<'a, 'b> {
@@ -1664,13 +1768,13 @@ impl<'a, 'b> DirectoryIterator<'a, 'b> {
         Ok(this)
     }
 
-    pub fn get(&self) -> Option<(&str, u64, &ObjectDescriptor)> {
+    pub fn get(&self) -> Option<(&[u8], u64, &ObjectDescriptor)> {
         match self.iter.get() {
             Some(ItemRef {
                 key: ObjectKey { object_id: oid, data: ObjectKeyData::Child { name } },
                 value: ObjectValue::Child(ChildValue { object_id, object_descriptor }),
                 ..
-            }) if *oid == self.object_id => Some((&name, *object_id, object_descriptor)),
+            }) if *oid == self.object_id => Some((name.as_slice(), *object_id, object_descriptor)),
             Some(ItemRef {
                 key:
                     ObjectKey {
@@ -1679,25 +1783,27 @@ impl<'a, 'b> DirectoryIterator<'a, 'b> {
                     },
                 value: ObjectValue::Child(ChildValue { object_id, object_descriptor }),
                 ..
-            }) if *oid == self.object_id => Some((&name, *object_id, object_descriptor)),
+            }) if *oid == self.object_id => Some((name.as_slice(), *object_id, object_descriptor)),
             Some(ItemRef {
                 key: ObjectKey { object_id: oid, data: ObjectKeyData::LegacyCasefoldChild(name) },
                 value: ObjectValue::Child(ChildValue { object_id, object_descriptor }),
                 ..
-            }) if *oid == self.object_id => Some((name.as_str(), *object_id, object_descriptor)),
+            }) if *oid == self.object_id => {
+                Some((name.as_str().as_bytes(), *object_id, object_descriptor))
+            }
             Some(ItemRef {
                 key: ObjectKey { object_id: oid, data: ObjectKeyData::EncryptedChild(_) },
                 value: ObjectValue::Child(ChildValue { object_id, object_descriptor }),
                 ..
             }) if *oid == self.object_id => {
-                Some((self.filename.as_ref().unwrap(), *object_id, object_descriptor))
+                Some((self.filename.as_deref().unwrap(), *object_id, object_descriptor))
             }
             Some(ItemRef {
                 key: ObjectKey { object_id: oid, data: ObjectKeyData::EncryptedCasefoldChild(_) },
                 value: ObjectValue::Child(ChildValue { object_id, object_descriptor }),
                 ..
             }) if *oid == self.object_id => {
-                Some((self.filename.as_ref().unwrap(), *object_id, object_descriptor))
+                Some((self.filename.as_deref().unwrap(), *object_id, object_descriptor))
             }
             _ => None,
         }
@@ -1711,7 +1817,7 @@ impl<'a, 'b> DirectoryIterator<'a, 'b> {
     /// Returns a traversal position.
     pub fn traversal_position<R>(
         &self,
-        name_visitor: impl FnOnce(&str) -> R,
+        name_visitor: impl FnOnce(&[u8]) -> R,
         bytes_visitor: impl FnOnce(Box<[u8]>) -> R,
     ) -> Option<R> {
         match self.iter.get() {
@@ -1726,12 +1832,11 @@ impl<'a, 'b> DirectoryIterator<'a, 'b> {
                         data: ObjectKeyData::CasefoldChild { hash_code: _, name },
                     },
                 ..
-            }) if *oid == self.object_id => Some(name_visitor(&name)),
+            }) if *oid == self.object_id => Some(name_visitor(name)),
             Some(ItemRef {
                 key: ObjectKey { object_id: oid, data: ObjectKeyData::LegacyCasefoldChild(name) },
                 ..
-            }) if *oid == self.object_id => Some(name_visitor(name.as_str())),
-
+            }) if *oid == self.object_id => Some(name_visitor(name.as_str().as_bytes())),
             Some(ItemRef {
                 key:
                     key @ ObjectKey {
@@ -1803,13 +1908,13 @@ impl<'a, 'b> DirectoryIterator<'a, 'b> {
     ) -> Result<(), Error> {
         if let Some(cipher) = &self.cipher {
             cipher.decrypt_filename(self.object_id, &mut name)?;
-            self.filename = Some(String::from_utf8(name).map_err(|_| {
-                anyhow!(FxfsError::Internal).context("Bad UTF-8 encrypted filename")
-            })?);
+            self.filename = Some(name);
         } else if let Some(hash_code) = hash_code {
-            self.filename = Some(ProxyFilename::new_with_hash_code(hash_code as u64, &name).into());
+            let proxy: String = ProxyFilename::new_with_hash_code(hash_code as u64, &name).into();
+            self.filename = Some(proxy.into_bytes());
         } else {
-            self.filename = Some(ProxyFilename::new(&name).into());
+            let proxy: String = ProxyFilename::new(&name).into();
+            self.filename = Some(proxy.into_bytes());
         }
         Ok(())
     }
@@ -1838,8 +1943,8 @@ pub enum ReplacedChild {
 /// If |src| is None, this is effectively the same as unlink(dst.0/dst.1).
 pub async fn replace_child<'a, S: LocalHandleOwner>(
     transaction: &mut Transaction<'a>,
-    src: Option<(&'a Directory<S>, &str)>,
-    dst: (&'a Directory<S>, &str),
+    src: Option<(&'a Directory<S>, &[u8])>,
+    dst: (&'a Directory<S>, impl AsRef<[u8]>),
 ) -> Result<ReplacedChild, Error> {
     replace_child_with_purge(transaction, src, dst, false).await
 }
@@ -1849,8 +1954,17 @@ pub async fn replace_child<'a, S: LocalHandleOwner>(
 /// directly in the current transaction, skipping the graveyard.
 pub async fn replace_child_with_purge<'a, S: LocalHandleOwner>(
     transaction: &mut Transaction<'a>,
-    src: Option<(&'a Directory<S>, &str)>,
-    dst: (&'a Directory<S>, &str),
+    src: Option<(&'a Directory<S>, &[u8])>,
+    dst: (&'a Directory<S>, impl AsRef<[u8]>),
+    can_purge: bool,
+) -> Result<ReplacedChild, Error> {
+    replace_child_with_purge_inner(transaction, src, (dst.0, dst.1.as_ref()), can_purge).await
+}
+
+async fn replace_child_with_purge_inner<'a, S: LocalHandleOwner>(
+    transaction: &mut Transaction<'a>,
+    src: Option<(&'a Directory<S>, &[u8])>,
+    dst: (&'a Directory<S>, &[u8]),
     can_purge: bool,
 ) -> Result<ReplacedChild, Error> {
     let mut sub_dirs_delta: i64 = 0;
@@ -1859,7 +1973,7 @@ pub async fn replace_child_with_purge<'a, S: LocalHandleOwner>(
     let is_same_dir_casefold_rename = if let Some((src_dir, src_name)) = src {
         src_dir.object_id() == dst.0.object_id()
             && src_dir.dir_type().is_casefold()
-            && fxfs_unicode::casefold_cmp(src_name, dst.1) == std::cmp::Ordering::Equal
+            && fxfs_unicode::casefold_eq_bytes(src_name, dst.1)
     } else {
         false
     };
@@ -1888,6 +2002,8 @@ pub async fn replace_child_with_purge<'a, S: LocalHandleOwner>(
             ) => {}
             _ => bail!(FxfsError::InconsistentEncryptionPolicy),
         }
+
+        validate_child_name(dst.1)?;
 
         transaction.add(store_id, Mutation::replace_or_insert_object(src_key, ObjectValue::None));
 
@@ -1935,7 +2051,7 @@ pub async fn replace_child_with_purge<'a, S: LocalHandleOwner>(
 pub async fn replace_child_with_object<'a, S: LocalHandleOwner>(
     transaction: &mut Transaction<'a>,
     src: Option<(u64, ObjectDescriptor)>,
-    dst: (&'a Directory<S>, &str),
+    dst: (&'a Directory<S>, impl AsRef<[u8]>),
     sub_dirs_delta: i64,
     is_same_dir_casefold_rename: bool,
     timestamp: Timestamp,
@@ -1943,7 +2059,7 @@ pub async fn replace_child_with_object<'a, S: LocalHandleOwner>(
     replace_child_with_object_impl(
         transaction,
         src,
-        dst,
+        (dst.0, dst.1.as_ref()),
         sub_dirs_delta,
         is_same_dir_casefold_rename,
         timestamp,
@@ -1955,12 +2071,15 @@ pub async fn replace_child_with_object<'a, S: LocalHandleOwner>(
 async fn replace_child_with_object_impl<'a, S: LocalHandleOwner>(
     transaction: &mut Transaction<'a>,
     src: Option<(u64, ObjectDescriptor)>,
-    dst: (&'a Directory<S>, &str),
+    dst: (&'a Directory<S>, &[u8]),
     mut sub_dirs_delta: i64,
     is_same_dir_casefold_rename: bool,
     timestamp: Timestamp,
     can_purge: bool,
 ) -> Result<ReplacedChild, Error> {
+    if src.is_some() {
+        validate_child_name(dst.1)?;
+    }
     let deleted_info =
         if is_same_dir_casefold_rename { None } else { dst.0.lookup_ext(dst.1).await? };
 
@@ -1996,7 +2115,10 @@ async fn replace_child_with_object_impl<'a, S: LocalHandleOwner>(
             }
         }
     } else {
-        Some(ObjectKey::child(dst.0.object_id(), dst.1, dst.0.dir_type()))
+        Some(
+            ObjectKey::try_child(dst.0.object_id(), dst.1, dst.0.dir_type())
+                .ok_or(FxfsError::InvalidArgs)?,
+        )
     };
 
     let result = match deleted_id_and_descriptor {
@@ -2118,8 +2240,8 @@ async fn replace_child_with_object_impl<'a, S: LocalHandleOwner>(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_INLINE_SYMLINK_SIZE, MAX_SYMLINK_LEN, ProxyFilename, encrypt_filename,
-        replace_child_with_object,
+        MAX_FILENAME_LEN, MAX_INLINE_SYMLINK_SIZE, MAX_SYMLINK_LEN, ProxyFilename,
+        encrypt_filename, replace_child_with_object,
     };
     use crate::errors::FxfsError;
     use crate::filesystem::{FxFilesystem, SyncOptions};
@@ -2132,7 +2254,9 @@ mod tests {
         Directory, MutableAttributesInternal, ReplacedChild, replace_child,
         replace_child_with_purge,
     };
-    use crate::object_store::object_record::{AttributeKey, ObjectKey, ObjectValue, Timestamp};
+    use crate::object_store::object_record::{
+        AttributeKey, DirType, ObjectKey, ObjectValue, Timestamp,
+    };
     use crate::object_store::transaction::{Options, lock_keys};
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
@@ -2704,9 +2828,9 @@ mod tests {
             while let Some((name, object_id, object_descriptor)) = iter.get() {
                 assert!(matches!(object_descriptor, ObjectDescriptor::Directory));
                 if object_id == dst_oid {
-                    encrypted_dst_name = Some(name.to_string());
+                    encrypted_dst_name = Some(std::str::from_utf8(name).unwrap().to_string());
                 } else if object_id == src_oid {
-                    encrypted_src_name = Some(name.to_string());
+                    encrypted_src_name = Some(std::str::from_utf8(name).unwrap().to_string());
                 }
                 iter.advance().await.expect("iter advance failed");
             }
@@ -3082,7 +3206,7 @@ mod tests {
             .await
             .expect("new_transaction failed");
         assert_matches!(
-            replace_child(&mut transaction, Some((&child_dir1, "foo")), (&child_dir2, "bar"))
+            replace_child(&mut transaction, Some((&child_dir1, b"foo")), (&child_dir2, "bar"))
                 .await
                 .expect("replace_child failed"),
             ReplacedChild::None
@@ -3150,7 +3274,7 @@ mod tests {
             .await
             .expect("new_transaction failed");
         assert_matches!(
-            replace_child(&mut transaction, Some((&child_dir1, "foo")), (&child_dir2, "bar"))
+            replace_child(&mut transaction, Some((&child_dir1, b"foo")), (&child_dir2, "bar"))
                 .await
                 .expect("replace_child failed"),
             ReplacedChild::Object(..)
@@ -3540,7 +3664,7 @@ mod tests {
             .await
             .expect("new_transaction failed");
         assert_eq!(
-            replace_child(&mut transaction, Some((&child_dir1, "foo")), (&child_dir2, "bar"))
+            replace_child(&mut transaction, Some((&child_dir1, b"foo")), (&child_dir2, "bar"))
                 .await
                 .expect_err("replace_child succeeded")
                 .downcast::<FxfsError>()
@@ -3579,7 +3703,7 @@ mod tests {
             .await
             .expect("new_transaction failed");
         assert_matches!(
-            replace_child(&mut transaction, Some((&dir, "foo")), (&dir, "bar"))
+            replace_child(&mut transaction, Some((&dir, b"foo")), (&dir, "bar"))
                 .await
                 .expect("replace_child failed"),
             ReplacedChild::None
@@ -3642,7 +3766,7 @@ mod tests {
             .await
             .expect("new_transaction failed");
         assert_eq!(
-            replace_child(&mut transaction, Some((&normal_dir, "foo")), (&encrypted_dir, "foo"))
+            replace_child(&mut transaction, Some((&normal_dir, b"foo")), (&encrypted_dir, "foo"))
                 .await
                 .expect_err("replace_child succeeded")
                 .downcast::<FxfsError>()
@@ -3696,7 +3820,7 @@ mod tests {
         let mut iter = dir.iter(&mut merger).await.expect("iter failed");
         let mut entries = Vec::new();
         while let Some((name, _, _)) = iter.get() {
-            entries.push(name.to_string());
+            entries.push(std::str::from_utf8(name).unwrap().to_string());
             iter.advance().await.expect("advance failed");
         }
         assert_eq!(&entries, &["ball", "cat", "dog"]);
@@ -3734,7 +3858,7 @@ mod tests {
             )
             .await
             .expect("new_transaction failed");
-        replace_child(&mut transaction, Some((&dir, "foo")), (&dir, "bar"))
+        replace_child(&mut transaction, Some((&dir, b"foo")), (&dir, "bar"))
             .await
             .expect("replace_child failed");
         transaction.commit().await.expect("commit failed");
@@ -3774,7 +3898,7 @@ mod tests {
             )
             .await
             .expect("new_transaction failed");
-        replace_child(&mut transaction, Some((&child_dir, "baz")), (&dir, "foo"))
+        replace_child(&mut transaction, Some((&child_dir, b"baz")), (&dir, "foo"))
             .await
             .expect("replace_child failed");
         transaction.commit().await.expect("commit failed");
@@ -3795,7 +3919,7 @@ mod tests {
             )
             .await
             .expect("new_transaction failed");
-        replace_child(&mut transaction, Some((&dir, "bar")), (&dir, "foo"))
+        replace_child(&mut transaction, Some((&dir, b"bar")), (&dir, "foo"))
             .await
             .expect("replace_child failed");
         transaction.commit().await.expect("commit failed");
@@ -4863,7 +4987,7 @@ mod tests {
             .await
             .expect("new_transaction failed");
         assert_matches!(
-            replace_child(&mut transaction, Some((&dir, "child2")), (&child1, "child2"))
+            replace_child(&mut transaction, Some((&dir, b"child2")), (&child1, "child2"))
                 .await
                 .expect("replace_child failed"),
             ReplacedChild::None
@@ -4983,7 +5107,7 @@ mod tests {
             .await
             .expect("new_transaction failed");
         assert_matches!(
-            replace_child(&mut transaction, Some((&child_dir1, "foo")), (&dir, "dir2"))
+            replace_child(&mut transaction, Some((&child_dir1, b"foo")), (&dir, "dir2"))
                 .await
                 .expect("replace_child failed"),
             ReplacedChild::Object(_)
@@ -5203,15 +5327,15 @@ mod tests {
             // as we won't have the key then.
             let key = dir.get_fscrypt_key().await.expect("key").into_cipher().unwrap();
             let encrypted_name =
-                encrypt_filename(&*key, dir.object_id(), "bAr").expect("encrypt_filename");
-            let hash_code = key.hash_code_casefold("bAr");
+                encrypt_filename(&*key, dir.object_id(), b"bAr").expect("encrypt_filename");
+            let hash_code = key.hash_code_casefold(b"bAr");
             proxy_filename = ProxyFilename::new_with_hash_code(hash_code as u64, &encrypted_name);
 
             // Check that we can lookup via a case insensitive name.
             assert!(dir.lookup("BAR").await.expect("casefold lookup failed").is_some());
 
             // Check hash values generated are stable across case.
-            assert_eq!(key.hash_code_casefold("bar"), key.hash_code_casefold("BaR"));
+            assert_eq!(key.hash_code_casefold(b"bar"), key.hash_code_casefold(b"BaR"));
 
             // We can't easily check iteration from here as we only get encrypted entries so
             // we just count instead.
@@ -5258,7 +5382,7 @@ mod tests {
             let mut iter = dir.iter(&mut merger).await.expect("iter");
             let item = iter.get().expect("expect item");
             let filename: String = proxy_filename.into();
-            assert_eq!(item.0, &filename);
+            assert_eq!(item.0, filename.as_bytes());
             iter.advance().await.expect("advance");
             assert_eq!(None, iter.get());
 
@@ -5289,8 +5413,8 @@ mod tests {
         for i in 0..(1usize << 32) {
             let filename = format!("{:0>176}_{i}", 0);
             let encrypted_name =
-                encrypt_filename(&**key, object_id, &filename).expect("encrypt_filename");
-            let hash_code = key.hash_code_casefold(&filename);
+                encrypt_filename(&**key, object_id, filename.as_bytes()).expect("encrypt_filename");
+            let hash_code = key.hash_code_casefold(filename.as_bytes());
             let a = ProxyFilename::new_with_hash_code(hash_code as u64, &encrypted_name);
             let hash_code = a.hash_code as u32;
             if let Some((j, b, b_encrypted_name)) = collision_map.get(&hash_code) {
@@ -5373,9 +5497,9 @@ mod tests {
                 .map(|i| format!("{:0>176}_{i}", 0))
                 .chain(collision_pair.into_iter())
             {
-                let hash_code = key.hash_code_casefold(&filename);
-                let encrypted_name =
-                    encrypt_filename(&*key, dir.object_id(), &filename).expect("encrypt_filename");
+                let hash_code = key.hash_code_casefold(filename.as_bytes());
+                let encrypted_name = encrypt_filename(&*key, dir.object_id(), filename.as_bytes())
+                    .expect("encrypt_filename");
                 let proxy_filename =
                     ProxyFilename::new_with_hash_code(hash_code as u64, &encrypted_name);
                 let mut transaction = fs
@@ -5592,10 +5716,10 @@ mod tests {
 
             for len in [144, 145, 255] {
                 let filename = "a".repeat(len);
-                let encrypted_name =
-                    encrypt_filename(&*key, dir.object_id(), &filename).expect("encrypt_filename");
+                let encrypted_name = encrypt_filename(&*key, dir.object_id(), filename.as_bytes())
+                    .expect("encrypt_filename");
                 let proxy_filename = if casefold {
-                    let hash_code = key.hash_code_casefold(&filename);
+                    let hash_code = key.hash_code_casefold(filename.as_bytes());
                     ProxyFilename::new_with_hash_code(hash_code as u64, &encrypted_name)
                 } else {
                     ProxyFilename::new(&encrypted_name)
@@ -5640,7 +5764,7 @@ mod tests {
             let mut iter = dir.iter(&mut merger).await.expect("iter failed");
             let mut entries = Vec::new();
             while let Some((name, _, _)) = iter.get() {
-                entries.push(name.to_string());
+                entries.push(std::str::from_utf8(name).unwrap().to_string());
                 iter.advance().await.expect("advance failed");
             }
             assert_eq!(entries.len(), filenames.len());
@@ -5701,7 +5825,7 @@ mod tests {
 
             let key = dir.get_fscrypt_key().await.expect("key").into_cipher().unwrap();
             let encrypted_name =
-                encrypt_filename(&*key, object_id, FILENAME).expect("encrypt_filename");
+                encrypt_filename(&*key, object_id, FILENAME.as_bytes()).expect("encrypt_filename");
             proxy_filename = ProxyFilename::new(&encrypted_name);
 
             let mut transaction = fs
@@ -5825,8 +5949,8 @@ mod tests {
             let layer_set = store.tree().layer_set();
             let mut merger = layer_set.merger();
             let iter = root_dir.iter(&mut merger).await.expect("iter failed");
-            let pos =
-                iter.traversal_position(|name| name.to_string(), |bytes| format!("{:?}", bytes));
+            let pos = iter
+                .traversal_position(|name| format!("{:?}", name), |bytes| format!("{:?}", bytes));
             assert!(
                 pos.is_some(),
                 "traversal_position returned None for encrypted={}, casefold={}",
@@ -5898,7 +6022,7 @@ mod tests {
                 .await
                 .expect("new_transaction failed");
 
-            replace_child(&mut transaction, Some((&dir, "FOO")), (&dir, "foo"))
+            replace_child(&mut transaction, Some((&dir, b"FOO")), (&dir, "foo"))
                 .await
                 .expect("same-dir casefold rename failed");
 
@@ -5929,7 +6053,7 @@ mod tests {
         let mut iter = dir.iter(&mut merger).await.expect("iter");
         while let Some(entry) = iter.get() {
             count += 1;
-            found_casing = entry.0.to_string();
+            found_casing = std::str::from_utf8(entry.0).unwrap().to_string();
             iter.advance().await.expect("advance");
         }
         assert_eq!(count, 1);
@@ -5991,7 +6115,7 @@ mod tests {
                 .await
                 .expect("new_transaction failed");
 
-            replace_child(&mut transaction, Some((&dir, "FOO")), (&dir, "bar"))
+            replace_child(&mut transaction, Some((&dir, b"FOO")), (&dir, "bar"))
                 .await
                 .expect("rename failed");
 
@@ -6357,5 +6481,424 @@ mod tests {
 
             fs.close().await.expect("close failed");
         }
+    }
+
+    #[test_case(false, false; "normal")]
+    #[test_case(false, true; "casefold")]
+    #[test_case(true, false; "encrypted")]
+    #[test_case(true, true; "encrypted_casefold")]
+    #[fuchsia::test]
+    async fn test_non_utf8_filenames(encrypted: bool, casefold: bool) {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let crypt: Arc<CryptBase> = Arc::new(new_insecure_crypt());
+        crypt.add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into()).expect("add_wrapping_key failed");
+        let store = root_volume(fs.clone())
+            .await
+            .expect("root_volume")
+            .new_volume(
+                "vol",
+                NewChildStoreOptions {
+                    options: StoreOptions {
+                        crypt: Some(crypt.clone() as Arc<dyn Crypt>),
+                        ..StoreOptions::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("new_volume");
+
+        let dir = {
+            let mut txn = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction");
+            let dir = Directory::create(&mut txn, &store, encrypted.then_some(WRAPPING_KEY_ID))
+                .await
+                .expect("create dir");
+            txn.commit().await.expect("commit");
+            dir
+        };
+        if casefold {
+            dir.set_casefold(true).await.expect("set_casefold");
+        }
+
+        // Two distinct invalid-UTF-8 names that differ only in ASCII case: must NOT collide
+        // because invalid UTF-8 falls back to exact raw-byte comparison (matching Linux).
+        let name_a: &[u8] = b"caf\xe9_A.bin";
+        let name_b: &[u8] = b"caf\xe9_a.bin";
+        let renamed: &[u8] = b"\xff\xfe_renamed";
+
+        let (id_a, id_b) = {
+            let mut txn = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction");
+            let file_a =
+                dir.create_child_file(&mut txn, name_a).await.expect("create_child_file a");
+            let file_b =
+                dir.create_child_file(&mut txn, name_b).await.expect("create_child_file b");
+            txn.commit().await.expect("commit");
+            (file_a.object_id(), file_b.object_id())
+        };
+
+        assert_eq!(dir.lookup(name_a).await.unwrap().map(|(id, _, _)| id), Some(id_a));
+        assert_eq!(dir.lookup(name_b).await.unwrap().map(|(id, _, _)| id), Some(id_b));
+
+        // DirectoryIterator returns exact raw bytes and resumes cleanly via `iter_from`
+        // (unencrypted) or `iter_from_bytes` (encrypted).
+        {
+            let layer_set = dir.store().tree().layer_set();
+            let mut merger = layer_set.merger();
+            let mut iter = dir.iter(&mut merger).await.expect("iter");
+            let mut entries = Vec::new();
+            let mut positions = Vec::new();
+            while let Some((name, id, _)) = iter.get() {
+                entries.push((name.to_vec(), id));
+                let pos = iter
+                    .traversal_position(
+                        |name_pos| {
+                            assert!(
+                                !encrypted,
+                                "encrypted dir must use bytes_visitor, got name {name_pos:?}"
+                            );
+                            assert_eq!(name_pos, name);
+                            name_pos.to_vec()
+                        },
+                        |bytes| {
+                            assert!(encrypted, "unencrypted dir must use name_visitor");
+                            bytes.into_vec()
+                        },
+                    )
+                    .expect("traversal_position returned None");
+                positions.push(pos);
+                iter.advance().await.expect("advance");
+            }
+            assert_eq!(
+                entries.iter().cloned().collect::<HashSet<_>>(),
+                HashSet::from([(name_a.to_vec(), id_a), (name_b.to_vec(), id_b)])
+            );
+
+            for (idx, pos) in positions.iter().enumerate() {
+                let mut resume_merger = layer_set.merger();
+                let mut resume_iter = if encrypted {
+                    dir.iter_from_bytes(&mut resume_merger, pos).await.expect("iter_from_bytes")
+                } else {
+                    dir.iter_from(&mut resume_merger, pos).await.expect("iter_from")
+                };
+                let mut resumed = Vec::new();
+                while let Some((name, id, _)) = resume_iter.get() {
+                    resumed.push((name.to_vec(), id));
+                    resume_iter.advance().await.expect("advance");
+                }
+                assert_eq!(resumed, entries[idx..]);
+            }
+        }
+
+        // Rename name_a -> renamed and unlink name_b.
+        {
+            let mut txn = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![
+                        LockKey::object(store.store_object_id(), dir.object_id()),
+                        LockKey::object(store.store_object_id(), id_a),
+                        LockKey::object(store.store_object_id(), id_b),
+                    ],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction");
+            replace_child(&mut txn, Some((&dir, name_a)), (&dir, renamed)).await.expect("rename");
+            replace_child(&mut txn, None, (&dir, name_b)).await.expect("unlink");
+            txn.commit().await.expect("commit");
+        }
+
+        assert!(dir.lookup(name_a).await.unwrap().is_none());
+        assert!(dir.lookup(name_b).await.unwrap().is_none());
+        assert_eq!(dir.lookup(renamed).await.unwrap().map(|(id, _, _)| id), Some(id_a));
+
+        fsck(fs.clone()).await.expect("fsck");
+        fsck_volume(fs.as_ref(), store.store_object_id(), Some(crypt.clone()))
+            .await
+            .expect("fsck_volume");
+        fs.close().await.expect("close");
+    }
+
+    #[fuchsia::test]
+    async fn test_legacy_casefold_rejects_non_utf8() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let store = fs.root_store();
+
+        let dir = {
+            let mut txn = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction");
+            let dir = Directory::create_with_options(&mut txn, &store, DirType::LegacyCasefold)
+                .await
+                .expect("create_with_options");
+            txn.commit().await.expect("commit");
+            dir
+        };
+
+        // Valid UTF-8 continues to work case-insensitively in LegacyCasefold directories.
+        let utf8_file_id = {
+            let mut txn = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction");
+            let file = dir.create_child_file(&mut txn, "Hello").await.expect("create_child_file");
+            txn.commit().await.expect("commit");
+            file.object_id()
+        };
+        assert_eq!(dir.lookup("hELLo").await.unwrap().map(|(id, _, _)| id), Some(utf8_file_id));
+
+        // Non-UTF-8 names are not representable in LegacyCasefoldChild(CasefoldString): lookups
+        // return None, creating/renaming/seeking return FxfsError::InvalidArgs, and unlink reports
+        // NotFound, like lookup.
+        let bad_name: &[u8] = b"bad_\xff";
+        assert_eq!(dir.lookup(bad_name).await.expect("lookup"), None);
+        {
+            let layer_set = dir.store().tree().layer_set();
+            let mut merger = layer_set.merger();
+            assert!(FxfsError::InvalidArgs.matches(
+                &dir.iter_from(&mut merger, bad_name).await.err().expect("iter_from should fail")
+            ));
+        }
+        {
+            let mut txn = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![
+                        LockKey::object(store.store_object_id(), dir.object_id()),
+                        LockKey::object(store.store_object_id(), utf8_file_id),
+                    ],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction");
+            assert!(
+                FxfsError::InvalidArgs.matches(
+                    &dir.create_child_file(&mut txn, bad_name)
+                        .await
+                        .err()
+                        .expect("create_child_file should fail")
+                )
+            );
+            assert!(
+                FxfsError::InvalidArgs.matches(
+                    &dir.create_child_dir(&mut txn, bad_name)
+                        .await
+                        .err()
+                        .expect("create_child_dir should fail")
+                )
+            );
+            assert!(
+                FxfsError::InvalidArgs.matches(
+                    &dir.insert_child(&mut txn, bad_name, utf8_file_id, ObjectDescriptor::File)
+                        .await
+                        .err()
+                        .expect("insert_child should fail")
+                )
+            );
+            assert!(
+                FxfsError::InvalidArgs.matches(
+                    &dir.create_symlink(&mut txn, b"target", bad_name)
+                        .await
+                        .err()
+                        .expect("create_symlink should fail")
+                )
+            );
+            assert!(
+                FxfsError::NotFound.matches(
+                    &replace_child(&mut txn, None, (&dir, bad_name))
+                        .await
+                        .err()
+                        .expect("unlink non-utf8 should return NotFound")
+                )
+            );
+            assert!(
+                FxfsError::InvalidArgs.matches(
+                    &replace_child(&mut txn, Some((&dir, b"Hello")), (&dir, bad_name))
+                        .await
+                        .err()
+                        .expect("rename to non-utf8 should fail")
+                )
+            );
+        }
+
+        fs.close().await.expect("close");
+    }
+
+    #[fuchsia::test]
+    async fn test_directory_rejects_invalid_child_names() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let crypt: Arc<CryptBase> = Arc::new(new_insecure_crypt());
+        crypt.add_wrapping_key(WRAPPING_KEY_ID, [0x42; 32]).unwrap();
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume");
+        let store = root_vol
+            .new_volume(
+                "vol",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() },
+                    ..NewChildStoreOptions::default()
+                },
+            )
+            .await
+            .expect("new_volume");
+
+        let too_long = vec![b'a'; MAX_FILENAME_LEN + 1];
+        let invalid_names: &[&[u8]] = &[b"", b".", b"..", b"a/b", b"foo\0", b"a\0b"];
+
+        for (dir_name, encrypted, casefold) in [
+            ("normal", false, false),
+            ("encrypted", true, false),
+            ("encrypted_casefold", true, true),
+        ] {
+            let dir = {
+                let mut txn = fs
+                    .root_store()
+                    .new_transaction(lock_keys![], Options::default())
+                    .await
+                    .expect("new_transaction");
+                let dir = Directory::create(&mut txn, &store, encrypted.then_some(WRAPPING_KEY_ID))
+                    .await
+                    .expect("create dir");
+                txn.commit().await.expect("commit");
+                dir
+            };
+            if casefold {
+                dir.set_casefold(true).await.expect("set_casefold");
+            }
+
+            let existing = {
+                let mut txn = fs
+                    .root_store()
+                    .new_transaction(
+                        lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction");
+                let file = dir.create_child_file(&mut txn, b"foo").await.expect("create foo");
+                txn.commit().await.expect("commit");
+                file
+            };
+
+            // NUL-suffixed lookup must not match "foo" via fscrypt zero-padding aliasing.
+            assert_eq!(dir.lookup(b"foo\0").await.expect("lookup foo\\0"), None);
+            assert_eq!(dir.lookup(&too_long).await.expect("lookup too_long"), None);
+
+            let mut txn = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![
+                        LockKey::object(store.store_object_id(), dir.object_id()),
+                        LockKey::object(store.store_object_id(), existing.object_id()),
+                    ],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction");
+            for bad_name in invalid_names {
+                assert!(
+                    FxfsError::InvalidArgs.matches(
+                        &dir.create_child_file(&mut txn, bad_name)
+                            .await
+                            .err()
+                            .expect("create_child_file should fail")
+                    ),
+                    "create_child_file({bad_name:?}) in {dir_name}"
+                );
+                assert!(
+                    FxfsError::InvalidArgs.matches(
+                        &dir.create_child_dir(&mut txn, bad_name)
+                            .await
+                            .err()
+                            .expect("create_child_dir should fail")
+                    ),
+                    "create_child_dir({bad_name:?}) in {dir_name}"
+                );
+                assert!(
+                    FxfsError::InvalidArgs.matches(
+                        &dir.add_child_file(&mut txn, bad_name, &existing)
+                            .await
+                            .err()
+                            .expect("add_child_file should fail")
+                    ),
+                    "add_child_file({bad_name:?}) in {dir_name}"
+                );
+                assert!(
+                    FxfsError::InvalidArgs.matches(
+                        &dir.create_symlink(&mut txn, b"target", bad_name)
+                            .await
+                            .err()
+                            .expect("create_symlink should fail")
+                    ),
+                    "create_symlink({bad_name:?}) in {dir_name}"
+                );
+                assert!(
+                    FxfsError::InvalidArgs.matches(
+                        &dir.insert_child(
+                            &mut txn,
+                            bad_name,
+                            existing.object_id(),
+                            ObjectDescriptor::File,
+                        )
+                        .await
+                        .err()
+                        .expect("insert_child should fail")
+                    ),
+                    "insert_child({bad_name:?}) in {dir_name}"
+                );
+                assert!(
+                    FxfsError::InvalidArgs.matches(
+                        &replace_child(&mut txn, Some((&dir, b"foo")), (&dir, bad_name))
+                            .await
+                            .err()
+                            .expect("replace_child should fail")
+                    ),
+                    "replace_child({bad_name:?}) in {dir_name}"
+                );
+            }
+
+            // Overlong filenames in encrypted directories must return an error rather than
+            // panicking inside `encrypt_filename`.
+            if encrypted {
+                assert!(dir.create_child_file(&mut txn, &too_long).await.is_err());
+                assert!(dir.create_child_dir(&mut txn, &too_long).await.is_err());
+                assert!(dir.add_child_file(&mut txn, &too_long, &existing).await.is_err());
+                assert!(dir.create_symlink(&mut txn, b"target", &too_long).await.is_err());
+                assert!(
+                    dir.insert_child(
+                        &mut txn,
+                        &too_long,
+                        existing.object_id(),
+                        ObjectDescriptor::File,
+                    )
+                    .await
+                    .is_err()
+                );
+                assert!(
+                    replace_child(&mut txn, Some((&dir, b"foo")), (&dir, &too_long)).await.is_err()
+                );
+            }
+        }
+
+        fs.close().await.expect("close");
     }
 }

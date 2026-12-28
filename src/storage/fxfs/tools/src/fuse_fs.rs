@@ -17,7 +17,6 @@ use fxfs::object_store::{
 };
 use fxfs_crypto::Crypt;
 use rustc_hash::FxHashMap as HashMap;
-use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
 use std::process;
@@ -357,17 +356,6 @@ impl FuseFs {
                 Ok(create_symlink_attr(object_id, Timestamp::now(), Timestamp::now()))
             }
         }
-    }
-}
-
-pub trait FuseStrParser {
-    fn osstr_to_str(&self) -> FxfsResult<&str>;
-}
-
-impl FuseStrParser for OsStr {
-    /// Convert from OsStr to str.
-    fn osstr_to_str(&self) -> FxfsResult<&str> {
-        if let Some(s) = self.to_str() { Ok(s) } else { Err(FxfsError::InvalidArgs.into()) }
     }
 }
 

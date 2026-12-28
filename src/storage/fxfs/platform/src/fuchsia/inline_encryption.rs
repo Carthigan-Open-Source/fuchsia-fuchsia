@@ -851,11 +851,15 @@ mod tests {
             .await
             .expect("new_transaction failed");
         assert_eq!(
-            replace_child(&mut transaction, Some((&hctr2_dir, "file.txt")), (&cts_dir, "file.txt"))
-                .await
-                .expect_err("cross-mode rename must fail")
-                .downcast::<FxfsError>()
-                .expect("expected FxfsError"),
+            replace_child(
+                &mut transaction,
+                Some((&hctr2_dir, b"file.txt")),
+                (&cts_dir, b"file.txt"),
+            )
+            .await
+            .expect_err("cross-mode rename must fail")
+            .downcast::<FxfsError>()
+            .expect("expected FxfsError"),
             FxfsError::InconsistentEncryptionPolicy
         );
         drop(transaction);

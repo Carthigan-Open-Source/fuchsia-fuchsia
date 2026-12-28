@@ -71,12 +71,12 @@ impl Cipher for FscryptInoLblk32DirCipher {
         self.decrypt_filename_with_max_len(object_id, buffer, MAX_SYMLINK_LEN)
     }
 
-    fn hash_code(&self, _raw_filename: &[u8], _filename: &str) -> Option<u32> {
+    fn hash_code(&self, _raw_filename: &[u8], _filename: &[u8]) -> Option<u32> {
         None
     }
 
-    fn hash_code_casefold(&self, filename: &str) -> u32 {
-        fscrypt::direntry::casefold_encrypt_hash_filename(filename.into(), &self.dir_hash_key)
+    fn hash_code_casefold(&self, filename: &[u8]) -> u32 {
+        fscrypt::direntry::casefold_encrypt_hash_filename_bytes(filename, &self.dir_hash_key)
     }
 
     fn supports_inline_encryption(&self) -> bool {
@@ -182,12 +182,12 @@ impl Cipher for FscryptInoLblk32FileCipher {
         Err(e.context("decrypt_symlink not supported for InoLblk32File"))
     }
 
-    fn hash_code(&self, _raw_filename: &[u8], _filename: &str) -> Option<u32> {
+    fn hash_code(&self, _raw_filename: &[u8], _filename: &[u8]) -> Option<u32> {
         debug_assert!(false, "hash_code called on file cipher");
         None
     }
 
-    fn hash_code_casefold(&self, _filename: &str) -> u32 {
+    fn hash_code_casefold(&self, _filename: &[u8]) -> u32 {
         debug_assert!(false, "hash_code_casefold called on file cipher");
         0
     }
@@ -415,7 +415,7 @@ mod tests {
             cipher.encrypt_filename(fscrypt_test_data::CASEFOLD_DIR_INODE, &mut buffer).unwrap();
 
             let expected_proxy: ProxyFilename = file.proxy_name.try_into().unwrap();
-            let mut hash_code = cipher.hash_code_casefold(file.unencrypted_name);
+            let mut hash_code = cipher.hash_code_casefold(file.unencrypted_name.as_bytes());
             if file.unencrypted_name.len() == 255 {
                 // There's an f2fs bug for filenames that are 255 bytes long.  The bug means that
                 // the name isn't case folded before the hash is computed.  For now, we just copy

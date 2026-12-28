@@ -4138,10 +4138,10 @@ pub mod tests {
             fn decrypt_filename(&self, ino: u64, name: &mut Vec<u8>) -> Result<(), Error> {
                 self.0.decrypt_filename(ino, name)
             }
-            fn hash_code(&self, name: &[u8], filename: &str) -> Option<u32> {
+            fn hash_code(&self, name: &[u8], filename: &[u8]) -> Option<u32> {
                 self.0.hash_code(name, filename)
             }
-            fn hash_code_casefold(&self, filename: &str) -> u32 {
+            fn hash_code_casefold(&self, filename: &[u8]) -> u32 {
                 self.0.hash_code_casefold(filename)
             }
             fn supports_inline_encryption(&self) -> bool {

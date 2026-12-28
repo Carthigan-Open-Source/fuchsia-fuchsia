@@ -345,7 +345,7 @@ impl Node for FxSymlink {
             let extra_keys = [LockKey::object(dir.store().store_object_id(), object_id)];
             let replace_context = dir
                 .directory()
-                .acquire_context_for_replace(None, &name, false, &extra_keys)
+                .acquire_context_for_replace(None, &*name, false, &extra_keys)
                 .await
                 .map_err(map_to_status)?;
             if dir.directory().wrapping_key_id().is_some() {

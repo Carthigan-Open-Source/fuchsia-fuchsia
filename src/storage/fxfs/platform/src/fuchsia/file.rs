@@ -750,7 +750,7 @@ pub async fn link_file_into<F: FnOnce() + Send>(
         let extra_keys = [LockKey::object(dir.store().store_object_id(), object_id)];
         let replace_context = dir
             .directory()
-            .acquire_context_for_replace(None, &name, false, &extra_keys)
+            .acquire_context_for_replace(None, &*name, false, &extra_keys)
             .await
             .map_err(map_to_status)?;
         dir.check_fscrypt_policy_equivalence(wrapping_key_id)?;

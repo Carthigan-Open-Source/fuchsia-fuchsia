@@ -90,10 +90,10 @@ pub trait Cipher: std::fmt::Debug + Send + Sync {
 
     /// Returns a hash_code to use.
     /// Note in the case of encrypted filenames, takes the raw encrypted bytes.
-    fn hash_code(&self, _raw_filename: &[u8], filename: &str) -> Option<u32>;
+    fn hash_code(&self, _raw_filename: &[u8], filename: &[u8]) -> Option<u32>;
 
     /// Returns a case-folded hash_code to use for 'filename'.
-    fn hash_code_casefold(&self, _filename: &str) -> u32;
+    fn hash_code_casefold(&self, _filename: &[u8]) -> u32;
 
     /// True if supports inline encryption
     fn supports_inline_encryption(&self) -> bool;

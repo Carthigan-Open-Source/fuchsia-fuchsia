@@ -148,12 +148,12 @@ impl Cipher for FxfsCipher {
         Err(zx_status::Status::NOT_SUPPORTED.into())
     }
 
-    fn hash_code(&self, _raw_filename: &[u8], _filename: &str) -> Option<u32> {
+    fn hash_code(&self, _raw_filename: &[u8], _filename: &[u8]) -> Option<u32> {
         debug_assert!(false, "hash_code called on fxfs cipher");
         None
     }
 
-    fn hash_code_casefold(&self, _filename: &str) -> u32 {
+    fn hash_code_casefold(&self, _filename: &[u8]) -> u32 {
         debug_assert!(false, "hash_code_casefold called on fxfs cipher");
         0
     }
