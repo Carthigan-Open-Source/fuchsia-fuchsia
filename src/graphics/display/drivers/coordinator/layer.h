@@ -25,12 +25,10 @@
 #include "src/graphics/display/lib/api-types/cpp/config-stamp.h"
 #include "src/graphics/display/lib/api-types/cpp/display-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-layer.h"
-#include "src/graphics/display/lib/api-types/cpp/event-id.h"
 #include "src/graphics/display/lib/api-types/cpp/layer-id.h"
 
 namespace display_coordinator {
 
-class FenceCollection;
 class Layer;
 class LayerTest;
 class Client;
@@ -89,19 +87,20 @@ class Layer : public IdMappable<std::unique_ptr<Layer>, display::LayerId> {
   // retires all images as they are invalidated with layer properties change.
   bool ResolveDraftLayerProperties();
 
-  // This sets up the fence and config stamp for pending images on this layer.
+  // Moves any draft image and its already-resolved wait fence into
+  // `waiting_images_` and updates the latest waiting image's client config
+  // stamp.
   //
-  // - If the layer image has a fence to wait before presentation, this prepares
-  //   the new fence and start async waiting for the fence.
+  // - If the draft image has a wait fence, pushing it into `waiting_images_`
+  //   starts async waiting on the fence.
   // - The layer's latest pending (waiting) image will be associated with the
-  //   client configuration |stamp|, as it reflects the latest configuration
+  //   client configuration `stamp`, as it reflects the latest configuration
   //   state; this will overwrite all the previous stamp states for this image.
   //   The stamp will be used later when display core integrates stamps of all
   //   layers to determine the current frame state.
   //
   // Returns false if there were any errors.
-  bool ResolveDraftImage(FenceCollection* fence,
-                         display::ConfigStamp stamp = display::kInvalidConfigStamp);
+  bool ResolveDraftImage(display::ConfigStamp stamp);
 
   // Set the committed layer configuration to the draft layer configuration.
   void CommitChanges();
@@ -142,7 +141,10 @@ class Layer : public IdMappable<std::unique_ptr<Layer>, display::LayerId> {
                           display::Rectangle image_source, display::Rectangle display_destination);
   void SetPrimaryAlpha(display::AlphaMode alpha_mode, float alpha_coefficient);
   void SetColorConfig(display::Color color, display::Rectangle display_destination);
-  void SetImage(fbl::RefPtr<Image> image_id, display::EventId wait_event_id);
+
+  // `image` must not be null. `wait_fence` may be null, in which case the image
+  // is immediately ready.
+  void SetImage(fbl::RefPtr<Image> image, fbl::RefPtr<Fence> wait_fence);
 
   // Called on all waiting images when any fence is signaled.
   //
@@ -179,8 +181,9 @@ class Layer : public IdMappable<std::unique_ptr<Layer>, display::LayerId> {
   // True if `draft_layer_` is different from `committed_layer_`.
   bool draft_layer_config_differs_from_committed_;
 
-  // The event passed to SetLayerImage which hasn't been applied yet.
-  display::EventId draft_image_wait_event_id_ = display::kInvalidEventId;
+  // The wait fence passed to `SetLayerImage()`/`SetLayerImage2()` which hasn't been
+  // applied yet.
+  fbl::RefPtr<Fence> draft_image_wait_fence_;
 
   // The image given to SetLayerImage which hasn't been applied yet.
   fbl::RefPtr<Image> draft_image_;

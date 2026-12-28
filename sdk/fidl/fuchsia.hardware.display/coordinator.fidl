@@ -86,7 +86,7 @@ open protocol CoordinatorListener {
     /// `latched_config_stamp` are retired on `display_id`. That display will not
     /// access their images again, except for images that the latched
     /// configuration or a later committed configuration uses. An image may still
-    /// be in use on other displays; see [`Coordinator.SetLayerImage2`].
+    /// be in use on other displays; see [`Coordinator.SetLayerImage`].
     ///
     /// Always delivered regardless of whether VSync delivery is enabled. Sent
     /// to the client whose configuration was latched. Not flow-controlled: the
@@ -130,7 +130,8 @@ open protocol CoordinatorListener {
     });
 };
 
-/// Constrains the use of `Coordinator.SetLayerImage2`; see documentation there.
+/// Constrains the use of [`Coordinator.SetLayerImage`]; see documentation
+/// there.
 const MAX_WAITING_IMAGES_PER_LAYER uint32 = 10;
 
 /// The maximum number of outstanding
@@ -149,11 +150,11 @@ const MAX_OUTSTANDING_IMAGE_IMPORTS uint32 = 32;
 /// the layer contents. The layout includes all parts of a configuration other
 /// than the image handles. The submitted configuration is composed of the most
 /// recently committed layout and a ready image from each layer - see
-/// SetLayerImage2 for details on how the ready image is defined. Note the
-/// requirement that each layer has a ready image. Whenever a new submitted
-/// configuration is available, it is immediately given to the hardware. This
-/// allows the layout and each layer's contents to advance independently when
-/// possible.
+/// [`Coordinator.SetLayerImage`] for details on how the ready image is defined.
+/// Note the requirement that each layer has a ready image. Whenever a new
+/// submitted configuration is available, it is immediately given to the
+/// hardware. This allows the layout and each layer's contents to advance
+/// independently when possible.
 ///
 /// Performing illegal actions on the interface will result in the interface
 /// being closed.  The channel closure epitaph will return one of 4 values:
@@ -286,9 +287,9 @@ closed protocol Coordinator {
 
     /// Releases the event imported with the given id.
     ///
-    /// The Coordinator still waits on the event for already-committed images,
-    /// but not for images committed after this call. It is an error to reuse an
-    /// ID while the submitted config has references to it.
+    /// The Coordinator still waits on the event for images set with it before
+    /// this call, even if they are committed after it. It is an error to reuse
+    /// an ID while the submitted config has references to it.
     strict ReleaseEvent(struct {
         id EventId;
     });
@@ -425,7 +426,7 @@ closed protocol Coordinator {
     /// [`Coordinator.SetLayerPrimaryPosition`] and/or
     /// [`Coordinator.SetLayerPrimaryAlpha`] after each call to this method.
     ///
-    /// See the documentation on [`Coordinator.SetLayerImage2`] for details on
+    /// See the documentation on [`Coordinator.SetLayerImage`] for details on
     /// how this method affects the layer's contents.
     ///
     /// It is illegal to pass an invalid layer id.
@@ -561,6 +562,98 @@ closed protocol Coordinator {
     /// Each primary layer has at most one *draft* image (replaced by later
     /// calls before commit), a queue of *waiting* committed entries (up to
     /// `MAX_WAITING_IMAGES_PER_LAYER`), and at most one *ready* image:
+    /// - A committed entry is *ready* if it has no wait fence, or once its wait
+    ///   fence is signaled. Until it becomes ready or is dropped, it is
+    ///   *waiting*.
+    /// - When a committed entry becomes ready, it becomes the layer's ready
+    ///   image, all older waiting entries on that layer are dropped, and their
+    ///   wait fence handles are closed; newer waiting entries remain queued.
+    /// - While the layer stays on a display, committing without calling
+    ///   `SetLayerImage` again keeps its most recently committed image (ready
+    ///   or waiting) in the new configuration. A waiting entry keeps its queue
+    ///   position and wait fence, and is not counted again toward
+    ///   `MAX_WAITING_IMAGES_PER_LAYER`.
+    /// - Committing a new image when the layer already has
+    ///   `MAX_WAITING_IMAGES_PER_LAYER` waiting entries closes the connection
+    ///   with `ZX_ERR_BAD_STATE`, even if the new image has no wait fence. An
+    ///   entry is guaranteed to no longer be waiting once
+    ///   [`CoordinatorListener.OnConfigLatched`] reports its commit's
+    ///   `ConfigStamp` or a later one for that display.
+    ///
+    /// Submission and timing:
+    ///
+    /// Clients cannot choose when a configuration is latched. Whenever a newer
+    /// image becomes ready, the Coordinator submits a configuration to the
+    /// engine using each primary layer's ready image, provided the client owns
+    /// the displays and every primary layer on that display has a ready image.
+    /// If another configuration is submitted before an earlier one is latched,
+    /// the earlier one may be retired without ever being latched.
+    /// [`CoordinatorListener.OnConfigLatched`] notifies the client when a
+    /// submitted configuration is latched.
+    ///
+    /// Clearing and releasing:
+    ///
+    /// A layer retains its ready image until a newer entry becomes ready,
+    /// except:
+    /// - [`Coordinator.SetLayerPrimaryConfig`] clears both the ready image and
+    ///   all waiting entries on commit, even if `image_metadata` is unchanged.
+    /// - Committing [`Coordinator.SetDisplayLayers`] with a layer that has a
+    ///   waiting entry may also clear its ready image.
+    /// - [`Coordinator.ReleaseImage`] removes the image from drafts, drops any
+    ///   matching waiting entries (leaving the ready image and other waiting
+    ///   entries intact), and clears the ready image if it matches (leaving the
+    ///   layer with no ready image until a waiting or newly committed entry
+    ///   becomes ready).
+    ///
+    /// Sharing and lifetime:
+    ///
+    /// One image may be used by multiple layers simultaneously, including on
+    /// different displays. An image is *in use* while it is in a draft
+    /// configuration, or from when a configuration using it is committed until,
+    /// for every display using it, either:
+    /// - the display is removed, or
+    /// - a later configuration not using the image is *latched* (not merely
+    ///   committed), and no still-later committed configuration uses it.
+    ///
+    /// An image may be released while in use; see [`Coordinator.ReleaseImage`].
+    ///
+    /// Requirements:
+    /// - `layer_id` and `image_id` are required. `layer_id` must identify an
+    ///   existing layer, `image_id` must identify a successfully imported image
+    ///   (not an outstanding or failed [`Coordinator.ImportImage`]), and any
+    ///   `wait_fence` must use a known union member. Omitting a required field
+    ///   or passing an invalid ID or unknown union member closes the connection
+    ///   with `ZX_ERR_INVALID_ARGS`.
+    /// - `layer_id` must identify a primary layer (not a solid color fill or
+    ///   unconfigured layer), and the image's `ImageMetadata` must match the
+    ///   layer's. Either violation closes the connection with
+    ///   `ZX_ERR_BAD_STATE`.
+    /// - A committed configuration must not contain a primary layer with no
+    ///   ready or waiting image (validating one with [`Coordinator.CheckConfig`]
+    ///   is allowed).
+    strict SetLayerImage(resource table {
+        /// Required. Identifies the layer to update.
+        1: layer_id LayerId;
+
+        /// Required. Identifies the imported image to display on the layer.
+        2: image_id ImageId;
+
+        /// Optional. One-shot fence that must be signaled before the image is
+        /// ready. See [`WaitFence`] for one-shot, non-clearing, and
+        /// handle-closure semantics. If absent, the image is immediately ready.
+        3: wait_fence WaitFence;
+    });
+
+    /// Sets the image for a primary layer's draft configuration.
+    ///
+    /// Takes effect on the next [`Coordinator.CommitConfig`] while the layer is
+    /// assigned to a display.
+    ///
+    /// Per-layer image state:
+    ///
+    /// Each primary layer has at most one *draft* image (replaced by later
+    /// calls before commit), a queue of *waiting* committed entries (up to
+    /// `MAX_WAITING_IMAGES_PER_LAYER`), and at most one *ready* image:
     /// - A committed entry is *ready* if it has no wait event, or once its wait
     ///   event is signaled. Until it becomes ready or is dropped, it is
     ///   *waiting*.
@@ -629,14 +722,16 @@ closed protocol Coordinator {
     ///   is allowed).
     /// - Do not reuse a `wait_event_id` that another unpresented layer is still
     ///   waiting on.
+    // TODO(https://fxbug.dev/596990262): Deprecated in favor of `SetLayerImage`.
+    // Remove once all clients have migrated.
     strict SetLayerImage2(struct {
         layer_id LayerId;
         image_id ImageId;
 
-        /// ID of an event imported via [`Coordinator.ImportEvent`]. Resolved at
-        /// commit time: if it names a currently imported event, the Coordinator
-        /// waits for `ZX_EVENT_SIGNALED` and clears it when the wait completes;
-        /// otherwise, the image has no wait event.
+        /// ID of an event imported via [`Coordinator.ImportEvent`]. Resolved when
+        /// this is called: if it names a currently imported event, the
+        /// Coordinator waits for `ZX_EVENT_SIGNALED` and clears it when the
+        /// wait completes; otherwise, the image has no wait event.
         wait_event_id EventId;
     });
 
@@ -647,6 +742,7 @@ closed protocol Coordinator {
     ///
     /// Most SetX operations require verifying the draft configuration. The
     /// following operations do not require revalidation.
+    /// * SetLayerImage()
     /// * SetLayerImage2()
     ///
     strict CheckConfig() -> (struct {
@@ -678,7 +774,7 @@ closed protocol Coordinator {
     ///
     /// If a layer's image is not set again while it remains on a display, it
     /// keeps its most recently committed image (even if still waiting). See
-    /// [`Coordinator.SetLayerImage2`], including for the waiting-image limit.
+    /// [`Coordinator.SetLayerImage`], including for the waiting-image limit.
     strict CommitConfig(resource table {
         /// Required. Must be valid and strictly monotonically-increasing.
         1: stamp ConfigStamp;

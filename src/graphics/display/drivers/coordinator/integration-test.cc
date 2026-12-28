@@ -17,13 +17,20 @@
 #include <lib/inspect/cpp/hierarchy.h>
 #include <lib/inspect/cpp/reader.h>
 #include <lib/sysmem-version/sysmem-version.h>
+#include <lib/zx/channel.h>
 #include <lib/zx/clock.h>
+#include <lib/zx/counter.h>
+#include <lib/zx/event.h>
+#include <lib/zx/object.h>
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
 #include <lib/zx/vmo.h>
 #include <zircon/assert.h>
 #include <zircon/compiler.h>
 #include <zircon/errors.h>
+#include <zircon/fidl.h>
+#include <zircon/rights.h>
+#include <zircon/syscalls/object.h>
 #include <zircon/types.h>
 
 #include <array>
@@ -341,8 +348,11 @@ class TestFidlClient {
       const display::Rectangle& image_source, const display::Rectangle& display_destination);
   zx::result<> SetLayerPrimaryAlpha(display::LayerId layer_id, display::AlphaMode alpha_mode,
                                     float alpha_coefficient);
-  zx::result<> SetLayerImage(display::LayerId layer_id, display::ImageId image_id,
-                             display::EventId event_id);
+  zx::result<> SetLayerImage2(display::LayerId layer_id, display::ImageId image_id,
+                              display::EventId event_id);
+  zx::result<> SetLayerImage(std::optional<display::LayerId> layer_id,
+                             std::optional<display::ImageId> image_id,
+                             std::optional<fuchsia_hardware_display::wire::WaitFence> wait_fence);
   zx::result<> SetLayerColor(display::LayerId layer_id, const display::Color& fallback_color);
   zx::result<display::ConfigCheckResult> CheckConfig();
   zx::result<> CommitConfig(display::ConfigStamp config_stamp);
@@ -351,6 +361,7 @@ class TestFidlClient {
   zx::result<> SetDisplayPowerMode(display::DisplayId display_id, display::PowerMode power_mode);
   zx::result<> SetVsyncEnabled(display::DisplayId display_id, bool enabled);
   zx::result<display::ConfigStamp> GetLastCommittedConfigStamp();
+  zx::result<zx_status_t> WaitForEpitaph();
 
   zx::result<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>>
   SysmemAllocateSharedCollection();
@@ -623,8 +634,8 @@ zx::result<> TestFidlClient::SetLayerPrimaryAlpha(display::LayerId layer_id,
   return zx::ok();
 }
 
-zx::result<> TestFidlClient::SetLayerImage(display::LayerId layer_id, display::ImageId image_id,
-                                           display::EventId event_id) {
+zx::result<> TestFidlClient::SetLayerImage2(display::LayerId layer_id, display::ImageId image_id,
+                                            display::EventId event_id) {
   ZX_ASSERT(coordinator_fidl_client_.is_valid());
 
   const fuchsia_hardware_display::wire::LayerId fidl_layer_id = layer_id.ToFidl();
@@ -635,6 +646,33 @@ zx::result<> TestFidlClient::SetLayerImage(display::LayerId layer_id, display::I
       coordinator_fidl_client_->SetLayerImage2(fidl_layer_id, fidl_image_id, fidl_event_id);
   if (!fidl_transport_status.ok()) {
     fdf::error("FIDL error calling SetLayerImage2: {}", fidl_transport_status.error());
+    return zx::error(fidl_transport_status.status());
+  }
+  return zx::ok();
+}
+
+zx::result<> TestFidlClient::SetLayerImage(
+    std::optional<display::LayerId> layer_id, std::optional<display::ImageId> image_id,
+    std::optional<fuchsia_hardware_display::wire::WaitFence> wait_fence) {
+  ZX_ASSERT(coordinator_fidl_client_.is_valid());
+
+  fidl::Arena arena;
+  auto builder =
+      fidl::WireRequest<fuchsia_hardware_display::Coordinator::SetLayerImage>::Builder(arena);
+  if (layer_id.has_value()) {
+    builder.layer_id(layer_id->ToFidl());
+  }
+  if (image_id.has_value()) {
+    builder.image_id(image_id->ToFidl());
+  }
+  if (wait_fence.has_value()) {
+    builder.wait_fence(std::move(*wait_fence));
+  }
+
+  fidl::OneWayStatus fidl_transport_status =
+      coordinator_fidl_client_->SetLayerImage(builder.Build());
+  if (!fidl_transport_status.ok()) {
+    fdf::error("FIDL error calling SetLayerImage: {}", fidl_transport_status.error());
     return zx::error(fidl_transport_status.status());
   }
   return zx::ok();
@@ -873,10 +911,10 @@ zx::result<> TestFidlClient::ApplyLayers(display::ConfigStamp config_stamp,
       continue;
     }
 
-    zx::result<> set_layer_image_result = SetLayerImage(
+    zx::result<> set_layer_image_result = SetLayerImage2(
         layer_config.layer_id, layer_config.image_id, layer_config.image_ready_wait_event_id);
     if (set_layer_image_result.is_error()) {
-      // SetLayerImage() has already logged the error.
+      // SetLayerImage2() has already logged the error.
       return set_layer_image_result;
     }
   }
@@ -924,6 +962,38 @@ zx::result<display::ConfigStamp> TestFidlClient::GetLastCommittedConfigStamp() {
   fuchsia_hardware_display::wire::CoordinatorGetLatestCommittedConfigStampResponse&
       fidl_domain_result = fidl_transport_result.value();
   return zx::ok(display::ConfigStamp(fidl_domain_result.stamp));
+}
+
+zx::result<zx_status_t> TestFidlClient::WaitForEpitaph() {
+  ZX_ASSERT(coordinator_fidl_client_.is_valid());
+
+  // `Coordinator` defines no server-to-client events, so the only incoming
+  // message after a one-way error is the channel closure epitaph.
+  const zx::channel& channel = coordinator_fidl_client_.client_end().channel();
+  zx_signals_t observed = 0;
+  zx_status_t wait_status = channel.wait_one(ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED,
+                                             zx::time::infinite(), &observed);
+  if (wait_status != ZX_OK) {
+    return zx::error(wait_status);
+  }
+  if ((observed & ZX_CHANNEL_READABLE) == 0) {
+    return zx::error(ZX_ERR_PEER_CLOSED);
+  }
+
+  fidl_epitaph_t epitaph{};
+  uint32_t actual_bytes = 0;
+  uint32_t actual_handles = 0;
+  zx_status_t read_status =
+      channel.read(/*flags=*/0, &epitaph, /*handles=*/nullptr, sizeof(epitaph), /*num_handles=*/0,
+                   &actual_bytes, &actual_handles);
+  if (read_status != ZX_OK) {
+    return zx::error(read_status);
+  }
+  if (actual_bytes != sizeof(fidl_epitaph_t) || actual_handles != 0 ||
+      epitaph.hdr.ordinal != kFidlOrdinalEpitaph) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  return zx::ok(epitaph.error);
 }
 
 std::vector<TestFidlClient::LayerConfig> TestFidlClient::CreateFullscreenLayerConfig() {
@@ -1219,6 +1289,20 @@ zx::result<display::ImageId> TestFidlClient::ImportImageWithSysmem(
   return zx::ok(image_id);
 }
 
+uint32_t GetHandleCount(const zx::object_base& handle) {
+  zx_info_handle_count_t info{};
+  ZX_ASSERT(handle.get_info(ZX_INFO_HANDLE_COUNT, &info, sizeof(info), nullptr, nullptr) == ZX_OK);
+  return info.handle_count;
+}
+
+void ExpectEpitaph(TestFidlClient& client, zx_status_t expected_epitaph) {
+  zx::result<zx_status_t> epitaph_result = client.WaitForEpitaph();
+  EXPECT_OK(epitaph_result);
+  if (epitaph_result.is_ok()) {
+    EXPECT_EQ(expected_epitaph, epitaph_result.value());
+  }
+}
+
 class IntegrationTest : public TestBase {
  public:
   void TriggerDisplayEngineVsync() { FakeDisplayEngine().TriggerVsync(); }
@@ -1279,6 +1363,62 @@ class IntegrationTest : public TestBase {
     WaitUntil([&]() { return coordinator_client->state().HasConnectedDisplay(); });
 
     return coordinator_client;
+  }
+
+  std::unique_ptr<TestFidlClient> OpenPrimaryClient() {
+    std::unique_ptr<TestFidlClient> client = OpenCoordinatorTestFidlClient(
+        &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+    WaitUntil([&] { return client->state().has_display_ownership(); });
+    return client;
+  }
+
+  struct SingleLayerTwoImages {
+    std::unique_ptr<TestFidlClient> client;
+    display::LayerId layer_id;
+    display::ImageId image1_id;
+    display::ImageId image2_id;
+  };
+
+  SingleLayerTwoImages CreatePrimaryClientWithSingleLayerAndTwoImages() {
+    std::unique_ptr<TestFidlClient> client = OpenPrimaryClient();
+
+    zx::result<display::LayerId> create_layer_result = client->CreateFullscreenImageLayer();
+    ZX_ASSERT_MSG(create_layer_result.is_ok(), "Failed to create layer: %s",
+                  create_layer_result.status_string());
+    zx::result<display::ImageId> create_image1_result = client->CreateFullscreenImage();
+    ZX_ASSERT_MSG(create_image1_result.is_ok(), "Failed to create image 1: %s",
+                  create_image1_result.status_string());
+    zx::result<display::ImageId> create_image2_result = client->CreateFullscreenImage();
+    ZX_ASSERT_MSG(create_image2_result.is_ok(), "Failed to create image 2: %s",
+                  create_image2_result.status_string());
+
+    const display::LayerId layer_id = create_layer_result.value();
+    zx::result<> set_layers_result =
+        client->SetDisplayLayers(client->state().display_id(), {{.layer_id = layer_id}});
+    ZX_ASSERT_MSG(set_layers_result.is_ok(), "Failed to set display layers: %s",
+                  set_layers_result.status_string());
+
+    return {
+        .client = std::move(client),
+        .layer_id = layer_id,
+        .image1_id = create_image1_result.value(),
+        .image2_id = create_image2_result.value(),
+    };
+  }
+
+  void PresentBaselineImage(const SingleLayerTwoImages& setup, display::ConfigStamp stamp) {
+    ASSERT_OK(
+        setup.client->SetLayerImage(setup.layer_id, setup.image1_id, /*wait_fence=*/std::nullopt));
+    zx::result<display::ConfigCheckResult> check_result = setup.client->CheckConfig();
+    ASSERT_OK(check_result);
+    ASSERT_EQ(display::ConfigCheckResult::kOk, check_result.value());
+    ASSERT_OK(setup.client->CommitConfig(stamp));
+    WaitUntil(
+        [&] { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+
+    TriggerDisplayEngineVsync();
+    WaitUntil([&] { return setup.client->state().config_latched_count() >= 1; });
+    EXPECT_EQ(stamp, setup.client->state().last_latched_config_stamp());
   }
 
   // |TestBase|
@@ -1891,7 +2031,7 @@ TEST_F(IntegrationTest, ReleaseImageAfterImportErrorReplyIsIgnored) {
   EXPECT_OK(client->GetLastCommittedConfigStamp());
 }
 
-TEST_F(IntegrationTest, SetLayerImageWithUnknownImageIdClosesConnection) {
+TEST_F(IntegrationTest, SetLayerImage2WithUnknownImageIdClosesConnection) {
   std::unique_ptr<TestFidlClient> client = OpenCoordinatorTestFidlClient(
       &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
 
@@ -1901,11 +2041,9 @@ TEST_F(IntegrationTest, SetLayerImageWithUnknownImageIdClosesConnection) {
   ASSERT_OK(client->SetLayerPrimaryConfig(layer_id, client->state().FullscreenImageMetadata()));
 
   constexpr display::ImageId kUnknownImageId(42);
-  ASSERT_OK(client->SetLayerImage(layer_id, kUnknownImageId, display::kInvalidEventId));
+  ASSERT_OK(client->SetLayerImage2(layer_id, kUnknownImageId, display::kInvalidEventId));
 
-  // The synchronous client does not expose the epitaph, which is
-  // ZX_ERR_INVALID_ARGS. A closed connection fails this two-way call.
-  EXPECT_STATUS(zx::error(ZX_ERR_PEER_CLOSED), client->GetLastCommittedConfigStamp());
+  ExpectEpitaph(*client, ZX_ERR_INVALID_ARGS);
 }
 
 TEST_F(IntegrationTest, ClampRgb) {
@@ -3513,6 +3651,405 @@ TEST_F(MigratedEngineIntegrationTest, MigratedEngineNonAdvancingLatchIgnored) {
 
   EXPECT_EQ(2u, primary_client->state().config_latched_count());
   EXPECT_EQ(kStamp2, primary_client->state().last_latched_config_stamp());
+}
+
+TEST_F(IntegrationTest, SetLayerImageWithoutFencePresentsImmediately) {
+  std::unique_ptr<TestFidlClient> primary_client = OpenPrimaryClient();
+
+  zx::result<display::LayerId> create_layer_result = primary_client->CreateFullscreenImageLayer();
+  zx::result<display::ImageId> create_image_result = primary_client->CreateFullscreenImage();
+  ASSERT_OK(create_layer_result);
+  ASSERT_OK(create_image_result);
+  const display::LayerId layer_id = create_layer_result.value();
+  const display::ImageId image_id = create_image_result.value();
+
+  ASSERT_OK(primary_client->SetDisplayLayers(primary_client->state().display_id(),
+                                             {{.layer_id = layer_id}}));
+  ASSERT_OK(primary_client->SetLayerImage(layer_id, image_id, /*wait_fence=*/std::nullopt));
+  zx::result<display::ConfigCheckResult> check_result = primary_client->CheckConfig();
+  ASSERT_OK(check_result);
+  ASSERT_EQ(display::ConfigCheckResult::kOk, check_result.value());
+
+  static constexpr display::ConfigStamp kStamp(1);
+  ASSERT_OK(primary_client->CommitConfig(kStamp));
+  WaitUntil(
+      [&] { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+
+  TriggerDisplayEngineVsync();
+  WaitUntil([&] { return primary_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kStamp, primary_client->state().last_latched_config_stamp());
+}
+
+TEST_F(IntegrationTest, SetLayerImageWithEventFenceWaitsAndPreservesSignal) {
+  SingleLayerTwoImages setup = CreatePrimaryClientWithSingleLayerAndTwoImages();
+
+  // Present `image1_id` immediately to establish a baseline displayed config.
+  static constexpr display::ConfigStamp kStamp1(1);
+  ASSERT_NO_FATAL_FAILURE(PresentBaselineImage(setup, kStamp1));
+
+  // Present `image2_id` with an unsignaled wait-only event fence.
+  zx::event event;
+  ASSERT_OK(zx::event::create(/*options=*/0, &event));
+  zx::event wait_only_event;
+  ASSERT_OK(event.duplicate(ZX_RIGHT_WAIT | ZX_RIGHT_TRANSFER, &wait_only_event));
+
+  static constexpr display::ConfigStamp kStamp2(2);
+  ASSERT_OK(setup.client->SetLayerImage(
+      setup.layer_id, setup.image2_id,
+      fuchsia_hardware_display::wire::WaitFence::WithEvent(std::move(wait_only_event))));
+  ASSERT_OK(setup.client->CommitConfig(kStamp2));
+  zx::result<display::ConfigStamp> last_committed_stamp_result =
+      setup.client->GetLastCommittedConfigStamp();
+  ASSERT_OK(last_committed_stamp_result);
+  ASSERT_EQ(kStamp2, last_committed_stamp_result.value());
+
+  // `image2_id` is waiting on the fence, so `kStamp1` stays latched.
+  TriggerDisplayEngineVsync();
+  WaitUntil([&] { return setup.client->state().config_latched_count() >= 2; });
+  EXPECT_EQ(kStamp1, setup.client->state().last_latched_config_stamp());
+  const display::DriverConfigStamp driver_stamp_before_signal = DisplayEngineSubmittedConfigStamp();
+
+  // Signal the event; coordinator must submit `kStamp2`, preserve
+  // `ZX_EVENT_SIGNALED`, and close its handle.
+  ASSERT_OK(event.signal(/*clear_mask=*/0, /*set_mask=*/ZX_EVENT_SIGNALED));
+  WaitUntil([&] { return DisplayEngineSubmittedConfigStamp() > driver_stamp_before_signal; });
+
+  TriggerDisplayEngineVsync();
+  WaitUntil([&] { return setup.client->state().config_latched_count() >= 3; });
+  EXPECT_EQ(kStamp2, setup.client->state().last_latched_config_stamp());
+
+  zx_signals_t observed = 0;
+  EXPECT_OK(event.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), &observed));
+  EXPECT_NE(observed & ZX_EVENT_SIGNALED, 0u);
+
+  WaitUntil([&] { return GetHandleCount(event) == 1u; });
+}
+
+TEST_F(IntegrationTest, SetLayerImageWithCounterFenceWaitsAndPreservesValueAndSignal) {
+  SingleLayerTwoImages setup = CreatePrimaryClientWithSingleLayerAndTwoImages();
+
+  static constexpr display::ConfigStamp kStamp1(1);
+  ASSERT_NO_FATAL_FAILURE(PresentBaselineImage(setup, kStamp1));
+
+  zx::counter counter;
+  ASSERT_OK(zx::counter::create(/*options=*/0, &counter));
+  // Writing a positive value before `SetLayerImage()` sets
+  // `ZX_COUNTER_POSITIVE` (not `ZX_COUNTER_SIGNALED`), so it is already
+  // asserted during `Fence::CreateOneShot()`'s `wait_one()` and
+  // `CommitConfig()`'s `Wait()`, strictly ordered before
+  // `GetLastCommittedConfigStamp()` on the same channel.
+  static constexpr int64_t kTimestamp = 987654321;
+  ASSERT_OK(counter.write(kTimestamp));
+  zx::counter wait_only_counter;
+  ASSERT_OK(counter.duplicate(ZX_RIGHT_WAIT | ZX_RIGHT_TRANSFER, &wait_only_counter));
+
+  static constexpr display::ConfigStamp kStamp2(2);
+  ASSERT_OK(setup.client->SetLayerImage(
+      setup.layer_id, setup.image2_id,
+      fuchsia_hardware_display::wire::WaitFence::WithCounter(std::move(wait_only_counter))));
+  ASSERT_OK(setup.client->CommitConfig(kStamp2));
+  zx::result<display::ConfigStamp> last_committed_stamp_result =
+      setup.client->GetLastCommittedConfigStamp();
+  ASSERT_OK(last_committed_stamp_result);
+  ASSERT_EQ(kStamp2, last_committed_stamp_result.value());
+
+  // `CommitConfig()` re-submits `kStamp1` while `image2_id` waits on
+  // `ZX_COUNTER_SIGNALED`, advancing the driver config stamp without activating
+  // `kStamp2`. Checking the retained handle and latched stamp here
+  // deterministically catches a regression to `ZX_COUNTER_POSITIVE`.
+  EXPECT_EQ(GetHandleCount(counter), 2u);
+
+  TriggerDisplayEngineVsync();
+  WaitUntil([&] { return setup.client->state().config_latched_count() >= 2; });
+  EXPECT_EQ(kStamp1, setup.client->state().last_latched_config_stamp());
+  const display::DriverConfigStamp driver_stamp_before_signal = DisplayEngineSubmittedConfigStamp();
+
+  // Signaling `ZX_COUNTER_SIGNALED` unblocks `kStamp2` without clearing the signal
+  // or modifying the counter value.
+  ASSERT_OK(counter.signal(/*clear_mask=*/0, /*set_mask=*/ZX_COUNTER_SIGNALED));
+  WaitUntil([&] { return DisplayEngineSubmittedConfigStamp() > driver_stamp_before_signal; });
+
+  TriggerDisplayEngineVsync();
+  WaitUntil([&] { return setup.client->state().config_latched_count() >= 3; });
+  EXPECT_EQ(kStamp2, setup.client->state().last_latched_config_stamp());
+
+  zx_signals_t observed = 0;
+  EXPECT_OK(counter.wait_one(ZX_COUNTER_SIGNALED, zx::time::infinite_past(), &observed));
+  EXPECT_NE(observed & ZX_COUNTER_SIGNALED, 0u);
+  int64_t read_value = 0;
+  ASSERT_OK(counter.read(&read_value));
+  EXPECT_EQ(read_value, kTimestamp);
+
+  WaitUntil([&] { return GetHandleCount(counter) == 1u; });
+}
+
+TEST_F(IntegrationTest, SetLayerImageWithAlreadySignaledFencesPresentImmediately) {
+  SingleLayerTwoImages setup = CreatePrimaryClientWithSingleLayerAndTwoImages();
+
+  // Already-signaled event fence.
+  zx::event event;
+  ASSERT_OK(zx::event::create(/*options=*/0, &event));
+  ASSERT_OK(event.signal(/*clear_mask=*/0, /*set_mask=*/ZX_EVENT_SIGNALED));
+  zx::event wait_only_event;
+  ASSERT_OK(event.duplicate(ZX_RIGHT_WAIT | ZX_RIGHT_TRANSFER, &wait_only_event));
+
+  static constexpr display::ConfigStamp kStamp1(1);
+  ASSERT_OK(setup.client->SetLayerImage(
+      setup.layer_id, setup.image1_id,
+      fuchsia_hardware_display::wire::WaitFence::WithEvent(std::move(wait_only_event))));
+  zx::result<display::ConfigCheckResult> check_result = setup.client->CheckConfig();
+  ASSERT_OK(check_result);
+  ASSERT_EQ(display::ConfigCheckResult::kOk, check_result.value());
+  // `CheckConfig()` flushed the one-way `SetLayerImage()` call; verify the
+  // already-signaled handle was closed before `CommitConfig()`.
+  EXPECT_EQ(GetHandleCount(event), 1u);
+  ASSERT_OK(setup.client->CommitConfig(kStamp1));
+  WaitUntil(
+      [&] { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+  const display::DriverConfigStamp driver_stamp1 = DisplayEngineSubmittedConfigStamp();
+
+  TriggerDisplayEngineVsync();
+  WaitUntil([&] { return setup.client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kStamp1, setup.client->state().last_latched_config_stamp());
+
+  // Already-signaled counter fence.
+  zx::counter counter;
+  ASSERT_OK(zx::counter::create(/*options=*/0, &counter));
+  ASSERT_OK(counter.signal(/*clear_mask=*/0, /*set_mask=*/ZX_COUNTER_SIGNALED));
+  zx::counter wait_only_counter;
+  ASSERT_OK(counter.duplicate(ZX_RIGHT_WAIT | ZX_RIGHT_TRANSFER, &wait_only_counter));
+
+  static constexpr display::ConfigStamp kStamp2(2);
+  ASSERT_OK(setup.client->SetLayerImage(
+      setup.layer_id, setup.image2_id,
+      fuchsia_hardware_display::wire::WaitFence::WithCounter(std::move(wait_only_counter))));
+  // Flush the one-way `SetLayerImage()` call so we verify the already-signaled
+  // handle was closed before `CommitConfig()`.
+  ASSERT_OK(setup.client->GetLastCommittedConfigStamp());
+  EXPECT_EQ(GetHandleCount(counter), 1u);
+  ASSERT_OK(setup.client->CommitConfig(kStamp2));
+  WaitUntil([&] { return DisplayEngineSubmittedConfigStamp() > driver_stamp1; });
+
+  TriggerDisplayEngineVsync();
+  WaitUntil([&] { return setup.client->state().config_latched_count() >= 2; });
+  EXPECT_EQ(kStamp2, setup.client->state().last_latched_config_stamp());
+}
+
+TEST_F(IntegrationTest, SetLayerImageSupersededWaitingFenceClosesHandle) {
+  SingleLayerTwoImages setup = CreatePrimaryClientWithSingleLayerAndTwoImages();
+
+  zx::event image1_event;
+  ASSERT_OK(zx::event::create(/*options=*/0, &image1_event));
+  zx::event wait_only_event;
+  ASSERT_OK(image1_event.duplicate(ZX_RIGHT_WAIT | ZX_RIGHT_TRANSFER, &wait_only_event));
+
+  static constexpr display::ConfigStamp kStamp1(1);
+  ASSERT_OK(setup.client->SetLayerImage(
+      setup.layer_id, setup.image1_id,
+      fuchsia_hardware_display::wire::WaitFence::WithEvent(std::move(wait_only_event))));
+  zx::result<display::ConfigCheckResult> check_result = setup.client->CheckConfig();
+  ASSERT_OK(check_result);
+  ASSERT_EQ(display::ConfigCheckResult::kOk, check_result.value());
+  ASSERT_OK(setup.client->CommitConfig(kStamp1));
+
+  // Supersede `image1_id` with an immediately ready `image2_id`.
+  static constexpr display::ConfigStamp kStamp2(2);
+  ASSERT_OK(
+      setup.client->SetLayerImage(setup.layer_id, setup.image2_id, /*wait_fence=*/std::nullopt));
+  ASSERT_OK(setup.client->CommitConfig(kStamp2));
+
+  WaitUntil(
+      [&] { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+  WaitUntil([&] { return GetHandleCount(image1_event) == 1u; });
+
+  // Signaling the dropped fence after handle closure must not trigger a
+  // callback or crash.
+  ASSERT_OK(image1_event.signal(/*clear_mask=*/0, /*set_mask=*/ZX_EVENT_SIGNALED));
+  TriggerDisplayEngineVsync();
+  WaitUntil([&] { return setup.client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kStamp2, setup.client->state().last_latched_config_stamp());
+}
+
+TEST_F(IntegrationTest, SetLayerImageOutOfOrderWaitingFenceSupersedesOlderFence) {
+  SingleLayerTwoImages setup = CreatePrimaryClientWithSingleLayerAndTwoImages();
+
+  zx::event image1_event;
+  ASSERT_OK(zx::event::create(/*options=*/0, &image1_event));
+  zx::event wait_only_event1;
+  ASSERT_OK(image1_event.duplicate(ZX_RIGHT_WAIT | ZX_RIGHT_TRANSFER, &wait_only_event1));
+
+  zx::event image2_event;
+  ASSERT_OK(zx::event::create(/*options=*/0, &image2_event));
+  zx::event wait_only_event2;
+  ASSERT_OK(image2_event.duplicate(ZX_RIGHT_WAIT | ZX_RIGHT_TRANSFER, &wait_only_event2));
+
+  static constexpr display::ConfigStamp kStamp1(1);
+  ASSERT_OK(setup.client->SetLayerImage(
+      setup.layer_id, setup.image1_id,
+      fuchsia_hardware_display::wire::WaitFence::WithEvent(std::move(wait_only_event1))));
+  zx::result<display::ConfigCheckResult> check_result = setup.client->CheckConfig();
+  ASSERT_OK(check_result);
+  ASSERT_EQ(display::ConfigCheckResult::kOk, check_result.value());
+  ASSERT_OK(setup.client->CommitConfig(kStamp1));
+
+  static constexpr display::ConfigStamp kStamp2(2);
+  ASSERT_OK(setup.client->SetLayerImage(
+      setup.layer_id, setup.image2_id,
+      fuchsia_hardware_display::wire::WaitFence::WithEvent(std::move(wait_only_event2))));
+  ASSERT_OK(setup.client->CommitConfig(kStamp2));
+
+  zx::result<display::ConfigStamp> last_committed_stamp_result =
+      setup.client->GetLastCommittedConfigStamp();
+  ASSERT_OK(last_committed_stamp_result);
+  ASSERT_EQ(kStamp2, last_committed_stamp_result.value());
+  EXPECT_EQ(display::kInvalidDriverConfigStamp, DisplayEngineSubmittedConfigStamp());
+
+  EXPECT_EQ(GetHandleCount(image1_event), 2u);
+  EXPECT_EQ(GetHandleCount(image2_event), 2u);
+
+  // Signaling the newer fence first must submit `kStamp2` and close both wait
+  // fence handles, dropping the older waiting image.
+  ASSERT_OK(image2_event.signal(/*clear_mask=*/0, /*set_mask=*/ZX_EVENT_SIGNALED));
+  WaitUntil(
+      [&] { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+  WaitUntil([&] { return GetHandleCount(image1_event) == 1u; });
+  WaitUntil([&] { return GetHandleCount(image2_event) == 1u; });
+
+  // Signaling the dropped older fence after handle closure must not trigger a
+  // callback or crash.
+  ASSERT_OK(image1_event.signal(/*clear_mask=*/0, /*set_mask=*/ZX_EVENT_SIGNALED));
+  TriggerDisplayEngineVsync();
+  WaitUntil([&] { return setup.client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(kStamp2, setup.client->state().last_latched_config_stamp());
+}
+
+TEST_F(IntegrationTest, SetLayerImageMissingRequiredFieldsDisconnects) {
+  // Missing `layer_id`.
+  {
+    std::unique_ptr<TestFidlClient> client = OpenPrimaryClient();
+    zx::result<display::ImageId> create_image_result = client->CreateFullscreenImage();
+    ASSERT_OK(create_image_result);
+
+    ASSERT_OK(client->SetLayerImage(/*layer_id=*/std::nullopt, create_image_result.value(),
+                                    /*wait_fence=*/std::nullopt));
+    ExpectEpitaph(*client, ZX_ERR_INVALID_ARGS);
+  }
+
+  // Missing `image_id`.
+  {
+    std::unique_ptr<TestFidlClient> client = OpenPrimaryClient();
+    zx::result<display::LayerId> create_layer_result = client->CreateFullscreenImageLayer();
+    ASSERT_OK(create_layer_result);
+
+    ASSERT_OK(client->SetLayerImage(create_layer_result.value(), /*image_id=*/std::nullopt,
+                                    /*wait_fence=*/std::nullopt));
+    ExpectEpitaph(*client, ZX_ERR_INVALID_ARGS);
+  }
+}
+
+TEST_F(IntegrationTest, SetLayerImageOnNonPrimaryLayerDisconnects) {
+  // Color layer with a fullscreen image.
+  {
+    std::unique_ptr<TestFidlClient> client = OpenPrimaryClient();
+
+    zx::result<display::LayerId> create_layer_result =
+        client->CreateFullscreenColorLayer(kFuchsiaBgra);
+    zx::result<display::ImageId> create_image_result = client->CreateFullscreenImage();
+    ASSERT_OK(create_layer_result);
+    ASSERT_OK(create_image_result);
+
+    ASSERT_OK(client->SetLayerImage(create_layer_result.value(), create_image_result.value(),
+                                    /*wait_fence=*/std::nullopt));
+    ExpectEpitaph(*client, ZX_ERR_BAD_STATE);
+  }
+
+  // Color and unconfigured layers store empty 0x0 linear metadata. Testing with
+  // an imported 0x0 linear image guards against relying solely on metadata
+  // comparison instead of an explicit primary-layer check.
+  static constexpr display::ImageMetadata kEmptyLinearMetadata({
+      .width = 0,
+      .height = 0,
+      .tiling_type = display::ImageTilingType::kLinear,
+  });
+
+  // Color layer with a 0x0 linear image.
+  {
+    std::unique_ptr<TestFidlClient> client = OpenPrimaryClient();
+
+    zx::result<display::LayerId> create_layer_result =
+        client->CreateFullscreenColorLayer(kFuchsiaBgra);
+    zx::result<display::ImageId> create_image_result =
+        client->ImportImageWithSysmem(kEmptyLinearMetadata);
+    ASSERT_OK(create_layer_result);
+    ASSERT_OK(create_image_result);
+
+    ASSERT_OK(client->SetLayerImage(create_layer_result.value(), create_image_result.value(),
+                                    /*wait_fence=*/std::nullopt));
+    ExpectEpitaph(*client, ZX_ERR_BAD_STATE);
+  }
+
+  // Newly created unconfigured layer with a 0x0 linear image.
+  {
+    std::unique_ptr<TestFidlClient> client = OpenPrimaryClient();
+
+    zx::result<display::LayerId> create_layer_result = client->CreateLayer();
+    zx::result<display::ImageId> create_image_result =
+        client->ImportImageWithSysmem(kEmptyLinearMetadata);
+    ASSERT_OK(create_layer_result);
+    ASSERT_OK(create_image_result);
+
+    ASSERT_OK(client->SetLayerImage(create_layer_result.value(), create_image_result.value(),
+                                    /*wait_fence=*/std::nullopt));
+    ExpectEpitaph(*client, ZX_ERR_BAD_STATE);
+  }
+}
+
+TEST_F(IntegrationTest, SetLayerImageMetadataMismatchDisconnects) {
+  std::unique_ptr<TestFidlClient> client = OpenPrimaryClient();
+
+  zx::result<display::LayerId> create_layer_result = client->CreateLayer();
+  ASSERT_OK(create_layer_result);
+
+  const display::ImageMetadata fullscreen_metadata = client->state().FullscreenImageMetadata();
+  const display::ImageMetadata half_size_metadata({
+      .width = fullscreen_metadata.width() / 2,
+      .height = fullscreen_metadata.height() / 2,
+      .tiling_type = fullscreen_metadata.tiling_type(),
+  });
+  ASSERT_OK(client->SetLayerPrimaryConfig(create_layer_result.value(), half_size_metadata));
+
+  zx::result<display::ImageId> create_image_result = client->CreateFullscreenImage();
+  ASSERT_OK(create_image_result);
+
+  ASSERT_OK(client->SetLayerImage(create_layer_result.value(), create_image_result.value(),
+                                  /*wait_fence=*/std::nullopt));
+  ExpectEpitaph(*client, ZX_ERR_BAD_STATE);
+}
+
+TEST_F(IntegrationTest, SetLayerImageInvalidIdsDisconnects) {
+  // Unknown `layer_id`.
+  {
+    std::unique_ptr<TestFidlClient> client = OpenPrimaryClient();
+    zx::result<display::ImageId> create_image_result = client->CreateFullscreenImage();
+    ASSERT_OK(create_image_result);
+
+    static constexpr display::LayerId kUnknownLayerId(42);
+    ASSERT_OK(client->SetLayerImage(kUnknownLayerId, create_image_result.value(),
+                                    /*wait_fence=*/std::nullopt));
+    ExpectEpitaph(*client, ZX_ERR_INVALID_ARGS);
+  }
+
+  // Unknown `image_id`.
+  {
+    std::unique_ptr<TestFidlClient> client = OpenPrimaryClient();
+    zx::result<display::LayerId> create_layer_result = client->CreateFullscreenImageLayer();
+    ASSERT_OK(create_layer_result);
+
+    static constexpr display::ImageId kUnknownImageId(42);
+    ASSERT_OK(client->SetLayerImage(create_layer_result.value(), kUnknownImageId,
+                                    /*wait_fence=*/std::nullopt));
+    ExpectEpitaph(*client, ZX_ERR_INVALID_ARGS);
+  }
 }
 
 }  // namespace
