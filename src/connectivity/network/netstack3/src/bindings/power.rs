@@ -25,7 +25,6 @@ pub(crate) use transmit_suspension_handler::{PowerDependencyToken, TransmitSuspe
 #[cfg(test)]
 pub(crate) use element::InternalPowerElement;
 
-use crate::bindings::BindingsCtx;
 use crate::bindings::power::element::InternalLease;
 use crate::bindings::timers::WakeTimerSuspendHandle;
 use crate::bindings::util::ResultExt;
@@ -111,7 +110,7 @@ impl PowerWorker {
     pub(crate) async fn run(
         self,
         suspend_blocker_stream: impl Stream<Item = fpower_system::SuspendBlockerRequestStream>,
-        wake_groups: WakeGroups<BindingsCtx>,
+        wake_groups: WakeGroups,
         wake_timers: WakeTimerSuspendHandle,
     ) {
         let Self { work_stream, suspension_control } = self;
@@ -251,7 +250,7 @@ async fn open_suspension_blocker()
 /// deep indentation.
 struct PowerWorkerInner {
     suspension_control: SuspensionBlockControl,
-    wake_groups: WakeGroups<BindingsCtx>,
+    wake_groups: WakeGroups,
     wake_timers: WakeTimerSuspendHandle,
     state: SuspensionState,
     lessors: HashMap<InternalLessor, Option<InternalLease>>,
@@ -467,12 +466,12 @@ mod tests {
     }
 
     impl FakeDeps {
-        fn new(wake_groups: WakeGroups<BindingsCtx>) -> (Self, PowerWorkerSink, fasync::Task<()>) {
+        fn new(wake_groups: WakeGroups) -> (Self, PowerWorkerSink, fasync::Task<()>) {
             Self::new_with_wake_timers(wake_groups, WakeTimerSuspendHandle::new_closed_for_test())
         }
 
         fn new_with_wake_timers(
-            wake_groups: WakeGroups<BindingsCtx>,
+            wake_groups: WakeGroups,
             wake_timers: WakeTimerSuspendHandle,
         ) -> (Self, PowerWorkerSink, fasync::Task<()>) {
             let (worker, sink) = PowerWorker::new(false);
