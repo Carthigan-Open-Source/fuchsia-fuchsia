@@ -13,12 +13,12 @@ use futures as _;
 use futures_util::stream::Iter;
 use futures_util::{StreamExt, stream};
 use fxfs::errors::FxfsError;
-use fxfs::filesystem::SyncOptions;
+use fxfs::filesystem::{SyncOptions, TruncateGuard};
 use fxfs::log::info;
 use fxfs::object_handle::{ObjectHandle, WriteObjectHandle};
 use fxfs::object_store::directory::{ReplacedChild, replace_child};
-use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
-use fxfs::object_store::{ObjectDescriptor, Timestamp};
+use fxfs::object_store::transaction::{LockKey, Options, Transaction, lock_keys};
+use fxfs::object_store::{Directory, ObjectDescriptor, ObjectStore, Timestamp};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
@@ -68,6 +68,7 @@ impl FuseFs {
                     Options::default(),
                 )
                 .await?;
+            self.ensure_dir_not_deleted(&dir).await?;
 
             let child_dir = dir.create_child_dir(&mut transaction, name.as_bytes()).await?;
             transaction.commit().await?;
@@ -82,6 +83,39 @@ impl FuseFs {
         } else {
             Err(FxfsError::AlreadyExists.into())
         }
+    }
+
+    /// Verifies that `dir` has not been deleted or graveyarded. Must be called while holding the
+    /// directory's transaction lock so concurrent `rmdir`/`rename` cannot graveyard it in between.
+    async fn ensure_dir_not_deleted(&self, dir: &Directory<ObjectStore>) -> FxfsResult<()> {
+        if dir.is_deleted() || self.is_in_graveyard(dir.object_id()).await? {
+            return Err(FxfsError::Deleted.into());
+        }
+        Ok(())
+    }
+
+    /// Commits a `replace_child` transaction and either defers tombstoning (if the replaced object
+    /// still has open handles) or tombstones it immediately.
+    async fn commit_replace_and_tombstone(
+        &self,
+        transaction: Transaction<'_>,
+        replaced_child: ReplacedChild,
+        truncate_guard: Option<&TruncateGuard<'_>>,
+    ) -> FxfsResult<()> {
+        let tombstone_id = transaction
+            .commit_with_callback(|_| match replaced_child {
+                ReplacedChild::Object(object_id) => self.mark_to_be_purged(object_id),
+                _ => None,
+            })
+            .await?;
+
+        if let Some(object_id) = tombstone_id {
+            self.fs
+                .tombstone_object(self.default_store.store_object_id(), object_id, truncate_guard)
+                .await?;
+        }
+
+        Ok(())
     }
 
     /// Remove a file or symlink called `name` under `parent` directory.
@@ -103,24 +137,13 @@ impl FuseFs {
         match object_descriptor {
             ObjectDescriptor::File | ObjectDescriptor::Symlink => {
                 let replaced_child =
-                    replace_child(&mut transaction, None, (&dir, name.as_bytes())).await?;
-                transaction.commit().await?;
-
-                // If the object has no remaining links, immediately tombstones it in the graveyard.
-                if let ReplacedChild::Object(object_id) = replaced_child {
-                    self.fs
-                        .tombstone_object(
-                            dir.store().store_object_id(),
-                            object_id,
-                            replace_context.truncate_guard.as_ref(),
-                        )
-                        .await?;
-
-                    // Remove object's handle from cache if it exists.
-                    self.object_handle_cache.write().await.remove(&object_id);
-                }
-
-                Ok(())
+                    replace_child(&mut transaction, None, (&*dir, name.as_bytes())).await?;
+                self.commit_replace_and_tombstone(
+                    transaction,
+                    replaced_child,
+                    replace_context.truncate_guard.as_ref(),
+                )
+                .await
             }
             _ => Err(FxfsError::NotFile.into()),
         }
@@ -144,18 +167,13 @@ impl FuseFs {
         match object_descriptor {
             ObjectDescriptor::Directory => {
                 let replaced_child =
-                    replace_child(&mut transaction, None, (&dir, name.as_bytes())).await?;
-                transaction.commit().await?;
-                if let ReplacedChild::Object(object_id) = replaced_child {
-                    self.fs
-                        .tombstone_object(
-                            dir.store().store_object_id(),
-                            object_id,
-                            replace_context.truncate_guard.as_ref(),
-                        )
-                        .await?;
-                }
-                Ok(())
+                    replace_child(&mut transaction, None, (&*dir, name.as_bytes())).await?;
+                self.commit_replace_and_tombstone(
+                    transaction,
+                    replaced_child,
+                    replace_context.truncate_guard.as_ref(),
+                )
+                .await
             }
             _ => Err(FxfsError::NotDir.into()),
         }
@@ -175,16 +193,16 @@ impl FuseFs {
         new_name: &OsStr,
     ) -> FxfsResult<()> {
         let old_dir = self.open_dir(parent).await?;
-        let new_dir: fxfs::object_store::Directory<fxfs::object_store::ObjectStore> =
-            self.open_dir(new_parent).await?;
+        let new_dir = self.open_dir(new_parent).await?;
         let replace_context = new_dir
             .acquire_context_for_replace(
-                Some((&old_dir, name.as_bytes())),
+                Some((&*old_dir, name.as_bytes())),
                 new_name.as_bytes(),
                 true,
                 &[],
             )
             .await?;
+        self.ensure_dir_not_deleted(&new_dir).await?;
         let mut transaction = replace_context.transaction;
 
         if replace_context.src_id_and_descriptor.is_some() {
@@ -194,29 +212,17 @@ impl FuseFs {
             }
             let replaced_child = replace_child(
                 &mut transaction,
-                Some((&old_dir, name.as_bytes())),
-                (&new_dir, new_name.as_bytes()),
+                Some((&*old_dir, name.as_bytes())),
+                (&*new_dir, new_name.as_bytes()),
             )
             .await?;
 
-            transaction.commit().await?;
-
-            // If the object was moved to the graveyard (a file/symlink with no remaining links
-            // or a replaced directory), immediately tombstone it.
-            if let ReplacedChild::Object(object_id) = replaced_child {
-                self.fs
-                    .tombstone_object(
-                        new_dir.store().store_object_id(),
-                        object_id,
-                        replace_context.truncate_guard.as_ref(),
-                    )
-                    .await?;
-
-                // Remove object's handle from cache if it exists.
-                self.object_handle_cache.write().await.remove(&object_id);
-            }
-
-            Ok(())
+            self.commit_replace_and_tombstone(
+                transaction,
+                replaced_child,
+                replace_context.truncate_guard.as_ref(),
+            )
+            .await
         } else {
             Err(FxfsError::NotFound.into())
         }
@@ -262,9 +268,8 @@ impl FuseFs {
     /// Return NotFound if `inode` does not exist.
     async fn release_fxfs(&self, inode: u64) -> FxfsResult<()> {
         if self.get_object_type(inode).await? == ObjectDescriptor::File {
-            // Remove the handle from cache because the file is released.
-            self.release_object_handle(inode).await;
-            Ok(())
+            // Remove the handle from cache and tombstone if unlinked while open.
+            self.release_object_handle(inode).await
         } else {
             Err(FxfsError::NotFile.into())
         }
@@ -387,10 +392,16 @@ impl FuseFs {
                     Options::default(),
                 )
                 .await?;
+            self.ensure_dir_not_deleted(&dir).await?;
 
-            let child_file = dir.create_child_file(&mut transaction, name.as_bytes()).await?;
-            transaction.commit().await?;
+            let child_file =
+                Arc::new(dir.create_child_file(&mut transaction, name.as_bytes()).await?);
             let child_id = child_file.object_id();
+            transaction
+                .commit_with_callback(|_| {
+                    self.insert_open_file(child_id, child_file.clone());
+                })
+                .await?;
 
             let properties = child_file.get_properties().await?;
             let attributes = create_file_attr(
@@ -400,10 +411,6 @@ impl FuseFs {
                 properties.modification_time,
                 properties.refs as u32,
             );
-
-            // Store the object handle in cache.
-            let mut object_handle_cache = self.object_handle_cache.write().await;
-            object_handle_cache.insert(child_id, (Arc::new(child_file), 1));
 
             Ok(ReplyCreated { ttl: TTL, attr: attributes, generation: 0, fh: 0, flags })
         } else {
@@ -431,8 +438,17 @@ impl FuseFs {
     /// Return NotDir if `inode` is not a directory.
     /// Return NotFound if `inode` does not exist.
     async fn opendir_fxfs(&self, inode: u64) -> FxfsResult<ReplyOpen> {
+        self.load_dir_handle(inode).await?;
+        Ok(ReplyOpen { fh: 0, flags: 0 })
+    }
+
+    /// Release an open directory with id `inode`.
+    /// Return Ok and remove `inode` from cache (tombstoning if removed while open).
+    /// Return NotDir if `inode` is not a directory.
+    /// Return NotFound if `inode` does not exist.
+    async fn releasedir_fxfs(&self, inode: u64) -> FxfsResult<()> {
         if self.get_object_type(inode).await? == ObjectDescriptor::Directory {
-            Ok(ReplyOpen { fh: 0, flags: 0 })
+            self.release_object_handle(inode).await
         } else {
             Err(FxfsError::NotDir.into())
         }
@@ -450,6 +466,9 @@ impl FuseFs {
     ) -> FxfsResult<ReplyDirectory<Iter<IntoIter<Result<DirectoryEntry>>>>> {
         if self.get_object_type(parent).await? == ObjectDescriptor::Directory {
             let dir = self.open_dir(parent).await?;
+            if dir.is_deleted() {
+                return Ok(ReplyDirectory { entries: stream::iter(Vec::new()) });
+            }
             let mut pre_children = vec![
                 (parent, FileType::Directory, OsString::from("."), 1),
                 // The attributes of ".." directory are automatically set by FUSE.
@@ -505,8 +524,11 @@ impl FuseFs {
         offset: u64,
     ) -> FxfsResult<ReplyDirectoryPlus<Iter<IntoIter<Result<DirectoryEntryPlus>>>>> {
         if self.get_object_type(parent).await? == ObjectDescriptor::Directory {
-            let parent_attr = self.create_object_attr(parent, ObjectDescriptor::Directory).await?;
             let dir = self.open_dir(parent).await?;
+            if dir.is_deleted() {
+                return Ok(ReplyDirectoryPlus { entries: stream::iter(Vec::new()) });
+            }
+            let parent_attr = self.create_object_attr(parent, ObjectDescriptor::Directory).await?;
             let mut pre_children = vec![
                 (parent, FileType::Directory, OsString::from("."), parent_attr, 1),
                 // The attributes of ".." directory are automatically set by FUSE.
@@ -651,6 +673,7 @@ impl FuseFs {
                 Options::default(),
             )
             .await?;
+        self.ensure_dir_not_deleted(&dir).await?;
 
         let symlink_id =
             dir.create_symlink(&mut transaction, link.as_bytes(), name.as_bytes()).await?;
@@ -689,6 +712,10 @@ impl FuseFs {
                     Options::default(),
                 )
                 .await?;
+            self.ensure_dir_not_deleted(&dir).await?;
+            if self.is_in_graveyard(inode).await? {
+                return Err(FxfsError::NotFound.into());
+            }
             if dir.lookup(new_name.as_bytes()).await?.is_none() {
                 dir.insert_child(
                     &mut transaction,
@@ -1001,6 +1028,16 @@ impl FuseFilesystem for FuseFs {
         let inode = self.fuse_inode_to_object_id(inode);
         info!("opendir (inode={:?})", inode);
         self.opendir_fxfs(inode).await.fxfs_result_to_fuse_result()
+    }
+
+    /// Release an open directory with id `inode`.
+    /// Return Ok and remove `inode` from cache (tombstoning if removed while open).
+    /// Return ENOTDIR if `inode` is not a directory.
+    /// Return ENOENT if `inode` does not exist.
+    async fn releasedir(&self, _req: Request, inode: u64, _fh: u64, _flags: u32) -> Result<()> {
+        let inode = self.fuse_inode_to_object_id(inode);
+        info!("releasedir (inode={:?})", inode);
+        self.releasedir_fxfs(inode).await.fxfs_result_to_fuse_result()
     }
 
     /// Read the entries of a directory with id `parent`.
@@ -1436,6 +1473,9 @@ mod tests {
             )
             .await
             .expect("create file failed");
+        fs.release(new_fake_request(), file_reply.attr.ino, 0, DEFAULT_FLAG, 0, false)
+            .await
+            .expect("release failed");
         let unlink_res = fs.unlink(new_fake_request(), dir.object_id(), OsStr::new("foo")).await;
         let lookup_res = dir.lookup("foo").await.unwrap();
         assert!(FxfsError::NotFound.matches(
@@ -1444,7 +1484,409 @@ mod tests {
 
         assert_eq!(unlink_res, Ok(()));
         assert_eq!(lookup_res, None);
+        assert_eq!(dir.store().graveyard_count(), 0);
+        assert!(!dir.store().tree().exists(&ObjectKey::object(file_reply.attr.ino)).await.unwrap());
 
+        fs.fs.close().await.expect("failed to close filesystem");
+    }
+
+    #[fuchsia::test]
+    async fn test_unlink_open_file_defers_tombstone_until_release() {
+        let fs = FuseFs::new_in_memory(String::new()).await;
+        let dir = fs.root_dir().await.expect("root_dir failed");
+
+        let file_reply = fs
+            .create(
+                new_fake_request(),
+                dir.object_id(),
+                OsStr::new("foo"),
+                DEFAULT_FILE_MODE,
+                DEFAULT_FLAG,
+            )
+            .await
+            .expect("create file failed");
+        let ino = file_reply.attr.ino;
+        fs.write(new_fake_request(), ino, 0, 0, TEST_DATA, 0, DEFAULT_FLAG)
+            .await
+            .expect("write failed");
+        // Open a second handle to verify tombstoning waits for the final release.
+        fs.open(new_fake_request(), ino, DEFAULT_FLAG).await.expect("open failed");
+
+        fs.unlink(new_fake_request(), dir.object_id(), OsStr::new("foo"))
+            .await
+            .expect("unlink failed");
+        assert_eq!(dir.lookup("foo").await.unwrap(), None);
+        assert_eq!(dir.store().graveyard_count(), 1);
+        assert!(dir.store().tree().exists(&ObjectKey::object(ino)).await.unwrap());
+
+        // Existing open handles can still stat, read, write, and truncate the unlinked file.
+        let attr_reply =
+            fs.getattr(new_fake_request(), ino, None, 0).await.expect("getattr failed");
+        assert_eq!(attr_reply.attr.nlink, 0);
+        assert_eq!(attr_reply.attr.size, TEST_DATA.len() as u64);
+
+        let read_reply = fs
+            .read(new_fake_request(), ino, 0, 0, TEST_DATA.len() as u32)
+            .await
+            .expect("read failed");
+        assert_eq!(read_reply.data, TEST_DATA);
+
+        fs.write(new_fake_request(), ino, 0, TEST_DATA.len() as u64, b" world", 0, DEFAULT_FLAG)
+            .await
+            .expect("write after unlink failed");
+        let read_reply = fs.read(new_fake_request(), ino, 0, 0, 16).await.expect("read failed");
+        assert_eq!(read_reply.data, b"hello world".as_slice());
+
+        let mut set_attr = SetAttr::default();
+        set_attr.size = Some(5);
+        let setattr_reply =
+            fs.setattr(new_fake_request(), ino, None, set_attr).await.expect("setattr failed");
+        assert_eq!(setattr_reply.attr.size, 5);
+        assert_eq!(setattr_reply.attr.nlink, 0);
+
+        // Hard-linking an unlinked file in the graveyard must fail.
+        assert_eq!(
+            fs.link(new_fake_request(), ino, dir.object_id(), OsStr::new("bar")).await,
+            Err(libc::ENOENT.into())
+        );
+
+        // Releasing one handle keeps the file alive.
+        fs.release(new_fake_request(), ino, 0, DEFAULT_FLAG, 0, false)
+            .await
+            .expect("first release failed");
+        assert_eq!(dir.store().graveyard_count(), 1);
+        let read_reply = fs.read(new_fake_request(), ino, 0, 0, 16).await.expect("read failed");
+        assert_eq!(read_reply.data, TEST_DATA);
+
+        // Final release tombstones the object and cleans up the graveyard.
+        fs.release(new_fake_request(), ino, 0, DEFAULT_FLAG, 0, false)
+            .await
+            .expect("final release failed");
+        assert_eq!(dir.store().graveyard_count(), 0);
+        assert!(!dir.store().tree().exists(&ObjectKey::object(ino)).await.unwrap());
+        assert_eq!(fs.open(new_fake_request(), ino, DEFAULT_FLAG).await, Err(libc::ENOENT.into()));
+
+        fxfs::fsck::fsck(fs.fs.clone()).await.expect("fsck failed");
+        fxfs::fsck::fsck_volume(fs.fs.as_ref(), fs.default_store.store_object_id(), None)
+            .await
+            .expect("fsck_volume failed");
+        fs.fs.close().await.expect("failed to close filesystem");
+    }
+
+    #[fuchsia::test]
+    async fn test_unlink_hardlinked_open_file_preserves_remaining_link() {
+        let fs = FuseFs::new_in_memory(String::new()).await;
+        let dir = fs.root_dir().await.expect("root_dir failed");
+
+        let file_reply = fs
+            .create(
+                new_fake_request(),
+                dir.object_id(),
+                OsStr::new("foo"),
+                DEFAULT_FILE_MODE,
+                DEFAULT_FLAG,
+            )
+            .await
+            .expect("create file failed");
+        let ino = file_reply.attr.ino;
+        fs.write(new_fake_request(), ino, 0, 0, TEST_DATA, 0, DEFAULT_FLAG)
+            .await
+            .expect("write failed");
+        fs.link(new_fake_request(), ino, dir.object_id(), OsStr::new("bar"))
+            .await
+            .expect("link failed");
+
+        // Unlinking one hard link while open must not graveyard or purge the file.
+        fs.unlink(new_fake_request(), dir.object_id(), OsStr::new("foo"))
+            .await
+            .expect("unlink foo failed");
+        assert_eq!(dir.store().graveyard_count(), 0);
+        let attr_reply =
+            fs.getattr(new_fake_request(), ino, None, 0).await.expect("getattr failed");
+        assert_eq!(attr_reply.attr.nlink, 1);
+
+        // Releasing the handle must not purge the file while "bar" still links to it.
+        fs.release(new_fake_request(), ino, 0, DEFAULT_FLAG, 0, false)
+            .await
+            .expect("release failed");
+        assert_eq!(dir.store().graveyard_count(), 0);
+        assert!(dir.lookup("bar").await.unwrap().is_some());
+
+        // Re-opening and unlinking the last link defers tombstoning until release.
+        fs.open(new_fake_request(), ino, DEFAULT_FLAG).await.expect("open failed");
+        fs.unlink(new_fake_request(), dir.object_id(), OsStr::new("bar"))
+            .await
+            .expect("unlink bar failed");
+        assert_eq!(dir.store().graveyard_count(), 1);
+        let read_reply = fs
+            .read(new_fake_request(), ino, 0, 0, TEST_DATA.len() as u32)
+            .await
+            .expect("read failed");
+        assert_eq!(read_reply.data, TEST_DATA);
+
+        fs.release(new_fake_request(), ino, 0, DEFAULT_FLAG, 0, false)
+            .await
+            .expect("final release failed");
+        assert_eq!(dir.store().graveyard_count(), 0);
+        assert!(!dir.store().tree().exists(&ObjectKey::object(ino)).await.unwrap());
+
+        fxfs::fsck::fsck(fs.fs.clone()).await.expect("fsck failed");
+        fxfs::fsck::fsck_volume(fs.fs.as_ref(), fs.default_store.store_object_id(), None)
+            .await
+            .expect("fsck_volume failed");
+        fs.fs.close().await.expect("failed to close filesystem");
+    }
+
+    #[fuchsia::test]
+    async fn test_rename_over_open_file_defers_tombstone_until_release() {
+        let fs = FuseFs::new_in_memory(String::new()).await;
+        let dir = fs.root_dir().await.expect("root_dir failed");
+
+        let src_reply = fs
+            .create(
+                new_fake_request(),
+                dir.object_id(),
+                OsStr::new("src"),
+                DEFAULT_FILE_MODE,
+                DEFAULT_FLAG,
+            )
+            .await
+            .expect("create src failed");
+        let src_ino = src_reply.attr.ino;
+        fs.write(new_fake_request(), src_ino, 0, 0, b"source", 0, DEFAULT_FLAG)
+            .await
+            .expect("write src failed");
+        fs.release(new_fake_request(), src_ino, 0, DEFAULT_FLAG, 0, false)
+            .await
+            .expect("release src failed");
+
+        let dst_reply = fs
+            .create(
+                new_fake_request(),
+                dir.object_id(),
+                OsStr::new("dst"),
+                DEFAULT_FILE_MODE,
+                DEFAULT_FLAG,
+            )
+            .await
+            .expect("create dst failed");
+        let dst_ino = dst_reply.attr.ino;
+        fs.write(new_fake_request(), dst_ino, 0, 0, b"target", 0, DEFAULT_FLAG)
+            .await
+            .expect("write dst failed");
+
+        // Replace open "dst" with "src".
+        fs.rename(
+            new_fake_request(),
+            dir.object_id(),
+            OsStr::new("src"),
+            dir.object_id(),
+            OsStr::new("dst"),
+        )
+        .await
+        .expect("rename failed");
+
+        assert_eq!(dir.lookup("src").await.unwrap(), None);
+        assert_eq!(dir.lookup("dst").await.unwrap().map(|(id, _, _)| id), Some(src_ino));
+        assert_eq!(dir.store().graveyard_count(), 1);
+        assert!(dir.store().tree().exists(&ObjectKey::object(dst_ino)).await.unwrap());
+
+        // The replaced open handle still reads its old data and reports nlink == 0.
+        let attr_reply =
+            fs.getattr(new_fake_request(), dst_ino, None, 0).await.expect("getattr dst failed");
+        assert_eq!(attr_reply.attr.nlink, 0);
+        let read_reply = fs.read(new_fake_request(), dst_ino, 0, 0, 16).await.expect("read failed");
+        assert_eq!(read_reply.data, b"target".as_slice());
+
+        // Releasing the replaced handle tombstones it while leaving "dst" (src_ino) intact.
+        fs.release(new_fake_request(), dst_ino, 0, DEFAULT_FLAG, 0, false)
+            .await
+            .expect("release dst failed");
+        assert_eq!(dir.store().graveyard_count(), 0);
+        assert!(!dir.store().tree().exists(&ObjectKey::object(dst_ino)).await.unwrap());
+
+        let read_src = fs.read(new_fake_request(), src_ino, 0, 0, 16).await.expect("read failed");
+        assert_eq!(read_src.data, b"source".as_slice());
+
+        fxfs::fsck::fsck(fs.fs.clone()).await.expect("fsck failed");
+        fxfs::fsck::fsck_volume(fs.fs.as_ref(), fs.default_store.store_object_id(), None)
+            .await
+            .expect("fsck_volume failed");
+        fs.fs.close().await.expect("failed to close filesystem");
+    }
+
+    #[fuchsia::test]
+    async fn test_rename_over_closed_file_tombstones_immediately() {
+        let fs = FuseFs::new_in_memory(String::new()).await;
+        let dir = fs.root_dir().await.expect("root_dir failed");
+
+        let src_reply = fs
+            .create(
+                new_fake_request(),
+                dir.object_id(),
+                OsStr::new("src"),
+                DEFAULT_FILE_MODE,
+                DEFAULT_FLAG,
+            )
+            .await
+            .expect("create src failed");
+        fs.release(new_fake_request(), src_reply.attr.ino, 0, DEFAULT_FLAG, 0, false)
+            .await
+            .expect("release src failed");
+
+        let dst_reply = fs
+            .create(
+                new_fake_request(),
+                dir.object_id(),
+                OsStr::new("dst"),
+                DEFAULT_FILE_MODE,
+                DEFAULT_FLAG,
+            )
+            .await
+            .expect("create dst failed");
+        let dst_ino = dst_reply.attr.ino;
+        fs.release(new_fake_request(), dst_ino, 0, DEFAULT_FLAG, 0, false)
+            .await
+            .expect("release dst failed");
+
+        fs.rename(
+            new_fake_request(),
+            dir.object_id(),
+            OsStr::new("src"),
+            dir.object_id(),
+            OsStr::new("dst"),
+        )
+        .await
+        .expect("rename failed");
+
+        assert_eq!(dir.store().graveyard_count(), 0);
+        assert!(!dir.store().tree().exists(&ObjectKey::object(dst_ino)).await.unwrap());
+        assert_eq!(dir.lookup("dst").await.unwrap().map(|(id, _, _)| id), Some(src_reply.attr.ino));
+
+        fs.fs.close().await.expect("failed to close filesystem");
+    }
+
+    #[fuchsia::test]
+    async fn test_rmdir_and_rename_over_open_directory_defer_tombstone_until_releasedir() {
+        let fs = FuseFs::new_in_memory(String::new()).await;
+        let dir = fs.root_dir().await.expect("root_dir failed");
+
+        // Part 1: rmdir on an open directory.
+        let child_reply = fs
+            .mkdir(
+                new_fake_request(),
+                dir.object_id(),
+                OsStr::new("open_dir"),
+                DEFAULT_FILE_MODE,
+                0,
+            )
+            .await
+            .expect("mkdir failed");
+        let child_ino = child_reply.attr.ino;
+        fs.opendir(new_fake_request(), child_ino, 0).await.expect("opendir failed");
+
+        fs.rmdir(new_fake_request(), dir.object_id(), OsStr::new("open_dir"))
+            .await
+            .expect("rmdir failed");
+        assert_eq!(dir.lookup("open_dir").await.unwrap(), None);
+        assert_eq!(dir.store().graveyard_count(), 1);
+        assert!(dir.store().tree().exists(&ObjectKey::object(child_ino)).await.unwrap());
+
+        let attr_reply =
+            fs.getattr(new_fake_request(), child_ino, None, 0).await.expect("getattr failed");
+        assert_eq!(attr_reply.attr.nlink, 0);
+
+        let readdir_reply =
+            fs.readdir(new_fake_request(), child_ino, 0, 0).await.expect("readdir failed");
+        let entries = readdir_reply.entries.collect::<Vec<Result<DirectoryEntry>>>().await;
+        assert!(entries.is_empty());
+
+        let readdirplus_reply = fs
+            .readdirplus(new_fake_request(), child_ino, 0, 0, 0)
+            .await
+            .expect("readdirplus failed");
+        let entries_plus =
+            readdirplus_reply.entries.collect::<Vec<Result<DirectoryEntryPlus>>>().await;
+        assert!(entries_plus.is_empty());
+
+        // Creating or renaming children into a removed directory must fail.
+        assert_eq!(
+            fs.create(
+                new_fake_request(),
+                child_ino,
+                OsStr::new("child"),
+                DEFAULT_FILE_MODE,
+                DEFAULT_FLAG
+            )
+            .await,
+            Err(libc::ENOENT.into())
+        );
+        let survivor = fs
+            .create(
+                new_fake_request(),
+                dir.object_id(),
+                OsStr::new("survivor"),
+                DEFAULT_FILE_MODE,
+                DEFAULT_FLAG,
+            )
+            .await
+            .expect("create survivor failed");
+        fs.release(new_fake_request(), survivor.attr.ino, 0, DEFAULT_FLAG, 0, false)
+            .await
+            .expect("release survivor failed");
+        assert_eq!(
+            fs.rename(
+                new_fake_request(),
+                dir.object_id(),
+                OsStr::new("survivor"),
+                child_ino,
+                OsStr::new("moved"),
+            )
+            .await,
+            Err(libc::ENOENT.into())
+        );
+        assert!(dir.lookup("survivor").await.unwrap().is_some());
+
+        fs.releasedir(new_fake_request(), child_ino, 0, 0).await.expect("releasedir failed");
+        assert_eq!(dir.store().graveyard_count(), 0);
+        assert!(!dir.store().tree().exists(&ObjectKey::object(child_ino)).await.unwrap());
+
+        // Part 2: rename replacing an open empty directory.
+        let src_reply = fs
+            .mkdir(new_fake_request(), dir.object_id(), OsStr::new("src_dir"), DEFAULT_FILE_MODE, 0)
+            .await
+            .expect("mkdir src_dir failed");
+        let dst_reply = fs
+            .mkdir(new_fake_request(), dir.object_id(), OsStr::new("dst_dir"), DEFAULT_FILE_MODE, 0)
+            .await
+            .expect("mkdir dst_dir failed");
+        let dst_ino = dst_reply.attr.ino;
+        fs.opendir(new_fake_request(), dst_ino, 0).await.expect("opendir dst_dir failed");
+
+        fs.rename(
+            new_fake_request(),
+            dir.object_id(),
+            OsStr::new("src_dir"),
+            dir.object_id(),
+            OsStr::new("dst_dir"),
+        )
+        .await
+        .expect("rename dir failed");
+        assert_eq!(
+            dir.lookup("dst_dir").await.unwrap().map(|(id, _, _)| id),
+            Some(src_reply.attr.ino)
+        );
+        assert_eq!(dir.store().graveyard_count(), 1);
+        assert!(dir.store().tree().exists(&ObjectKey::object(dst_ino)).await.unwrap());
+
+        fs.releasedir(new_fake_request(), dst_ino, 0, 0).await.expect("releasedir dst_dir failed");
+        assert_eq!(dir.store().graveyard_count(), 0);
+        assert!(!dir.store().tree().exists(&ObjectKey::object(dst_ino)).await.unwrap());
+
+        fxfs::fsck::fsck(fs.fs.clone()).await.expect("fsck failed");
+        fxfs::fsck::fsck_volume(fs.fs.as_ref(), fs.default_store.store_object_id(), None)
+            .await
+            .expect("fsck_volume failed");
         fs.fs.close().await.expect("failed to close filesystem");
     }
 
