@@ -549,6 +549,106 @@ class TestInspectionCommands(CLITestCase):
         mock_send.assert_not_called()
 
     @patch("cli.cli.send_command")
+    async def test_handles_command_default(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(["handles"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(HandlesRequest())
+
+    @patch("cli.cli.send_command")
+    async def test_handles_command_with_flags(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(["handles", "-p", "1234", "--handle", "42"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(HandlesRequest(pid=1234, handle=42))
+
+        mock_send.reset_mock()
+        exit_code = await main(["handles", "-p", "1234", "--handle", "0x1003"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            HandlesRequest(pid=1234, handle=0x1003)
+        )
+
+        mock_send.reset_mock()
+        exit_code = await main(["handles", "--pid", "1234", "-k", "9999"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(HandlesRequest(pid=1234, koid=9999))
+
+        mock_send.reset_mock()
+        exit_code = await main(["handle", "-p", "1234", "--koid", "0x292e"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(HandlesRequest(pid=1234, koid=0x292E))
+
+        mock_send.reset_mock()
+        exit_code = await main(["handles", "-p", "1234", "-f", "vmo"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            HandlesRequest(pid=1234, filter="vmo")
+        )
+
+        mock_send.reset_mock()
+        exit_code = await main(["handles", "-p", "1234", "--filter", "channel"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            HandlesRequest(pid=1234, filter="channel")
+        )
+
+    @patch("cli.cli.send_command")
+    async def test_handles_command_invalid_args(self, mock_send: Mock) -> None:
+        for bad_args in (
+            ["handles", "--handle", "42", "-k", "9999"],
+            ["handles", "--handle", "0"],
+            ["handles", "--handle", "-1"],
+            ["handles", "--handle", "not_a_number"],
+            ["handles", "--handle", "0x8000000000000000"],
+            ["handles", "-k", "0"],
+            ["handles", "-k", "-5"],
+            ["handles", "-k", "bad_koid"],
+            ["handles", "-k", "0x8000000000000000"],
+        ):
+            mock_send.reset_mock()
+            stderr = StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    await main(bad_args)
+            self.assertNotIn("_parse_positive_int", stderr.getvalue())
+            mock_send.assert_not_called()
+
+    @patch("cli.cli.send_command")
+    async def test_json_option_handles(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(
+            [
+                "--json",
+                '{"command": "handles", "pid": 1234, "koid": 9999}',
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(HandlesRequest(pid=1234, koid=9999))
+
+        mock_send.reset_mock()
+        exit_code = await main(
+            [
+                "--json",
+                '{"command": "handle", "pid": 1234, "handle": 42}',
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(HandlesRequest(pid=1234, handle=42))
+
+        mock_send.reset_mock()
+        exit_code = await main(
+            [
+                "--json",
+                '{"command": "handles", "pid": 1234, "filter": "vmo"}',
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            HandlesRequest(pid=1234, filter="vmo")
+        )
+
+    @patch("cli.cli.send_command")
     async def test_process_inspection_commands(self, mock_send: Mock) -> None:
         mock_send.return_value = 0
 
@@ -571,11 +671,11 @@ class TestInspectionCommands(CLITestCase):
 
         mock_send.reset_mock()
         exit_code = await main(
-            ["handles", "-p", "48291", "--type", "interrupt", "--detail"]
+            ["handles", "-p", "48291", "--filter", "interrupt"]
         )
         self.assertEqual(exit_code, 0)
         mock_send.assert_called_once_with(
-            HandlesRequest(pid=48291, type="interrupt", detail=True)
+            HandlesRequest(pid=48291, filter="interrupt")
         )
 
         mock_send.reset_mock()

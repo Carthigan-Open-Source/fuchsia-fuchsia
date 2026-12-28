@@ -296,6 +296,9 @@ host_py_test(
     deps = [
         ":daemon_lib",
         ":test_helpers",
+        "//scripts/debug/zxdb_cli/shared:protocol_lib",
+        "//src/lib/debug/dap/python:lib",
+        "//src/lib/debug/dap/python/zxdb:zxdb_dap",
     ],
 )
 

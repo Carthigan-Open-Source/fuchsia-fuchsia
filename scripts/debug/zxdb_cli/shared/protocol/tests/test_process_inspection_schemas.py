@@ -21,7 +21,13 @@ from shared.protocol.diagnose_hang import (
     DiagnoseHangRequest,
     DiagnoseHangResponse,
 )
-from shared.protocol.handles import HandlesRequest, HandlesResponse
+from shared.protocol.handles import (
+    MAX_DAP_INTEGER,
+    HandleInfo,
+    HandlesRequest,
+    HandlesResponse,
+    HandleVmoInfo,
+)
 from shared.protocol.mem_read import MemReadRequest, MemReadResponse
 from shared.protocol.modules import ModulesRequest, ModulesResponse
 from shared.tests.helpers import ProtocolTestCase
@@ -39,10 +45,13 @@ class TestProcessInspectionSchemas(ProtocolTestCase):
         self.assertEqual(AspaceRequest.response_type, AspaceResponse)
         self.assertIsInstance(AspaceResponse(process_id=48291), AspaceResponse)
 
-        h_req = HandlesRequest(pid=48291, type="interrupt", detail=True)
+        h_req = HandlesRequest(pid=48291, filter="interrupt")
         self.assertEqual(h_req.command, "handles")
+        self.assertEqual(h_req.filter, "interrupt")
         self.assertEqual(HandlesRequest.response_type, HandlesResponse)
-        self.assertIsInstance(HandlesResponse(), HandlesResponse)
+        self.assertIsInstance(
+            HandlesResponse(process_id=48291), HandlesResponse
+        )
 
         mr_req = MemReadRequest(address="0x7ffee1234000", size=32, pid=48291)
         self.assertEqual(mr_req.command, "mem-read")
@@ -169,6 +178,117 @@ class TestProcessInspectionSchemas(ProtocolTestCase):
         assert empty_resp.body is not None
         self.assertEqual(empty_resp.body.process_id, 1234)
         self.assertEqual(empty_resp.body.regions, [])
+
+    def test_handles_request_schema(self) -> None:
+        default_req = HandlesRequest()
+        self.assertEqual(default_req.command, "handles")
+        self.assertIsNone(default_req.pid)
+        self.assertIsNone(default_req.handle)
+        self.assertIsNone(default_req.koid)
+        self.assertIsNone(default_req.filter)
+
+        handle_req = HandlesRequest(pid=1234, handle=42)
+        self.assertEqual(handle_req.pid, 1234)
+        self.assertEqual(handle_req.handle, 42)
+        self.assertIsNone(handle_req.koid)
+
+        koid_req = HandlesRequest(pid=1234, koid=9999)
+        self.assertEqual(koid_req.pid, 1234)
+        self.assertIsNone(koid_req.handle)
+        self.assertEqual(koid_req.koid, 9999)
+
+        max_handle_req = HandlesRequest(pid=1234, handle=MAX_DAP_INTEGER)
+        self.assertEqual(max_handle_req.handle, MAX_DAP_INTEGER)
+
+        max_koid_req = HandlesRequest(pid=1234, koid=MAX_DAP_INTEGER)
+        self.assertEqual(max_koid_req.koid, MAX_DAP_INTEGER)
+
+        with self.assertRaises(ValidationError):
+            HandlesRequest(pid=1234, handle=42, koid=9999)
+
+        for bad_val in (0, -1, MAX_DAP_INTEGER + 1):
+            with self.assertRaises(ValidationError):
+                HandlesRequest(pid=1234, handle=bad_val)
+            with self.assertRaises(ValidationError):
+                HandlesRequest(pid=1234, koid=bad_val)
+
+        parsed = make_request({"command": "handles", "pid": 1234, "koid": 5678})
+        self.assertIsInstance(parsed, HandlesRequest)
+        assert isinstance(parsed, HandlesRequest)
+        self.assertEqual(parsed.pid, 1234)
+        self.assertEqual(parsed.koid, 5678)
+        self.assertIsNone(parsed.handle)
+
+        parsed_filter = make_request(
+            {"command": "handles", "pid": 1234, "filter": "vmo"}
+        )
+        self.assertIsInstance(parsed_filter, HandlesRequest)
+        assert isinstance(parsed_filter, HandlesRequest)
+        self.assertEqual(parsed_filter.filter, "vmo")
+
+    def test_handles_response_schema(self) -> None:
+        vmo = HandleVmoInfo(
+            name="test_vmo",
+            size_bytes=4096,
+            parent_koid=10,
+            num_children=0,
+            num_mappings=1,
+            share_count=1,
+            flags=["ZX_INFO_VMO_TYPE_PAGED"],
+            committed_bytes=4096,
+            cache_policy="ZX_CACHE_POLICY_CACHED",
+            metadata_bytes=64,
+            committed_change_events=0,
+        )
+        handle = HandleInfo(
+            handle_value=3,
+            type="ZX_OBJ_TYPE_VMO",
+            koid=100,
+            related_koid=0,
+            peer_owner_koid=0,
+            rights=["ZX_RIGHT_READ"],
+            vmo=vmo,
+        )
+        resp: Response[HandlesResponse] = Response(
+            success=True,
+            body=HandlesResponse(process_id=1234, handles=[handle]),
+        )
+        serialized = serialize(resp)
+        wire = json.loads(serialized)
+        body = wire["body"]
+        self.assertEqual(body["process_id"], 1234)
+        self.assertEqual(len(body["handles"]), 1)
+        handle_wire = body["handles"][0]
+        self.assertEqual(handle_wire["handle_value"], 3)
+        self.assertEqual(handle_wire["type"], "ZX_OBJ_TYPE_VMO")
+        self.assertEqual(handle_wire["vmo"]["name"], "test_vmo")
+        self.assertEqual(handle_wire["vmo"]["size_bytes"], 4096)
+        self.assertEqual(handle_wire["vmo"]["committed_bytes"], 4096)
+        self.assertNotIn("handleValue", handle_wire)
+        self.assertNotIn("committedBytes", handle_wire["vmo"])
+
+        round_trip = deserialize_response(serialized, HandlesRequest(pid=1234))
+        self.assertTrue(round_trip.success)
+        self.assertEqual(round_trip, resp)
+
+        camel_json_line = (
+            '{"success": true, "message": null, "events": null, "body": '
+            '{"process_id": 1234, "handles": [{"handleValue": 3, '
+            '"type": "ZX_OBJ_TYPE_CHANNEL", "koid": 100}]}}'
+        )
+        with self.assertRaises(ValidationError):
+            deserialize_response(camel_json_line, HandlesRequest(pid=1234))
+
+        with self.assertRaises(ValidationError):
+            HandleVmoInfo.model_validate({"sizeBytes": 4096})
+        with self.assertRaises(ValidationError):
+            HandleInfo.model_validate(
+                {"handleValue": 3, "type": "ZX_OBJ_TYPE_VMO", "koid": 100}
+            )
+        with self.assertRaises(ValidationError):
+            HandlesResponse.model_validate(
+                {"process_id": 1234, "extra_field": True}
+            )
 
     def test_diagnose_hang_schema(self) -> None:
         hang_req = make_request(

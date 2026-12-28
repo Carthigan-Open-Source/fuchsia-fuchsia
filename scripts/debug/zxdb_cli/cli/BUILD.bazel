@@ -113,6 +113,7 @@ host_py_test(
     deps = [
         ":cli_lib",
         ":test_helpers",
+        "//scripts/debug/zxdb_cli/shared:protocol_lib",
     ],
 )
 

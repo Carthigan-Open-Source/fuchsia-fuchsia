@@ -18,6 +18,11 @@ from zxdb_dap import (
     ZxdbAspaceArguments,
     ZxdbAspaceResponse,
     ZxdbAspaceResponseBody,
+    ZxdbHandleInfo,
+    ZxdbHandlesArguments,
+    ZxdbHandlesResponse,
+    ZxdbHandlesResponseBody,
+    ZxdbHandleVmoInfo,
 )
 
 
@@ -80,48 +85,6 @@ class TestProcessInspectionHandlers(DaemonTestCase):
                         "    Base: 0x50010000000\n"
                         "    Build ID: deadbeef\n"
                         "    Symbols loaded: Yes\n"
-                    )
-                )
-            elif cmd == "process 1 handle -x":
-                resp.body = Mock(
-                    output=(
-                        "  Handle  Type                        Koid\n"
-                        "  0x1003  ZX_OBJ_TYPE_INTERRUPT       0x292e\n"
-                        "  <none>  ZX_OBJ_TYPE_VMO             0x1092\n"
-                        "  0x1007  <unknown (33)>              0x3000\n"
-                    )
-                )
-            elif cmd == "process 2 handle -x":
-                resp.body = Mock(
-                    output=(
-                        "  Handle  Type                        Koid\n"
-                        "  0x2001  ZX_OBJ_TYPE_CHANNEL         0x8888\n"
-                    )
-                )
-            elif cmd in (
-                "process 1 handle -x 0x1003",
-                "process 1 handle -k -x 10542",
-            ):
-                resp.body = Mock(
-                    output=(
-                        "                 Handle  0x1003\n"
-                        "                   Type  ZX_OBJ_TYPE_INTERRUPT\n"
-                        "                   Koid  0x292e\n"
-                        "                 Rights  ZX_RIGHT_DUPLICATE\n"
-                        "                         ZX_RIGHT_WAIT\n"
-                        "           Related koid  0x0\n"
-                    )
-                )
-            elif cmd == "process 1 handle -k -x 4242":
-                resp.body = Mock(
-                    output=(
-                        "                 Handle  <none>\n"
-                        "                   Type  ZX_OBJ_TYPE_VMO\n"
-                        "                   Koid  0x1092\n"
-                        "                   Name  mmio-xhci\n"
-                        "      VMO size in bytes  0x4000\n"
-                        "           Cache policy "
-                        " ZX_CACHE_POLICY_UNCACHED_DEVICE\n"
                     )
                 )
             elif cmd.startswith("process 1 mem-read --size=16 -- "):
@@ -195,6 +158,58 @@ class TestProcessInspectionHandlers(DaemonTestCase):
 
         mock_dap_client.zxdb_aspace = AsyncMock(side_effect=aspace_side_effect)
 
+        async def handles_side_effect(
+            args: ZxdbHandlesArguments,
+        ) -> ZxdbHandlesResponse:
+            handles: list[ZxdbHandleInfo]
+            if args.process_id == 48291:
+                handles = [
+                    ZxdbHandleInfo(
+                        handle_value=0x1003,
+                        type="ZX_OBJ_TYPE_INTERRUPT",
+                        koid=0x292E,
+                        related_koid=0,
+                        rights=["ZX_RIGHT_DUPLICATE", "ZX_RIGHT_WAIT"],
+                    ),
+                    ZxdbHandleInfo(
+                        handle_value=0,
+                        type="ZX_OBJ_TYPE_VMO",
+                        koid=0x1092,
+                        vmo=ZxdbHandleVmoInfo(
+                            name="mmio-xhci",
+                            size_bytes=0x4000,
+                            cache_policy="ZX_CACHE_POLICY_UNCACHED_DEVICE",
+                        ),
+                    ),
+                    ZxdbHandleInfo(
+                        handle_value=0x1007,
+                        type="<unknown (33)>",
+                        koid=0x3000,
+                    ),
+                ]
+            elif args.process_id == 99999:
+                handles = [
+                    ZxdbHandleInfo(
+                        handle_value=0x2001,
+                        type="ZX_OBJ_TYPE_CHANNEL",
+                        koid=0x8888,
+                    )
+                ]
+            else:
+                handles = []
+            return ZxdbHandlesResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.Handles",
+                body=ZxdbHandlesResponseBody(handles=handles),
+            )
+
+        mock_dap_client.zxdb_handles = AsyncMock(
+            side_effect=handles_side_effect
+        )
+
         # 1. modules
         mod_resp = await daemon.registry.handle(
             "modules", ModulesRequest(filter="xhci")
@@ -225,29 +240,30 @@ class TestProcessInspectionHandlers(DaemonTestCase):
         self.assertEqual(r0.committed_pages, 4)
         self.assertEqual(r0.committed_bytes, 16384)
 
-        # 3. handles with type filter and detail=True
+        # 3. handles with type filter
         h_resp = await daemon.registry.handle(
-            "handles", HandlesRequest(type="interrupt", detail=True)
+            "handles", HandlesRequest(filter="interrupt")
         )
         self.assertTrue(h_resp.success)
         assert isinstance(h_resp.body, HandlesResponse)
+        self.assertEqual(h_resp.body.process_id, 48291)
         self.assertEqual(len(h_resp.body.handles), 1)
         h0 = h_resp.body.handles[0]
-        self.assertEqual(h0.handle_value, "0x1003")
+        self.assertEqual(h0.handle_value, 0x1003)
         self.assertEqual(h0.type, "ZX_OBJ_TYPE_INTERRUPT")
         self.assertEqual(h0.koid, 0x292E)
         self.assertEqual(h0.rights, ["ZX_RIGHT_DUPLICATE", "ZX_RIGHT_WAIT"])
 
-        # 3b. handles with unknown type and mapped VMO enrichment via handle -k
-        h_all_resp = await daemon.registry.handle(
-            "handles", HandlesRequest(detail=True)
-        )
+        # 3b. handles with unknown type and mapped VMO metadata
+        h_all_resp = await daemon.registry.handle("handles", HandlesRequest())
         self.assertTrue(h_all_resp.success)
         assert isinstance(h_all_resp.body, HandlesResponse)
         self.assertEqual(len(h_all_resp.body.handles), 3)
-        self.assertEqual(h_all_resp.body.handles[1].vmo_name, "mmio-xhci")
+        self.assertIsNotNone(h_all_resp.body.handles[1].vmo)
+        assert h_all_resp.body.handles[1].vmo is not None
+        self.assertEqual(h_all_resp.body.handles[1].vmo.name, "mmio-xhci")
         self.assertEqual(
-            h_all_resp.body.handles[1].cache_policy,
+            h_all_resp.body.handles[1].vmo.cache_policy,
             "ZX_CACHE_POLICY_UNCACHED_DEVICE",
         )
         self.assertEqual(h_all_resp.body.handles[2].type, "<unknown (33)>")
@@ -308,7 +324,7 @@ class TestProcessInspectionHandlers(DaemonTestCase):
         )
         self.assertTrue(h2_resp.success)
         assert isinstance(h2_resp.body, HandlesResponse)
-        self.assertEqual(h2_resp.body.pid, 99999)
+        self.assertEqual(h2_resp.body.process_id, 99999)
         self.assertEqual(len(h2_resp.body.handles), 1)
         self.assertEqual(h2_resp.body.handles[0].koid, 0x8888)
 
@@ -324,7 +340,6 @@ class TestProcessInspectionHandlers(DaemonTestCase):
             [
                 "process 2 libs",
                 "process 2 sym-stat",
-                "process 2 handle -x",
                 "process 2 mem-read --size=8 -- $rsp - 8",
             ],
         )
@@ -611,6 +626,185 @@ class TestAspaceHandler(DaemonTestCase):
         resp = await daemon.registry.handle("aspace", AspaceRequest(pid=1001))
         self.assertFalse(resp.success)
         self.assertIn("Failed to get address space", resp.message or "")
+
+
+class TestHandlesHandler(DaemonTestCase):
+    def _create_daemon(
+        self, connected: bool = True, pids: list[int] | None = None
+    ) -> Daemon:
+        daemon = Daemon(port=15678)
+        daemon.zxdb_writer = Mock() if connected else None
+        for idx, pid in enumerate(pids or [], 1):
+            daemon.get_or_create_process(pid, name=f"proc{idx}")
+        return daemon
+
+    def test_handles_registration(self) -> None:
+        daemon = self._create_daemon()
+        self.assertIn("handles", daemon.registry.handlers)
+
+    async def test_handle_handles_not_connected(self) -> None:
+        daemon = self._create_daemon(connected=False)
+        resp = await daemon.registry.handle("handles", HandlesRequest(pid=1001))
+        self.assertFalse(resp.success)
+        self.assertIn("Not connected", resp.message or "")
+
+    async def test_handle_handles_no_processes(self) -> None:
+        daemon = self._create_daemon()
+        resp = await daemon.registry.handle("handles", HandlesRequest())
+        self.assertFalse(resp.success)
+        self.assertIn("No active processes found", resp.message or "")
+
+    async def test_handle_handles_multiple_processes_no_pid(self) -> None:
+        daemon = self._create_daemon(pids=[1001, 1002])
+        resp = await daemon.registry.handle("handles", HandlesRequest())
+        self.assertFalse(resp.success)
+        self.assertIn("Multiple processes active", resp.message or "")
+
+    async def test_handle_handles_pid_not_found(self) -> None:
+        daemon = self._create_daemon(pids=[1001])
+        resp = await daemon.registry.handle("handles", HandlesRequest(pid=9999))
+        self.assertFalse(resp.success)
+        self.assertIn("Process 9999 not found", resp.message or "")
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_handles_success_default_single_process(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._create_daemon(pids=[1001])
+
+        mock_dap_client.zxdb_handles = AsyncMock(
+            return_value=ZxdbHandlesResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.Handles",
+                body=ZxdbHandlesResponseBody(
+                    handles=[
+                        ZxdbHandleInfo(
+                            handle_value=3,
+                            type="ZX_OBJ_TYPE_CHANNEL",
+                            koid=100,
+                            related_koid=101,
+                            peer_owner_koid=200,
+                            rights=["ZX_RIGHT_READ", "ZX_RIGHT_WRITE"],
+                        ),
+                        ZxdbHandleInfo(
+                            handle_value=0,
+                            type="ZX_OBJ_TYPE_VMO",
+                            koid=300,
+                            vmo=ZxdbHandleVmoInfo(
+                                name="heap",
+                                size_bytes=8192,
+                                parent_koid=250,
+                                num_children=1,
+                                num_mappings=2,
+                                share_count=3,
+                                flags=["ZX_INFO_VMO_TYPE_PAGED"],
+                                committed_bytes=4096,
+                                cache_policy="ZX_CACHE_POLICY_CACHED",
+                                metadata_bytes=128,
+                                committed_change_events=5,
+                            ),
+                        ),
+                    ]
+                ),
+            )
+        )
+
+        resp = await daemon.registry.handle("handles", HandlesRequest())
+        self.assertTrue(resp.success)
+        mock_dap_client.zxdb_handles.assert_called_once_with(
+            ZxdbHandlesArguments(process_id=1001, handle_value=None, koid=None)
+        )
+        assert isinstance(resp.body, HandlesResponse)
+        self.assertEqual(resp.body.process_id, 1001)
+        self.assertEqual(len(resp.body.handles), 2)
+        self.assertEqual(resp.body.handles[0].handle_value, 3)
+        self.assertEqual(resp.body.handles[0].related_koid, 101)
+        self.assertEqual(resp.body.handles[0].peer_owner_koid, 200)
+        self.assertIsNone(resp.body.handles[0].vmo)
+        self.assertIsNotNone(resp.body.handles[1].vmo)
+        assert resp.body.handles[1].vmo is not None
+        self.assertEqual(resp.body.handles[1].vmo.name, "heap")
+        self.assertEqual(resp.body.handles[1].vmo.committed_bytes, 4096)
+        self.assertEqual(resp.body.handles[1].vmo.committed_change_events, 5)
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_handles_success_explicit_pid_and_filters(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._create_daemon(pids=[1001, 1002])
+
+        mock_dap_client.zxdb_handles = AsyncMock(
+            return_value=ZxdbHandlesResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.Handles",
+                body=ZxdbHandlesResponseBody(handles=[]),
+            )
+        )
+
+        resp = await daemon.registry.handle(
+            "handles", HandlesRequest(pid=1002, koid=5555)
+        )
+        self.assertTrue(resp.success)
+        mock_dap_client.zxdb_handles.assert_called_once_with(
+            ZxdbHandlesArguments(process_id=1002, handle_value=None, koid=5555)
+        )
+        assert isinstance(resp.body, HandlesResponse)
+        self.assertEqual(resp.body.process_id, 1002)
+        self.assertEqual(resp.body.handles, [])
+
+        mock_dap_client.zxdb_handles.reset_mock()
+        handle_resp = await daemon.registry.handle(
+            "handles", HandlesRequest(pid=1001, handle=42)
+        )
+        self.assertTrue(handle_resp.success)
+        mock_dap_client.zxdb_handles.assert_called_once_with(
+            ZxdbHandlesArguments(process_id=1001, handle_value=42, koid=None)
+        )
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_handles_unsuccessful_response(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._create_daemon(pids=[1001])
+
+        mock_dap_client.zxdb_handles = AsyncMock(
+            return_value=ZxdbHandlesResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=False,
+                command="zxdb.Handles",
+                message="Process not found",
+            )
+        )
+
+        resp = await daemon.registry.handle("handles", HandlesRequest(pid=1001))
+        self.assertFalse(resp.success)
+        self.assertEqual(resp.message, "Process not found")
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_handles_dap_failure(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._create_daemon(pids=[1001])
+
+        mock_dap_client.zxdb_handles = AsyncMock(
+            side_effect=DapError("DAP request zxdb.Handles failed")
+        )
+
+        resp = await daemon.registry.handle("handles", HandlesRequest(pid=1001))
+        self.assertFalse(resp.success)
+        self.assertIn("Failed to get handles", resp.message or "")
 
 
 if __name__ == "__main__":
