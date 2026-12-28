@@ -265,7 +265,10 @@ pub use internal::base::{
 };
 pub use internal::counters::{IpCounters, Ipv6RxCounters};
 pub use internal::fragmentation::FragmentationCounters;
-pub use internal::gso::{GsoCounters, GsoError, GsoIpExt, GsoSourceCounters};
+pub use internal::gso::{
+    GsoCounters, GsoError, GsoIpExt, GsoPacketSegments, GsoSegments, GsoSourceCounters,
+    segment_packet, segment_packet_with_prefix,
+};
 pub use internal::local_delivery::{
     IpHeaderInfo, LocalDeliveryPacketInfo, ReceiveIpPacketMeta, TransparentLocalDelivery,
 };
