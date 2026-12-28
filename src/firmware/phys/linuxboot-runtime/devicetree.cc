@@ -184,11 +184,12 @@ void InitMemory(const void* dtb, ktl::optional<EarlyBootZbi> zbi, const ArchInit
   //
   // TODO(https://fxbug.dev/397523685): Match operation returns a config and matcher stores a config
   // instead of a driver object.
-  boot_options.serial = chosen.uart_config().value_or(gPhysStdout.uart().config());
+  *rust_boot_options_serial_mut(&boot_options) =
+      chosen.uart_config().value_or(gPhysStdout.uart().config());
   EarlyBootZbiBytes early_zbi_bytes{chosen.ramdisk()};
   SetBootOptionsWithoutEntropy(boot_options, EarlyBootZbi{&early_zbi_bytes},
                                chosen.cmdline().value_or(""));
-  gPhysStdout.set_uart(boot_options.serial);
+  gPhysStdout.set_uart(*rust_boot_options_serial(&boot_options));
 
   InitMemoryFromRanges(ranges, special_ranges, init_info, aspace);
 
