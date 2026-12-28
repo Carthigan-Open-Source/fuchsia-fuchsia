@@ -26,6 +26,8 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use tempfile::TempDir;
 
+const ENSURE_ONE_FILE_NAME: &str = ".ensure-one-file";
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProductBundleBuildError {
     #[error("Failed to get release version: {0}")]
@@ -336,7 +338,7 @@ impl ProductBundleBuilder {
 
         // When RBE is enabled, Bazel will skip empty directory. This will ensure
         // blobs directory still appear in the output dir.
-        let ensure_file_path = blobs_path.join(".ensure-one-file");
+        let ensure_file_path = blobs_path.join(ENSURE_ONE_FILE_NAME);
         std::fs::File::create(&ensure_file_path).map_err(|e| {
             ProductBundleBuildError::Other(format!("Creating ensure file: {:?}", e))
         })?;
@@ -554,6 +556,9 @@ async fn write_repositories(
     std::fs::create_dir_all(&keys_path)
         .map_err(|e| ProductBundleBuildError::CreateDir(keys_path.clone(), e))?;
 
+    let delivery_blobs_size = compute_delivery_blobs_size(blobs_path)
+        .map_err(ProductBundleBuildError::WriteRepositories)?;
+
     // We intentionally do not add the recovery repository, because no tools currently need
     // it. Scrutiny needs the recovery blobs to be accessible, but that's it.
     Ok(vec![Repository {
@@ -567,11 +572,41 @@ async fn write_repositories(
         timestamp_private_key_path: copy_file(tuf_keys.join("timestamp.json"), &keys_path).ok(),
         ota_manifest_signature_path: None,
         ota_manifest_path,
-        // Leave unset in step 1/2 so newly generated product_bundle.json omits
-        // the field until older readers with `#[serde(deny_unknown_fields)]`
-        // have rolled. Populated in a follow-up CL.
-        delivery_blobs_size: None,
+        delivery_blobs_size: Some(delivery_blobs_size),
     }])
+}
+
+/// Compute the total size in bytes of all unique delivery blobs stored under `blobs_path`.
+///
+/// `FileSystemRepository` stores each blob once at `<blobs_path>/<delivery_blob_type>/<merkle>`,
+/// so summing all files under `blobs_path` (excluding the top-level `.ensure-one-file` sentinel)
+/// deduplicates blobs shared across slot A, the update package, and recovery.
+fn compute_delivery_blobs_size(blobs_path: &Utf8Path) -> anyhow::Result<u64> {
+    let root = blobs_path.as_std_path();
+    let mut total_size: u64 = 0;
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .with_context(|| format!("reading directory {}", dir.display()))?
+        {
+            let entry =
+                entry.with_context(|| format!("reading entry in directory {}", dir.display()))?;
+            if dir == root && entry.file_name() == ENSURE_ONE_FILE_NAME {
+                continue;
+            }
+            let path = entry.path();
+            let metadata = std::fs::metadata(&path)
+                .with_context(|| format!("reading metadata for {}", path.display()))?;
+            if metadata.is_dir() {
+                dirs.push(path);
+            } else if metadata.is_file() {
+                total_size = total_size.checked_add(metadata.len()).ok_or_else(|| {
+                    anyhow::anyhow!("delivery_blobs_size overflow at {}", path.display())
+                })?;
+            }
+        }
+    }
+    Ok(total_size)
 }
 
 /// Collect the partitions config from an AssembledSystem.
@@ -776,7 +811,10 @@ fn write_virtual_devices(
 mod test {
     use std::io::Write;
 
-    use super::{ProductBundleBuildError, ProductBundleBuilder, Repository};
+    use super::{
+        ENSURE_ONE_FILE_NAME, ProductBundleBuildError, ProductBundleBuilder, Repository,
+        compute_delivery_blobs_size,
+    };
     use crate::product_bundle::ProductBundle;
     use crate::v2::ProductBundleV2;
 
@@ -906,6 +944,14 @@ mod test {
             .await
             .unwrap();
 
+        let delivery_blobs_dir =
+            product_bundle_path.join("blobs").join(delivery_blob_type.as_blob_dir_name());
+        let expected_delivery_blobs_size: u64 = std::fs::read_dir(&delivery_blobs_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum();
+        assert!(expected_delivery_blobs_size > 0);
+
         // Ensure the PB is correct.
         let expected = ProductBundle::V2(ProductBundleV2 {
             product_name: "name".into(),
@@ -940,7 +986,7 @@ mod test {
                 timestamp_private_key_path: Some(product_bundle_path.join("keys/timestamp.json")),
                 ota_manifest_signature_path: None,
                 ota_manifest_path: Some(product_bundle_path.join("repository/ota_manifest")),
-                delivery_blobs_size: None,
+                delivery_blobs_size: Some(expected_delivery_blobs_size),
             }],
             update_package_hash: Some(
                 "4198e7b88cc98aa87b16afa134e1f1ec8580fd9105f7db399adf6ff65426b49c".parse().unwrap(),
@@ -961,12 +1007,15 @@ mod test {
         });
         assert_eq!(expected, product_bundle);
 
-        // Verify delivery_blobs_size is omitted from product_bundle.json during rollout step 1/2.
+        // Verify delivery_blobs_size is serialized in product_bundle.json.
         let raw_pb_json: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(product_bundle_path.join("product_bundle.json")).unwrap(),
         )
         .unwrap();
-        assert!(raw_pb_json["repositories"][0].get("delivery_blobs_size").is_none());
+        assert_eq!(
+            raw_pb_json["repositories"][0].get("delivery_blobs_size"),
+            Some(&serde_json::json!(expected_delivery_blobs_size))
+        );
 
         // Fetch the VD by name.
         let virtual_device = product_bundle.get_device(&Some("my_virtual_device".into())).unwrap();
@@ -1131,5 +1180,61 @@ mod test {
             .build(Box::new(FakeToolProvider::default()), tempdir.join("pb_skip"))
             .await
             .unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_delivery_blobs_size_empty_repo() {
+        let temp = TempDir::new().unwrap();
+        let tempdir = Utf8Path::from_path(temp.path()).unwrap();
+
+        let tuf_keys = tempdir.join("keys");
+        test_utils::make_repo_keys_dir(&tuf_keys);
+
+        let partitions = PartitionsConfig::default();
+        let partitions_path = tempdir.join("partitions");
+        partitions.write_to_dir(&partitions_path, None::<Utf8PathBuf>).unwrap();
+
+        let product_bundle_path = tempdir.join("pb");
+        let product_bundle = ProductBundleBuilder::new("name")
+            .system(make_test_system("1.0", &partitions_path), Slot::A)
+            .repository(DeliveryBlobType::Type1, tuf_keys)
+            .build(Box::new(FakeToolProvider::default()), &product_bundle_path)
+            .await
+            .unwrap();
+
+        match product_bundle {
+            ProductBundle::V2(pb) => {
+                assert_eq!(pb.repositories.len(), 1);
+                assert_eq!(pb.repositories[0].delivery_blobs_size, Some(0));
+            }
+        }
+
+        let raw_pb_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(product_bundle_path.join("product_bundle.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw_pb_json["repositories"][0].get("delivery_blobs_size"), Some(&0.into()));
+    }
+
+    #[test]
+    fn test_compute_delivery_blobs_size_skips_sentinel_and_sums_nested() {
+        let temp = TempDir::new().unwrap();
+        let blobs_dir = Utf8Path::from_path(temp.path()).unwrap();
+
+        assert_eq!(compute_delivery_blobs_size(blobs_dir).unwrap(), 0);
+
+        // Sentinel with non-zero bytes should be excluded.
+        std::fs::write(blobs_dir.join(ENSURE_ONE_FILE_NAME), b"ignored").unwrap();
+        assert_eq!(compute_delivery_blobs_size(blobs_dir).unwrap(), 0);
+
+        let type1 = blobs_dir.join(DeliveryBlobType::Type1.as_blob_dir_name());
+        let type2 = blobs_dir.join(DeliveryBlobType::Type2.as_blob_dir_name());
+        std::fs::create_dir_all(&type1).unwrap();
+        std::fs::create_dir_all(&type2).unwrap();
+        std::fs::write(type1.join("blob_a"), [0u8; 10]).unwrap();
+        std::fs::write(type1.join("blob_b"), [0u8; 25]).unwrap();
+        std::fs::write(type2.join("blob_c"), [0u8; 7]).unwrap();
+
+        assert_eq!(compute_delivery_blobs_size(blobs_dir).unwrap(), 42);
     }
 }

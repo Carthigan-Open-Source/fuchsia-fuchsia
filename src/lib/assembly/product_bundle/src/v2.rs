@@ -857,7 +857,7 @@ mod tests {
         assert_eq!("repository/targets.json", pb.repositories[0].targets_path());
     }
 
-    #[fuchsia::test]
+    #[test]
     fn test_repository_delivery_blobs_size_serde() {
         // Older product bundles omit delivery_blobs_size; deserializing yields None
         // and re-serializing omits the field.
