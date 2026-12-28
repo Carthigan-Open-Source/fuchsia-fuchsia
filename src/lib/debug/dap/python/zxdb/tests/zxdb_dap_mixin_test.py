@@ -18,6 +18,7 @@ from zxdb_dap import (
     ZxdbConsoleCommandArguments,
     ZxdbDapClient,
     ZxdbDetachArguments,
+    ZxdbHandlesArguments,
     ZxdbPauseArguments,
     ZxdbProcessArguments,
     ZxdbProcessStoppedEvent,
@@ -1417,6 +1418,211 @@ class TestZxdbDapMixin(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(DapError) as cm:
             await send_task
         self.assertIn("Tracepoint id must be positive.", str(cm.exception))
+
+    async def test_zxdb_handles_all(self) -> None:
+        """Tests sending zxdb.Handles request and parsing handle and VMO records."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbHandlesArguments(process_id=1001)
+
+        send_task = asyncio.create_task(client.zxdb_handles(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        self.assertEqual(req_val["command"], "zxdb.Handles")
+        self.assertEqual(req_val["arguments"]["processId"], 1001)
+        self.assertNotIn("handleValue", req_val["arguments"])
+        self.assertNotIn("koid", req_val["arguments"])
+
+        response: dict[str, Any] = {
+            "seq": 13,
+            "type": "response",
+            "request_seq": seq,
+            "success": True,
+            "command": "zxdb.Handles",
+            "body": {
+                "handles": [
+                    {
+                        "handleValue": 0,
+                        "type": "ZX_OBJ_TYPE_VMO",
+                        "koid": 9999,
+                        "relatedKoid": 0,
+                        "peerOwnerKoid": 0,
+                        "rights": list[str](),
+                        "vmo": {
+                            "name": "test_vmo",
+                            "sizeBytes": 262144,
+                            "parentKoid": 8888,
+                            "numChildren": 1,
+                            "numMappings": 2,
+                            "shareCount": 3,
+                            "flags": [
+                                "ZX_INFO_VMO_TYPE_PAGED",
+                                "ZX_INFO_VMO_RESIZABLE",
+                            ],
+                            "committedBytes": 8192,
+                            "cachePolicy": "ZX_CACHE_POLICY_CACHED",
+                            "metadataBytes": 176,
+                            "committedChangeEvents": 4,
+                        },
+                    },
+                    {
+                        "handleValue": 1234,
+                        "type": "ZX_OBJ_TYPE_THREAD",
+                        "koid": 7890,
+                        "relatedKoid": 1111,
+                        "peerOwnerKoid": 2222,
+                        "rights": ["ZX_RIGHT_DUPLICATE", "ZX_RIGHT_TRANSFER"],
+                    },
+                ]
+            },
+        }
+
+        feed_dap_response(reader, response)
+
+        resp = await send_task
+        self.assertTrue(resp.success)
+        self.assertEqual(len(resp.body.handles), 2)
+
+        vmo_handle = resp.body.handles[0]
+        self.assertEqual(vmo_handle.handle_value, 0)
+        self.assertEqual(vmo_handle.type, "ZX_OBJ_TYPE_VMO")
+        self.assertEqual(vmo_handle.koid, 9999)
+        self.assertEqual(vmo_handle.related_koid, 0)
+        self.assertEqual(vmo_handle.peer_owner_koid, 0)
+        self.assertEqual(vmo_handle.rights, [])
+        self.assertIsNotNone(vmo_handle.vmo)
+        assert vmo_handle.vmo is not None
+        self.assertEqual(vmo_handle.vmo.name, "test_vmo")
+        self.assertEqual(vmo_handle.vmo.size_bytes, 262144)
+        self.assertEqual(vmo_handle.vmo.parent_koid, 8888)
+        self.assertEqual(vmo_handle.vmo.num_children, 1)
+        self.assertEqual(vmo_handle.vmo.num_mappings, 2)
+        self.assertEqual(vmo_handle.vmo.share_count, 3)
+        self.assertEqual(
+            vmo_handle.vmo.flags,
+            ["ZX_INFO_VMO_TYPE_PAGED", "ZX_INFO_VMO_RESIZABLE"],
+        )
+        self.assertEqual(vmo_handle.vmo.committed_bytes, 8192)
+        self.assertEqual(vmo_handle.vmo.cache_policy, "ZX_CACHE_POLICY_CACHED")
+        self.assertEqual(vmo_handle.vmo.metadata_bytes, 176)
+        self.assertEqual(vmo_handle.vmo.committed_change_events, 4)
+
+        thread_handle = resp.body.handles[1]
+        self.assertEqual(thread_handle.handle_value, 1234)
+        self.assertEqual(thread_handle.type, "ZX_OBJ_TYPE_THREAD")
+        self.assertEqual(thread_handle.koid, 7890)
+        self.assertEqual(thread_handle.related_koid, 1111)
+        self.assertEqual(thread_handle.peer_owner_koid, 2222)
+        self.assertEqual(
+            thread_handle.rights,
+            ["ZX_RIGHT_DUPLICATE", "ZX_RIGHT_TRANSFER"],
+        )
+        self.assertIsNone(thread_handle.vmo)
+
+    async def test_zxdb_handles_filters_and_validation(self) -> None:
+        """Tests handleValue/koid filters and mutual exclusion validation."""
+        with self.assertRaises(ValidationError):
+            ZxdbHandlesArguments(process_id=1001, handle_value=1234, koid=7890)
+
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbHandlesArguments(process_id=1001, handle_value=1234)
+
+        send_task = asyncio.create_task(client.zxdb_handles(args))
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        self.assertEqual(req_val["command"], "zxdb.Handles")
+        self.assertEqual(req_val["arguments"]["processId"], 1001)
+        self.assertEqual(req_val["arguments"]["handleValue"], 1234)
+        self.assertNotIn("koid", req_val["arguments"])
+
+        feed_dap_response(
+            reader,
+            {
+                "seq": 14,
+                "type": "response",
+                "request_seq": seq,
+                "success": True,
+                "command": "zxdb.Handles",
+                "body": {"handles": list[dict[str, Any]]()},
+            },
+        )
+        resp = await send_task
+        self.assertTrue(resp.success)
+        self.assertEqual(resp.body.handles, [])
+
+        # Test filtering by koid only.
+        client_koid = ZxdbDapClient()
+        reader_koid, writer_koid = self._start_client(client_koid)
+        koid_args = ZxdbHandlesArguments(process_id=1001, koid=7890)
+
+        koid_task = asyncio.create_task(client_koid.zxdb_handles(koid_args))
+        await asyncio.wait_for(writer_koid.drained.wait(), timeout=2.0)
+
+        koid_buffer = writer_koid.buffer.getvalue()
+        _koid_headers, koid_body = koid_buffer.split(b"\r\n\r\n", 1)
+        koid_req = json.loads(koid_body.decode("utf-8"))
+        koid_seq = koid_req["seq"]
+
+        self.assertEqual(koid_req["command"], "zxdb.Handles")
+        self.assertEqual(koid_req["arguments"]["processId"], 1001)
+        self.assertEqual(koid_req["arguments"]["koid"], 7890)
+        self.assertNotIn("handleValue", koid_req["arguments"])
+
+        feed_dap_response(
+            reader_koid,
+            {
+                "seq": 15,
+                "type": "response",
+                "request_seq": koid_seq,
+                "success": True,
+                "command": "zxdb.Handles",
+                "body": {"handles": list[dict[str, Any]]()},
+            },
+        )
+        koid_resp = await koid_task
+        self.assertTrue(koid_resp.success)
+        self.assertEqual(koid_resp.body.handles, [])
+
+    async def test_zxdb_handles_failure(self) -> None:
+        """Tests handling an error response from zxdb.Handles."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbHandlesArguments(process_id=9999)
+
+        send_task = asyncio.create_task(client.zxdb_handles(args))
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        feed_dap_response(
+            reader,
+            {
+                "seq": 16,
+                "type": "response",
+                "request_seq": seq,
+                "success": False,
+                "command": "zxdb.Handles",
+                "message": "Process not found",
+            },
+        )
+        with self.assertRaises(DapError) as cm:
+            await send_task
+        self.assertIn("Process not found", str(cm.exception))
 
 
 if __name__ == "__main__":
