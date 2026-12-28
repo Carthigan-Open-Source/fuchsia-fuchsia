@@ -109,5 +109,58 @@ TEST_F(OrphanTest, VnodeSet) {
   }
 }
 
+TEST_F(OrphanTest, UnlinkDeferredByNodeReference) {
+  SuperblockInfo &superblock_info = fs().GetSuperblockInfo();
+  ASSERT_EQ(superblock_info.GetValidInodeCount(), 1U);
+  ASSERT_EQ(superblock_info.GetValidNodeCount(), 1U);
+  ASSERT_EQ(fs().GetVnodeSetSize(VnodeSet::kOrphan), 0U);
+
+  TestFile file = root().CreateFile("orphan_node_ref");
+  ASSERT_TRUE(file);
+  const nid_t ino = file->Ino();
+  std::vector<uint8_t> data(kBlockSize, 0xAB);
+  file.Append(data.data(), data.size());
+  ASSERT_EQ(file->SyncFile(false), ZX_OK);
+  file.Close();
+
+  fbl::RefPtr<fs::Vnode> child;
+  ASSERT_EQ(root()->Lookup("orphan_node_ref", &child), ZX_OK);
+  auto vnode = fbl::RefPtr<VnodeF2fs>::Downcast(std::move(child));
+  vnode->OpenNodeReference();
+  vnode->OpenNodeReference();
+
+  ASSERT_EQ(root()->Unlink("orphan_node_ref", false), ZX_OK);
+  ASSERT_EQ(vnode->GetLinkCount(), 0U);
+
+  // Open node references must keep the unlinked vnode from being purged.
+  EXPECT_TRUE(vnode->TestFlag(InodeInfoFlag::kOrphan));
+  EXPECT_FALSE(vnode->TestFlag(InodeInfoFlag::kNoAlloc));
+  EXPECT_TRUE(fs().FindVnodeSet(VnodeSet::kOrphan, ino));
+  EXPECT_EQ(superblock_info.GetValidInodeCount(), 2U);
+  EXPECT_EQ(superblock_info.GetValidNodeCount(), 2U);
+  EXPECT_GT(vnode->GetBlockCount(), 0U);
+  NodeInfo ni;
+  fs().GetNodeManager().GetNodeInfo(ino, ni);
+  EXPECT_NE(ni.blk_addr, kNullAddr);
+
+  // Closing one node reference must not purge while another remains open.
+  ASSERT_EQ(vnode->CloseNodeReference(), ZX_OK);
+  EXPECT_FALSE(vnode->TestFlag(InodeInfoFlag::kNoAlloc));
+  EXPECT_TRUE(fs().FindVnodeSet(VnodeSet::kOrphan, ino));
+  EXPECT_EQ(superblock_info.GetValidInodeCount(), 2U);
+  EXPECT_EQ(superblock_info.GetValidNodeCount(), 2U);
+  EXPECT_GT(vnode->GetBlockCount(), 0U);
+
+  // Closing the final node reference drops open_count() to zero and purges the orphan.
+  ASSERT_EQ(vnode->CloseNodeReference(), ZX_OK);
+  EXPECT_TRUE(vnode->TestFlag(InodeInfoFlag::kNoAlloc));
+  EXPECT_FALSE(fs().FindVnodeSet(VnodeSet::kOrphan, ino));
+  EXPECT_EQ(superblock_info.GetValidInodeCount(), 1U);
+  EXPECT_EQ(superblock_info.GetValidNodeCount(), 1U);
+  EXPECT_EQ(vnode->GetBlockCount(), 0U);
+  fs().GetNodeManager().GetNodeInfo(ino, ni);
+  EXPECT_EQ(ni.blk_addr, kNullAddr);
+}
+
 }  // namespace
 }  // namespace f2fs

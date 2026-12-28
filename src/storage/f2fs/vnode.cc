@@ -1500,7 +1500,7 @@ zx_status_t VnodeF2fs::RecoverInode(NodePage& node_page) {
   return fbl::RefPtr<Dir>::Downcast(*parent)->RecoverLink(*this).status_value();
 }
 
-zx_status_t VnodeF2fs::CloseNode() {
+zx_status_t VnodeF2fs::OnZeroOpenCount() {
   fs::SharedLock lock(f2fs::GetGlobalLock());
   {
     fs::SharedLock file_lock(mutex_);

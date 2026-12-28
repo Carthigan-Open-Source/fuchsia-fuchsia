@@ -59,17 +59,14 @@ class MaybeOpenedVnode {
 
   // Move semantics to transfer ownership of the vnode and its open state.
   MaybeOpenedVnode(MaybeOpenedVnode&& other) noexcept
-      : vn_(std::move(other.vn_)), is_open_(other.is_open_) {
-    other.is_open_ = false;
-  }
+      : vn_(std::move(other.vn_)), is_open_(std::exchange(other.is_open_, false)) {}
   MaybeOpenedVnode& operator=(MaybeOpenedVnode&& other) noexcept {
     if (this != &other) {
       if (vn_ && is_open_) {
         vn_->Close();
       }
       vn_ = std::move(other.vn_);
-      is_open_ = other.is_open_;
-      other.is_open_ = false;
+      is_open_ = std::exchange(other.is_open_, false);
     }
     return *this;
   }
@@ -100,10 +97,10 @@ class MaybeOpenedVnode {
   // to a remote filesystem or transferring it to OpenResult, which expects to manage the open state
   // itself.
   fbl::RefPtr<Vnode> CloseAndTake() {
-    if (is_open_) {
+    if (vn_ && is_open_) {
       vn_->Close();
-      is_open_ = false;
     }
+    is_open_ = false;
     return std::move(vn_);
   }
 
@@ -265,8 +262,8 @@ class Vfs::OpenResult {
   // Handles opening |vnode| if required based on the specified |protocol|. The |vnode| will be
   // closed when this object is destroyed, if required, unless |TakeVnode()| is called.
   static zx::result<OpenResult> OpenVnode(fbl::RefPtr<fs::Vnode> vnode, VnodeProtocol protocol) {
-    // We don't open the node for node reference connections.
     if (protocol == VnodeProtocol::kNode) {
+      vnode->OpenNodeReference();
       return OpenResult::Local(std::move(vnode), protocol);
     }
     if (zx_status_t status = fs::OpenVnode(&vnode); status != ZX_OK) {
@@ -293,11 +290,15 @@ class Vfs::OpenResult {
     return zx::ok(OpenResult(std::move(vnode), protocol));
   }
 
-  // Ensure we roll back the vnode open count when required. There are only two cases where we do
-  // not open a vnode: 1) remote nodes, and 2) node-reference connections
+  // Ensure we roll back the vnode open count when required. Remote nodes are never opened locally;
+  // node-reference connections are balanced via CloseNodeReference().
   ~OpenResult() {
-    if (vnode_ && !vnode_->IsRemote() && protocol_ && *protocol_ != VnodeProtocol::kNode) {
-      vnode_->Close();
+    if (vnode_ && !vnode_->IsRemote() && protocol_) {
+      if (*protocol_ == VnodeProtocol::kNode) {
+        vnode_->CloseNodeReference();
+      } else {
+        vnode_->Close();
+      }
     }
   }
 

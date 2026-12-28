@@ -49,6 +49,7 @@ struct HostFile {
   fbl::RefPtr<fs::Vnode> vn;
   uint64_t off = 0;
   fs::VdirCookie dircookie;
+  bool is_node_reference = false;
 };
 
 constexpr int kMaxFd = 64;
@@ -240,6 +241,7 @@ int emu_open(const char* path, int posix_flags) {
       if (result.is_error()) {
         STATUS(result.error_value());
       }
+      fdtab[fd].is_node_reference = result->protocol() == fs::VnodeProtocol::kNode;
       fdtab[fd].vn = fbl::RefPtr<fs::Vnode>::Downcast(result->TakeVnode());
       return fd | kFdMagic;
     }
@@ -253,10 +255,15 @@ int emu_close(int fd) {
   if (f == nullptr) {
     return -1;
   }
-  f->vn->Close();
+  if (f->is_node_reference) {
+    f->vn->CloseNodeReference();
+  } else {
+    f->vn->Close();
+  }
   f->vn.reset();
   f->off = 0;
   f->dircookie = fs::VdirCookie();
+  f->is_node_reference = false;
   return 0;
 }
 

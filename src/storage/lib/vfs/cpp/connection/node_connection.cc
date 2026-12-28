@@ -43,11 +43,13 @@ NodeConnection::NodeConnection(fs::FuchsiaVfs* vfs, fbl::RefPtr<fs::Vnode> vnode
 
 void NodeConnection::BindImpl(zx::channel channel, OnUnbound on_unbound) {
   binding_.Bind([&] {
-    return fidl::BindServer(vfs()->dispatcher(),
-                            fidl::ServerEnd<fuchsia_io::Node>{std::move(channel)}, this,
-                            [on_unbound = std::move(on_unbound)](
-                                NodeConnection* self, fidl::UnbindInfo,
-                                fidl::ServerEnd<fuchsia_io::Node>) { on_unbound(self); });
+    return fidl::BindServer(
+        vfs()->dispatcher(), fidl::ServerEnd<fuchsia_io::Node>{std::move(channel)}, this,
+        [on_unbound = std::move(on_unbound)](NodeConnection* self, fidl::UnbindInfo,
+                                             fidl::ServerEnd<fuchsia_io::Node>) {
+          [[maybe_unused]] zx::result result = self->CloseNodeReference();
+          on_unbound(self);
+        });
   });
 }
 
@@ -62,7 +64,7 @@ void NodeConnection::Clone(CloneRequestView request, CloneCompleter::Sync& compl
 }
 
 void NodeConnection::Close(CloseCompleter::Sync& completer) {
-  completer.Reply(zx::ok());
+  completer.Reply(CloseNodeReference());
   Unbind();
 }
 

@@ -1288,7 +1288,9 @@ mod tests {
     use fxfs::object_store::transaction::{
         LockKey, Options, TRANSACTION_MAX_JOURNAL_USAGE, lock_keys,
     };
-    use fxfs::object_store::{AttributeId, HandleOptions, ObjectStore, Timestamp, journal};
+    use fxfs::object_store::{
+        AttributeId, HandleOptions, ObjectKey, ObjectStore, Timestamp, journal,
+    };
     use fxfs_crypto::WrappingKeyId;
     use rand::{RngExt as _, rng};
     use std::pin::pin;
@@ -7783,6 +7785,113 @@ mod tests {
                 .await;
         fixture.fs().graveyard().flush().await;
         fsck(fixture.fs().clone()).await.expect("fsck after remount failed");
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_unlink_with_node_connection_defers_purge() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let store = fixture.volume().volume().store();
+
+        let (file_proxy, file_id) = open_rw_file_and_id(&root, "foo").await;
+        let file_obj = cached_node::<FxFile>(&fixture, file_id);
+        let contents = b"hello world";
+        file::write(&file_proxy, contents).await.expect("write failed");
+        close_file_checked(file_proxy).await;
+        wait_for_open_count(&file_obj, 0).await;
+
+        let (node_ref, node_ref_server) = create_proxy::<fio::NodeMarker>();
+        root.open(
+            "foo",
+            fio::Flags::PROTOCOL_NODE | fio::Flags::PERM_GET_ATTRIBUTES,
+            &fio::Options::default(),
+            node_ref_server.into_channel(),
+        )
+        .expect("open PROTOCOL_NODE failed");
+
+        let query = fio::NodeAttributesQuery::ID
+            | fio::NodeAttributesQuery::CONTENT_SIZE
+            | fio::NodeAttributesQuery::STORAGE_SIZE
+            | fio::NodeAttributesQuery::LINK_COUNT;
+        let (_, before_unlink) = query_attributes!(node_ref, query);
+        assert_eq!(before_unlink.id, Some(file_id));
+        assert_eq!(before_unlink.content_size, Some(contents.len() as u64));
+        assert_eq!(before_unlink.link_count, Some(1));
+        let storage_size = before_unlink.storage_size.expect("storage_size missing");
+        assert!(storage_size > 0);
+        assert_eq!(file_obj.open_count(), 1);
+
+        let (node_ref_clone, clone_server) = create_proxy::<fio::NodeMarker>();
+        node_ref.clone(clone_server.into_channel().into()).expect("node clone failed");
+        let (_, clone_attrs) = query_attributes!(node_ref_clone, fio::NodeAttributesQuery::ID);
+        assert_eq!(clone_attrs.id, Some(file_id));
+        assert_eq!(file_obj.open_count(), 2);
+
+        root.unlink("foo", &fio::UnlinkOptions::default())
+            .await
+            .expect("unlink FIDL failed")
+            .map_err(Status::err_from_raw)
+            .expect("unlink failed");
+        fixture.fs().graveyard().flush().await;
+
+        // Both PROTOCOL_NODE connections keep the unlinked file and its storage alive.
+        assert_eq!(file_obj.open_count(), 2);
+        assert!(
+            store.tree().exists(&ObjectKey::object(file_id)).await.expect("tree exists failed")
+        );
+        assert_eq!(store.graveyard_count(), 1);
+        let (_, after_unlink) = query_attributes!(node_ref, query);
+        assert_eq!(after_unlink.id, Some(file_id));
+        assert_eq!(after_unlink.content_size, Some(contents.len() as u64));
+        assert_eq!(after_unlink.link_count, Some(0));
+        assert_eq!(after_unlink.storage_size, Some(storage_size));
+
+        // Closing the first connection leaves the file pinned by the clone.
+        node_ref
+            .close()
+            .await
+            .expect("node_ref close FIDL failed")
+            .map_err(Status::err_from_raw)
+            .expect("node_ref close failed");
+        wait_for_open_count(&file_obj, 1).await;
+        fixture.fs().graveyard().flush().await;
+        assert!(
+            store.tree().exists(&ObjectKey::object(file_id)).await.expect("tree exists failed")
+        );
+        assert_eq!(store.graveyard_count(), 1);
+        let (_, after_first_close) = query_attributes!(node_ref_clone, query);
+        assert_eq!(after_first_close.id, Some(file_id));
+        assert_eq!(after_first_close.content_size, Some(contents.len() as u64));
+        assert_eq!(after_first_close.link_count, Some(0));
+        assert_eq!(after_first_close.storage_size, Some(storage_size));
+
+        // Closing the final PROTOCOL_NODE connection drops open_count to 0 and tombstones the file.
+        node_ref_clone
+            .close()
+            .await
+            .expect("node_ref_clone close FIDL failed")
+            .map_err(Status::err_from_raw)
+            .expect("node_ref_clone close failed");
+        wait_for_open_count(&file_obj, 0).await;
+        drop(file_obj);
+        // Wait for `FxFile::drop` to evict the node from cache, guaranteeing `open_count_sub_one`
+        // has finished queuing the tombstone before flushing the graveyard.
+        const MAX_WAIT: Duration = Duration::from_secs(10);
+        let wait_increment = Duration::from_millis(10);
+        let mut total_waited = Duration::ZERO;
+        while fixture.volume().volume().cache().get(file_id).is_some() {
+            total_waited += wait_increment;
+            assert!(total_waited < MAX_WAIT, "Timed out waiting for unlinked file cache eviction");
+            fasync::Timer::new(wait_increment).await;
+        }
+        fixture.fs().graveyard().flush().await;
+        assert!(
+            !store.tree().exists(&ObjectKey::object(file_id)).await.expect("tree exists failed")
+        );
+        assert_eq!(store.graveyard_count(), 0);
+
+        fsck(fixture.fs().clone()).await.expect("fsck failed");
         fixture.close().await;
     }
 }

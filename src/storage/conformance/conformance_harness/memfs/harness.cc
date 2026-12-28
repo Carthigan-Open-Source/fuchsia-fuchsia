@@ -41,6 +41,8 @@ void AddEntry(const fio_test::DirectoryEntry& entry, memfs::VnodeDir& dir) {
       for (const auto& entry : entry.directory()->entries()) {
         AddEntry(*entry, *sub_dir);
       }
+      // The directory was opened when it was created.
+      sub_dir->Close();
 
       break;
     }
@@ -60,6 +62,8 @@ void AddEntry(const fio_test::DirectoryEntry& entry, memfs::VnodeDir& dir) {
         ZX_ASSERT(stream->writev(0, &iovec, 1, &actual) == ZX_OK);
         ZX_ASSERT(actual == contents.size());
       }
+      // The file was opened when it was created.
+      file->Close();
       break;
     }
     case fio_test::DirectoryEntry::Tag::kRemoteDirectory:
@@ -115,6 +119,8 @@ class TestHarness : public fidl::Server<fio_test::TestHarness> {
     for (auto& entry : request.contents()) {
       AddEntry(*entry, *root_dir);
     }
+    // The directory was opened when it was created; Serve() opens its own connection.
+    root_dir->Close();
 
     zx_status_t status =
         memfs_->Serve(root_dir, request.object_request().TakeChannel(), request.flags());

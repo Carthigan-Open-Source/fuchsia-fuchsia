@@ -8,12 +8,15 @@
 #include <lib/async-loop/default.h>
 #include <lib/async-testing/test_loop.h>
 #include <lib/fidl/cpp/wire/channel.h>
+#include <lib/fit/function.h>
 #include <lib/zx/event.h>
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
+#include <cstddef>
+#include <mutex>
 #include <string_view>
 #include <utility>
 
@@ -26,6 +29,7 @@
 #include "src/storage/lib/vfs/cpp/pseudo_dir.h"
 #include "src/storage/lib/vfs/cpp/remote_dir.h"
 #include "src/storage/lib/vfs/cpp/synchronous_vfs.h"
+#include "src/storage/lib/vfs/cpp/vfs_types.h"
 #include "src/storage/lib/vfs/cpp/vnode.h"
 
 namespace {
@@ -70,7 +74,17 @@ class MockFile : public fs::Vnode {
     return ZX_OK;
   }
 
+  zx_status_t OnZeroOpenCount() override {
+    zero_open_count_calls_++;
+    return ZX_OK;
+  }
+
   bool closed() const { return closed_; }
+  size_t zero_open_count_calls() const { return zero_open_count_calls_; }
+  size_t GetOpenCount() const {
+    std::lock_guard lock(mutex_);
+    return open_count();
+  }
 
  private:
   friend fbl::internal::MakeRefCountedHelper<MockFile>;
@@ -79,6 +93,7 @@ class MockFile : public fs::Vnode {
   ~MockFile() override = default;
 
   bool closed_ = false;
+  size_t zero_open_count_calls_ = 0;
 };
 
 class MockDirectory : public fs::Vnode {
@@ -215,6 +230,81 @@ TEST(VfsTest, FileClosedIfOpenFailed) {
 
   // Verify that the created file was closed because Open failed validation.
   EXPECT_TRUE(file->closed());
+}
+
+TEST(VfsTest, CreateAsNodeReferenceDoesNotTriggerZeroOpenCount) {
+  async::TestLoop loop;
+  fs::SynchronousVfs vfs(loop.dispatcher());
+
+  auto file = fbl::MakeRefCounted<MockFile>();
+  auto dir = fbl::MakeRefCounted<MockDirectory>(file);
+
+  constexpr fuchsia_io::Flags kFlags = fuchsia_io::Flags::kFlagMaybeCreate |
+                                       fuchsia_io::Flags::kProtocolFile |
+                                       fuchsia_io::Flags::kProtocolNode;
+  {
+    auto open_result = vfs.Open(dir, "new_file", kFlags, nullptr, fuchsia_io::Rights{});
+    ASSERT_TRUE(open_result.is_ok()) << open_result.status_string();
+    EXPECT_EQ(open_result->protocol(), fs::VnodeProtocol::kNode);
+    // Create()'s regular open is closed after acquiring the node reference, so open_count() must
+    // stay non-zero and OnZeroOpenCount() must not fire during creation.
+    EXPECT_TRUE(file->closed());
+    EXPECT_EQ(file->GetOpenCount(), 1u);
+    EXPECT_EQ(file->zero_open_count_calls(), 0u);
+  }
+  // Destroying OpenResult balances the node reference via CloseNodeReference(), dropping
+  // open_count() to zero and firing OnZeroOpenCount() once.
+  EXPECT_EQ(file->GetOpenCount(), 0u);
+  EXPECT_EQ(file->zero_open_count_calls(), 1u);
+}
+
+TEST(VfsTest, FailedConcurrentOpenRollbackTriggersZeroOpenCount) {
+  class RollbackTestVnode : public fs::Vnode {
+   public:
+    fuchsia_io::NodeProtocolKinds GetProtocols() const override {
+      return fuchsia_io::NodeProtocolKinds::kFile;
+    }
+
+    size_t zero_open_count_calls() const { return zero_open_count_calls_; }
+    size_t GetOpenCount() const {
+      std::lock_guard lock(mutex_);
+      return open_count();
+    }
+
+    void set_on_open_node(fit::function<zx_status_t()> cb) { on_open_node_ = std::move(cb); }
+
+   private:
+    zx_status_t OpenNode(fbl::RefPtr<Vnode>* out_redirect) override {
+      return on_open_node_ ? on_open_node_() : ZX_OK;
+    }
+    zx_status_t OnZeroOpenCount() override {
+      zero_open_count_calls_++;
+      return ZX_OK;
+    }
+
+    fit::function<zx_status_t()> on_open_node_;
+    size_t zero_open_count_calls_ = 0;
+  };
+
+  auto vnode = fbl::MakeRefCounted<RollbackTestVnode>();
+  vnode->OpenNodeReference();
+  EXPECT_EQ(vnode->GetOpenCount(), 1u);
+
+  // Simulate another connection closing while a concurrent Open()'s OpenNode() is executing
+  // (dropping open_count_ from 2 to 1 and skipping OnZeroOpenCount()), followed by OpenNode()
+  // failing and rolling open_count_ back to 0.
+  vnode->set_on_open_node([&]() {
+    EXPECT_EQ(vnode->GetOpenCount(), 2u);
+    EXPECT_EQ(vnode->CloseNodeReference(), ZX_OK);
+    EXPECT_EQ(vnode->GetOpenCount(), 1u);
+    EXPECT_EQ(vnode->zero_open_count_calls(), 0u);
+    return ZX_ERR_IO;
+  });
+
+  fbl::RefPtr<fs::Vnode> redirect;
+  EXPECT_EQ(vnode->Open(&redirect), ZX_ERR_IO);
+  EXPECT_EQ(vnode->GetOpenCount(), 0u);
+  EXPECT_EQ(vnode->zero_open_count_calls(), 1u);
 }
 
 TEST(VfsTest, TruncateIgnoredOnCreation) {

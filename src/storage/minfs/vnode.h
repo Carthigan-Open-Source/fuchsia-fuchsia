@@ -212,7 +212,7 @@ class VnodeMinfs : public fs::Vnode,
 
  private:
   // fs::Vnode private interface.
-  zx_status_t CloseNode() final;
+  zx_status_t OnZeroOpenCount() final;
   fs::VnodeAttributesQuery SupportedMutableAttributes() const final;
   zx::result<fs::VnodeAttributes> GetAttributes() const final;
   zx::result<> UpdateAttributes(const fs::VnodeAttributesUpdate& attributes) final;
