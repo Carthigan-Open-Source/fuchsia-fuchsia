@@ -15,13 +15,16 @@ console command execution.
 Public headers group DAP request records and handlers into these areas:
 
 - Target attach, launch, and process queries (`request_aspace.h`,
-  `request_attach.h`, `request_launch.h`, `request_process.h`,
-  `request_terminate.h`, `request_zxdb_detach.h`): `dap::AttachRequestZxdb`,
+  `request_attach.h`, `request_handles.h`, `request_launch.h`,
+  `request_process.h`, `request_terminate.h`, `request_zxdb_detach.h`):
+  `dap::AttachRequestZxdb`,
   `zxdb::OnRequestAttach(DebugAdapterContext*, const dap::AttachRequestZxdb&)`,
   `dap::LaunchRequestZxdb`, `zxdb::SplitDapCommand(const dap::string&,
   dap::array<dap::string>&)`, `zxdb::OnRequestLaunch(DebugAdapterContext*, const
   dap::LaunchRequestZxdb&)`, `dap::ZxdbAddressRegion`, `dap::ZxdbAspaceRequest`,
   `dap::ZxdbAspaceResponse`, `zxdb::OnRequestZxdbAspace`,
+  `dap::ZxdbHandleVmoInfo`, `dap::ZxdbHandleInfo`, `dap::ZxdbHandlesRequest`,
+  `dap::ZxdbHandlesResponse`, `zxdb::OnRequestZxdbHandles`,
   `dap::ZxdbProcessInfo`, `dap::ZxdbProcessRequest`, `dap::ZxdbProcessResponse`,
   and `zxdb::OnRequestZxdbProcess(DebugAdapterContext*, const
   dap::ZxdbProcessRequest&)`.
@@ -87,6 +90,9 @@ Handler implementations must preserve these invariants:
 - `OnRequestZxdbConsoleCommand` validates `req.frameId` via
   `DebugAdapterContext::FrameforId` when present, and returns a DAP error if
   `OfflineCommandContext` reports any command errors.
+- `OnRequestZxdbHandles` requires `req.processId > 0`, rejects requests that set
+  both `handleValue` and `koid`, and requires `handleValue > 0` and `koid > 0`
+  when present.
 - `OnRequestEvaluate` requires `req.frameId`, rejects `"hover"` requests, and
   evaluates `req.expression` directly via `EvalExpression` without mutating
   `ConsoleContext` selections or running console verbs.
@@ -120,6 +126,8 @@ Executing DAP request handlers produces these session and IPC side effects:
   `dap::StoppedEvent`, and `dap::ProcessStoppedEventZxdb`.
 - Sends `RemoteAPI::RunComponent` IPC requests when launching components without
   `RunInTerminal` support.
+- Sends `RemoteAPI::LoadInfoHandleTable` IPC requests when serving
+  `OnRequestZxdbHandles`.
 - Updates `ConsoleContext` active selections and runs console commands via
   `Console::ProcessInputLine` during `OnRequestZxdbConsoleCommand` calls.
 - Triggers asynchronous address space queries (`Process::GetAspace`), stack
