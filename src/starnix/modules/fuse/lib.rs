@@ -2368,7 +2368,12 @@ impl FsNodeOps for FuseNode {
         }
     }
 
-    fn forget(self: Box<Self>, current_task: &CurrentTask, _info: FsNodeInfo) -> Result<(), Errno> {
+    fn forget(
+        self: Box<Self>,
+        current_task: &CurrentTask,
+        _fs: Option<&FileSystem>,
+        _info: FsNodeInfo,
+    ) -> Result<(), Errno> {
         let nlookup = self.state.lock().nlookup;
         let mut state = self.connection.lock();
         if !state.is_connected() {

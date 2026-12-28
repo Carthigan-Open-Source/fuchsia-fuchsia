@@ -2254,7 +2254,12 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         })
     }
 
-    fn forget(self: Box<Self>, _current_task: &CurrentTask, info: FsNodeInfo) -> Result<(), Errno> {
+    fn forget(
+        self: Box<Self>,
+        _current_task: &CurrentTask,
+        _fs: Option<&FileSystem>,
+        info: FsNodeInfo,
+    ) -> Result<(), Errno> {
         // Before forgetting this node, update atime if we need to and the connection is writable.
         if info.pending_time_access_update && self.node.writable_connection {
             self.node
@@ -3241,7 +3246,12 @@ impl<I: SyncIo> FsNodeOps for RemoteSymlink<I> {
         self.node.update_attributes(info, has)
     }
 
-    fn forget(self: Box<Self>, _current_task: &CurrentTask, info: FsNodeInfo) -> Result<(), Errno> {
+    fn forget(
+        self: Box<Self>,
+        _current_task: &CurrentTask,
+        _fs: Option<&FileSystem>,
+        info: FsNodeInfo,
+    ) -> Result<(), Errno> {
         // Before forgetting this node, update atime if we need to and the connection is writable.
         if info.pending_time_access_update && self.node.writable_connection {
             self.node
@@ -11788,7 +11798,7 @@ mod test {
             ));
             let mut info = FsNodeInfo::default();
             info.pending_time_access_update = true;
-            ro_node.forget(current_task, info).expect("ro forget failed");
+            ro_node.forget(current_task, None, info).expect("ro forget failed");
             let ro_symlink = Box::new(RemoteSymlink::new(
                 BaseNode::new(
                     TrackingSyncIo { id: 3, state: Arc::clone(&state) },
@@ -11800,7 +11810,7 @@ mod test {
             ));
             let mut symlink_info = FsNodeInfo::default();
             symlink_info.pending_time_access_update = true;
-            ro_symlink.forget(current_task, symlink_info).expect("ro symlink forget failed");
+            ro_symlink.forget(current_task, None, symlink_info).expect("ro symlink forget failed");
             assert_eq!(state.attr_get_count(), 0);
 
             // `forget` on a writable connection still flushes `PENDING_ACCESS_TIME_UPDATE`.
@@ -11812,7 +11822,7 @@ mod test {
             ));
             let mut info = FsNodeInfo::default();
             info.pending_time_access_update = true;
-            rw_node.forget(current_task, info).expect("rw forget failed");
+            rw_node.forget(current_task, None, info).expect("rw forget failed");
             assert_eq!(
                 state.take_attr_get_queries(),
                 vec![fio::NodeAttributesQuery::PENDING_ACCESS_TIME_UPDATE]
