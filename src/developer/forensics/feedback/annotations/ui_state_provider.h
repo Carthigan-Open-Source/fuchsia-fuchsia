@@ -10,7 +10,6 @@
 #include <lib/async/dispatcher.h>
 #include <lib/fidl/cpp/client.h>
 #include <lib/fidl/cpp/wire/channel.h>
-#include <lib/fit/function.h>
 #include <lib/sys/cpp/service_directory.h>
 #include <lib/zx/time.h>
 
@@ -28,10 +27,9 @@
 
 namespace forensics::feedback {
 
-// Caches the UI activity state and dynamically computes the duration since the last state change
+// Caches the UI activity state and dynamically computes the duration since the last state change.
 class UIStateProvider : public fidl::Server<fuchsia_ui_activity::Listener>,
                         public fidl::AsyncEventHandler<fuchsia_ui_activity::Provider>,
-                        public CachedAsyncAnnotationProvider,
                         public DynamicSyncAnnotationProvider {
  public:
   UIStateProvider(async_dispatcher_t* dispatcher, std::shared_ptr<sys::ServiceDirectory> services,
@@ -41,11 +39,8 @@ class UIStateProvider : public fidl::Server<fuchsia_ui_activity::Listener>,
   static std::set<std::string> GetAnnotationKeys();
   std::set<std::string> GetKeys() const override;
 
-  // Returns the duration since the last state change
+  // Returns the current UI activity state and duration since the last state change.
   Annotations Get() override;
-
-  // Sets the most recent UI activity state with |callback|
-  void GetOnUpdate(::fit::function<void(Annotations)> callback) override;
 
   // |fidl::Server<fuchsia_ui_activity::Listener>|
   void OnStateChanged(OnStateChangedRequest& request,
@@ -55,6 +50,11 @@ class UIStateProvider : public fidl::Server<fuchsia_ui_activity::Listener>,
   void on_fidl_error(fidl::UnbindInfo error) override;
 
  private:
+  struct ActivityState {
+    std::string state;
+    zx::time_monotonic transition_time;
+  };
+
   void OnListenerClosed(fidl::UnbindInfo info);
   void OnDisconnect(zx_status_t status, std::string_view interface_name);
   void StartListening();
@@ -64,10 +64,7 @@ class UIStateProvider : public fidl::Server<fuchsia_ui_activity::Listener>,
   std::unique_ptr<timekeeper::Clock> clock_;
   std::unique_ptr<backoff::Backoff> backoff_;
 
-  std::optional<ErrorOrString> current_state_;
-  std::variant<std::monostate, Error, zx::time_monotonic> last_transition_time_;
-
-  ::fit::function<void(Annotations)> on_update_;
+  std::variant<Error, ActivityState> state_;
 
   fidl::Client<fuchsia_ui_activity::Provider> provider_;
   std::optional<fidl::ServerBinding<fuchsia_ui_activity::Listener>> binding_;

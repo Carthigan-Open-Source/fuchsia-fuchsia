@@ -71,7 +71,10 @@ std::vector<DynamicSyncAnnotationProvider*> AnnotationProviders::GetDynamicSyncP
   }
 
   if (IncludesAnyInAllowlist(UIStateProvider::GetAnnotationKeys(), allowlist)) {
-    providers.push_back(GetOrConstructUIStateProvider(services));
+    ui_state_provider_ = std::make_unique<UIStateProvider>(
+        dispatcher_, services, std::make_unique<timekeeper::SystemClock>(),
+        AnnotationProviderBackoff());
+    providers.push_back(ui_state_provider_.get());
   }
 
   return providers;
@@ -115,10 +118,6 @@ std::vector<CachedAsyncAnnotationProvider*> AnnotationProviders::GetCachedAsyncP
     providers.push_back(intl_provider_.get());
   }
 
-  if (IncludesAnyInAllowlist(UIStateProvider::GetAnnotationKeys(), allowlist)) {
-    providers.push_back(GetOrConstructUIStateProvider(services));
-  }
-
   return providers;
 }
 
@@ -140,17 +139,6 @@ std::vector<DynamicAsyncAnnotationProvider*> AnnotationProviders::GetDynamicAsyn
   }
 
   return providers;
-}
-
-UIStateProvider* AnnotationProviders::GetOrConstructUIStateProvider(
-    const std::shared_ptr<sys::ServiceDirectory>& services) {
-  if (ui_state_provider_ == nullptr) {
-    ui_state_provider_ = std::make_unique<UIStateProvider>(
-        dispatcher_, services, std::make_unique<timekeeper::SystemClock>(),
-        AnnotationProviderBackoff());
-  }
-
-  return ui_state_provider_.get();
 }
 
 }  // namespace forensics::feedback
