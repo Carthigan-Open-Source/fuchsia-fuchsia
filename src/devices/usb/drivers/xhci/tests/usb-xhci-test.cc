@@ -430,9 +430,33 @@ struct FakeUsbDevice {
   bool fake_root_hub;
 };
 
-class FakeUsbBus : public ddk::UsbBusInterfaceProtocol<FakeUsbBus> {
+class FakeUsbBus : public fidl::Server<fuchsia_hardware_usb_hci::UsbHciInterface> {
  public:
   FakeUsbBus() = default;
+
+  void Bind(async_dispatcher_t* dispatcher,
+            fidl::ServerEnd<fuchsia_hardware_usb_hci::UsbHciInterface> server_end) {
+    bindings_.AddBinding(dispatcher, std::move(server_end), this, fidl::kIgnoreBindingClosure);
+  }
+
+  // Closes any stalled AddDevice completer and active server bindings. Returns true if bindings
+  // were active (in which case |on_empty| will fire once async teardown closes all channels).
+  bool CloseAll(fit::closure on_empty = nullptr, zx_status_t epitaph = ZX_ERR_PEER_CLOSED) {
+    if (stalled_add_completer_.has_value()) {
+      stalled_add_completer_->Close(epitaph);
+      stalled_add_completer_.reset();
+    }
+
+    if (on_empty) {
+      bindings_.set_empty_set_handler(std::move(on_empty));
+    }
+
+    const bool had_bindings = bindings_.CloseAll(epitaph);
+    if (!had_bindings) {
+      bindings_.set_empty_set_handler(nullptr);
+    }
+    return had_bindings;
+  }
 
   void reset() { sync_completion_reset(&completion_); }
 
@@ -442,13 +466,22 @@ class FakeUsbBus : public ddk::UsbBusInterfaceProtocol<FakeUsbBus> {
 
   void wait_for_remove() { sync_completion_wait(&remove_completion_, ZX_TIME_INFINITE); }
 
-  usb_bus_interface_protocol_t* proto() {
-    proto_.ctx = this;
-    proto_.ops = &usb_bus_interface_protocol_ops_;
-    return &proto_;
+  void set_max_slots(uint32_t max_slots) { max_slots_ = max_slots; }
+
+  void set_stall_add_device(uint32_t device_id, std::shared_ptr<libsync::Completion> entered) {
+    fbl::AutoLock _(&hook_lock_);
+    stall_add_device_id_ = device_id;
+    stall_add_entered_ = std::move(entered);
+  }
+  void clear_stall_add_device() {
+    std::shared_ptr<libsync::Completion> dropped;
+    {
+      fbl::AutoLock _(&hook_lock_);
+      stall_add_device_id_.reset();
+      dropped = std::move(stall_add_entered_);
+    }
   }
 
-  void set_max_slots(uint32_t max_slots) { max_slots_ = max_slots; }
   using AddDeviceHook = fit::function<std::optional<zx_status_t>(uint32_t, uint32_t, usb_speed_t)>;
   void set_add_device_hook(AddDeviceHook hook) {
     auto shared = std::make_shared<AddDeviceHook>(std::move(hook));
@@ -463,19 +496,43 @@ class FakeUsbBus : public ddk::UsbBusInterfaceProtocol<FakeUsbBus> {
     }
   }
 
-  zx_status_t UsbBusInterfaceAddDevice(uint32_t device_id, uint32_t hub_id, usb_speed_t speed) {
+  void AddDevice(AddDeviceRequest& request, AddDeviceCompleter::Sync& completer) override {
+    const uint32_t device_id = request.device_id();
+    const uint32_t hub_id = request.hub_id();
+    const usb_speed_t speed = static_cast<usb_speed_t>(request.speed());
+
     std::shared_ptr<AddDeviceHook> hook;
+    std::shared_ptr<libsync::Completion> stall_entered;
+    bool should_stall = false;
     {
       fbl::AutoLock _(&hook_lock_);
-      hook = add_device_hook_;
+      if (stall_add_device_id_.has_value() && *stall_add_device_id_ == device_id) {
+        should_stall = true;
+        stall_entered = stall_add_entered_;
+      } else {
+        hook = add_device_hook_;
+      }
     }
+
+    // Hold the async completer without blocking the server dispatcher so tests can close the
+    // channel while AddDevice is in flight.
+    if (should_stall) {
+      stalled_add_completer_ = completer.ToAsync();
+      if (stall_entered) {
+        stall_entered->Signal();
+      }
+      return;
+    }
+
     if (hook && *hook) {
       if (std::optional<zx_status_t> status = (*hook)(device_id, hub_id, speed);
           status.has_value()) {
+        completer.Reply(zx::make_result(*status));
         sync_completion_signal(&completion_);
-        return *status;
+        return;
       }
     }
+
     FakeUsbDevice fake_device;
     fake_device.device_id = device_id;
     fake_device.hub_id = hub_id;
@@ -485,8 +542,9 @@ class FakeUsbBus : public ddk::UsbBusInterfaceProtocol<FakeUsbBus> {
       fbl::AutoLock _(&devices_lock_);
       devices_[device_id] = fake_device;
     }
+
+    completer.Reply(zx::ok());
     sync_completion_signal(&completion_);
-    return ZX_OK;
   }
 
   void set_strict_remove(bool strict) { strict_remove_.store(strict, std::memory_order_release); }
@@ -508,35 +566,44 @@ class FakeUsbBus : public ddk::UsbBusInterfaceProtocol<FakeUsbBus> {
   }
   void reset_remove_device_calls() { remove_device_calls_.store(0, std::memory_order_release); }
 
-  zx_status_t UsbBusInterfaceRemoveDevice(uint32_t device_id) {
+  void RemoveDevice(RemoveDeviceRequest& request, RemoveDeviceCompleter::Sync& completer) override {
+    const uint32_t device_id = request.device_id();
     remove_device_calls_.fetch_add(1, std::memory_order_acq_rel);
+
     std::shared_ptr<RemoveDeviceHook> hook;
     {
       fbl::AutoLock _(&hook_lock_);
       hook = remove_device_hook_;
     }
+
     bool erased = false;
     {
       fbl::AutoLock _(&devices_lock_);
       erased = devices_.erase(device_id) > 0;
     }
-    sync_completion_signal(&remove_completion_);
+
+    zx_status_t reply_status = ZX_OK;
     if (hook && *hook) {
       if (std::optional<zx_status_t> status = (*hook)(device_id); status.has_value()) {
-        return *status;
+        reply_status = *status;
       }
+    } else if (strict_remove_.load(std::memory_order_acquire) && !erased) {
+      reply_status = ZX_ERR_BAD_STATE;
     }
-    if (strict_remove_.load(std::memory_order_acquire) && !erased) {
-      return ZX_ERR_BAD_STATE;
-    }
-    return ZX_OK;
+
+    completer.Reply(zx::make_result(reply_status));
+    sync_completion_signal(&remove_completion_);
   }
 
-  zx_status_t UsbBusInterfaceResetPort(uint32_t hub_id, uint32_t port, bool enumerating) {
-    return ZX_ERR_NOT_SUPPORTED;
+  void ResetPort(ResetPortRequest& request, ResetPortCompleter::Sync& completer) override {
+    completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
   }
 
-  zx_status_t UsbBusInterfaceReinitializeDevice(uint32_t device_id) { return ZX_ERR_NOT_SUPPORTED; }
+  void ReinitializeDevice(ReinitializeDeviceRequest& request,
+                          ReinitializeDeviceCompleter::Sync& completer) override {
+    completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
+  }
+
   std::map<uint32_t, FakeUsbDevice> devices() const {
     fbl::AutoLock _(&devices_lock_);
     return devices_;
@@ -547,13 +614,16 @@ class FakeUsbBus : public ddk::UsbBusInterfaceProtocol<FakeUsbBus> {
   std::atomic<bool> strict_remove_{false};
   std::atomic<size_t> remove_device_calls_{0};
   fbl::Mutex hook_lock_;
+  std::optional<uint32_t> stall_add_device_id_ __TA_GUARDED(hook_lock_);
+  std::shared_ptr<libsync::Completion> stall_add_entered_ __TA_GUARDED(hook_lock_);
   std::shared_ptr<AddDeviceHook> add_device_hook_ __TA_GUARDED(hook_lock_);
   std::shared_ptr<RemoveDeviceHook> remove_device_hook_ __TA_GUARDED(hook_lock_);
   mutable fbl::Mutex devices_lock_;
   std::map<uint32_t, FakeUsbDevice> devices_ __TA_GUARDED(devices_lock_);
   sync_completion_t completion_;
   sync_completion_t remove_completion_;
-  usb_bus_interface_protocol_t proto_;
+  std::optional<AddDeviceCompleter::Async> stalled_add_completer_;
+  fidl::ServerBindingGroup<fuchsia_hardware_usb_hci::UsbHciInterface> bindings_;
 };
 
 namespace {
@@ -882,9 +952,10 @@ class XhciHarness : public ::testing::Test {
   }
 
   // Runs DeviceOffline(slot) to completion on interrupter 0's executor. FakeUsbBus::wait_for_remove
-  // signals inside UsbBusInterfaceRemoveDevice on ddk_interaction_dispatcher_ before PostCallback
-  // invokes bridge.completer.complete_ok(), so pumping RunUntilIdle() until the outer DeviceOffline
-  // promise resolves ensures any chained continuations (such as DisableSlotCommand) have finished.
+  // signals after FakeUsbBus::RemoveDevice replies, before PostCallback on
+  // ddk_interaction_dispatcher_ invokes bridge.completer.complete_ok(), so pumping RunUntilIdle()
+  // until the outer DeviceOffline promise resolves ensures any chained continuations (such as
+  // DisableSlotCommand) have finished.
   void RunDeviceOffline(uint32_t slot) {
     bus_.reset_remove();
     auto offline_completed = std::make_shared<libsync::Completion>();
@@ -1128,7 +1199,70 @@ class XhciHarness : public ::testing::Test {
         ctrl, fit::defer_callback([ctrl] { ctrl->AllowHalt(); }));
   }
 
+  // Binds FakeUsbBus on a dedicated background dispatcher and registers its client end with xhci
+  // via UsbHci.SetInterface.
+  zx_status_t TryRegisterBusInterface() {
+    if (bus_dispatcher_ == nullptr) {
+      bus_dispatcher_ = driver_test().runtime().StartBackgroundDispatcher()->async_dispatcher();
+    }
+
+    auto [client_end, server_end] =
+        fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHciInterface>::Create();
+    zx::result<> bind_status = fdf::RunOnDispatcherSync(
+        bus_dispatcher_, [this, server_end = std::move(server_end)]() mutable {
+          bus_.Bind(bus_dispatcher_, std::move(server_end));
+        });
+    if (bind_status.is_error()) {
+      return bind_status.status_value();
+    }
+
+    zx::result hci_client_end =
+        driver_test().Connect<fuchsia_hardware_usb_hci::UsbHciService::Device>();
+    if (hci_client_end.is_error()) {
+      return hci_client_end.error_value();
+    }
+
+    // Call SetInterface from a background dispatcher so ForegroundDriverTest pumps xhci's default
+    // dispatcher to service the request.
+    zx_status_t call_status = ZX_ERR_INTERNAL;
+    zx::result<> run_status = driver_test().RunOnBackgroundDispatcherSync(
+        [&call_status, hci_client_end = std::move(*hci_client_end),
+         client_end = std::move(client_end)]() mutable {
+          fidl::SyncClient<fuchsia_hardware_usb_hci::UsbHci> hci_client(std::move(hci_client_end));
+          auto res = hci_client->SetInterface({std::move(client_end)});
+          if (res.is_ok()) {
+            call_status = ZX_OK;
+          } else if (res.error_value().is_domain_error()) {
+            call_status = res.error_value().domain_error();
+          } else {
+            call_status = res.error_value().framework_error().status();
+          }
+        });
+
+    return run_status.is_error() ? run_status.status_value() : call_status;
+  }
+
+  void RegisterBusInterface() { ASSERT_OK(TryRegisterBusInterface()); }
+
+  // Closes all FakeUsbBus server bindings and waits for teardown so the peer immediately observes
+  // ZX_CHANNEL_PEER_CLOSED.
+  void CloseBusInterface() {
+    if (bus_dispatcher_ == nullptr) {
+      return;
+    }
+
+    auto closed = std::make_shared<libsync::Completion>();
+    bool had_bindings = false;
+    EXPECT_OK(fdf::RunOnDispatcherSync(bus_dispatcher_, [this, &had_bindings, closed] {
+      had_bindings = bus_.CloseAll([closed] { closed->Signal(); });
+    }));
+    if (had_bindings) {
+      EXPECT_OK(closed->Wait(zx::sec(5)));
+    }
+  }
+
   FakeUsbBus bus_;
+  async_dispatcher_t* bus_dispatcher_ = nullptr;
 
  private:
   std::optional<fdf_testing::ForegroundDriverTest<XhciTestConfig>> driver_test_;
@@ -1153,7 +1287,7 @@ class XhciMmioHarness : public XhciHarness {
                     })
                     .is_ok());
     ASSERT_OK(driver_test().driver()->TestInit(this));
-    driver_test().driver()->UsbHciSetBusInterface(bus_.proto());
+    RegisterBusInterface();
   }
 
   void TearDown() override {
@@ -4731,9 +4865,9 @@ TEST_F(XhciMmioHarness, HubDeviceRemovedWhenBusInvalidDoesNotAssert) {
     hub_state->GetHubLocked() = hub_info;
   }
 
-  // 4. Simulate bus unbind prior to xhci shutdown, clearing the bus interface
-  // (matching DFv2 bottom-up unbind where usb-bus clears the bus interface).
-  driver_test().driver()->UsbHciSetBusInterface(nullptr);
+  // 4. Simulate bus unbind prior to xhci shutdown by closing the UsbHciInterface channel
+  // (matching DFv2 bottom-up unbind where usb-bus closes its UsbHciInterface server).
+  CloseBusInterface();
 
   CommandCompletionEvent success_event;
   success_event.set_CompletionCode(CommandCompletionEvent::Success);
@@ -4768,7 +4902,7 @@ class Xhci64SlotMmioHarness : public XhciHarness {
                     })
                     .is_ok());
     ASSERT_OK(driver_test().driver()->TestInit(this));
-    driver_test().driver()->UsbHciSetBusInterface(bus_.proto());
+    RegisterBusInterface();
   }
 
   void TearDown() override { ASSERT_TRUE(driver_test().StopDriver().is_ok()); }
@@ -9471,9 +9605,9 @@ TEST_F(XhciMmioHarness, DeviceOnlineSkipsAddDeviceWhenBusCleared) {
   const uint8_t hub_child_slot = AttachHubChild(hub.state, 1, 1);
   const uint8_t root_slot = AddressRootSlot(2);
 
-  // Clear the bus interface as on usb-bus unbind; both hub-attached and root-hub DeviceOnline()
-  // callbacks must observe !bus.is_valid() and skip bus.AddDevice() without crashing.
-  xhci->UsbHciSetBusInterface(nullptr);
+  // Close the bus interface channel as on usb-bus unbind; both hub-attached and root-hub
+  // DeviceOnline() callbacks must observe the closed channel and skip AddDevice() without crashing.
+  CloseBusInterface();
   ASSERT_OK(xhci->DeviceOnline(hub_child_slot, 1, USB_SPEED_FULL));
   ASSERT_OK(xhci->DeviceOnline(root_slot, 2, USB_SPEED_HIGH));
   ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
@@ -9596,7 +9730,7 @@ TEST_F(XhciMmioHarness, HubDeviceRemovedSerializesAndSkipsUnaddedBusDevices) {
   EXPECT_EQ(xhci->GetDeviceState(err_grandchild_id), nullptr);
 }
 
-TEST_F(XhciMmioHarness, HubDeviceRemovedReentrantOnDdkDispatcher) {
+TEST_F(XhciMmioHarness, HubDeviceRemovedConcurrentWithInFlightAddDevice) {
   UsbXhci* xhci = driver_test().driver();
   auto doorbell = InstallCommandDoorbellListener();
 
@@ -9607,57 +9741,46 @@ TEST_F(XhciMmioHarness, HubDeviceRemovedReentrantOnDdkDispatcher) {
   const uint8_t child_b_slot = AttachHubChild(hub.state, 2, 2);
   const uint32_t child_b_id = child_b_slot - 1u;
 
-  struct ReentrantState {
-    zx_status_t status = ZX_ERR_INTERNAL;
-    libsync::Completion done;
-  };
-  auto reentrant = std::make_shared<ReentrantState>();
+  // Concurrent UsbHciHubDeviceRemoved() for a sibling (child_a) while bus.AddDevice() for child_b
+  // is in flight serializes cleanly on ddk_interaction_dispatcher_.
   bus_.reset_remove_device_calls();
-  // Invoke UsbHciHubDeviceRemoved() directly from ddk_interaction_dispatcher_ (inside
-  // bus.AddDevice() for child_b) to verify the inline fast path avoids self-deadlock.
-  bus_.set_add_device_hook([xhci, hub_id = hub.id, child_b_id, reentrant](
-                               uint32_t device_id, uint32_t /*hub_id*/,
-                               usb_speed_t /*speed*/) -> std::optional<zx_status_t> {
-    if (device_id == child_b_id) {
-      reentrant->status = xhci->UsbHciHubDeviceRemoved(hub_id, 1);
-      reentrant->done.Signal();
-    }
-    return std::nullopt;
-  });
-  ASSERT_OK(xhci->DeviceOnline(child_b_slot, 2, USB_SPEED_FULL));
-  ASSERT_OK(reentrant->done.Wait(zx::sec(5)));
-  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
-  bus_.clear_add_device_hook();
+  {
+    AddDeviceBlocker blocker(&bus_, child_b_id, std::nullopt);
+    ASSERT_OK(xhci->DeviceOnline(child_b_slot, 2, USB_SPEED_FULL));
+    ASSERT_OK(blocker.WaitEntered());
 
-  EXPECT_OK(reentrant->status);
+    HubRemoveOp remove_a(xhci, hub.id, 1, blocker.release_completion());
+    ASSERT_OK(remove_a.WaitEnqueued());
+    blocker.Release();
+    ASSERT_OK(remove_a.WaitAndJoin());
+    EXPECT_OK(remove_a.status());
+  }
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+
   EXPECT_EQ(bus_.remove_device_calls(), 1u);
   EXPECT_EQ(bus_.devices().count(child_a_slot - 1u), 0u);
   EXPECT_EQ(bus_.devices().count(child_b_id), 1u);
   EXPECT_EQ(xhci->GetDeviceState(child_a_slot - 1u), nullptr);
 
-  // Reentrant UsbHciHubDeviceRemoved() for the same child currently inside bus.AddDevice():
-  // RemoveSubtreeFromBusOnDdkDispatcher() transitions the state to kRemoved and skips
-  // bus.RemoveDevice() before bus.AddDevice() returns, and DeviceOnline() then removes the newly
-  // registered device instead of leaving an orphan in usb-bus.
+  // Concurrent UsbHciHubDeviceRemoved() for the same child currently inside bus.AddDevice():
+  // once AddDevice() returns and marks kAdded, the queued RemoveSubtreeFromBusOnDdkDispatcher()
+  // removes the newly registered device instead of leaving an orphan in usb-bus.
   const uint8_t child_c_slot = AttachHubChild(hub.state, 3, 2);
   const uint32_t child_c_id = child_c_slot - 1u;
-  auto reentrant_same = std::make_shared<ReentrantState>();
   bus_.reset_remove_device_calls();
-  bus_.set_add_device_hook([xhci, hub_id = hub.id, child_c_id, reentrant_same](
-                               uint32_t device_id, uint32_t /*hub_id*/,
-                               usb_speed_t /*speed*/) -> std::optional<zx_status_t> {
-    if (device_id == child_c_id) {
-      reentrant_same->status = xhci->UsbHciHubDeviceRemoved(hub_id, 3);
-      reentrant_same->done.Signal();
-    }
-    return std::nullopt;
-  });
-  ASSERT_OK(xhci->DeviceOnline(child_c_slot, 3, USB_SPEED_FULL));
-  ASSERT_OK(reentrant_same->done.Wait(zx::sec(5)));
-  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
-  bus_.clear_add_device_hook();
+  {
+    AddDeviceBlocker blocker(&bus_, child_c_id, std::nullopt);
+    ASSERT_OK(xhci->DeviceOnline(child_c_slot, 3, USB_SPEED_FULL));
+    ASSERT_OK(blocker.WaitEntered());
 
-  EXPECT_OK(reentrant_same->status);
+    HubRemoveOp remove_c(xhci, hub.id, 3, blocker.release_completion());
+    ASSERT_OK(remove_c.WaitEnqueued());
+    blocker.Release();
+    ASSERT_OK(remove_c.WaitAndJoin());
+    EXPECT_OK(remove_c.status());
+  }
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+
   EXPECT_EQ(bus_.remove_device_calls(), 1u);
   EXPECT_EQ(bus_.devices().count(child_c_id), 0u);
   EXPECT_EQ(xhci->GetDeviceState(child_c_id), nullptr);
@@ -9848,141 +9971,146 @@ TEST_F(XhciMmioHarness, DeviceOfflineSkipsUnaddedBusDevicesAndResolvesOnStop) {
   EXPECT_STATUS(queued_offline->status.load(std::memory_order_acquire), ZX_ERR_IO_NOT_PRESENT);
 }
 
-TEST_F(XhciMmioHarness, SetBusInterfaceNullFencesInFlightDdkCallback) {
+TEST_F(XhciMmioHarness, SetInterfaceLifecycleAndPeerClosedHandling) {
   UsbXhci* xhci = driver_test().driver();
   auto doorbell = InstallCommandDoorbellListener();
 
-  // (a) Off-dispatcher UsbHciSetBusInterface(nullptr) blocks until an in-flight bus.AddDevice()
-  // callback completes, and prevents queued callbacks behind it from invoking bus.AddDevice().
+  // (a) Calling SetInterface while an active UsbHciInterface channel is already open fails with
+  // ZX_ERR_ALREADY_BOUND and leaves the existing binding intact.
+  EXPECT_STATUS(TryRegisterBusInterface(), ZX_ERR_ALREADY_BOUND);
+  EXPECT_TRUE(xhci->IsBusInterfaceValidForTesting());
+
+  // (b) Closing the UsbHciInterface server end while an AddDevice() call is in flight unblocks
+  // ddk_interaction_dispatcher_ cleanly with PEER_CLOSED and prevents queued DeviceOnline()
+  // callbacks behind it from invoking AddDevice().
   {
     const uint8_t in_flight_slot = AddressRootSlot(1);
     const uint8_t queued_slot = AddressRootSlot(2);
-    AddDeviceBlocker blocker(&bus_, in_flight_slot - 1u, ZX_OK);
+    auto stalled_entered = std::make_shared<libsync::Completion>();
+    bus_.set_stall_add_device(in_flight_slot - 1u, stalled_entered);
+    auto clear_stall = fit::defer([this] {
+      bus_.clear_stall_add_device();
+      CloseBusInterface();
+    });
+
     ASSERT_OK(xhci->DeviceOnline(in_flight_slot, 1, USB_SPEED_HIGH));
-    ASSERT_OK(blocker.WaitEntered());
+    ASSERT_OK(stalled_entered->Wait(zx::sec(5)));
     ASSERT_OK(xhci->DeviceOnline(queued_slot, 2, USB_SPEED_HIGH));
 
-    libsync::Completion clear_done;
-    std::thread clear_thread([xhci, &clear_done] {
-      xhci->UsbHciSetBusInterface(nullptr);
-      clear_done.Signal();
-    });
-    auto join_clear = fit::defer([&] {
-      blocker.Release();
-      if (clear_thread.joinable()) {
-        clear_thread.join();
-      }
-    });
-
-    ASSERT_TRUE(WaitUntil([xhci] { return !xhci->IsBusInterfaceValidForTesting(); }));
-    EXPECT_STATUS(clear_done.Wait(zx::msec(20)), ZX_ERR_TIMED_OUT);
-
-    blocker.Release();
-    ASSERT_OK(clear_done.Wait(zx::sec(5)));
-    clear_thread.join();
-    EXPECT_EQ(bus_.devices().count(queued_slot - 1u), 0u);
-  }
-
-  // (b) Re-invoking UsbHciSetBusInterface(non_null) while bus_ is already valid clears bus_ and
-  // fences in-flight DDK callbacks just like UsbHciSetBusInterface(nullptr).
-  {
-    xhci->UsbHciSetBusInterface(bus_.proto());
-    ASSERT_TRUE(xhci->IsBusInterfaceValidForTesting());
-    const uint8_t in_flight_slot = AddressRootSlot(1);
-    const uint8_t queued_slot = AddressRootSlot(2);
-    AddDeviceBlocker blocker(&bus_, in_flight_slot - 1u, ZX_OK);
-    ASSERT_OK(xhci->DeviceOnline(in_flight_slot, 1, USB_SPEED_HIGH));
-    ASSERT_OK(blocker.WaitEntered());
-    ASSERT_OK(xhci->DeviceOnline(queued_slot, 2, USB_SPEED_HIGH));
-
-    libsync::Completion clear_done;
-    std::thread clear_thread([xhci, bus_proto = bus_.proto(), &clear_done] {
-      xhci->UsbHciSetBusInterface(bus_proto);
-      clear_done.Signal();
-    });
-    auto join_clear = fit::defer([&] {
-      blocker.Release();
-      if (clear_thread.joinable()) {
-        clear_thread.join();
-      }
-    });
-
-    ASSERT_TRUE(WaitUntil([xhci] { return !xhci->IsBusInterfaceValidForTesting(); }));
-    EXPECT_STATUS(clear_done.Wait(zx::msec(20)), ZX_ERR_TIMED_OUT);
-
-    blocker.Release();
-    ASSERT_OK(clear_done.Wait(zx::sec(5)));
-    clear_thread.join();
+    CloseBusInterface();
     EXPECT_FALSE(xhci->IsBusInterfaceValidForTesting());
+    ASSERT_OK(xhci->FlushDdkCallbacksForTesting(zx::sec(5)));
+    EXPECT_EQ(bus_.devices().count(in_flight_slot - 1u), 0u);
     EXPECT_EQ(bus_.devices().count(queued_slot - 1u), 0u);
   }
 
-  // (c) Reentrant UsbHciSetBusInterface(nullptr) from inside a bus.AddDevice() callback on
-  // ddk_interaction_dispatcher_ clears bus_ without self-deadlocking.
+  // (c) After the previous UsbHciInterface peer closes, a fresh SetInterface() succeeds and
+  // delivers subsequent DeviceOnline() notifications.
   {
-    xhci->UsbHciSetBusInterface(bus_.proto());
-    const uint8_t reentrant_slot = AddressRootSlot(3);
-    const uint8_t after_reentrant_slot = AddressRootSlot(4);
-    auto reentrant_cleared = std::make_shared<libsync::Completion>();
-    bus_.set_add_device_hook([xhci, reentrant_slot, reentrant_cleared](
-                                 uint32_t device_id, uint32_t /*hub_id*/,
-                                 usb_speed_t /*speed*/) -> std::optional<zx_status_t> {
-      if (device_id == reentrant_slot - 1u) {
-        xhci->UsbHciSetBusInterface(nullptr);
-        reentrant_cleared->Signal();
-      }
-      return std::nullopt;
-    });
-    auto clear_hook = fit::defer([this] { bus_.clear_add_device_hook(); });
+    ASSERT_OK(TryRegisterBusInterface());
+    EXPECT_TRUE(xhci->IsBusInterfaceValidForTesting());
 
-    ASSERT_OK(xhci->DeviceOnline(reentrant_slot, 3, USB_SPEED_HIGH));
-    ASSERT_OK(reentrant_cleared->Wait(zx::sec(5)));
-    ASSERT_OK(xhci->DeviceOnline(after_reentrant_slot, 4, USB_SPEED_HIGH));
-    ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
-    EXPECT_EQ(bus_.devices().count(after_reentrant_slot - 1u), 0u);
+    const uint8_t rebound_slot = AddressRootSlot(3);
+    bus_.reset();
+    ASSERT_OK(xhci->DeviceOnline(rebound_slot, 3, USB_SPEED_HIGH));
+
+    EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([this] { bus_.wait(); }));
+    EXPECT_EQ(bus_.devices().count(rebound_slot - 1u), 1u);
   }
 
-  // (d) Concurrent StopDriver() canceling the fence task still waits for ddk_interaction_shutdown_
-  // before UsbHciSetBusInterface(nullptr) returns.
-  {
-    xhci->UsbHciSetBusInterface(bus_.proto());
-    const uint8_t stop_slot = AddressRootSlot(1);
-    AddDeviceBlocker blocker(&bus_, stop_slot - 1u, ZX_OK);
-    ASSERT_OK(xhci->DeviceOnline(stop_slot, 1, USB_SPEED_HIGH));
-    ASSERT_OK(blocker.WaitEntered());
+  // (d) Stopping the driver clears the bus interface client and rejects subsequent SetInterface().
+  stopped_ = true;
+  ASSERT_TRUE(driver_test().StopDriver().is_ok());
+  EXPECT_FALSE(xhci->IsBusInterfaceValidForTesting());
+}
 
-    libsync::Completion clear_done;
-    std::thread clear_thread([xhci, &clear_done] {
-      xhci->UsbHciSetBusInterface(nullptr);
-      clear_done.Signal();
+TEST_F(XhciMmioHarness, SetInterfaceGuardsAgainstSurpriseRemovalTimeoutAndStop) {
+  UsbXhci* xhci = driver_test().driver();
+  constexpr auto kUsbCmd = 7 * sizeof(uint32_t);
+  constexpr auto kUsbSts = 8 * sizeof(uint32_t);
+  constexpr uint8_t kCapLength = 0x1c;
+
+  // Release the initial bus registration from SetUp() so we can exercise SetInterface() directly.
+  CloseBusInterface();
+  ASSERT_FALSE(xhci->IsBusInterfaceValidForTesting());
+
+  struct MmioControl {
+    std::atomic<uint32_t> cmd_read_value{0};
+    std::atomic<uint32_t> sts_read_value{0};
+    std::atomic<size_t> cmd_writes{0};
+  };
+  auto mmio_ctrl = std::make_shared<MmioControl>();
+  driver_test().RunInEnvironmentTypeContext([mmio_ctrl](XhciTestEnvironment& env) {
+    env.fake_device().region()[kUsbCmd].SetReadCallback(
+        [mmio_ctrl] { return mmio_ctrl->cmd_read_value.load(std::memory_order_acquire); });
+    env.fake_device().region()[kUsbCmd].SetWriteCallback([mmio_ctrl](uint64_t /*value*/) {
+      mmio_ctrl->cmd_writes.fetch_add(1, std::memory_order_acq_rel);
     });
-    std::thread release_on_stop([xhci, release = blocker.release_completion()] {
-      WaitUntil([xhci] { return xhci->IsDdkInteractionShuttingDownForTesting(); });
-      release->Signal();
-    });
-    auto cleanup = fit::defer([&] {
-      blocker.Release();
-      if (release_on_stop.joinable()) {
-        release_on_stop.join();
-      }
-      if (clear_thread.joinable()) {
-        clear_thread.join();
-      }
-    });
+    env.fake_device().region()[kUsbSts].SetReadCallback(
+        [mmio_ctrl] { return mmio_ctrl->sts_read_value.load(std::memory_order_acquire); });
+  });
 
-    ASSERT_TRUE(WaitUntil([xhci] { return !xhci->IsBusInterfaceValidForTesting(); }));
-    EXPECT_STATUS(clear_done.Wait(zx::msec(20)), ZX_ERR_TIMED_OUT);
+  // (a) USBCMD == 0xFFFFFFFF (PCIe surprise removal): skip RMW write, roll back bus_, and return
+  // ZX_ERR_IO_NOT_PRESENT without hanging.
+  mmio_ctrl->cmd_read_value.store(std::numeric_limits<uint32_t>::max(), std::memory_order_release);
+  mmio_ctrl->sts_read_value.store(std::numeric_limits<uint32_t>::max(), std::memory_order_release);
+  mmio_ctrl->cmd_writes.store(0, std::memory_order_release);
+  EXPECT_STATUS(TryRegisterBusInterface(), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(mmio_ctrl->cmd_writes.load(std::memory_order_acquire), 0u);
+  EXPECT_FALSE(xhci->IsBusInterfaceValidForTesting());
+  CloseBusInterface();
 
-    stopped_ = true;
-    ASSERT_TRUE(driver_test().StopDriver().is_ok());
-    release_on_stop.join();
-    ASSERT_OK(clear_done.Wait(zx::sec(5)));
-    clear_thread.join();
-  }
+  // (b) USBCMD readable, but USBSTS == 0xFFFFFFFF: roll back bus_ and return ZX_ERR_IO_NOT_PRESENT.
+  mmio_ctrl->cmd_read_value.store(0, std::memory_order_release);
+  mmio_ctrl->sts_read_value.store(std::numeric_limits<uint32_t>::max(), std::memory_order_release);
+  mmio_ctrl->cmd_writes.store(0, std::memory_order_release);
+  EXPECT_STATUS(TryRegisterBusInterface(), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(mmio_ctrl->cmd_writes.load(std::memory_order_acquire), 1u);
+  EXPECT_FALSE(xhci->IsBusInterfaceValidForTesting());
+  CloseBusInterface();
 
-  // (e) Invoking UsbHciSetBusInterface(nullptr) after StopDriver() has already destroyed
-  // ddk_interaction_dispatcher_ returns cleanly without blocking or crashing.
-  xhci->UsbHciSetBusInterface(nullptr);
+  // (c) USBSTS.HCHalted stays 1 past start timeout: poll asynchronously, time out with
+  // ZX_ERR_TIMED_OUT, and roll back bus_.
+  const uint32_t halted_sts = USBSTS::Get(kCapLength).FromValue(0).set_HCHalted(1).reg_value();
+  mmio_ctrl->cmd_read_value.store(0, std::memory_order_release);
+  mmio_ctrl->sts_read_value.store(halted_sts, std::memory_order_release);
+  xhci->SetStartTimeoutForTesting(zx::msec(10));
+  EXPECT_STATUS(TryRegisterBusInterface(), ZX_ERR_TIMED_OUT);
+  EXPECT_FALSE(xhci->IsSetInterfacePollActiveForTesting());
+  EXPECT_FALSE(xhci->IsBusInterfaceValidForTesting());
+  CloseBusInterface();
+
+  // (d) While SetInterface() is polling HCHalted asynchronously, StopDriver() runs immediately
+  // without wedging, cancels the poll, clears bus_, and completes SetInterface() with
+  // ZX_ERR_BAD_STATE.
+  xhci->SetStartTimeoutForTesting(zx::sec(15));
+  zx::result hci_client_end =
+      driver_test().Connect<fuchsia_hardware_usb_hci::UsbHciService::Device>();
+  ASSERT_OK(hci_client_end);
+  fidl::Client<fuchsia_hardware_usb_hci::UsbHci> hci_client(
+      std::move(*hci_client_end), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  auto [bus_client_end, bus_server_end] =
+      fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHciInterface>::Create();
+  bool set_intf_done = false;
+  zx_status_t set_intf_status = ZX_OK;
+  hci_client->SetInterface({std::move(bus_client_end)})
+      .ThenExactlyOnce([&](fidl::Result<fuchsia_hardware_usb_hci::UsbHci::SetInterface>& result) {
+        ASSERT_TRUE(result.is_error());
+        ASSERT_TRUE(result.error_value().is_domain_error())
+            << result.error_value().FormatDescription();
+        set_intf_status = result.error_value().domain_error();
+        set_intf_done = true;
+      });
+
+  driver_test().runtime().RunUntil([&] { return xhci->IsSetInterfacePollActiveForTesting(); });
+  EXPECT_FALSE(set_intf_done);
+
+  stopped_ = true;
+  ASSERT_TRUE(driver_test().StopDriver().is_ok());
+  driver_test().runtime().RunUntil([&] { return set_intf_done; });
+  EXPECT_EQ(set_intf_status, ZX_ERR_BAD_STATE);
+  EXPECT_FALSE(xhci->IsSetInterfacePollActiveForTesting());
   EXPECT_FALSE(xhci->IsBusInterfaceValidForTesting());
 }
 

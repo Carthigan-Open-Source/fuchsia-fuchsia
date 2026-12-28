@@ -8,7 +8,6 @@
 #include <fidl/fuchsia.hardware.usb.hci/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.phy/cpp/fidl.h>
 #include <fidl/fuchsia.power.system/cpp/fidl.h>
-#include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <fuchsia/hardware/usb/hci/cpp/banjo.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/task.h>
@@ -100,11 +99,8 @@ class UsbXhci : public fdf::DriverBase2,
   void ConnectToEndpoint(ConnectToEndpointRequest& request,
                          ConnectToEndpointCompleter::Sync& completer) override;
   void Control(ControlRequest& request, ControlCompleter::Sync& completer) override;
+  void SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) override;
   // Stubs for FIDL HCI
-  void SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) override {
-    fdf::error("{} unexpected call", __func__);
-    completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
-  }
   void GetMaxDeviceCount(GetMaxDeviceCountCompleter::Sync& completer) override {
     ZX_DEBUG_ASSERT_MSG(false, "%s unexpected call", __func__);
     completer.Reply(0);
@@ -533,6 +529,10 @@ class UsbXhci : public fdf::DriverBase2,
   void SetHaltTimeoutForTesting(zx::duration timeout) {
     halt_timeout_ns_.store(timeout.get(), std::memory_order_release);
   }
+  void SetStartTimeoutForTesting(zx::duration timeout) {
+    start_timeout_ns_.store(timeout.get(), std::memory_order_release);
+  }
+  bool IsSetInterfacePollActiveForTesting() const { return pending_set_interface_.has_value(); }
   uint32_t HaltWaitEntriesForTesting() const {
     return halt_wait_entries_.load(std::memory_order_acquire);
   }
@@ -562,10 +562,7 @@ class UsbXhci : public fdf::DriverBase2,
     fbl::AutoLock _(&ddk_interaction_lock_);
     return ddk_interaction_shutting_down_;
   }
-  bool IsBusInterfaceValidForTesting() {
-    fbl::AutoLock _(&ddk_interaction_lock_);
-    return bus_.is_valid();
-  }
+  bool IsBusInterfaceValidForTesting() { return IsBusConnected(); }
   bool HasPhyClientForTesting() const { return phy_.is_valid(); }
   bool HasControllerNodeForTesting() const { return controller_.is_valid(); }
   void SetHubRemoveEnqueuedCompletionForTesting(std::shared_ptr<libsync::Completion> completion) {
@@ -632,6 +629,8 @@ class UsbXhci : public fdf::DriverBase2,
  private:
   static constexpr zx::duration kHaltTimeout = zx::msec(50);
   static constexpr zx::duration kHaltPollInterval = zx::usec(250);
+  static constexpr zx::duration kStartTimeout = zx::sec(15);
+  static constexpr zx::duration kStartPollInterval = zx::msec(1);
 
   static bool CanBlockCurrentThread();
 
@@ -657,6 +656,9 @@ class UsbXhci : public fdf::DriverBase2,
   void FinishDeferredShutdownOnDispatcher();
   void CancelDeferredHaltPollOnDispatcher();
   void NotifyDeferredHaltDoneForTesting();
+  void PollSetInterfaceStartOnDispatcher();
+  void FinishPendingSetInterfaceOnDispatcher(zx_status_t status);
+  void CancelSetInterfaceStartPollOnDispatcher(zx_status_t status);
   static void MaskInterrupterIman(const RuntimeRegisterOffset& offset, uint16_t interrupter_index,
                                   fdf::MmioBuffer* mmio) {
     // Per Intel xHCI 1.2 Section 5.5.2.1, IMAN.IP (bit 0) is RW1C; clear IP to 0 before writing
@@ -701,15 +703,41 @@ class UsbXhci : public fdf::DriverBase2,
     return ddk_interaction_dispatcher_.get() != nullptr && current_dispatcher->get() != nullptr &&
            current_dispatcher->async_dispatcher() == ddk_interaction_dispatcher_.async_dispatcher();
   }
-  // Snapshots the raw Banjo bus interface client under ddk_interaction_lock_ so callers can invoke
-  // bus methods without holding ddk_interaction_lock_ across reentrant callbacks.
-  // UsbHciSetBusInterface(nullptr) clears bus_ and fences ddk_interaction_dispatcher_ (waiting for
-  // any in-flight bus callback to finish, except when invoked reentrantly from
-  // ddk_interaction_dispatcher_ itself), so callers must invoke UsbHciSetBusInterface(nullptr)
-  // from a context that does not block in-flight bus callbacks before destroying bus_intf->ctx.
-  ddk::UsbBusInterfaceProtocolClient SnapshotBusClient() __TA_EXCLUDES(ddk_interaction_lock_) {
+  // Shared ownership keeps the SyncClient channel alive across an in-flight IPC on
+  // ddk_interaction_dispatcher_ even if bus_ is cleared or replaced concurrently.
+  using BusClient = std::shared_ptr<fidl::SyncClient<fuchsia_hardware_usb_hci::UsbHciInterface>>;
+
+  // Non-blocking probe for whether the bus interface channel is still open.
+  static bool IsBusClientOpen(const BusClient& bus) {
+    if (!bus || !bus->is_valid()) {
+      return false;
+    }
+
+    return bus->client_end().channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(),
+                                                nullptr) != ZX_OK;
+  }
+
+  // Snapshots the FIDL bus interface client under ddk_interaction_lock_ so callers can invoke
+  // bus methods without holding ddk_interaction_lock_ across IPC calls.
+  BusClient SnapshotBusClient() __TA_EXCLUDES(ddk_interaction_lock_) {
     fbl::AutoLock _(&ddk_interaction_lock_);
     return bus_;
+  }
+
+  bool IsBusConnected() __TA_EXCLUDES(ddk_interaction_lock_) {
+    return IsBusClientOpen(SnapshotBusClient());
+  }
+
+  // Clears bus_ only if it still refers to |expected| so a stale PEER_CLOSED cannot clobber a
+  // newly rebound client, and releases the handle outside ddk_interaction_lock_.
+  void ClearBusClientIfMatching(const BusClient& expected) __TA_EXCLUDES(ddk_interaction_lock_) {
+    BusClient dropped;
+    {
+      fbl::AutoLock _(&ddk_interaction_lock_);
+      if (bus_ == expected) {
+        dropped = std::move(bus_);
+      }
+    }
   }
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(UsbXhci);
@@ -867,7 +895,7 @@ class UsbXhci : public fdf::DriverBase2,
   // shutdown callback signals ddk_interaction_shutdown_.
   libsync::Completion ddk_interaction_shutdown_;
   fbl::Mutex ddk_interaction_lock_;
-  ddk::UsbBusInterfaceProtocolClient bus_ __TA_GUARDED(ddk_interaction_lock_);
+  BusClient bus_ __TA_GUARDED(ddk_interaction_lock_);
   bool ddk_interaction_started_ __TA_GUARDED(ddk_interaction_lock_) = false;
   bool ddk_interaction_shutting_down_ __TA_GUARDED(ddk_interaction_lock_) = false;
   fdf::SynchronizedDispatcher ddk_interaction_dispatcher_ __TA_GUARDED(ddk_interaction_lock_);
@@ -875,6 +903,7 @@ class UsbXhci : public fdf::DriverBase2,
       __TA_GUARDED(ddk_interaction_lock_);
 
   std::atomic<zx_duration_t> halt_timeout_ns_{kHaltTimeout.get()};
+  std::atomic<zx_duration_t> start_timeout_ns_{kStartTimeout.get()};
   std::atomic<uint32_t> halt_wait_entries_{0};
   std::atomic<uint32_t> halt_poll_entries_{0};
 
@@ -937,6 +966,19 @@ class UsbXhci : public fdf::DriverBase2,
   // targets compiling tests/test-xhci.cc without usb-xhci.cc do not reference
   // PollControllerHaltOnDispatcher().
   async::TaskClosure halt_poll_task_;
+
+  // Async HCHalted-clear poll state used by SetInterface() so slow, wedged, or surprise-removed
+  // hardware never blocks xhci's default driver dispatcher or Stop(). Accessed only on
+  // dispatcher().
+  struct PendingSetInterface {
+    SetInterfaceCompleter::Async completer;
+    BusClient bus;
+    zx::time start_time;
+    zx::time deadline;
+    bool abnormal_logged = false;
+  };
+  std::optional<PendingSetInterface> pending_set_interface_;
+  async::TaskClosure set_interface_poll_task_;
 };
 
 }  // namespace usb_xhci
