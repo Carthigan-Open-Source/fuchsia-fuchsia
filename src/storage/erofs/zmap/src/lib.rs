@@ -19,6 +19,14 @@ use thiserror::Error;
 use zerocopy::byteorder::little_endian::U16 as LEU16;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
 
+pub mod wire;
+pub use wire::{
+    COMPRESSED_WINDOW_FLAG_ZERO_PADDING, CompressedWindowHeader, DecompressScratch,
+    EXTENT_KIND_COMPRESSED_LZ4, EXTENT_KIND_PLAIN, EXTENT_KIND_SPARSE, EncodedWindowMetadata,
+    RawParentRun, RawWindowExtent, decode_window_metadata, decompress_window,
+    encode_window_metadata, prepare_window_metadata, serialized_metadata_len,
+};
+
 /// Inline capacity of [`ResolvedExtents`].
 ///
 /// 34 inline extents (~1 KiB on stack) cover a full 128 KiB read-ahead window at 4 KiB EROFS
@@ -38,6 +46,9 @@ pub const MIN_BLOCK_SIZE: u32 = 512;
 
 /// Maximum supported EROFS block size in bytes (`1 << 12`).
 pub const MAX_BLOCK_SIZE: u32 = 4096;
+
+/// Size in bytes of the trailing metadata page placed in `delivery_vmo` for `ChildCompressedData`.
+pub const METADATA_PAGE_SIZE: usize = 4096;
 
 /// Upper bound on the uncompressed byte length of a single LZ4-compressed physical cluster.
 ///
@@ -97,8 +108,12 @@ pub enum ZmapError {
     NonMonotonicExtents,
     #[error("Compressed EROFS extent exceeds parent bounds or size limits")]
     ExtentOutOfBounds,
+    #[error("Invalid compressed window wire format: {0}")]
+    InvalidWireFormat(&'static str),
     #[error("Integer overflow during zmap calculation")]
     Overflow,
+    #[error("Decompression failed: {0}")]
+    DecompressionFailed(#[from] lz4::Error),
 }
 
 /// Error returned when resolving a zmap entry against a [`ZmapReader`].
@@ -2136,5 +2151,44 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn test_wire_validation_and_corrupt_lz4_rejected() {
+        // Corrupt LZ4 payload rejected.
+        let header = CompressedWindowHeader::new(1, 1, true, 0);
+        let extents = [RawWindowExtent::compressed_lz4(4096, 0, 16)];
+        let corrupt = [0xffu8; 16];
+        let mut dest = [0u8; 4096];
+        let mut scratch = Vec::new();
+        assert_eq!(
+            decompress_window(&header, &extents, &corrupt, 0..4096, 4096, &mut dest, &mut scratch),
+            Err(ZmapError::DecompressionFailed(lz4::Error::DecompressionFailed))
+        );
+
+        // Corrupt wire metadata (out-of-bounds data_offset) rejected.
+        let mut meta = [0u8; METADATA_PAGE_SIZE];
+        let runs = [RawParentRun::new(0, 4096)];
+        let oob_ext = [RawWindowExtent::compressed_lz4(4096, 4000, 200)];
+        encode_window_metadata(&header, &runs, &oob_ext, &mut meta).unwrap();
+        assert_eq!(decode_window_metadata(&meta), Err(ZmapError::ExtentOutOfBounds));
+    }
+
+    #[test]
+    fn test_without_zero_padding() {
+        // Without ZERO_PADDING, the LZ4 stream starts at byte 0 of the pcluster and may be
+        // followed by trailing bytes up to `block_size`.
+        let data = vec![0x42u8; 4096];
+        let compressed = lz4::compress(&data);
+        let mut pcluster = vec![0xEEu8; 4096];
+        pcluster[..compressed.len()].copy_from_slice(&compressed);
+
+        let header = CompressedWindowHeader::new(1, 1, false, 0);
+        let extents = [RawWindowExtent::compressed_lz4(4096, 0, pcluster.len() as u32)];
+        let mut dest = [0u8; 4096];
+        let mut scratch = Vec::new();
+        decompress_window(&header, &extents, &pcluster, 0..4096, 4096, &mut dest, &mut scratch)
+            .unwrap();
+        assert_eq!(dest.as_slice(), data.as_slice());
     }
 }

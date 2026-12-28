@@ -36,7 +36,10 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("zmap") {
-  sources = [ "src/lib.rs" ]
+  sources = [
+    "src/lib.rs",
+    "src/wire.rs",
+  ]
   crate_name = "erofs_zmap"
   edition = "2024"
   visibility = [
@@ -47,6 +50,7 @@ rustc_library("zmap") {
     "//src/storage/lib/mapping:*",
   ]
   deps = [
+    "//third_party/lz4/rust:lz4",
     "//third_party/rust_crates:smallvec",
     "//third_party/rust_crates:static_assertions",
     "//third_party/rust_crates:thiserror",
@@ -55,9 +59,13 @@ rustc_library("zmap") {
 }
 
 rustc_test("zmap_test") {
-  sources = [ "src/lib.rs" ]
+  sources = [
+    "src/lib.rs",
+    "src/wire.rs",
+  ]
   edition = "2024"
   deps = [
+    "//third_party/lz4/rust:lz4",
     "//third_party/rust_crates:smallvec",
     "//third_party/rust_crates:static_assertions",
     "//third_party/rust_crates:thiserror",
