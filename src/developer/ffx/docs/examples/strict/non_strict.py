@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-#!/usr/bin/env python3
 import subprocess
 
 # Suppose we want a simple test that does a health check by
@@ -19,16 +18,18 @@ assert out.stdout == b"foo", f"stdout is {out.stdout}, not 'foo'"
 # The output of `ffx target echo foo` is 'SUCCESS: received "foo"\n', not simply
 # "foo". It would be better in a test to check the machine output.
 
-# 2. The test relies on the daemon.
-# Depending on the state of the environment, this may start a daemon, or not.
-# So this doesn't just test the target, it also tests the environment.
-# We can run `ffx` with `--isolate-dir <dir>` but that adds even more complexity.
+# 2. The test depends on ambient host state.
+# Non-strict `ffx` reads environment variables, user/build/global config files,
+# and local discovery caches, so this doesn't just test the target, it also
+# depends on the host environment. Running `ffx` with `--isolate-dir <dir>`
+# avoids user config files, but adds setup complexity and still allows implicit
+# discovery and environment interactions.
 
 # 3. It doesn't specify the target.
 # Exactly what this test does depends on the environment in which it is run.
-# Perhaps it uses the default target? Or does an mDNS broadcast? Or prompts the
-# daemon for targets? Debugging a failure can be an exercise in frustration under
-# these circumstances.
+# Perhaps it uses the default target? Or does an mDNS broadcast? Or scans USB
+# and emulator instances? Debugging a failure can be an exercise in frustration
+# under these circumstances.
 # Furthermore, some IT environments discourage the use of mDNS. It is not clear
 # where or in what circumstances this test would violate such a policy.
 
