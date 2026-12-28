@@ -24,6 +24,7 @@ use futures::StreamExt;
 use moniker::ExtendedMoniker;
 use selectors::VerboseError;
 use serde_json::json;
+use std::num::NonZero;
 use std::sync::Arc;
 
 pub const TEST_URL: &str = "fuchsia-pkg://test";
@@ -364,6 +365,7 @@ pub fn start_snapshot(
                     format: Format::Json,
                     per_component_byte_limit: None,
                     offload_worker: None,
+                    max_concurrent_serializations: NonZero::<usize>::MIN,
                 },
             )
             .unwrap()
