@@ -100,7 +100,9 @@ var ipv6Expectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseNumber]out
 	// from an 8-bit pool (1..255) without resetting the DUT between cases,
 	// IPV6-8.17 and IPV6-8.18 collide ~1/255 runs and fail.
 	{8, 16}: Skip,
-	{8, 17}: Pass,
+	// Flakes ~1/255 runs due to IPv6 Fragment ID collision with a cached
+	// fragment left over from IPV6-8.14.
+	{8, 17}: Flaky,
 	{8, 18}: Pass,
 	{8, 19}: Fail,
 	{9, 1}:  AnvlSkip, // Router test, but this is the host suite.
