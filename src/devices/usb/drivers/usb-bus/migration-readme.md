@@ -21,10 +21,9 @@ modern Fuchsia standards.
 | Interface / Protocol | Role | Status | Notes |
 | :--- | :--- | :--- | :--- |
 | `UsbHci` (Banjo) | **Client** | **Active** | Legacy protocol for data-path/control to XHCI. |
-| `UsbBusInterface` (Banjo) | **Server** | **Active** | Legacy callbacks for HCI to report devices. |
 | `fuchsia.hardware.usb` (Banjo) | **Server** | **Active** | Legacy protocol for class drivers (e.g., UMS). |
-| `fuchsia.hardware.usb.hci/UsbHci` | **Client** | **Implemented** | FIDL Management API for HCI control plane. |
-| `fuchsia_hardware_usb_hci/UsbHciInterface` | **Server** | **Implemented** | FIDL callback for device lifecycle events. |
+| `fuchsia.hardware.usb.hci/UsbHci` | **Client** | **Active** | FIDL Management API for HCI control plane. |
+| `fuchsia.hardware.usb.hci/UsbHciInterface` | **Server** | **Active** | FIDL callback for device lifecycle events (replaced Banjo `UsbBusInterface`). |
 | `fuchsia.hardware.usb/Usb` | **Server** | **Implemented** | Modern FIDL API for class drivers. |
 
 ## Migration Burn-down List

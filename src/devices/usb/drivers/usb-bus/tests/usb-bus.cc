@@ -15,7 +15,9 @@
 #include <lib/sync/cpp/completion.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -38,6 +40,7 @@ class Environment : public fdf_testing::Environment {
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
     hci_ = std::make_unique<FakeHci>(dispatcher);
+    hci_->set_set_interface_status(initial_set_interface_status_);
 
     compat::DeviceServer::BanjoConfig config{ZX_PROTOCOL_USB_HCI};
     config.callbacks[ZX_PROTOCOL_USB_HCI] = [this]() {
@@ -61,8 +64,12 @@ class Environment : public fdf_testing::Environment {
   }
 
   FakeHci& hci() { return *hci_; }
+  void set_initial_set_interface_status(zx_status_t status) {
+    initial_set_interface_status_ = status;
+  }
 
  private:
+  zx_status_t initial_set_interface_status_ = ZX_OK;
   std::unique_ptr<FakeHci> hci_;
   compat::DeviceServer device_server_;
 };
@@ -109,12 +116,6 @@ class BusTest : public zxtest::Test {
   void ReleaseDevice(fbl::RefPtr<UsbDevice> device) {
     driver_test_.RunInDriverContext(
         [device = std::move(device)](UsbBus& bus) mutable { device.reset(); });
-  }
-
-  // Returns a copy of the bus interface that the driver registered with the HCI.
-  ddk::UsbBusInterfaceProtocolClient GetBusInterface() {
-    return driver_test_.RunInEnvironmentTypeContext<ddk::UsbBusInterfaceProtocolClient>(
-        [](Environment& env) { return env.hci().bus_intf(); });
   }
 
   // Calls a UsbHciInterface method on the HCI's client, from the environment's dispatcher, and
@@ -333,56 +334,79 @@ TEST_F(BusTest, FidlReinitializeDevice) {
   ReleaseDevice(std::move(new_device));
 }
 
-TEST_F(BusTest, BanjoAddAndRemoveDevice) {
-  // The banjo bus interface may be called from any thread. Call it from the test thread, which is
-  // neither the driver's nor the environment's dispatcher.
-  ddk::UsbBusInterfaceProtocolClient bus_intf = GetBusInterface();
-  ASSERT_TRUE(bus_intf.is_valid());
-
-  ASSERT_OK(bus_intf.AddDevice(1, 0, USB_SPEED_FULL));
-  ASSERT_EQ(DeviceNodeNames(), std::vector<std::string>{"001"});
-
-  // This removes the device's node, after which the bus drops the device.
-  ASSERT_OK(bus_intf.RemoveDevice(1));
-  while (HasDevice(1)) {
-    zx::nanosleep(zx::deadline_after(zx::msec(1)));
-  }
-  EXPECT_TRUE(DeviceNodeNames().empty());
+TEST(BusStartTest, StartFailsWhenSetInterfaceFails) {
+  fdf_testing::BackgroundDriverTest<TestConfig> driver_test;
+  driver_test.RunInEnvironmentTypeContext(
+      [](Environment& env) { env.set_initial_set_interface_status(ZX_ERR_NOT_SUPPORTED); });
+  zx::result<> start_result = driver_test.StartDriver();
+  ASSERT_TRUE(start_result.is_error());
+  EXPECT_EQ(start_result.error_value(), ZX_ERR_NOT_SUPPORTED);
 }
 
-TEST(BusStopTest, StopClearsBusInterface) {
+TEST(BusStopTest, StopClosesHciInterface) {
   fdf_testing::BackgroundDriverTest<TestConfig> driver_test;
   ASSERT_OK(driver_test.StartDriver());
-  driver_test.RunInEnvironmentTypeContext(
-      [](Environment& env) { EXPECT_TRUE(env.hci().bus_intf().is_valid()); });
+  std::shared_ptr<libsync::Completion> closed;
+  std::shared_ptr<std::atomic<zx_status_t>> close_status;
+  driver_test.RunInEnvironmentTypeContext([&](Environment& env) {
+    EXPECT_TRUE(env.hci().hci_interface_client().is_valid());
+    closed = env.hci().hci_interface_closed();
+    close_status = env.hci().hci_interface_close_status();
+  });
+  ASSERT_NOT_NULL(closed);
+  EXPECT_FALSE(closed->signaled());
 
   ASSERT_OK(driver_test.StopDriver());
-  driver_test.RunInEnvironmentTypeContext(
-      [](Environment& env) { EXPECT_FALSE(env.hci().bus_intf().is_valid()); });
+  closed->Wait();
+  EXPECT_EQ(close_status->load(std::memory_order_acquire), ZX_ERR_PEER_CLOSED);
 }
 
 TEST(BusStopTest, OperationsAfterStopRejected) {
   fdf_testing::BackgroundDriverTest<TestConfig> driver_test;
   ASSERT_OK(driver_test.StartDriver());
-  driver_test.RunInDriverContext(
-      [](UsbBus& bus) { ASSERT_OK(bus.UsbBusInterfaceAddDevice(1, 0, USB_SPEED_FULL)); });
+  std::shared_ptr<libsync::Completion> closed;
+  driver_test.RunInEnvironmentTypeContext(
+      [&](Environment& env) { closed = env.hci().hci_interface_closed(); });
+
+  auto call_after_stop = [&](auto call) {
+    libsync::Completion done;
+    bool ok = true;
+    driver_test.RunInEnvironmentTypeContext([&](Environment& env) {
+      call(env.hci().hci_interface_client(), [&](bool call_ok) {
+        ok = call_ok;
+        done.Signal();
+      });
+    });
+    done.Wait();
+    return ok;
+  };
 
   ASSERT_OK(driver_test.StopDriver());
+  closed->Wait();
 
-  // Any device addition, removal or reinitialization that races with teardown must be rejected.
-  driver_test.RunInDriverContext([](UsbBus& bus) {
-    EXPECT_EQ(bus.UsbBusInterfaceAddDevice(2, 0, USB_SPEED_FULL), ZX_ERR_BAD_STATE);
-    EXPECT_EQ(bus.UsbBusInterfaceRemoveDevice(1), ZX_ERR_BAD_STATE);
-    EXPECT_EQ(bus.UsbBusInterfaceReinitializeDevice(1), ZX_ERR_BAD_STATE);
-  });
+  // Any device addition, removal, port reset or reinitialization after Stop() must fail.
+  EXPECT_FALSE(call_after_stop([](auto& client, auto done) {
+    client->AddDevice(2, 0, fdescriptor::UsbSpeed::kFull)
+        .ThenExactlyOnce([done = std::move(done)](auto& response) { done(response.ok()); });
+  }));
+  EXPECT_FALSE(call_after_stop([](auto& client, auto done) {
+    client->RemoveDevice(1).ThenExactlyOnce(
+        [done = std::move(done)](auto& response) { done(response.ok()); });
+  }));
+  EXPECT_FALSE(call_after_stop([](auto& client, auto done) {
+    client->ResetPort(1, 0, true).ThenExactlyOnce([done = std::move(done)](auto& response) {
+      done(response.ok());
+    });
+  }));
+  EXPECT_FALSE(call_after_stop([](auto& client, auto done) {
+    client->ReinitializeDevice(1).ThenExactlyOnce(
+        [done = std::move(done)](auto& response) { done(response.ok()); });
+  }));
 }
 
 TEST_F(BusTest, InspectDiagnostics) {
-  ddk::UsbBusInterfaceProtocolClient bus_intf = GetBusInterface();
-  ASSERT_TRUE(bus_intf.is_valid());
-
-  // 1. Add device 1 via Banjo.
-  ASSERT_OK(bus_intf.AddDevice(1, 0, USB_SPEED_FULL));
+  // 1. Add device 1 via FIDL.
+  AddDeviceFidl(1, 0, fdescriptor::UsbSpeed::kFull);
 
   auto hierarchy = ReadInspect();
 
@@ -503,55 +527,60 @@ TEST_F(BusTest, InspectDiagnostics) {
 }
 
 TEST_F(BusTest, InspectCountersValidation) {
-  ddk::UsbBusInterfaceProtocolClient bus_intf = GetBusInterface();
-  ASSERT_TRUE(bus_intf.is_valid());
-
   // Add device 1 so we have a valid target for ResetPort and ReinitializeDevice.
-  ASSERT_OK(bus_intf.AddDevice(1, 0, USB_SPEED_FULL));
+  AddDeviceFidl(1, 0, fdescriptor::UsbSpeed::kFull);
 
   // 1. Invalid ResetPort calls must not increment hub_port_resets; valid calls must.
-  EXPECT_EQ(bus_intf.ResetPort(100, 0, true), ZX_ERR_INVALID_ARGS);
-  EXPECT_EQ(bus_intf.ResetPort(5, 0, true), ZX_ERR_INVALID_ARGS);
+  auto invalid_reset_oob = CallHciInterface<fuchsia_hardware_usb_hci::UsbHciInterface::ResetPort>(
+      [](auto& client) { return client->ResetPort(100, 0, true); });
+  ASSERT_TRUE(invalid_reset_oob.is_error());
+  EXPECT_EQ(invalid_reset_oob.error_value(), ZX_ERR_INVALID_ARGS);
+
+  auto invalid_reset_missing =
+      CallHciInterface<fuchsia_hardware_usb_hci::UsbHciInterface::ResetPort>(
+          [](auto& client) { return client->ResetPort(5, 0, true); });
+  ASSERT_TRUE(invalid_reset_missing.is_error());
+  EXPECT_EQ(invalid_reset_missing.error_value(), ZX_ERR_INVALID_ARGS);
   EXPECT_EQ(ReadBusUintProperty("hub_port_resets"), 0u);
 
   // Device 1 exists (passes validation) and fails inside HubResetPort since it is not a hub.
-  EXPECT_EQ(bus_intf.ResetPort(1, 0, true), ZX_ERR_BAD_STATE);
+  auto reset_non_hub = CallHciInterface<fuchsia_hardware_usb_hci::UsbHciInterface::ResetPort>(
+      [](auto& client) { return client->ResetPort(1, 0, true); });
+  ASSERT_TRUE(reset_non_hub.is_error());
+  EXPECT_EQ(reset_non_hub.error_value(), ZX_ERR_BAD_STATE);
   EXPECT_EQ(ReadBusUintProperty("hub_port_resets"), 1u);
 
-  // 2. Invalid ReinitializeDevice calls must not increment reinitialization_count;
-  // off-dispatcher Banjo calls must increment once (not twice).
-  EXPECT_EQ(bus_intf.ReinitializeDevice(100), ZX_ERR_INVALID_ARGS);
-  EXPECT_EQ(bus_intf.ReinitializeDevice(5), ZX_ERR_INTERNAL);
-  EXPECT_EQ(ReadBusUintProperty("reinitialization_count"), 0u);
-
-  auto invalid_fidl_reinit =
+  // 2. Invalid ReinitializeDevice calls must not increment reinitialization_count.
+  auto invalid_reinit_oob =
       CallHciInterface<fuchsia_hardware_usb_hci::UsbHciInterface::ReinitializeDevice>(
           [](auto& client) { return client->ReinitializeDevice(100); });
-  ASSERT_TRUE(invalid_fidl_reinit.is_error());
-  EXPECT_EQ(invalid_fidl_reinit.error_value(), ZX_ERR_INVALID_ARGS);
+  ASSERT_TRUE(invalid_reinit_oob.is_error());
+  EXPECT_EQ(invalid_reinit_oob.error_value(), ZX_ERR_INVALID_ARGS);
+
+  auto invalid_reinit_missing =
+      CallHciInterface<fuchsia_hardware_usb_hci::UsbHciInterface::ReinitializeDevice>(
+          [](auto& client) { return client->ReinitializeDevice(5); });
+  ASSERT_TRUE(invalid_reinit_missing.is_error());
+  EXPECT_EQ(invalid_reinit_missing.error_value(), ZX_ERR_BAD_STATE);
   EXPECT_EQ(ReadBusUintProperty("reinitialization_count"), 0u);
 
-  // Call Banjo ReinitializeDevice from the test thread (off the driver dispatcher) to verify
-  // RunOnDispatcher only increments once and records reinit_without_reset_errors.
-  EXPECT_EQ(bus_intf.ReinitializeDevice(1), ZX_ERR_BAD_STATE);
-  EXPECT_EQ(ReadBusUintProperty("reinitialization_count"), 1u);
-  EXPECT_EQ(ReadDeviceUintProperty(1, "reinit_without_reset_errors"), 1u);
-
-  // 3. FIDL ReinitializeDevice must also increment reinitialization_count and preserve
-  // total_devices.
+  // 3. Valid ReinitializeDevice must increment reinitialization_count and preserve total_devices.
   auto fidl_reinit =
       CallHciInterface<fuchsia_hardware_usb_hci::UsbHciInterface::ReinitializeDevice>(
           [](auto& client) { return client->ReinitializeDevice(1); });
   ASSERT_TRUE(fidl_reinit.is_ok());
-  EXPECT_EQ(ReadBusUintProperty("reinitialization_count"), 2u);
+  EXPECT_EQ(ReadBusUintProperty("reinitialization_count"), 1u);
   EXPECT_EQ(ReadBusUintProperty("total_devices"), 1u);
 
   // 4. Fatal descriptor error during AddDevice must be tracked on root/usb_bus.
   driver_test_.RunInEnvironmentTypeContext(
       [](Environment& env) { env.hci().SetErrorState(ZX_ERR_IO); });
-  EXPECT_EQ(bus_intf.AddDevice(2, 0, USB_SPEED_FULL), ZX_ERR_IO);
+  auto failed_add = CallHciInterface<fuchsia_hardware_usb_hci::UsbHciInterface::AddDevice>(
+      [](auto& client) { return client->AddDevice(2, 0, fdescriptor::UsbSpeed::kFull); });
   driver_test_.RunInEnvironmentTypeContext(
       [](Environment& env) { env.hci().SetErrorState(ZX_OK); });
+  ASSERT_TRUE(failed_add.is_error());
+  EXPECT_EQ(failed_add.error_value(), ZX_ERR_IO);
 
   EXPECT_EQ(ReadBusUintProperty("descriptor_errors"), 1u);
   EXPECT_EQ(ReadBusUintProperty("enumeration_failures"), 1u);

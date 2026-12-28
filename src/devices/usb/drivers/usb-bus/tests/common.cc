@@ -268,8 +268,31 @@ zx_status_t FakeHci::UsbHciEnableEndpoint(uint32_t device_id,
 }
 
 void FakeHci::SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) {
+  if (zx_status_t status = set_interface_status_.load(); status != ZX_OK) {
+    completer.Reply(zx::error(status));
+    return;
+  }
+  class EventHandler
+      : public fidl::WireAsyncEventHandler<fuchsia_hardware_usb_hci::UsbHciInterface> {
+   public:
+    EventHandler(std::shared_ptr<libsync::Completion> closed,
+                 std::shared_ptr<std::atomic<zx_status_t>> status)
+        : closed_(std::move(closed)), status_(std::move(status)) {}
+
+    void on_fidl_error(fidl::UnbindInfo info) override {
+      status_->store(info.status(), std::memory_order_release);
+      closed_->Signal();
+    }
+
+   private:
+    std::shared_ptr<libsync::Completion> closed_;
+    std::shared_ptr<std::atomic<zx_status_t>> status_;
+  };
+  hci_interface_closed_ = std::make_shared<libsync::Completion>();
+  hci_interface_close_status_ = std::make_shared<std::atomic<zx_status_t>>(ZX_OK);
   hci_interface_client_ = fidl::WireSharedClient<fuchsia_hardware_usb_hci::UsbHciInterface>(
-      std::move(request.interface()), dispatcher_);
+      std::move(request.interface()), dispatcher_,
+      std::make_unique<EventHandler>(hci_interface_closed_, hci_interface_close_status_));
   completer.Reply(zx::ok());
 }
 
