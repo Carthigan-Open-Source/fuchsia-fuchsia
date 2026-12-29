@@ -604,7 +604,31 @@ open protocol MapperSession {
         vmo zx.Handle:VMO;
     }) error zx.Status;
 
-    /// Closes the pager-backed VMO associated with `key`.
+    /// Registers a read-only handle to an externally paged VMO for `key` on this session so
+    /// child sessions backed by `key` can read verified metadata (such as EROFS zmaps)
+    /// directly from `vmo`. Only supported on root sessions with an external pager (returns
+    /// `ZX_ERR_NOT_SUPPORTED` on direct-pager or child sessions).
+    ///
+    /// Constraints on `vmo`:
+    /// - Must have `ZX_RIGHT_READ` (otherwise returns `ZX_ERR_ACCESS_DENIED`). Callers should
+    ///   pass a read-only handle (e.g., `ZX_RIGHT_READ | ZX_RIGHT_BASIC`).
+    /// - Must not be backed by a child session's pager (typically it is backed by this root
+    ///   session's external pager), so reading evicted metadata pages from `vmo` on a child
+    ///   pager thread cannot deadlock against itself.
+    /// - When `vmo` is externally paged, the caller must detach it (`zx_pager_detach_vmo`)
+    ///   before tearing down its pager or retiring the VMO so any in-flight reads fail
+    ///   synchronously with `ZX_ERR_BAD_STATE` rather than blocking indefinitely.
+    ///
+    /// Calling `RegisterVmo` again for an existing `key` replaces the previously registered
+    /// handle. The handle is released automatically when `key` is closed (`CloseBlob`) or when
+    /// this session closes, or explicitly via `CloseVmo`.
+    flexible RegisterVmo(resource struct {
+        key uint64;
+        vmo zx.Handle:VMO;
+    }) -> () error zx.Status;
+
+    /// Closes or unregisters the VMO associated with `key` (created via `CreateVmo` or
+    /// registered via `RegisterVmo`).
     flexible CloseVmo(struct {
         key uint64;
     });

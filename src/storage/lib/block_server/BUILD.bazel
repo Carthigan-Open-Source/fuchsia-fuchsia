@@ -19,6 +19,7 @@ _BLOCK_SERVER_SRCS = [
     "src/decompression_tests.rs",
     "src/lib.rs",
     "src/mapper.rs",
+    "src/mapper/compressed_child.rs",
     "src/testing.rs",
     "src/verifier.rs",
     "src/verifier/compressed_child.rs",

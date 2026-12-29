@@ -73,7 +73,6 @@ impl Verifier {
     ///   tearing down the session so any in-flight `parent_vmo.read()` fails synchronously with
     ///   `ZX_ERR_BAD_STATE`, and must serialize `register_vmo` before `CloseBlob` or pair it with
     ///   [`Self::unregister_vmo`].
-    #[allow(dead_code)] // Wired up by `MapperSession` in the follow-up CL.
     pub(crate) fn register_vmo(&self, key: u64, vmo: zx::Vmo) -> Result<(), zx::Status> {
         let info = vmo.basic_info()?;
         if !info.rights.contains(zx::Rights::READ) {
@@ -91,7 +90,6 @@ impl Verifier {
     }
 
     /// Releases all registered VMO handles on this verifier (e.g. during session teardown).
-    #[allow(dead_code)] // Wired up by `MapperSession` in the follow-up CL.
     pub(crate) fn clear_registered_vmos(&self) {
         let removed = std::mem::take(&mut *self.registered_vmos.lock());
         drop(removed);
