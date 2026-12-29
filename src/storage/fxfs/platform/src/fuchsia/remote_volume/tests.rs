@@ -1419,6 +1419,7 @@ impl TestEnv {
     async fn wait_object_missing(&self, id: u64) {
         wait_until(|| async {
             self.store.tree().find(&ObjectKey::object(id)).await.unwrap().is_none()
+                && !self.remote_vol.node_cache.is_purging(id)
         })
         .await;
     }
@@ -5239,7 +5240,6 @@ async fn test_purge_object_immediate_and_deferred_while_open() {
             Poll::Ready(Err(zx::Status::NOT_FOUND))
         ));
         env.wait_object_missing(drop_race_id).await;
-        assert!(!env.remote_vol.node_cache.is_purging(drop_race_id));
     }
 
     env.close_and_fsck().await;
@@ -5856,7 +5856,6 @@ async fn test_purge_during_enable_verity_commit_and_rollback() {
         drop(pre_commit_ref);
         drop(commit_vmo);
         env.wait_object_missing(commit_oid).await;
-        assert!(!env.remote_vol.node_cache.is_purging(commit_oid));
     }
 
     // Part 2: Purge arrives while `enable_verity` is parked and rolls back on pre-commit error.
@@ -5924,7 +5923,6 @@ async fn test_purge_during_enable_verity_commit_and_rollback() {
         drop(extra_ref);
         drop(rollback_vmo);
         env.wait_object_missing(rollback_oid).await;
-        assert!(!env.remote_vol.node_cache.is_purging(rollback_oid));
     }
 
     // Part 3: Purge arrives after `replace_for_verity` commits while `old` still holds
@@ -5980,7 +5978,6 @@ async fn test_purge_during_enable_verity_commit_and_rollback() {
             drop(old_vmo);
         }
         env.wait_object_missing(post_oid).await;
-        assert!(!env.remote_vol.node_cache.is_purging(post_oid));
     }
 
     // Part 4: Regression test for preempted stale `on_open_count_zero(old)` after
@@ -6041,7 +6038,6 @@ async fn test_purge_during_enable_verity_commit_and_rollback() {
         drop(repl_vmo);
         drop(old_vmo);
         env.wait_object_missing(stale_oid).await;
-        assert!(!env.remote_vol.node_cache.is_purging(stale_oid));
     }
 
     // Part 5: Calling `enable_verity` on an already-purging object returns `NOT_FOUND`.
@@ -6212,9 +6208,12 @@ async fn test_data_only_sync_before_publish_preserves_data_across_power_loss() {
         ]))
         .unwrap();
 
-    // Drain FIFO via `Sync` on a separate clean object so neither `new_id` nor `tmp_id` is synced
-    // directly, then snapshot after journal-only flush to simulate power loss.
-    let marker_id = env.create_file("marker").await;
+    // Drain FIFO via `Sync` on a separate clean object queued through the FIFO (so
+    // `drain_for_object` drains preceding FIFO entries, unlike `TestEnv::create_file` which
+    // commits directly to the store) without syncing `new_id` or `tmp_id` directly, then snapshot
+    // after journal-only flush to simulate power loss.
+    let marker_id = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(marker_id, "marker")).unwrap();
     env.sync(marker_id).await.unwrap();
     env.fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await.unwrap();
     let snapshot = env.fs.device().snapshot().unwrap();
@@ -7569,9 +7568,10 @@ async fn test_get_verity_descriptor() {
             enc_env.proxy.get_verity_descriptor(fscrypt_file_id).await.unwrap().unwrap();
 
         // Evict cached VMO & key, and forget wrapping key so `GetVerityDescriptor` sees a locked
-        // fscrypt file.
+        // fscrypt file. Wait for the replaced pre-verity VMO's async `VMO_ZERO_CHILDREN` to drop
+        // its keepalive on the replacement verity VMO.
         enc_env.remote_vol.minimize_memory().await;
-        assert!(!enc_env.remote_vol.node_cache.contains_key(fscrypt_file_id));
+        wait_until(|| async { !enc_env.remote_vol.node_cache.contains_key(fscrypt_file_id) }).await;
         let _ = enc_env.store.key_manager().remove(fscrypt_file_id).await;
         crypt.forget_wrapping_key(&FSCRYPT_WRAPPING_KEY_ID).unwrap();
 
