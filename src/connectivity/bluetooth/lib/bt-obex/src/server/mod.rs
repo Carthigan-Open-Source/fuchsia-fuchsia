@@ -19,7 +19,9 @@ use crate::transport::{ObexTransport, TransportType};
 /// Defines an interface for handling OBEX requests. All profiles & services should implement this
 /// interface.
 mod handler;
-pub use handler::{GetResponse, ObexOperationError, ObexServerHandler, new_operation_error};
+pub use handler::{
+    GetResponse, ObexOperationError, ObexResult, ObexServerHandler, new_operation_error,
+};
 
 /// Implements the OBEX GET operation.
 mod get;

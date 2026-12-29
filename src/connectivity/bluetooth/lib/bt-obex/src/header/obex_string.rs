@@ -2,20 +2,26 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use std::fmt;
+
 use crate::error::PacketError;
 
 /// Represents the String type that is sent/received in an OBEX packet.
 /// Encoded as null-terminated UTF-16 text.
 /// Defined in OBEX 1.5. Section 2.1.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ObexString(pub String);
 
 impl ObexString {
-    pub fn len(&self) -> usize {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub(crate) fn len(&self) -> usize {
         self.to_be_bytes().len()
     }
 
-    pub fn to_be_bytes(&self) -> Vec<u8> {
+    pub(crate) fn to_be_bytes(&self) -> Vec<u8> {
         self.0
             .encode_utf16()
             .chain([0]) // Add the null terminator
@@ -61,9 +67,15 @@ impl TryFrom<&[u8]> for ObexString {
     }
 }
 
-impl ToString for ObexString {
-    fn to_string(&self) -> String {
-        self.0.clone()
+impl AsRef<str> for ObexString {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for ObexString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -115,5 +127,14 @@ mod tests {
             [0xd8, 0x34, 0xdd, 0x1e, 0x00, 0x6d, 0x00, 0x75, 0xd8, 0x00, 0x00, 0x69, 0x00, 0x63];
         let converted = ObexString::try_from(&buf[..]);
         assert_matches!(converted, Err(PacketError::Other(_)));
+    }
+
+    #[fuchsia::test]
+    fn obex_string_str_accessors_and_display() {
+        let s = ObexString::from("hello");
+        assert_eq!(s.as_str(), "hello");
+        assert_eq!(s.as_ref(), "hello");
+        assert_eq!(format!("{s}"), "hello");
+        assert_eq!(s.to_string(), "hello");
     }
 }

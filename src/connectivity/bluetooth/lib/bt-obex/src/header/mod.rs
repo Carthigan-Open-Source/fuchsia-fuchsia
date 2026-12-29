@@ -12,7 +12,7 @@ pub use self::auth::{
     MAX_REALM_DATA_LEN, MAX_USER_ID_LEN, NONCE_LEN, Realm, RealmCharset,
 };
 pub use self::header_set::HeaderSet;
-use self::obex_string::ObexString;
+pub use self::obex_string::ObexString;
 use crate::error::{Error, PacketError};
 use crate::operation::OpCode;
 
