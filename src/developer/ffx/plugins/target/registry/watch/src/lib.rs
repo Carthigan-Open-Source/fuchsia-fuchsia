@@ -113,7 +113,9 @@ impl WatchTool {
 // Parses `watch` queries, which must be serial numbers or nodenames.
 fn parse_watch_queries(queries: &[String]) -> Result<Vec<TargetInfoQuery>, RegistryError> {
     if queries.is_empty() {
-        return Err(RegistryError::NoQueries);
+        return Err(RegistryError::NoQueries(
+            "Pass a serial number (`id:<serial>`) or nodename for each target to watch.",
+        ));
     }
     queries
         .iter()
@@ -197,7 +199,9 @@ mod test {
                 TargetInfoQuery::NodenameOrId("fuchsia-emulator".to_string()),
             ]
         );
-        assert_matches!(parse_watch_queries(&[]), Err(RegistryError::NoQueries));
+        let empty_err = parse_watch_queries(&[]).unwrap_err();
+        assert_matches!(empty_err, RegistryError::NoQueries(_));
+        assert!(!empty_err.to_string().contains("--all"));
         for address in ["127.0.0.1:8022", "usb:cid:3"] {
             let err = parse_watch_queries(&strings(&["id:SERIAL-A", address])).unwrap_err();
             assert_matches!(err, RegistryError::AddressQuery(q) if q == address);

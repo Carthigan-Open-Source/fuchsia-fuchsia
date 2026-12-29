@@ -4,6 +4,7 @@
 
 use crate::TargetInfo;
 use crate::info::TargetState;
+use crate::resolve::{DEFAULT_NODENAME, non_default_serial};
 use crate::store::{StoreError, load_json, save_json_atomically};
 use addr::TargetAddr;
 use ffx_config::EnvironmentContext;
@@ -54,9 +55,10 @@ impl RegisteredTarget {
             return None;
         }
         let address = info.addresses.iter().cloned().min_by(TargetAddr::compare_by_priority)?;
-        // An empty nodename or serial number identifies nothing, so it's left out.
-        let known = |value: &Option<String>| value.clone().filter(|v| !v.is_empty());
-        Some(Self { nodename: known(&info.nodename), id: known(&info.serial_number), address })
+        // Empty or default placeholder identities identify nothing, so they are left out.
+        let nodename = info.nodename.clone().filter(|v| !v.is_empty() && v != DEFAULT_NODENAME);
+        let id = non_default_serial(info.serial_number.as_deref()).map(str::to_owned);
+        Some(Self { nodename, id, address })
     }
 }
 
@@ -566,18 +568,23 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn test_from_target_info_drops_empty_nodename_and_serial() {
-        let info = TargetInfo {
-            nodename: Some(String::new()),
-            serial_number: Some(String::new()),
-            addresses: vec!["127.0.0.1:8022".parse().unwrap()],
-            target_state: TargetState::Product,
-            ..Default::default()
-        };
+    fn test_from_target_info_drops_empty_and_default_identities() {
+        for (nodename, serial) in [
+            (Some(String::new()), Some(String::new())),
+            (Some(DEFAULT_NODENAME.to_string()), Some("fuchsia-default-serial-number".to_string())),
+        ] {
+            let info = TargetInfo {
+                nodename,
+                serial_number: serial,
+                addresses: vec!["127.0.0.1:8022".parse().unwrap()],
+                target_state: TargetState::Product,
+                ..Default::default()
+            };
 
-        let target = RegisteredTarget::from_target_info(&info).unwrap();
+            let target = RegisteredTarget::from_target_info(&info).unwrap();
 
-        assert_eq!((target.nodename, target.id), (None, None));
+            assert_eq!((target.nodename, target.id), (None, None));
+        }
     }
 
     #[fuchsia::test]

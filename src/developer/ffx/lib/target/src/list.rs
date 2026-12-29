@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 pub use crate::fidl_pipe::FidlPipe;
 use crate::info::{self, TargetInfo};
+use crate::resolve::{DEFAULT_NODENAME, non_default_serial};
 pub use crate::resolve::{
     DefaultTargetResolver, Resolution, TargetResolver, get_discovery_stream, resolve_target_address,
 };
@@ -19,25 +20,47 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 const DEFAULT_SSH_TIMEOUT_MS: u64 = 10000;
+
+#[derive(Debug)]
+struct IdentifiedTargetInfo {
+    rcs_state: info::RemoteControlState,
+    nodename: Option<String>,
+    product_config: Option<String>,
+    board_config: Option<String>,
+    boot_id: Option<u64>,
+    serial_number: Option<String>,
+}
+
+impl IdentifiedTargetInfo {
+    fn with_rcs_state(rcs_state: info::RemoteControlState) -> Self {
+        Self {
+            rcs_state,
+            nodename: None,
+            product_config: None,
+            board_config: None,
+            boot_id: None,
+            serial_number: None,
+        }
+    }
+}
+
 async fn try_get_target_info(
     spec: TargetInfoQuery,
     context: &EnvironmentContext,
-) -> Result<
-    (info::RemoteControlState, Option<String>, Option<String>, Option<u64>, Option<String>),
-    KnockError,
-> {
+) -> Result<IdentifiedTargetInfo, KnockError> {
     // We want to make sure to provide an up-to-date list, so don't rely on the cache
     let resolution = resolve_target_address(&spec, false, context)
         .await
         .map_err(|e| KnockError::Critical(KnockCriticalError::TargetError(format!("{:?}", e))))?;
     match resolution.identify(context).await {
-        Ok(id_result) => Ok((
-            info::RemoteControlState::Up,
-            id_result.product_config,
-            id_result.board_config,
-            id_result.boot_id,
-            id_result.serial_number,
-        )),
+        Ok(id_result) => Ok(IdentifiedTargetInfo {
+            rcs_state: info::RemoteControlState::Up,
+            nodename: id_result.nodename,
+            product_config: id_result.product_config,
+            board_config: id_result.board_config,
+            boot_id: id_result.boot_id,
+            serial_number: id_result.serial_number,
+        }),
         // Non-critical error allows get_target_info to fall back to subsequent addresses.
         Err(e) => Err(KnockError::NonCritical(KnockNonCriticalError::RcsKnockFailed {
             detail: format!("{:?}", e),
@@ -48,8 +71,7 @@ async fn try_get_target_info(
 async fn get_target_info(
     context: &EnvironmentContext,
     addrs: &[addr::TargetAddr],
-) -> Result<(info::RemoteControlState, Option<String>, Option<String>, Option<u64>, Option<String>)>
-{
+) -> Result<IdentifiedTargetInfo> {
     let ssh_timeout: u64 =
         context.get("target.host_pipe_ssh_timeout").unwrap_or(DEFAULT_SSH_TIMEOUT_MS);
     let ssh_timeout = Duration::from_millis(ssh_timeout);
@@ -75,11 +97,34 @@ async fn get_target_info(
             }
             e => {
                 log::debug!("Got error {e:?} when trying to connect to {addr:?}");
-                return Ok((info::RemoteControlState::Unknown, None, None, None, None));
+                return Ok(IdentifiedTargetInfo::with_rcs_state(info::RemoteControlState::Unknown));
             }
         }
     }
-    Ok((info::RemoteControlState::Down, None, None, None, None))
+    Ok(IdentifiedTargetInfo::with_rcs_state(info::RemoteControlState::Down))
+}
+
+fn apply_identified_info(info: &mut TargetInfo, identified: IdentifiedTargetInfo) {
+    // Manual target handles carry their address string as a placeholder nodename;
+    // prefer the nodename reported by RCS identification while preserving discovered
+    // nodenames on non-manual handles (e.g., GCE advertised instance names).
+    let identified_nodename =
+        identified.nodename.filter(|n| !n.is_empty() && n != DEFAULT_NODENAME);
+    if info.is_manual || info.nodename.as_deref().is_none_or(str::is_empty) {
+        if let Some(nodename) = identified_nodename {
+            info.nodename = Some(nodename);
+        }
+    }
+    info.rcs_state = identified.rcs_state;
+    info.board_config = identified.board_config;
+    info.product_config = identified.product_config;
+    info.boot_id = identified.boot_id;
+    // Preserve the handle's existing serial_number (including Fastboot's `Some("")`, which
+    // `ffx target list --machine json` renders as `""` rather than `"<unknown>"`) unless
+    // RCS identification reports a real non-default serial.
+    if let Some(serial) = non_default_serial(identified.serial_number.as_deref()) {
+        info.serial_number = Some(serial.to_owned());
+    }
 }
 
 // Convert the handle to a TargetInfo, filling in the information from the target if we are
@@ -90,28 +135,20 @@ async fn handle_to_info(
     connect_to_target: bool,
     query: TargetInfoQuery,
 ) -> Result<TargetInfo> {
-    let (rcs_state, product_config, board_config, boot_id, serial_number) =
-        if let discovery::TargetState::Product { ref addrs, .. } = handle.state {
-            // A let-chain would be cleaner, but they are only available in Rust 2024
-            if connect_to_target {
-                get_target_info(context, addrs).await?
-            } else {
-                (info::RemoteControlState::Unknown, None, None, None, None)
-            }
+    let identified = if let discovery::TargetState::Product { ref addrs, .. } = handle.state {
+        // A let-chain would be cleaner, but they are only available in Rust 2024
+        if connect_to_target {
+            get_target_info(context, addrs).await?
         } else {
-            (info::RemoteControlState::Unknown, None, None, None, None)
-        };
-    let info: TargetInfo = handle.into();
-    let is_default = Some(info.match_query(&query));
-    Ok(TargetInfo {
-        rcs_state,
-        board_config,
-        product_config,
-        boot_id,
-        is_default,
-        serial_number: serial_number.or_else(|| info.serial_number.clone()),
-        ..info
-    })
+            IdentifiedTargetInfo::with_rcs_state(info::RemoteControlState::Unknown)
+        }
+    } else {
+        IdentifiedTargetInfo::with_rcs_state(info::RemoteControlState::Unknown)
+    };
+    let mut info: TargetInfo = handle.into();
+    apply_identified_info(&mut info, identified);
+    info.is_default = Some(info.match_query(&query));
+    Ok(info)
 }
 
 async fn handles_to_infos(
@@ -159,8 +196,8 @@ fn merge_target_addrs(targets: Vec<TargetInfo>) -> Vec<TargetInfo> {
                     e.insert(t);
                 }
             }
-        } else if let Some(serial) = t.serial_number.as_ref().filter(|s| !s.is_empty()) {
-            match serial_merged.entry(serial.clone()) {
+        } else if let Some(serial) = non_default_serial(t.serial_number.as_deref()) {
+            match serial_merged.entry(serial.to_owned()) {
                 Entry::Occupied(mut e) => merge_infos(e.get_mut(), t),
                 Entry::Vacant(e) => {
                     e.insert(t);
@@ -188,7 +225,7 @@ fn merge_unmerged_targets(
                 .iter_mut()
                 .filter(|x| {
                     x.nodename.as_ref() == Some(nodename)
-                        && x.serial_number.as_ref().is_some_and(|s| !s.is_empty())
+                        && non_default_serial(x.serial_number.as_deref()).is_some()
                 })
                 .collect::<Vec<_>>();
             if matches.len() == 1 {
@@ -205,10 +242,10 @@ fn merge_serial_targets(
     serial_targets: impl IntoIterator<Item = TargetInfo>,
 ) {
     for t in serial_targets {
-        if let Some(serial) = &t.serial_number {
+        if let Some(serial) = non_default_serial(t.serial_number.as_deref()) {
             let mut matches = result
                 .iter_mut()
-                .filter(|x| x.serial_number.as_ref() == Some(serial))
+                .filter(|x| non_default_serial(x.serial_number.as_deref()) == Some(serial))
                 .collect::<Vec<_>>();
             if matches.len() == 1 {
                 merge_infos(matches[0], t);
@@ -235,7 +272,20 @@ fn merge_infos(a: &mut TargetInfo, b: TargetInfo) {
     a.addresses.sort_by(TargetAddr::compare_by_priority);
     a.addresses.dedup();
 
-    a.serial_number = a.serial_number.take().or(b.serial_number);
+    let a_has_name = a.nodename.as_deref().is_some_and(|n| !n.is_empty());
+    let b_has_name = b.nodename.as_deref().is_some_and(|n| !n.is_empty());
+    if b_has_name && ((a.is_manual && !b.is_manual) || !a_has_name) {
+        a.nodename = b.nodename;
+    }
+    a.is_manual &= b.is_manual;
+
+    if non_default_serial(a.serial_number.as_deref()).is_none()
+        && non_default_serial(b.serial_number.as_deref()).is_some()
+    {
+        a.serial_number = b.serial_number;
+    } else {
+        a.serial_number = a.serial_number.take().or(b.serial_number);
+    }
     a.boot_id = a.boot_id.take().or(b.boot_id);
     a.product_config = a.product_config.take().or(b.product_config);
     a.board_config = a.board_config.take().or(b.board_config);
@@ -600,6 +650,96 @@ mod test {
         let targets = handles_to_infos(stream, &env.context, true).await.unwrap();
 
         assert_eq!(targets.len(), 2, "Expected 2 targets");
+    }
+
+    #[fuchsia::test]
+    fn test_apply_identified_info_replaces_manual_placeholder_and_filters_defaults() {
+        let addr: addr::TargetAddr = "192.168.1.10:22".parse().unwrap();
+        let mut manual = make_target_info(&addr, None);
+        manual.nodename = Some("192.168.1.10:22".to_string());
+        manual.is_manual = true;
+
+        apply_identified_info(
+            &mut manual,
+            IdentifiedTargetInfo {
+                rcs_state: RemoteControlState::Up,
+                nodename: Some("fuchsia-real".to_string()),
+                product_config: None,
+                board_config: None,
+                boot_id: Some(42),
+                serial_number: Some("fuchsia-default-serial-number".to_string()),
+            },
+        );
+        assert_eq!(manual.nodename.as_deref(), Some("fuchsia-real"));
+        assert_eq!(manual.serial_number, None);
+
+        let mut discovered = make_target_info(&addr, None);
+        discovered.nodename = Some("gce-instance".to_string());
+        discovered.is_manual = false;
+        apply_identified_info(
+            &mut discovered,
+            IdentifiedTargetInfo {
+                rcs_state: RemoteControlState::Up,
+                nodename: Some("fuchsia-mac-name".to_string()),
+                product_config: None,
+                board_config: None,
+                boot_id: Some(43),
+                serial_number: Some("SER-1".to_string()),
+            },
+        );
+        assert_eq!(discovered.nodename.as_deref(), Some("gce-instance"));
+        assert_eq!(discovered.serial_number.as_deref(), Some("SER-1"));
+    }
+
+    #[fuchsia::test]
+    async fn test_handle_to_info_preserves_empty_fastboot_serial() {
+        let env = ffx_config::test_init().unwrap();
+        let addr: addr::TargetIpAddr = "[fe80::1]:5554".parse().unwrap();
+        let handle = discovery::TargetHandle {
+            node_name: Some("fuchsia-5254-1234-1234".to_string()),
+            state: discovery::TargetState::Fastboot(discovery::FastbootTargetState {
+                serial_number: String::new(),
+                connection_state: discovery::FastbootConnectionState::Tcp(vec![addr]),
+            }),
+            manual: false,
+        };
+        let info =
+            handle_to_info(&env.context, handle, true, TargetInfoQuery::First).await.unwrap();
+        assert_eq!(info.serial_number, Some(String::new()));
+    }
+
+    #[fuchsia::test]
+    fn test_merge_target_prefers_discovered_over_manual_regardless_of_order() {
+        let manual_addr: addr::TargetAddr = "192.168.1.10:22".parse().unwrap();
+        let mut manual = make_target_info(&manual_addr, Some(777));
+        manual.nodename = Some("192.168.1.10:22".to_string());
+        manual.is_manual = true;
+
+        let mdns_addr: addr::TargetAddr = "[fe80::1]:22".parse().unwrap();
+        let mut discovered = make_target_info(&mdns_addr, Some(777));
+        discovered.nodename = Some("fuchsia-1234".to_string());
+        discovered.is_manual = false;
+
+        for pair in [vec![manual.clone(), discovered.clone()], vec![discovered, manual]] {
+            let targets = merge_target_addrs(pair);
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].nodename.as_deref(), Some("fuchsia-1234"));
+            assert!(!targets[0].is_manual);
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_merge_target_does_not_merge_default_serial_number() {
+        let addr1: addr::TargetAddr = "127.0.0.1:8022".parse().unwrap();
+        let mut t1 = make_target_info(&addr1, None);
+        t1.serial_number = Some("fuchsia-default-serial-number".to_string());
+
+        let addr2: addr::TargetAddr = "127.0.0.1:8023".parse().unwrap();
+        let mut t2 = make_target_info(&addr2, None);
+        t2.serial_number = Some("fuchsia-default-serial-number".to_string());
+
+        let targets = merge_target_addrs(vec![t1, t2]);
+        assert_eq!(targets.len(), 2);
     }
 
     #[fuchsia::test]

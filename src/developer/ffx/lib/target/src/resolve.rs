@@ -105,7 +105,7 @@ where
     }
 }
 
-fn non_default_serial(serial: Option<&str>) -> Option<&str> {
+pub(crate) fn non_default_serial(serial: Option<&str>) -> Option<&str> {
     serial.filter(|s| !s.is_empty() && *s != DEFAULT_SERIAL_NUMBER)
 }
 
@@ -1203,8 +1203,8 @@ enum ConnectionState {
 
 // The identity that RCS reports when it cannot ask the system for one (see `DefaultIdentifier`
 // in //src/developer/remote-control/src/host_identifier.rs).
-const DEFAULT_NODENAME: &str = "fuchsia-default-nodename";
-const DEFAULT_SERIAL_NUMBER: &str = "fuchsia-default-serial-number";
+pub(crate) const DEFAULT_NODENAME: &str = "fuchsia-default-nodename";
+pub(crate) const DEFAULT_SERIAL_NUMBER: &str = "fuchsia-default-serial-number";
 
 // Returns whether `identify` is consistent with the target that `query` asked for. A target that
 // does not report what the query asks about (e.g. one booted without a serial number) cannot

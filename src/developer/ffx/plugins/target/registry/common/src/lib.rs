@@ -15,10 +15,16 @@ use thiserror::Error;
 #[derive(FfxError, Error, Debug)]
 pub enum RegistryError {
     #[user]
-    #[error(
-        "No queries given. Pass a serial number (`id:<serial>`), nodename, or address for each target to register."
-    )]
-    NoQueries,
+    #[error("No queries given. {0}")]
+    NoQueries(&'static str),
+
+    #[user]
+    #[error("`--all` cannot be combined with target queries.")]
+    AllWithQueries,
+
+    #[user]
+    #[error("No registrable targets were found. The registry was not changed.")]
+    NoTargetsFound,
 
     #[user]
     #[error("Required argument `-c ssh.priv=` not specified. Unable to identify targets.")]

@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 
 use ffx_config::EnvironmentContext;
-use ffx_target::{RegisteredTarget, TargetInfo, TargetInfoQuery};
+use ffx_target::info::RemoteControlState;
+use ffx_target::{RegisteredTarget, TargetInfo, TargetInfoQuery, TransportConfig};
 use ffx_target_registry_common::{RegistryEntry, RegistryError, parse_query};
 use ffx_target_registry_set_args::SetCommand;
 use ffx_writer::VerifiedMachineWriter;
@@ -63,29 +64,48 @@ impl FfxMain for SetTool {
 }
 
 impl SetTool {
-    // Replaces the registry with one entry for each of the command's queries.
+    // Replaces the registry with one entry for each of the command's queries
+    // (or all currently reachable targets when `--all` is set).
     async fn set(&self, cmd: &SetCommand) -> Result<SetOutput, RegistryError> {
-        if cmd.queries.is_empty() {
-            return Err(RegistryError::NoQueries);
+        if cmd.all && !cmd.queries.is_empty() {
+            return Err(RegistryError::AllWithQueries);
+        }
+        if !cmd.all && cmd.queries.is_empty() {
+            return Err(RegistryError::NoQueries(
+                "Pass `--all` or a serial number (`id:<serial>`), nodename, or address for each target to register.",
+            ));
         }
         // Fail on configuration problems before spending time on discovery.
         ffx_target::targets_file_path(&self.context).map_err(|e| RegistryError::Write(e.into()))?;
-        let queries = cmd
-            .queries
-            .iter()
-            .map(|query| Ok((query.clone(), parse_query(query)?)))
-            .collect::<Result<Vec<_>, RegistryError>>()?;
-        if queries.iter().any(|(_, parsed)| needs_ssh_key(parsed))
-            && !ffx_target::has_ssh_priv_key(&self.context)
-        {
-            return Err(RegistryError::MissingSshPrivKey);
-        }
-        let mut found = Vec::with_capacity(queries.len());
-        for (query, parsed) in queries {
-            let infos = self.find_targets(&query, parsed).await?;
-            found.push((query, infos));
-        }
-        let infos = select_targets(found)?;
+        let infos = if cmd.all {
+            if TransportConfig::from_context(&self.context).network
+                && !ffx_target::has_ssh_priv_key(&self.context)
+            {
+                return Err(RegistryError::MissingSshPrivKey);
+            }
+            let discovered =
+                ffx_target::list_targets(&self.context, TargetInfoQuery::First, true, true, true)
+                    .await
+                    .map_err(RegistryError::Discovery)?;
+            select_all_targets(discovered)?
+        } else {
+            let queries = cmd
+                .queries
+                .iter()
+                .map(|query| Ok((query.clone(), parse_query(query)?)))
+                .collect::<Result<Vec<_>, RegistryError>>()?;
+            if queries.iter().any(|(_, parsed)| needs_ssh_key(parsed))
+                && !ffx_target::has_ssh_priv_key(&self.context)
+            {
+                return Err(RegistryError::MissingSshPrivKey);
+            }
+            let mut found = Vec::with_capacity(queries.len());
+            for (query, parsed) in queries {
+                let infos = self.find_targets(&query, parsed).await?;
+                found.push((query, infos));
+            }
+            select_targets(found)?
+        };
         let path =
             ffx_target::register_targets(&self.context, &infos).map_err(RegistryError::Write)?;
         let targets = infos
@@ -156,6 +176,38 @@ fn select_targets(found: Vec<(String, Vec<TargetInfo>)>) -> Result<Vec<TargetInf
     Ok(selected.into_iter().map(|(_, _, info)| info).collect())
 }
 
+// Filters discovered targets to reachable, registrable ones and deduplicates entries
+// that refer to the same target (by address or serial number), preferring discovered
+// targets over manual ones.
+fn select_all_targets(mut infos: Vec<TargetInfo>) -> Result<Vec<TargetInfo>, RegistryError> {
+    infos.sort_by_key(|info| info.is_manual);
+    let mut selected: Vec<(RegisteredTarget, TargetInfo)> = Vec::new();
+    for info in infos {
+        if info.rcs_state != RemoteControlState::Up {
+            continue;
+        }
+        let Some(target) = RegisteredTarget::from_target_info(&info) else {
+            continue;
+        };
+        if selected.iter().any(|(existing, _)| same_all_target(existing, &target)) {
+            continue;
+        }
+        selected.push((target, info));
+    }
+    if selected.is_empty() {
+        return Err(RegistryError::NoTargetsFound);
+    }
+    Ok(selected.into_iter().map(|(_, info)| info).collect())
+}
+
+// Whether two registry entries discovered by `--all` describe the same target: the same
+// address or the same non-default serial number. Unlike `same_target` for explicit queries,
+// this does not collapse distinct addresses that merely share a nodename without serials.
+fn same_all_target(a: &RegisteredTarget, b: &RegisteredTarget) -> bool {
+    a.address.optional_port_str() == b.address.optional_port_str()
+        || matches!((&a.id, &b.id), (Some(a_id), Some(b_id)) if a_id == b_id)
+}
+
 // Returns whether identifying the target of `query` may connect over SSH: a network
 // address does, and a target found by discovery may be reachable only over the network.
 // USB, VSOCK, and UART addresses never use SSH.
@@ -190,6 +242,7 @@ mod test {
             nodename: Some(nodename.to_string()),
             serial_number: serial.map(str::to_string),
             addresses: vec![addr.parse().unwrap()],
+            rcs_state: RemoteControlState::Up,
             target_state: TargetState::Product,
             ..Default::default()
         }
@@ -206,7 +259,8 @@ mod test {
         settings.extend(config.iter().map(|c| c.to_string()));
         let runtime_args = ffx_config::runtime::populate_runtime(&settings, None).unwrap();
         let context = EnvironmentContext::strict(ExecutableKind::Test, runtime_args).unwrap();
-        let cmd = SetCommand { queries: queries.iter().map(|q| q.to_string()).collect() };
+        let cmd =
+            SetCommand { all: false, queries: queries.iter().map(|q| q.to_string()).collect() };
         SetTool { cmd, context }
     }
 
@@ -306,7 +360,7 @@ mod test {
     #[fuchsia::test]
     async fn test_set_allows_non_strict() {
         let env = ffx_config::test_init().unwrap();
-        let cmd = SetCommand { queries: vec!["".to_string()] };
+        let cmd = SetCommand { all: false, queries: vec!["".to_string()] };
         let tool = SetTool { cmd, context: env.context.clone() };
         let buffers = TestBuffers::default();
         let writer = VerifiedMachineWriter::new_test(None, &buffers);
@@ -314,6 +368,96 @@ mod test {
         let err = tool.main(writer).await.unwrap_err();
 
         assert_matches!(err, RegistryError::InvalidQuery { query, .. } if query.is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn test_set_all_with_queries_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tool = strict_tool(dir.path(), &[], &["id:SERIAL-A"]);
+        tool.cmd.all = true;
+        let buffers = TestBuffers::default();
+        let writer = VerifiedMachineWriter::new_test(None, &buffers);
+
+        let err = tool.main(writer).await.unwrap_err();
+
+        assert_matches!(err, RegistryError::AllWithQueries);
+    }
+
+    #[fuchsia::test]
+    fn test_select_all_targets_filters_and_deduplicates() {
+        let mut manual_dup_ip = product("dut", None, "192.168.1.10");
+        manual_dup_ip.is_manual = true;
+        let discovered_dup_ip = product("dut", Some("SER-10"), "192.168.1.10:22");
+
+        let mut manual_dup_serial = product("dut-s", Some("SER-S"), "10.0.0.1:22");
+        manual_dup_serial.is_manual = true;
+        let discovered_dup_serial = product("dut-s", Some("SER-S"), "usb:cid:3");
+
+        let same_name_other_serial = product("dut", Some("SER-20"), "192.168.1.20:22");
+        let same_name_no_serial = product("dut", None, "192.168.1.21:22");
+        let default_serial_a =
+            product("emu", Some("fuchsia-default-serial-number"), "127.0.0.1:8022");
+        let default_serial_b =
+            product("emu", Some("fuchsia-default-serial-number"), "127.0.0.1:8023");
+
+        let mut rcs_down = product("down", Some("SER-DOWN"), "192.168.1.25:22");
+        rcs_down.rcs_state = RemoteControlState::Down;
+
+        let mut rcs_unknown = product("unknown", Some("SER-UNK"), "192.168.1.26:22");
+        rcs_unknown.rcs_state = RemoteControlState::Unknown;
+
+        let mut fastboot = product("fb", Some("SER-FB"), "192.168.1.30:22");
+        fastboot.target_state = TargetState::Fastboot;
+
+        let mut no_addr = product("no-addr", Some("SER-NA"), "192.168.1.31:22");
+        no_addr.addresses.clear();
+
+        let selected = select_all_targets(vec![
+            manual_dup_ip,
+            manual_dup_serial,
+            rcs_down,
+            rcs_unknown,
+            fastboot,
+            no_addr,
+            discovered_dup_ip,
+            discovered_dup_serial,
+            same_name_other_serial,
+            same_name_no_serial,
+            default_serial_a,
+            default_serial_b,
+        ])
+        .unwrap();
+
+        let summary: Vec<_> = selected
+            .iter()
+            .filter_map(RegisteredTarget::from_target_info)
+            .map(|t| (t.id, t.address.optional_port_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Some("SER-10".to_string()), "192.168.1.10".to_string()),
+                (Some("SER-S".to_string()), "usb:cid:3".to_string()),
+                (Some("SER-20".to_string()), "192.168.1.20".to_string()),
+                (None, "192.168.1.21".to_string()),
+                (None, "127.0.0.1:8022".to_string()),
+                (None, "127.0.0.1:8023".to_string()),
+            ]
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_select_all_targets_empty_returns_error() {
+        let mut fastboot = product("fb", Some("SER-FB"), "192.168.1.30:22");
+        fastboot.target_state = TargetState::Fastboot;
+        let mut rcs_down = product("down", Some("SER-DOWN"), "192.168.1.31:22");
+        rcs_down.rcs_state = RemoteControlState::Down;
+
+        assert_matches!(
+            select_all_targets(vec![fastboot, rcs_down]),
+            Err(RegistryError::NoTargetsFound)
+        );
+        assert_matches!(select_all_targets(vec![]), Err(RegistryError::NoTargetsFound));
     }
 
     #[fuchsia::test]
@@ -325,7 +469,43 @@ mod test {
 
         let err = tool.main(writer).await.unwrap_err();
 
-        assert_matches!(err, RegistryError::NoQueries);
+        assert_matches!(err, RegistryError::NoQueries(_));
+        assert!(err.to_string().contains("--all"));
+    }
+
+    #[fuchsia::test]
+    async fn test_set_all_without_ssh_key_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tool = strict_tool(dir.path(), &[], &[]);
+        tool.cmd.all = true;
+        let buffers = TestBuffers::default();
+        let writer = VerifiedMachineWriter::new_test(None, &buffers);
+
+        let err = tool.main(writer).await.unwrap_err();
+
+        assert_matches!(err, RegistryError::MissingSshPrivKey);
+    }
+
+    #[fuchsia::test]
+    async fn test_set_all_without_network_skips_ssh_key_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tool = strict_tool(
+            dir.path(),
+            &[
+                "connectivity.enable_network=false",
+                "connectivity.enable_usb=false",
+                "connectivity.enable_vsock=false",
+                "connectivity.enable_uart=false",
+            ],
+            &[],
+        );
+        tool.cmd.all = true;
+        let buffers = TestBuffers::default();
+        let writer = VerifiedMachineWriter::new_test(None, &buffers);
+
+        let err = tool.main(writer).await.unwrap_err();
+
+        assert_matches!(err, RegistryError::NoTargetsFound);
     }
 
     #[fuchsia::test]
