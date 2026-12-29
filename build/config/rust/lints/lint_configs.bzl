@@ -7,6 +7,7 @@
 visibility([
     "//build/config/rust/lints",
     "//src/starnix/config",
+    "//vendor/google/...",
 ])
 
 CLIPPY_WARN_DEFAULT = {
@@ -37,6 +38,18 @@ CLIPPY_WARN_PRODUCTION = CLIPPY_WARN_DEFAULT | {
     "set_contains_or_insert": "warn",
     "unnecessary_lazy_evaluations": "warn",
     # LINT.ThenChange(BUILD.gn:clippy_warn_production)
+}
+
+# In Bazel, `lint_config` replaces default lint configs rather than
+# appending as GN does.
+#
+# We bake `CLIPPY_WARN_PRODUCTION` in because `clippy::all` only covers
+# default groups (correctness, style, complexity, perf, suspicious) and
+# omits nursery and pedantic lints enabled by our default configs (e.g.
+# `collection_is_never_read`, `large_futures`).
+# See https://doc.rust-lang.org/clippy/index.html
+CLIPPY_WARN_ALL = CLIPPY_WARN_PRODUCTION | {
+    "all": "warn",
 }
 
 # The same rustc lint configs are applied to all Rust targets.
