@@ -309,6 +309,7 @@ zx_status_t TransferRing::Init(size_t page_size, const zx::bti& bti, EventRing* 
   mmio_ = mmio;
   dma_buffer::ContiguousBuffer* container;
   isochronous_ = false;
+  resynchronize_.store(false, std::memory_order_release);
   token_++;
   hci_ = hci;
   stalled_ = false;
@@ -354,6 +355,7 @@ void TransferRing::DeinitLocked(
   }
   virt_to_buffer_.clear();
   isochronous_ = false;
+  resynchronize_.store(false, std::memory_order_release);
   phys_to_buffer_.clear();
   if (ring_) {
     ring_->RemovePressure();
@@ -518,8 +520,13 @@ zx_status_t TransferRing::CompleteCommandTRB(TRB* trb, std::unique_ptr<TRBContex
   return ZX_ERR_IO;
 }
 
-fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs() {
+fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs(
+    bool advance_dequeue) {
   fbl::AutoLock l(&mutex_);
+  resynchronize_.store(false, std::memory_order_release);
+  if (advance_dequeue) {
+    SetDequeueTrbLocked(trbs_);
+  }
   return std::move(pending_trbs_);
 }
 

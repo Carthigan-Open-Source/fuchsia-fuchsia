@@ -865,6 +865,144 @@ TEST_F(TransferRingHarness, AdvanceDequeueIfUnchangedIgnoresStaleAndInvalidTarge
   EXPECT_EQ(ring->dequeue_generation(), gen_after_deinit + 1);
 }
 
+TEST_F(TransferRingHarness, TakePendingTRBsAdvancesDequeuePointerAndPreservesWrapCycleState) {
+  auto ring = this->ring();
+  const size_t trb_per_segment = zx_system_get_page_size() / sizeof(TRB);
+  const size_t trb_per_segment_no_alloc = trb_per_segment - 3;
+
+  auto initial_peek = ring->PeekEnqueueCommandRingControlRegister(0);
+  ASSERT_OK(initial_peek.status_value());
+  EXPECT_TRUE(initial_peek->RCS());
+  TRB* const segment_start = ring->PhysToVirt(initial_peek->PTR());
+  ASSERT_NE(segment_start, nullptr);
+
+  // Fill segment 0 up to the expansion threshold without completing any TRBs.
+  for (size_t i = 0; i < trb_per_segment_no_alloc; ++i) {
+    auto context = ring->AllocateContext();
+    ASSERT_NE(context, nullptr);
+    ASSERT_OK(ring->AddTRB(TRB(), std::move(context)));
+  }
+
+  // Draining with advance_dequeue=true moves dequeue_trb_ to trbs_ and clears
+  // resynchronize_ so the ring wraps across the Link TRB without expanding.
+  ring->set_resynchronize(true);
+  ASSERT_TRUE(ring->resynchronize());
+  const uint64_t gen_before_advance = ring->dequeue_generation();
+  EXPECT_EQ(ring->TakePendingTRBs(/*advance_dequeue=*/true).size_slow(), trb_per_segment_no_alloc);
+  EXPECT_EQ(ring->dequeue_generation(), gen_before_advance + 1);
+  EXPECT_FALSE(ring->resynchronize());
+  EXPECT_TRUE(ring->TakePendingTRBs(/*advance_dequeue=*/false).is_empty());
+  EXPECT_EQ(ring->dequeue_generation(), gen_before_advance + 1);
+
+  for (size_t i = 0; i < 2; ++i) {
+    auto context = ring->AllocateContext();
+    ASSERT_NE(context, nullptr);
+    ASSERT_OK(ring->AddTRB(TRB(), std::move(context)));
+  }
+  EXPECT_EQ(ring->TakePendingTRBs(/*advance_dequeue=*/true).size_slow(), 2u);
+  EXPECT_TRUE(ring->TakePendingTRBs(/*advance_dequeue=*/false).is_empty());
+
+  auto wrapped_peek = ring->PeekEnqueueCommandRingControlRegister(0);
+  ASSERT_OK(wrapped_peek.status_value());
+  EXPECT_EQ(ring->PhysToVirt(wrapped_peek->PTR()), segment_start);
+  EXPECT_FALSE(wrapped_peek->RCS());
+
+  // Even when pending_trbs_ is already empty (e.g., after CompleteTRB pops the
+  // sole TD), TakePendingTRBs(true) advances dequeue_trb_ to trbs_.
+  auto solo_ctx = ring->AllocateContext();
+  ASSERT_NE(solo_ctx, nullptr);
+  ASSERT_OK(ring->AddTRB(TRB(), std::move(solo_ctx)));
+  std::unique_ptr<TRBContext> completed;
+  ASSERT_OK(ring->CompleteTRB(segment_start, &completed));
+  ASSERT_TRUE(ring->TakePendingTRBs(/*advance_dequeue=*/false).is_empty());
+  EXPECT_FALSE(ring->IsDequeueAtEnqueueForTesting());
+  EXPECT_TRUE(ring->TakePendingTRBs(/*advance_dequeue=*/true).is_empty());
+  EXPECT_TRUE(ring->IsDequeueAtEnqueueForTesting());
+}
+
+TEST_F(TransferRingHarness,
+       TakePendingTRBsWithoutAdvancingDequeuePreservesDequeueAndExpandsOnNextWrap) {
+  auto ring = this->ring();
+  const size_t trb_per_segment = zx_system_get_page_size() / sizeof(TRB);
+  const size_t trb_per_segment_no_alloc = trb_per_segment - 3;
+
+  auto initial_peek = ring->PeekEnqueueCommandRingControlRegister(0);
+  ASSERT_OK(initial_peek.status_value());
+  TRB* const segment_start = ring->PhysToVirt(initial_peek->PTR());
+  ASSERT_NE(segment_start, nullptr);
+
+  for (size_t i = 0; i < trb_per_segment_no_alloc; ++i) {
+    auto context = ring->AllocateContext();
+    ASSERT_NE(context, nullptr);
+    ASSERT_OK(ring->AddTRB(TRB(), std::move(context)));
+  }
+
+  // Default advance_dequeue (false) clears resynchronize_ while leaving
+  // dequeue_trb_ at segment_start, so adding 2 more TRBs expands into a new
+  // segment instead of wrapping.
+  ring->set_resynchronize(true);
+  ASSERT_TRUE(ring->resynchronize());
+  EXPECT_EQ(ring->TakePendingTRBs().size_slow(), trb_per_segment_no_alloc);
+  EXPECT_FALSE(ring->resynchronize());
+  for (size_t i = 0; i < 2; ++i) {
+    auto context = ring->AllocateContext();
+    ASSERT_NE(context, nullptr);
+    ASSERT_OK(ring->AddTRB(TRB(), std::move(context)));
+  }
+  EXPECT_EQ(ring->TakePendingTRBs(/*advance_dequeue=*/false).size_slow(), 2u);
+
+  auto expanded_peek = ring->PeekEnqueueCommandRingControlRegister(0);
+  ASSERT_OK(expanded_peek.status_value());
+  EXPECT_NE(ring->PhysToVirt(expanded_peek->PTR()), segment_start);
+  EXPECT_TRUE(expanded_peek->RCS());
+}
+
+TEST_F(TransferRingHarness, SetAndTakeResynchronize) {
+  TransferRing fresh_ring;
+  EXPECT_FALSE(fresh_ring.resynchronize());
+  EXPECT_FALSE(fresh_ring.TakeResynchronize());
+  EXPECT_FALSE(fresh_ring.IsDequeueAtEnqueueForTesting());
+
+  fresh_ring.set_resynchronize(true);
+  ASSERT_TRUE(fresh_ring.resynchronize());
+  fresh_ring.set_resynchronize(false);
+  EXPECT_FALSE(fresh_ring.resynchronize());
+
+  fresh_ring.set_resynchronize(true);
+  ASSERT_TRUE(fresh_ring.resynchronize());
+  EXPECT_TRUE(fresh_ring.TakeResynchronize());
+  EXPECT_FALSE(fresh_ring.resynchronize());
+  EXPECT_FALSE(fresh_ring.TakeResynchronize());
+}
+
+TEST_F(TransferRingHarness, LifecycleOperationsResetResynchronize) {
+  TransferRing fresh_ring;
+  fresh_ring.set_resynchronize(true);
+  EXPECT_TRUE(fresh_ring.TakePendingTRBs(/*advance_dequeue=*/true).is_empty());
+  EXPECT_FALSE(fresh_ring.resynchronize());
+  EXPECT_FALSE(fresh_ring.IsDequeueAtEnqueueForTesting());
+
+  auto* ring = this->ring();
+  ring->set_resynchronize(true);
+  ASSERT_TRUE(ring->resynchronize());
+  ASSERT_OK(ring->Deinit());
+  EXPECT_FALSE(ring->resynchronize());
+
+  // Re-Init() after setting resynchronize_ while inactive also clears it.
+  ring->set_resynchronize(true);
+  ASSERT_TRUE(ring->resynchronize());
+  ASSERT_OK(ring->Init(zx_system_get_page_size(), driver_test().driver()->bti(), &event_ring(),
+                       /*is_32bit=*/false, /*mmio=*/nullptr, driver_test().driver()));
+  EXPECT_FALSE(ring->resynchronize());
+
+  ring->set_resynchronize(true);
+  ASSERT_TRUE(ring->resynchronize());
+  fbl::DoublyLinkedList<std::unique_ptr<dma_buffer::ContiguousBuffer>> taken;
+  ring->TakeBuffersAndDeinitIfActive(&taken);
+  EXPECT_FALSE(ring->resynchronize());
+  EXPECT_FALSE(taken.is_empty());
+}
+
 }  // namespace
 
 }  // namespace usb_xhci

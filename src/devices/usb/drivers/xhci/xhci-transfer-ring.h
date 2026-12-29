@@ -9,6 +9,7 @@
 #include <lib/stdcompat/span.h>
 #include <lib/zx/result.h>
 
+#include <atomic>
 #include <map>
 #include <memory>
 
@@ -57,6 +58,23 @@ class TransferRing {
   TRB* dequeue_trb_for_testing() {
     fbl::AutoLock l(&mutex_);
     return dequeue_trb_;
+  }
+  bool resynchronize() const { return resynchronize_.load(std::memory_order_acquire); }
+  // Callers of set_resynchronize() and TakeResynchronize() must hold
+  // DeviceState::transaction_lock() for atomicity with CompleteTRB() and
+  // TakePendingTRBsUntil(). Writes serialize under mutex_ with Init(),
+  // DeinitLocked(), and TakePendingTRBs(); the fast-path acquire load avoids
+  // locking mutex_ on normal completions when resynchronize_ is false.
+  void set_resynchronize(bool resynchronize) {
+    fbl::AutoLock l(&mutex_);
+    resynchronize_.store(resynchronize, std::memory_order_release);
+  }
+  [[nodiscard]] bool TakeResynchronize() {
+    if (!resynchronize_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    fbl::AutoLock l(&mutex_);
+    return resynchronize_.exchange(false, std::memory_order_acq_rel);
   }
   zx_status_t AddTRB(const TRB& trb, std::unique_ptr<TRBContext> context);
 
@@ -164,7 +182,14 @@ class TransferRing {
   //   (out-of-order completion).
   // - ZX_ERR_IO otherwise (null, unmapped, or stale/not-pending |trb|).
   [[nodiscard]] zx_status_t CompleteCommandTRB(TRB* trb, std::unique_ptr<TRBContext>* context);
-  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakePendingTRBs();
+  // Drains pending TRB contexts and clears resynchronize_. When
+  // |advance_dequeue| is true (only safe when hardware dequeue is stopped or
+  // halted and will be updated before new TRBs execute, or the ring is torn
+  // down), advances dequeue_trb_ to the current enqueue pointer so later
+  // allocations do not treat drained slots as occupied. Defaults to false,
+  // preserving dequeue_trb_ for running rings and pre-SetTRDequeuePointer
+  // drains.
+  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakePendingTRBs(bool advance_dequeue = false);
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakePendingTRBsUntil(TRB* end);
 
   // Allocates a TRBContext stamped with token_, or returns nullptr on slab
@@ -248,6 +273,10 @@ class TransferRing {
   bool stalled_ __TA_GUARDED(mutex_) = false;
   // Not guarded by a mutex since this is synchronized by the event ring.
   bool isochronous_ = false;
+  // Tracks MissedServiceError resynchronization per transfer ring. All writes
+  // happen under mutex_; atomic for the lock-free fast path in
+  // TakeResynchronize().
+  std::atomic<bool> resynchronize_{false};
   // Fault-injection flag kept inline so AllocateContext() stays inline.
   bool fail_allocate_context_for_testing_ __TA_GUARDED(mutex_) = false;
   const UsbXhci* hci_;

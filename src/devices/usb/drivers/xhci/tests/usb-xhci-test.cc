@@ -2082,11 +2082,16 @@ std::atomic<const TransferRing*> g_fail_add_trb_ring{nullptr};
 std::atomic<zx_status_t> g_fail_add_trb_status{ZX_ERR_NO_MEMORY};
 }  // namespace
 
-fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs() {
+fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs(
+    bool advance_dequeue) {
   if (g_fail_on_take_pending_ring.load(std::memory_order_acquire) == this) {
     _exit(0);
   }
   fbl::AutoLock al(&mutex_);
+  resynchronize_.store(false, std::memory_order_release);
+  if (advance_dequeue) {
+    SetDequeueTrbLocked(trbs_);
+  }
   return std::move(pending_trbs_);
 }
 
@@ -2245,6 +2250,7 @@ zx_status_t TransferRing::Init(size_t page_size, const zx::bti& bti, EventRing* 
   is_32_bit_ = is_32bit;
   mmio_ = mmio;
   isochronous_ = false;
+  resynchronize_.store(false, std::memory_order_release);
   token_++;
   stalled_ = false;
   hci_ = hci;
@@ -2308,6 +2314,7 @@ zx_status_t TransferRing::Deinit() {
   trb_start_phys_ = 0;
   SetDequeueTrbLocked(nullptr);
   pcs_ = true;
+  resynchronize_.store(false, std::memory_order_release);
   return ZX_OK;
 }
 
