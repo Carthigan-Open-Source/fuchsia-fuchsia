@@ -77,6 +77,34 @@ impl BlobProperty {
         self.inner.inner_ref().map(|inner_ref| inner_ref.data.payload_size_bytes()).unwrap_or(0)
     }
 
+    /// Executes `read_fn` with a read-only view of the backing Blob VMO's payload while
+    /// temporarily holding the in-process blob mutex, without locking or incrementing the 32-byte
+    /// `"BLOB"` seqlock header.
+    ///
+    /// Returns [`Error::NoOp`] without invoking `read_fn` if this `BlobProperty` is a no-op
+    /// (for example, created from a no-op [`Inspector`][crate::Inspector],
+    /// [`BlobProperty::default()`], or a failed allocation).
+    ///
+    /// Because this acquires the local process mutex for the duration of `read_fn`, keep `read_fn`
+    /// fast to avoid stalling concurrent in-process writers or causing concurrent snapshotters
+    /// (which use `try_lock`) to fail. It intentionally does not lock the `"BLOB"` seqlock header,
+    /// so readers in other processes never observe a locked state or a bumped generation counter.
+    /// Holding the local mutex alone is sufficient for a consistent read because handles to the
+    /// backing VMO are never duplicated or shared with write permissions, so no out-of-process
+    /// writer can mutate the VMO concurrently.
+    ///
+    /// The slice passed to `read_fn` exposes only the payload section of the VMO
+    /// (`0..payload_capacity()`), excluding both the 32-byte `"BLOB"` header and any trailing
+    /// page-alignment padding.
+    pub fn atomic_read<F, R>(&self, read_fn: F) -> Result<R, Error>
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        let inner_ref = self.inner.inner_ref().ok_or(Error::NoOp("BlobProperty"))?;
+        let guard = inner_ref.data.buffer().lock();
+        Ok(read_fn(guard.payload_slice()))
+    }
+
     /// Executes `update_fn` within a single seqlock write transaction on the backing Blob VMO.
     ///
     /// Returns [`Error::NoOp`] without invoking `update_fn` if this `BlobProperty` is a no-op
@@ -230,6 +258,10 @@ mod tests {
         let blob = inspector.root().create_blob_property("noop", 128);
         assert_eq!(blob.payload_capacity(), 0);
         assert_eq!(
+            blob.atomic_read(|_| panic!("read_fn must not be invoked on a no-op BlobProperty")),
+            Err(Error::NoOp("BlobProperty"))
+        );
+        assert_eq!(
             blob.atomic_write(|_| panic!("update_fn must not be invoked on a no-op BlobProperty")),
             Err(Error::NoOp("BlobProperty"))
         );
@@ -340,6 +372,40 @@ mod tests {
         assert_eq!(&payload[0..4], &[1, 2, 3, 4]);
         assert_eq!(&payload[4..28], &[0u8; 24]);
         assert_eq!(&payload[28..32], &[5, 6, 7, 8]);
+    }
+
+    #[fuchsia::test]
+    fn blob_property_atomic_read_reads_payload_without_bumping_generation() {
+        let inspector = Inspector::default();
+        let blob = inspector.root().create_blob_property("ring", 32);
+
+        let state = inspector.state().unwrap();
+        let blob_arc = state.try_lock().unwrap().blobs().get("ring-0").unwrap().clone();
+
+        // Reading a fresh blob exposes the exact payload slice (excluding header and 4 KiB
+        // padding) without incrementing generation_count.
+        assert_eq!(blob_arc.lock().header().generation_count(), 0);
+        let initial = blob
+            .atomic_read(|payload| {
+                assert_eq!(payload.len(), 32);
+                assert_eq!(blob.payload_capacity(), 32);
+                payload.to_vec()
+            })
+            .unwrap();
+        assert_eq!(initial, vec![0u8; 32]);
+        assert_eq!(blob_arc.lock().header().generation_count(), 0);
+
+        blob.write_at(0, b"hello").unwrap();
+        blob.write_at(27, b"world").unwrap();
+        assert_eq!(blob_arc.lock().header().generation_count(), 4);
+
+        // Reading after writes observes the written bytes and leaves generation_count unchanged.
+        let (head, tail) =
+            blob.atomic_read(|payload| (payload[..5].to_vec(), payload[27..32].to_vec())).unwrap();
+        assert_eq!(head, b"hello");
+        assert_eq!(tail, b"world");
+        assert_eq!(blob_arc.lock().header().generation_count(), 4);
+        assert!(!blob_arc.lock().header().is_locked());
     }
 
     #[cfg(target_os = "fuchsia")]
