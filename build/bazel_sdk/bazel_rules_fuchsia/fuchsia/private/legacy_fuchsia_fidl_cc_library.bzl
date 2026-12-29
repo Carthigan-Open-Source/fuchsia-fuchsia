@@ -164,7 +164,7 @@ def _fidl_cc_library(name, library, binding_level, deps = [], tags = [], **kwarg
             ":%s" % impl_name,
         ],
         # This is necessary in order to locate generated headers.
-        strip_include_prefix = gen_name + "." + binding_level,
+        includes = [gen_name + "." + binding_level],
         deps = deps,
         tags = cc_tags,
         **kwargs
