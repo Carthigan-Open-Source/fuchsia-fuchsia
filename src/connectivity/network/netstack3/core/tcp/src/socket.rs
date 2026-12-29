@@ -6044,8 +6044,7 @@ mod tests {
         PmtuDstAddr, PmtuSrcAddr,
     };
     use packet::{
-        Buf, BufferMut, NestablePacketBuilder as _, ParsablePacket as _, ParseBuffer as _,
-        Serializer as _,
+        Buf, BufferMut, NestablePacketBuilder as _, ParsablePacket as _, Serializer as _,
     };
     use packet_formats::icmp::{
         IcmpDestUnreachable, Icmpv4DestUnreachableCode, Icmpv4ParameterProblemCode,
@@ -7890,29 +7889,11 @@ mod tests {
         net.collect_frames();
         assert_matches!(
             &net.iter_pending_frames().collect::<Vec<_>>()[..],
-            [InstantAndData(_instant, PendingFrameData {
-                dst_context: _,
-                meta,
-                frame,
-            })] => {
-            let mut buffer = Buf::new(frame, ..);
-            match I::VERSION {
-                IpVersion::V4 => {
-                    let meta = assert_matches!(meta, DualStackSendIpPacketMeta::V4(v4) => v4);
-                    let parsed = buffer.parse_with::<_, TcpSegment<_>>(
-                        TcpParseArgs::new(*meta.src_ip, *meta.dst_ip)
-                    ).expect("failed to parse");
-                    assert!(parsed.rst())
-                }
-                IpVersion::V6 => {
-                    let meta = assert_matches!(meta, DualStackSendIpPacketMeta::V6(v6) => v6);
-                    let parsed = buffer.parse_with::<_, TcpSegment<_>>(
-                        TcpParseArgs::new(*meta.src_ip, *meta.dst_ip)
-                    ).expect("failed to parse");
-                    assert!(parsed.rst())
-                }
+            [InstantAndData(_instant, frame)] => {
+                let parsed = parse_pending_tcp_segment::<I, _, _>(frame);
+                assert!(parsed.rst());
             }
-        });
+        );
 
         net.run_until_idle();
         // Finally, the connection should be reset and bindings should have been
@@ -9805,32 +9786,13 @@ mod tests {
         net.collect_frames();
         assert_matches!(
             &net.iter_pending_frames().collect::<Vec<_>>()[..],
-            [InstantAndData(_instant, PendingFrameData {
-                dst_context: _,
-                meta,
-                frame,
-            })] => {
-            let mut buffer = Buf::new(frame, ..);
-            let iss = match I::VERSION {
-                IpVersion::V4 => {
-                    let meta = assert_matches!(meta, DualStackSendIpPacketMeta::V4(meta) => meta);
-                    let parsed = buffer.parse_with::<_, TcpSegment<_>>(
-                        TcpParseArgs::new(*meta.src_ip, *meta.dst_ip)
-                    ).expect("failed to parse");
-                    assert!(parsed.syn());
-                    SeqNum::new(parsed.seq_num())
-                }
-                IpVersion::V6 => {
-                    let meta = assert_matches!(meta, DualStackSendIpPacketMeta::V6(meta) => meta);
-                    let parsed = buffer.parse_with::<_, TcpSegment<_>>(
-                        TcpParseArgs::new(*meta.src_ip, *meta.dst_ip)
-                    ).expect("failed to parse");
-                    assert!(parsed.syn());
-                    SeqNum::new(parsed.seq_num())
-                }
-            };
-            assert!(iss.after(tw_last_ack) && iss.before(tw_last_seq));
-        });
+            [InstantAndData(_instant, frame)] => {
+                let parsed = parse_pending_tcp_segment::<I, _, _>(frame);
+                assert!(parsed.syn());
+                let iss = SeqNum::new(parsed.seq_num());
+                assert!(iss.after(tw_last_ack) && iss.before(tw_last_seq));
+            }
+        );
         // The TIME-WAIT socket should be reused to establish the connection.
         net.run_until_idle();
         net.with_context(REMOTE, |ctx| {
@@ -10257,6 +10219,31 @@ mod tests {
                 assert_eq!(all_sockets.keys().collect::<Vec<_>>(), [&server]);
             })
         })
+    }
+
+    /// Parses a [`TcpSegment`] from a [`DualStackSendIpPacketMeta`] and raw
+    /// frame bytes, asserting the IP version matches `I` and returning the
+    /// parsed segment along with the packet's source and destination addresses.
+    fn parse_tcp_segment<'a, I: IpExt, D>(
+        meta: &DualStackSendIpPacketMeta<D>,
+        mut frame: &'a [u8],
+    ) -> (TcpSegment<&'a [u8]>, SpecifiedAddr<I::Addr>, SpecifiedAddr<I::Addr>) {
+        let meta = meta.try_as::<I>().expect("unexpected IP version");
+        let segment = TcpSegment::parse(&mut frame, TcpParseArgs::new(*meta.src_ip, *meta.dst_ip))
+            .expect("failed to parse TCP segment");
+        (segment, meta.src_ip, meta.dst_ip)
+    }
+
+    /// Parses a [`TcpSegment`] from a [`PendingFrameData`], asserting the IP
+    /// version matches `I`.
+    fn parse_pending_tcp_segment<'a, I: IpExt, C, D>(
+        PendingFrameData { dst_context: _, meta, frame }: &'a PendingFrameData<
+            C,
+            DualStackSendIpPacketMeta<D>,
+        >,
+    ) -> TcpSegment<&'a [u8]> {
+        let (segment, _src_ip, _dst_ip) = parse_tcp_segment::<I, D>(meta, frame);
+        segment
     }
 
     /// Delivers an empty segment with sequence number `seq` and no ACK from
@@ -11074,61 +11061,17 @@ mod tests {
             // Deliver the window update to the client.
             assert_eq!(
                 net.step_deliver_frames_with(|_, meta, frame| {
-                    let mut buffer = Buf::new(frame.clone(), ..);
-
-                    let (packet_seq, packet_ack, window_size, body_len) = match I::VERSION {
-                        IpVersion::V4 => {
-                            let meta =
-                                assert_matches!(&meta, DualStackSendIpPacketMeta::V4(v4) => v4);
-
-                            // Server -> Client.
-                            assert_eq!(*meta.src_ip, Ipv4::TEST_ADDRS.remote_ip.into_addr());
-                            assert_eq!(*meta.dst_ip, Ipv4::TEST_ADDRS.local_ip.into_addr());
-
-                            let parsed = buffer
-                                .parse_with::<_, TcpSegment<_>>(TcpParseArgs::new(
-                                    *meta.src_ip,
-                                    *meta.dst_ip,
-                                ))
-                                .expect("failed to parse");
-
-                            (
-                                parsed.seq_num(),
-                                parsed.ack_num().unwrap(),
-                                parsed.window_size(),
-                                parsed.body().len(),
-                            )
-                        }
-                        IpVersion::V6 => {
-                            let meta =
-                                assert_matches!(&meta, DualStackSendIpPacketMeta::V6(v6) => v6);
-
-                            // Server -> Client.
-                            assert_eq!(*meta.src_ip, Ipv6::TEST_ADDRS.remote_ip.into_addr());
-                            assert_eq!(*meta.dst_ip, Ipv6::TEST_ADDRS.local_ip.into_addr());
-
-                            let parsed = buffer
-                                .parse_with::<_, TcpSegment<_>>(TcpParseArgs::new(
-                                    *meta.src_ip,
-                                    *meta.dst_ip,
-                                ))
-                                .expect("failed to parse");
-
-                            (
-                                parsed.seq_num(),
-                                parsed.ack_num().unwrap(),
-                                parsed.window_size(),
-                                parsed.body().len(),
-                            )
-                        }
-                    };
+                    let (parsed, src_ip, dst_ip) = parse_tcp_segment::<I, _>(&meta, frame.as_ref());
+                    // Server -> Client.
+                    assert_eq!(src_ip, I::TEST_ADDRS.remote_ip);
+                    assert_eq!(dst_ip, I::TEST_ADDRS.local_ip);
 
                     // Ensure that this is actually a window update, and no data
                     // is being sent or ACKed.
-                    assert_eq!(packet_seq, u32::from(server_snd_max));
-                    assert_eq!(packet_ack, u32::from(server_acknum));
-                    assert_eq!(window_size, u16::from(advertised_rcv_wnd));
-                    assert_eq!(body_len, 0);
+                    assert_eq!(parsed.seq_num(), u32::from(server_snd_max));
+                    assert_eq!(parsed.ack_num().unwrap(), u32::from(server_acknum));
+                    assert_eq!(parsed.window_size(), u16::from(advertised_rcv_wnd));
+                    assert_eq!(parsed.body().len(), 0);
 
                     Some((meta, frame))
                 })
@@ -11139,46 +11082,12 @@ mod tests {
             // Deliver the data send to the server.
             assert_eq!(
                 net.step_deliver_frames_with(|_, meta, frame| {
-                    let mut buffer = Buf::new(frame.clone(), ..);
+                    let (parsed, src_ip, dst_ip) = parse_tcp_segment::<I, _>(&meta, frame.as_ref());
+                    // Client -> Server.
+                    assert_eq!(src_ip, I::TEST_ADDRS.local_ip);
+                    assert_eq!(dst_ip, I::TEST_ADDRS.remote_ip);
 
-                    let body_len = match I::VERSION {
-                        IpVersion::V4 => {
-                            let meta =
-                                assert_matches!(&meta, DualStackSendIpPacketMeta::V4(v4) => v4);
-
-                            // Client -> Server.
-                            assert_eq!(*meta.src_ip, Ipv4::TEST_ADDRS.local_ip.into_addr());
-                            assert_eq!(*meta.dst_ip, Ipv4::TEST_ADDRS.remote_ip.into_addr());
-
-                            let parsed = buffer
-                                .parse_with::<_, TcpSegment<_>>(TcpParseArgs::new(
-                                    *meta.src_ip,
-                                    *meta.dst_ip,
-                                ))
-                                .expect("failed to parse");
-
-                            parsed.body().len()
-                        }
-                        IpVersion::V6 => {
-                            let meta =
-                                assert_matches!(&meta, DualStackSendIpPacketMeta::V6(v6) => v6);
-
-                            // Client -> Server.
-                            assert_eq!(*meta.src_ip, Ipv6::TEST_ADDRS.local_ip.into_addr());
-                            assert_eq!(*meta.dst_ip, Ipv6::TEST_ADDRS.remote_ip.into_addr());
-
-                            let parsed = buffer
-                                .parse_with::<_, TcpSegment<_>>(TcpParseArgs::new(
-                                    *meta.src_ip,
-                                    *meta.dst_ip,
-                                ))
-                                .expect("failed to parse");
-
-                            parsed.body().len()
-                        }
-                    };
-
-                    assert_eq!(body_len, EXTRA_DATA_AMOUNT);
+                    assert_eq!(parsed.body().len(), EXTRA_DATA_AMOUNT);
 
                     Some((meta, frame))
                 })
@@ -11190,51 +11099,17 @@ mod tests {
             // data from its buffers.
             assert_eq!(
                 net.step_deliver_frames_with(|_, meta, frame| {
-                    let mut buffer = Buf::new(frame.clone(), ..);
+                    let (parsed, src_ip, dst_ip) = parse_tcp_segment::<I, _>(&meta, frame.as_ref());
+                    // Server -> Client.
+                    assert_eq!(src_ip, I::TEST_ADDRS.remote_ip);
+                    assert_eq!(dst_ip, I::TEST_ADDRS.local_ip);
 
-                    let (packet_seq, packet_ack, body_len) = match I::VERSION {
-                        IpVersion::V4 => {
-                            let meta =
-                                assert_matches!(&meta, DualStackSendIpPacketMeta::V4(v4) => v4);
-
-                            // Server -> Client.
-                            assert_eq!(*meta.src_ip, Ipv4::TEST_ADDRS.remote_ip.into_addr());
-                            assert_eq!(*meta.dst_ip, Ipv4::TEST_ADDRS.local_ip.into_addr());
-
-                            let parsed = buffer
-                                .parse_with::<_, TcpSegment<_>>(TcpParseArgs::new(
-                                    *meta.src_ip,
-                                    *meta.dst_ip,
-                                ))
-                                .expect("failed to parse");
-
-                            (parsed.seq_num(), parsed.ack_num().unwrap(), parsed.body().len())
-                        }
-                        IpVersion::V6 => {
-                            let meta =
-                                assert_matches!(&meta, DualStackSendIpPacketMeta::V6(v6) => v6);
-
-                            // Server -> Client.
-                            assert_eq!(*meta.src_ip, Ipv6::TEST_ADDRS.remote_ip.into_addr());
-                            assert_eq!(*meta.dst_ip, Ipv6::TEST_ADDRS.local_ip.into_addr());
-
-                            let parsed = buffer
-                                .parse_with::<_, TcpSegment<_>>(TcpParseArgs::new(
-                                    *meta.src_ip,
-                                    *meta.dst_ip,
-                                ))
-                                .expect("failed to parse");
-
-                            (parsed.seq_num(), parsed.ack_num().unwrap(), parsed.body().len())
-                        }
-                    };
-
-                    assert_eq!(packet_seq, u32::from(server_snd_max));
+                    assert_eq!(parsed.seq_num(), u32::from(server_snd_max));
                     assert_eq!(
-                        packet_ack,
+                        parsed.ack_num().unwrap(),
                         u32::from(server_acknum) + u32::try_from(EXTRA_DATA_AMOUNT).unwrap()
                     );
-                    assert_eq!(body_len, 0);
+                    assert_eq!(parsed.body().len(), 0);
 
                     Some((meta, frame))
                 })
@@ -12428,12 +12303,10 @@ mod tests {
         api.connect(&sock, Some(ZonedAddr::Unzoned(remote_ip)), PORT_2).expect("connect");
 
         let frames = ctx.core_ctx.ip_socket_ctx.take_frames();
-        let frame = assert_matches!(&frames[..], [(_meta, frame)] => frame);
-        let iss = SeqNum::new(
-            TcpSegment::parse(&mut &frame[..], TcpParseArgs::new(*local_ip, *remote_ip))
-                .expect("valid SYN")
-                .seq_num(),
-        );
+        let (meta, frame) = assert_matches!(&frames[..], [(meta, frame)] => (meta, frame));
+        let (parsed, src_ip, dst_ip) = parse_tcp_segment::<I, _>(meta, frame);
+        assert_eq!((src_ip, dst_ip), (local_ip, remote_ip));
+        let iss = SeqNum::new(parsed.seq_num());
 
         // Complete handshake, close locally, and deliver peer FIN-ACK to enter TIME-WAIT.
         deliver_tcp_segment::<I>(ctx, device, SeqNum::new(100), Some(iss + 1), Control::SYN, None);
