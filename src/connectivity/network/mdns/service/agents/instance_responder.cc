@@ -27,19 +27,25 @@ MdnsResourceSection AnswerResourceSection(DnsType answer_type, DnsType question_
 }  // namespace
 
 InstanceResponder::InstanceResponder(MdnsAgent::Owner* owner, const DnsName& host_name,
-                                     std::vector<inet::IpAddress> addresses,
+                                     std::vector<inet::IpAddress> addresses, bool from_proxy,
                                      const DnsName& service_name, const DnsLabel& instance_name,
                                      Media media, IpVersions ip_versions,
                                      Mdns::Publisher* publisher)
     : MdnsAgent(owner),
       host_full_name_(host_name.empty() ? host_name : MdnsNames::HostFullName(host_name)),
       addresses_(std::move(addresses)),
+      from_proxy_(from_proxy),
       instance_full_name_(MdnsNames::InstanceFullName(instance_name, service_name)),
       media_(media),
       ip_versions_(ip_versions),
       publisher_(publisher) {
-  // TODO(https://fxbug.dev/42065146): Restore this check when alt_services is no longer needed.
-  // FX_DCHECK(host_name.empty() == addresses_.empty());
+  if (from_proxy_) {
+    FX_DCHECK(!host_name.empty());
+  } else {
+    FX_DCHECK(addresses_.empty());
+  }
+  // TODO(https://fxbug.dev/42065146): Also check |from_proxy_ == !host_name.empty()| when
+  // alt_services is no longer needed.
   instance_.service_name_ = service_name;
   instance_.instance_name_ = instance_name;
 }
@@ -322,7 +328,7 @@ void InstanceResponder::SendPublication(const Mdns::Publication& publication,
   txt_resource->txt_.strings_ = publication.text_;
   SendResource(txt_resource, AnswerResourceSection(DnsType::kTxt, question_type), reply_address);
 
-  if (addresses_.empty()) {
+  if (!from_proxy_) {
     // Send local addresses. The address value in the resource is invalid, which tells the interface
     // transceivers to send their own addresses.
     SendResource(std::make_shared<DnsResource>(host_full_name_, DnsType::kA),
@@ -405,7 +411,7 @@ void InstanceResponder::IdleCheck(const DnsLabel& subtype) {
 void InstanceResponder::UpdateInstanceAddresses() {
   instance_.addresses_.clear();
 
-  if (!addresses_.empty()) {
+  if (from_proxy_) {
     for (auto addr : addresses_) {
       instance_.addresses_.emplace_back(inet::SocketAddress(addr, port_, 0));
     }

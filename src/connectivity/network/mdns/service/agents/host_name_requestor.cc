@@ -4,6 +4,7 @@
 
 #include "src/connectivity/network/mdns/service/agents/host_name_requestor.h"
 
+#include <fuchsia/net/mdns/cpp/fidl.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/time.h>
 
@@ -29,8 +30,8 @@ HostNameRequestor::~HostNameRequestor() = default;
 
 void HostNameRequestor::AddSubscriber(Mdns::HostNameSubscriber* subscriber) {
   subscribers_.insert(subscriber);
-  if (started() && !addresses_.empty()) {
-    subscriber->AddressesChanged(addresses_.Addresses());
+  if (started() && (!addresses_.empty() || !proxy_addresses_.empty())) {
+    subscriber->AddressesChanged(CombinedAddresses());
   }
 }
 
@@ -127,7 +128,12 @@ void HostNameRequestor::OnAddProxyHost(const DnsName& host_full_name,
     return;
   }
 
-  if (addresses_.Replace(addresses)) {
+  if (include_local_ && host_full_name_ == local_host_full_name_) {
+    // Local host is handled in |OnLocalHostAddressesChanged|.
+    return;
+  }
+
+  if (proxy_addresses_.Replace(addresses)) {
     addresses_dirty_ = true;
     MaybeSendAddressesChanged();
   }
@@ -138,8 +144,8 @@ void HostNameRequestor::OnRemoveProxyHost(const DnsName& host_full_name) {
     return;
   }
 
-  if (!addresses_.empty()) {
-    addresses_.clear();
+  if (!proxy_addresses_.empty()) {
+    proxy_addresses_.clear();
     addresses_dirty_ = true;
     MaybeSendAddressesChanged();
   }
@@ -156,6 +162,19 @@ void HostNameRequestor::OnLocalHostAddressesChanged() {
   }
 }
 
+std::vector<HostAddress> HostNameRequestor::CombinedAddresses() const {
+  std::vector<HostAddress> result = addresses_.Addresses();
+  for (const auto& address : proxy_addresses_.Addresses()) {
+    if (result.size() >= fuchsia::net::mdns::MAX_ADDRESSES) {
+      break;
+    }
+    if (!addresses_.contains(address)) {
+      result.push_back(address);
+    }
+  }
+  return result;
+}
+
 void HostNameRequestor::MaybeSendAddressesChanged() {
   if (!addresses_dirty_) {
     return;
@@ -163,9 +182,10 @@ void HostNameRequestor::MaybeSendAddressesChanged() {
 
   // |AddressesChanged| may delete the subscriber synchronously (removing it from
   // |subscribers_|), so iterate over a snapshot to keep the loop iterator valid.
+  std::vector<HostAddress> combined_addresses = CombinedAddresses();
   std::vector<Mdns::HostNameSubscriber*> subscribers(subscribers_.begin(), subscribers_.end());
   for (auto subscriber : subscribers) {
-    subscriber->AddressesChanged(addresses_.Addresses());
+    subscriber->AddressesChanged(combined_addresses);
   }
 
   addresses_dirty_ = false;
@@ -223,7 +243,7 @@ void HostNameRequestor::HostAddressSet::EraseV6AddressesOlderThanOneSecond() {
   }
 }
 
-std::vector<HostAddress> HostNameRequestor::HostAddressSet::Addresses() {
+std::vector<HostAddress> HostNameRequestor::HostAddressSet::Addresses() const {
   std::vector<HostAddress> result;
   std::transform(insert_times_by_address_.begin(), insert_times_by_address_.end(),
                  std::back_inserter(result), [](auto& pair) { return pair.first; });

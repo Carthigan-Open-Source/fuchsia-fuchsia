@@ -119,6 +119,9 @@ class MdnsAgent : public std::enable_shared_from_this<MdnsAgent> {
 
   virtual ~MdnsAgent() {}
 
+  // Indicates whether |Start| has been called on this agent.
+  bool started() const { return started_; }
+
   // Starts the agent. This method is never called before a shared pointer to
   // the agent is created, so |shared_from_this| is safe to call.
   // Specializations should call this method first.
@@ -188,8 +191,6 @@ class MdnsAgent : public std::enable_shared_from_this<MdnsAgent> {
 
  protected:
   explicit MdnsAgent(Owner* owner) : owner_(owner) { FX_DCHECK(owner_); }
-
-  bool started() const { return started_; }
 
   // Gets the current time.
   zx::time now() { return owner_->now(); }

@@ -274,8 +274,8 @@ void InstanceResponderTest::ExpectAggregatedPublications() {
 
 // Tests initial startup of the responder.
 TEST_F(InstanceResponderTest, Startup) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
 
   under_test.Start(kLocalHostFullName);
@@ -284,8 +284,8 @@ TEST_F(InstanceResponderTest, Startup) {
 
 // Tests that multicast sends are rate-limited.
 TEST_F(InstanceResponderTest, MulticastRateLimit) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -348,8 +348,8 @@ TEST_F(InstanceResponderTest, MulticastRateLimit) {
 
 // Tests that source addresses are limited to pertinent queries.
 TEST_F(InstanceResponderTest, SourceAddresses) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -383,8 +383,8 @@ TEST_F(InstanceResponderTest, SourceAddresses) {
 
 // Tests that at most 64 source addresses are sent.
 TEST_F(InstanceResponderTest, SourceAddressLimit) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -458,8 +458,8 @@ TEST_F(InstanceResponderTest, SourceAddressLimit) {
 // Tests that a wireless-only responder announces over wireless only and only responds to
 // questions received via wireless interfaces.
 TEST_F(InstanceResponderTest, WirelessOnly) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kWireless,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kWireless, IpVersions::kBoth, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -496,8 +496,8 @@ TEST_F(InstanceResponderTest, WirelessOnly) {
 // Tests that a wired-only responder announces over wired only and only responds to questions
 // received via wired interfaces.
 TEST_F(InstanceResponderTest, WiredOnly) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kWired,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kWired, IpVersions::kBoth, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -534,8 +534,8 @@ TEST_F(InstanceResponderTest, WiredOnly) {
 // Tests that a IPv4-only responder announces over IPv4 only and only responds to
 // questions received via IPv4 interfaces.
 TEST_F(InstanceResponderTest, V4Only) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kV4, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kV4, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -571,8 +571,8 @@ TEST_F(InstanceResponderTest, V4Only) {
 // Tests that a IPv6-only responder announces over IPv6 only and only responds to
 // questions received via IPv6 interfaces.
 TEST_F(InstanceResponderTest, V6Only) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kV6, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kV6, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -607,8 +607,8 @@ TEST_F(InstanceResponderTest, V6Only) {
 
 // Tests that a query for a unicast response is recognized as such.
 TEST_F(InstanceResponderTest, Unicast) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -630,8 +630,8 @@ TEST_F(InstanceResponderTest, Unicast) {
 
 // Tests that subtypes are properly communicated.
 TEST_F(InstanceResponderTest, Subtype) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -654,8 +654,8 @@ TEST_F(InstanceResponderTest, Subtype) {
 
 // Tests that a responder for an alternate host announces and responds correctly.
 TEST_F(InstanceResponderTest, HostAndAddresses) {
-  InstanceResponder under_test(this, kHostName, kAddresses, kServiceName, kInstanceName,
-                               Media::kBoth, IpVersions::kBoth, this);
+  InstanceResponder under_test(this, kHostName, kAddresses, /*from_proxy=*/true, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -678,8 +678,8 @@ TEST_F(InstanceResponderTest, HostAndAddresses) {
 
 // Tests that local service instance notifications are properly generated.
 TEST_F(InstanceResponderTest, LocalServiceInstanceNotifications) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
   SetLocalHostAddresses(kHostAddresses);
 
@@ -707,8 +707,8 @@ TEST_F(InstanceResponderTest, LocalServiceInstanceNotifications) {
 
 // Tests that local service instance notifications are properly generated for proxy instances.
 TEST_F(InstanceResponderTest, LocalServiceInstanceNotificationsProxy) {
-  InstanceResponder under_test(this, kHostName, kAddresses, kServiceName, kInstanceName,
-                               Media::kBoth, IpVersions::kBoth, this);
+  InstanceResponder under_test(this, kHostName, kAddresses, /*from_proxy=*/true, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
   // Use alternate host addresses to test for regression of https://fxbug.dev/42057148 fix.
   SetLocalHostAddresses(kAlternateHostAddresses);
@@ -736,8 +736,8 @@ TEST_F(InstanceResponderTest, LocalServiceInstanceNotificationsProxy) {
 
 // Tests that local service instance notifications are properly generated when the port is zero.
 TEST_F(InstanceResponderTest, LocalServiceInstanceNotificationsZeroPort) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
   SetLocalHostAddresses(kHostAddresses);
 
@@ -766,10 +766,95 @@ TEST_F(InstanceResponderTest, LocalServiceInstanceNotificationsZeroPort) {
       false);
 }
 
+// Tests that a proxy responder with no addresses does not advertise or report local host addresses.
+TEST_F(InstanceResponderTest, ProxyHostNoAddresses) {
+  auto under_test = std::make_shared<InstanceResponder>(
+      this, kHostName, std::vector<inet::IpAddress>{}, /*from_proxy=*/true, kServiceName,
+      kInstanceName, Media::kBoth, IpVersions::kBoth, this);
+  EXPECT_TRUE(under_test->from_proxy());
+  SetAgent(*under_test);
+  SetLocalHostAddresses(kAlternateHostAddresses);
+
+  auto expect_no_address_publication = [this](inet::IpPort port, bool expect_zero_ttl = false) {
+    auto message = ExpectOutboundMessage(MulticastReply(Media::kBoth, IpVersions::kBoth));
+
+    auto ptr = ExpectResource(message.get(), MdnsResourceSection::kAnswer, service_full_name(),
+                              DnsType::kPtr, DnsClass::kIn, false);
+    ASSERT_NE(nullptr, ptr);
+    EXPECT_EQ(instance_full_name(), ptr->ptr_.pointer_domain_name_);
+
+    auto srv = ExpectResource(message.get(), MdnsResourceSection::kAdditional, instance_full_name(),
+                              DnsType::kSrv);
+    ASSERT_NE(nullptr, srv);
+    EXPECT_EQ(port, srv->srv_.port_);
+    EXPECT_EQ(kHostFullName, srv->srv_.target_);
+
+    auto txt = ExpectResource(message.get(), MdnsResourceSection::kAdditional, instance_full_name(),
+                              DnsType::kTxt);
+    ASSERT_NE(nullptr, txt);
+    EXPECT_TRUE(txt->txt_.strings_.empty());
+
+    if (expect_zero_ttl) {
+      EXPECT_EQ(0u, ptr->time_to_live_);
+      EXPECT_EQ(0u, srv->time_to_live_);
+      EXPECT_EQ(0u, txt->time_to_live_);
+    }
+
+    ExpectNoOtherQuestionOrResource(message.get());
+  };
+
+  auto expect_no_address_announcement = [this, &expect_no_address_publication] {
+    ExpectGetPublicationCall(PublicationCause::kAnnouncement, DnsLabel(),
+                             {})(Mdns::Publication::Create(kPort));
+    expect_no_address_publication(kPort);
+  };
+
+  under_test->Start(kLocalHostFullName);
+  expect_no_address_announcement();
+  ExpectPostTaskForTimeAndInvoke(zx::sec(1), zx::sec(1));
+  expect_no_address_announcement();
+  ExpectPostTaskForTimeAndInvoke(zx::sec(2), zx::sec(2));
+  expect_no_address_announcement();
+  ExpectPostTaskForTimeAndInvoke(zx::sec(4), zx::sec(4));
+  expect_no_address_announcement();
+  ExpectNoOther();
+
+  ReplyAddress sender_address(
+      inet::SocketAddress(192, 168, 1, 1, inet::IpPort::From_uint16_t(5353)),
+      inet::IpAddress(192, 168, 1, 100), kInterfaceId, Media::kWired, IpVersions::kBoth);
+  under_test->ReceiveQuestion(DnsQuestion(service_full_name(), DnsType::kPtr),
+                              ReplyAddress::Multicast(Media::kBoth, IpVersions::kBoth),
+                              sender_address);
+  ExpectGetPublicationCall(PublicationCause::kQueryMulticastResponse, DnsLabel(),
+                           {sender_address.socket_address()})(Mdns::Publication::Create(kPort));
+  expect_no_address_publication(kPort);
+  ExpectPostTaskForTime(zx::sec(60), zx::sec(60));  // idle cleanup
+  ExpectNoOther();
+
+  ExpectAddLocalServiceInstanceCall(ServiceInstance(kServiceName, kInstanceName, kHostName, {}),
+                                    /*from_proxy=*/true);
+
+  // Local host address changes must not populate or notify for a proxy instance.
+  SetLocalHostAddresses(kHostAddresses);
+  under_test->OnLocalHostAddressesChanged();
+  ExpectNoChangeLocalServiceInstanceCall();
+  ASSERT_NE(nullptr, under_test->service_instance());
+  EXPECT_TRUE(under_test->service_instance()->addresses_.empty());
+
+  // Goodbye publications must also omit local host addresses.
+  under_test->Quit();
+  expect_no_address_publication(kZeroPort, /*expect_zero_ttl=*/true);
+  ExpectChangeLocalServiceInstanceCall(ServiceInstance(kServiceName, kInstanceName, kHostName, {}),
+                                       /*from_proxy=*/true);
+  ExpectRemoveAgentCall();
+  ExpectNoOther();
+}
+
 // Tests the the responder works with an alternate host name.
 TEST_F(InstanceResponderTest, AltHostName) {
-  InstanceResponder under_test(this, kAltHostName, {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, kAltHostName, {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
+  EXPECT_FALSE(under_test.from_proxy());
   SetAgent(under_test);
 
   under_test.Start(kLocalHostFullName);
@@ -778,8 +863,8 @@ TEST_F(InstanceResponderTest, AltHostName) {
 
 // Tests that a query for SRV elicits the correct response.
 TEST_F(InstanceResponderTest, SrvQuestion) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -804,8 +889,8 @@ TEST_F(InstanceResponderTest, SrvQuestion) {
 
 // Tests that a query for TXT elicits the correct response.
 TEST_F(InstanceResponderTest, TxtQuestion) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -830,8 +915,8 @@ TEST_F(InstanceResponderTest, TxtQuestion) {
 
 // Tests that a query for ANY for the instance elicits the correct response.
 TEST_F(InstanceResponderTest, AnyForInstanceQuestion) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -856,8 +941,8 @@ TEST_F(InstanceResponderTest, AnyForInstanceQuestion) {
 
 // Tests that a query for ANY for the service type elicits the correct response.
 TEST_F(InstanceResponderTest, AnyForServiceTypeQuestion) {
-  InstanceResponder under_test(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                               IpVersions::kBoth, this);
+  InstanceResponder under_test(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                               kInstanceName, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test);
 
   // Normal startup.
@@ -882,10 +967,10 @@ TEST_F(InstanceResponderTest, AnyForServiceTypeQuestion) {
 
 // Tests that multicast sends are rate-limited.
 TEST_F(InstanceResponderTest, Aggregation) {
-  InstanceResponder under_test_a(this, DnsName(), {}, kServiceName, kInstanceName, Media::kBoth,
-                                 IpVersions::kBoth, this);
-  InstanceResponder under_test_b(this, DnsName(), {}, kServiceName, kInstanceNameB, Media::kBoth,
-                                 IpVersions::kBoth, this);
+  InstanceResponder under_test_a(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                                 kInstanceName, Media::kBoth, IpVersions::kBoth, this);
+  InstanceResponder under_test_b(this, DnsName(), {}, /*from_proxy=*/false, kServiceName,
+                                 kInstanceNameB, Media::kBoth, IpVersions::kBoth, this);
   SetAgent(under_test_a);
   SetAgentB(under_test_b);
 

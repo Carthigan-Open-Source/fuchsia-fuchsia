@@ -14,6 +14,7 @@ namespace inet {
 namespace {
 
 constexpr size_t kV6WordCount = 8;
+constexpr uint8_t kV4LoopbackFirstByte = 127;
 constexpr uint8_t kV4LinkLocalFirstByte = 169;
 constexpr uint8_t kV4LinkLocalSecondByte = 254;
 
@@ -403,7 +404,7 @@ IpAddress IpAddress::mapped_as_v6() const {
 bool IpAddress::is_loopback() const {
   switch (family_) {
     case AF_INET:
-      return *this == kV4Loopback;
+      return as_bytes()[0] == kV4LoopbackFirstByte;
     case AF_INET6:
       return *this == kV6Loopback;
     default:
