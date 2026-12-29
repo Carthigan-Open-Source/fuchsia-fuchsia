@@ -208,47 +208,6 @@ where
     type Output = TargetHandle;
     type Notifier = N;
 
-    fn write_preamble(
-        &self,
-        input: &Self::Input,
-        notifier: &mut Self::Notifier,
-    ) -> anyhow::Result<()> {
-        if self.ctx.is_strict()
-            && let Some(addr) = input.get_target_addr()
-        {
-            return notifier.info(format!(
-                "Using explicit target address \"{}\" in strict mode...",
-                TermSafe::from_str_escaped(&addr.optional_port_str())
-            ));
-        }
-
-        // Strict `name:<nodename>` queries resolve exclusively from the target registry and never
-        // run active discovery.
-        let sources_string =
-            if self.ctx.is_strict() && matches!(input, TargetInfoQuery::Nodename(_)) {
-                "target registry".to_owned()
-            } else {
-                let sources = sources_from_query(input, self.ctx);
-                if sources.is_empty() {
-                    "no enabled discovery sources".to_owned()
-                } else {
-                    sources.iter_names().map(|(n, _)| n.to_owned()).collect::<Vec<_>>().join(", ")
-                }
-            };
-        let nodename = match input {
-            TargetInfoQuery::NodenameOrId(v) | TargetInfoQuery::Nodename(v) => Some(v),
-            _ => None,
-        };
-        if let Some(nodename) = nodename {
-            let safe_nodename = TermSafe::from_str_escaped(nodename);
-            notifier.info(format!(
-                "Attempting to find device \"{safe_nodename}\" via {sources_string}..."
-            ))
-        } else {
-            notifier.info(format!("Attempting to find device via {sources_string}..."))
-        }
-    }
-
     fn on_success(
         &self,
         output: &Self::Output,
@@ -278,6 +237,10 @@ where
             if self.ctx.is_strict()
                 && let Some(addr) = input.get_target_addr()
             {
+                notifier.info(format!(
+                    "Using explicit target address \"{}\" in strict mode...",
+                    TermSafe::from_str_escaped(&addr.optional_port_str())
+                ))?;
                 return Ok(TargetHandle {
                     node_name: None,
                     state: TargetState::Product { addrs: vec![addr], serial: None },
@@ -323,7 +286,23 @@ where
             }
 
             let sources = sources_from_query(&input, self.ctx);
-
+            let sources_string = if sources.is_empty() {
+                "no enabled discovery sources".to_owned()
+            } else {
+                sources.iter_names().map(|(n, _)| n.to_owned()).collect::<Vec<_>>().join(", ")
+            };
+            let nodename = match &input {
+                TargetInfoQuery::NodenameOrId(v) | TargetInfoQuery::Nodename(v) => Some(v),
+                _ => None,
+            };
+            if let Some(nodename) = nodename {
+                let safe_nodename = TermSafe::from_str_escaped(nodename);
+                notifier.info(format!(
+                    "Attempting to find device \"{safe_nodename}\" via {sources_string}..."
+                ))?;
+            } else {
+                notifier.info(format!("Attempting to find device via {sources_string}..."))?;
+            }
             notify_for_discovery_sources(self.ctx, sources, notifier)?;
             let mut targets = if sources.is_empty() {
                 Vec::new()
@@ -689,6 +668,7 @@ mod test {
         );
         let output: String = notifier.into();
         assert!(output.contains("Using explicit target address \"usb:cid:7\" in strict mode"));
+        assert!(!output.contains("Attempting to find device"));
         assert!(!output.contains('\x1b'));
     }
 
@@ -723,6 +703,7 @@ mod test {
         );
         let output: String = notifier.into();
         assert!(output.contains("Checking registered targets at"));
+        assert!(!output.contains("Attempting to find device"));
 
         // Non-matching query must fail authoritatively without falling back to MockResolver.
         let mut err_notifier = ffx_diagnostics::StringNotifier::new();
@@ -732,6 +713,9 @@ mod test {
             .await
             .expect_err("expected authoritative failure from targets.json");
         assert!(err.to_string().contains("No registered targets"), "Got: {err}");
+        let err_output: String = err_notifier.into();
+        assert!(err_output.contains("Checking registered targets at"));
+        assert!(!err_output.contains("Attempting to find device"));
 
         // Duplicate matching entries in targets.json must fail as ambiguous instead of merging.
         std::fs::write(
@@ -825,7 +809,7 @@ mod test {
                 .expect_err("expected failure without targets.json");
             assert!(err.to_string().contains("No target registry"), "Got: {err}");
             let output: String = notifier.into();
-            assert!(output.contains("via target registry"), "Got: {output}");
+            assert!(!output.contains("Attempting to find device"), "Got: {output}");
             for forbidden in ["MDNS", "USB_FASTBOOT", "USB_VSOCK", "discovery sources"] {
                 assert!(!output.contains(forbidden), "unexpected {forbidden} in output: {output}");
             }
@@ -843,7 +827,10 @@ mod test {
                 .expect("expected NodenameOrId fallback without targets.json");
             assert_eq!(resolved, expected_handle);
             let fallback_output: String = fallback_notifier.into();
-            assert!(!fallback_output.contains("via target registry"), "Got: {fallback_output}");
+            assert!(
+                fallback_output.contains("Attempting to find device \"my-node\" via"),
+                "Got: {fallback_output}"
+            );
         }
     }
 
