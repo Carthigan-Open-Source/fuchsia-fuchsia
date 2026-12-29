@@ -1891,17 +1891,25 @@ mod tests {
     }
 }
 
-#[cfg(fuzz)]
+#[cfg(all(fuzz, fuzz_target = "fuzz_lsm_tree_actions"))]
 mod fuzz {
+    use super::LSMTree;
+    use super::testing::TestKey;
+    use crate::lsm_tree::merge::{MergeLayerIterator, MergeResult};
     use crate::lsm_tree::types::{Item, Value};
     use crate::serialized_types::{
         LATEST_VERSION, Version, Versioned, VersionedLatest, versioned_type,
     };
-    use arbitrary::Arbitrary;
-
+    use arbitrary::{Arbitrary, Unstructured};
+    use futures::executor::block_on;
     use fuzz::fuzz;
 
-    use super::testing::TestKey;
+    /// Maximum number of actions decoded per fuzz iteration so large inputs cannot trigger
+    /// quadratic uncompacted-layer scans or timeouts under ASan.
+    const MAX_ACTIONS: usize = 256;
+
+    /// Maximum number of `Seal` operations per fuzz iteration, capping uncompacted layer count.
+    const MAX_SEALS: usize = 32;
 
     impl Versioned for u64 {}
     versioned_type! { 1.. => u64 }
@@ -1910,10 +1918,6 @@ mod fuzz {
         const DELETED_MARKER: Self = 0;
     }
 
-    // Note: This code isn't really dead. it's used below in
-    // `fuzz_lsm_tree_action`. However, the `#[fuzz]` proc macro attribute
-    // obfuscates the usage enough to confuse the compiler.
-    #[allow(dead_code)]
     #[derive(Arbitrary)]
     enum FuzzAction {
         Insert(Item<TestKey, u64>),
@@ -1923,12 +1927,31 @@ mod fuzz {
         Seal,
     }
 
-    #[fuzz]
-    fn fuzz_lsm_tree_actions(actions: Vec<FuzzAction>) {
-        use super::LSMTree;
-        use crate::lsm_tree::merge::{MergeLayerIterator, MergeResult};
-        use futures::executor::block_on;
+    struct FuzzActions(Vec<FuzzAction>);
 
+    impl<'a> Arbitrary<'a> for FuzzActions {
+        fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+            let mut actions = Vec::new();
+            let mut seals = 0;
+            for _ in 0..MAX_ACTIONS {
+                if u.is_empty() {
+                    break;
+                }
+                let action = FuzzAction::arbitrary(u)?;
+                if matches!(action, FuzzAction::Seal) {
+                    if seals >= MAX_SEALS {
+                        continue;
+                    }
+                    seals += 1;
+                }
+                actions.push(action);
+            }
+            Ok(Self(actions))
+        }
+    }
+
+    #[fuzz]
+    fn fuzz_lsm_tree_actions(actions: FuzzActions) {
         fn emit_left_merge_fn(
             _left: &MergeLayerIterator<'_, TestKey, u64>,
             _right: &MergeLayerIterator<'_, TestKey, u64>,
@@ -1937,7 +1960,7 @@ mod fuzz {
         }
 
         let tree = LSMTree::new(emit_left_merge_fn, None);
-        for action in actions {
+        for action in actions.0 {
             match action {
                 FuzzAction::Insert(item) => {
                     let _ = tree.insert(item);
