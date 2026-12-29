@@ -32,15 +32,6 @@ exports_files(
     visibility = ["//:__pkg__"],
 )
 
-exports_files(
-    [
-        "clang/stack_size_estimator/call_graph.py",
-        "clang/stack_size_estimator/graph.py",
-        "clang/stack_size_estimator/stack_estimator.py",
-    ],
-    visibility = ["//scripts/clang/tests/stack_size_estimator:__pkg__"],
-)
-
 host_py_test(
     name = "build_id_conv_test",
     srcs = [
