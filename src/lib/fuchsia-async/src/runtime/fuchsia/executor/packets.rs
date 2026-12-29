@@ -7,10 +7,10 @@ use crate::epoch::Epoch;
 use fuchsia_sync::{RwLock, RwLockReadGuard};
 use rustc_hash::FxHashMap as HashMap;
 use std::fmt;
-use std::marker::{PhantomData, PhantomPinned};
-use std::mem::ManuallyDrop;
+use std::marker::PhantomData;
 use std::ops::Deref;
 use std::pin::Pin;
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 use pin_project_lite::pin_project;
@@ -120,18 +120,18 @@ impl PacketReceiverMap {
         }
 
         self.register_raw(|key| {
-            let result =
-                ReceiverRegistration(ManuallyDrop::new(Box::pin(ReceiverRegistrationInner {
-                    executor,
-                    key,
-                    receiver,
-                    _pinned: PhantomPinned,
-                })));
-            (
-                result.0.as_ref().get_ref() as *const ReceiverRegistrationInner<T> as *const (),
-                &Impl::<T>::VTABLE,
-                result,
-            )
+            // Convert to a raw `NonNull` via `Box::into_raw` rather than keeping a live `Box`,
+            // because `receive_packet` concurrently dereferences the raw pointer in the map as a
+            // shared reference under an `Epoch` guard. Keeping or moving a `Box` while aliased
+            // violates `Box`'s uniqueness assumptions; `ReceiverRegistration::drop` reconstructs
+            // the `Box` only after the epoch drains.
+            let ptr = NonNull::new(Box::into_raw(Box::new(ReceiverRegistrationInner {
+                executor,
+                key,
+                receiver,
+            })))
+            .expect("Box::into_raw returns non-null");
+            (ptr.as_ptr().cast_const().cast::<()>(), &Impl::<T>::VTABLE, ReceiverRegistration(ptr))
         })
     }
 
@@ -272,16 +272,28 @@ impl<T: ?Sized> RawReceiverRegistration<T> {
 /// dropping the registration does not wait for any in-flight `PacketReceiver::receive_packet` call
 /// on another thread to return; dropping `T` is deferred until the current epoch completes.
 // NOTE: purposefully does not implement `Clone`.
-#[derive(Debug)]
-pub struct ReceiverRegistration<T: Send + 'static>(
-    ManuallyDrop<Pin<Box<ReceiverRegistrationInner<T>>>>,
-);
+// Stored as `NonNull` rather than `Box` because `receive_packet` may concurrently hold a shared
+// `&ReceiverRegistrationInner<T>` guarded by `Epoch` while this registration is alive or dropped;
+// keeping or moving a live `Box` while aliased violates `Box`'s uniqueness assumptions.
+pub struct ReceiverRegistration<T: Send + 'static>(NonNull<ReceiverRegistrationInner<T>>);
+
+// SAFETY: `ReceiverRegistration<T>` uniquely owns the allocation (until ownership transfers to
+// `Epoch::global().defer` in `Drop`), and `ReceiverRegistrationInner<T>: Send` because `T: Send`.
+unsafe impl<T: Send + 'static> Send for ReceiverRegistration<T> {}
+// SAFETY: `&ReceiverRegistration<T>` only exposes shared references to
+// `ReceiverRegistrationInner<T>`, whose fields are all `Sync` when `T: Sync`.
+unsafe impl<T: Send + Sync + 'static> Sync for ReceiverRegistration<T> {}
+
+impl<T: fmt::Debug + Send + 'static> fmt::Debug for ReceiverRegistration<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ReceiverRegistration").field(self.inner()).finish()
+    }
+}
 
 struct ReceiverRegistrationInner<T> {
     executor: Arc<Executor>,
     key: u64,
     receiver: T,
-    _pinned: PhantomPinned,
 }
 
 impl<T: fmt::Debug> fmt::Debug for ReceiverRegistrationInner<T> {
@@ -295,30 +307,55 @@ impl<T: fmt::Debug> fmt::Debug for ReceiverRegistrationInner<T> {
 
 impl<T: Send + 'static> Drop for ReceiverRegistration<T> {
     fn drop(&mut self) {
-        self.0.executor.receivers.deregister(self.0.key);
+        {
+            let inner = self.inner();
+            inner.executor.receivers.deregister(inner.key);
+        }
 
-        // SAFETY: This is the only place where we call `ManuallyDrop::take`.
-        let inner = unsafe { ManuallyDrop::take(&mut self.0) };
+        // Wrapper to transfer the `NonNull` (and its `Box::into_raw` provenance) across threads
+        // without reconstructing a `Box` until all epoch guards have drained. Kept pointer-sized
+        // so `Epoch::defer` stores it inline without an extra heap allocation.
+        struct DeferredDrop<T>(NonNull<T>);
+        // SAFETY: `T: Send` and the allocation is only dereferenced once the epoch drains and no
+        // other references remain.
+        unsafe impl<T: Send> Send for DeferredDrop<T> {}
+        impl<T> Drop for DeferredDrop<T> {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was created by `Box::into_raw` in `PacketReceiverMap::register`,
+                // the receiver was deregistered before deferring, and `Epoch` runs this only after
+                // all prior epoch guards (and any in-flight `&ReceiverRegistrationInner<T>`) have
+                // been dropped.
+                unsafe { drop(Box::from_raw(self.0.as_ptr())) };
+            }
+        }
+
+        let deferred = DeferredDrop(self.0);
 
         // We must defer the deallocation of inner as threads might currently be referencing inner.
-        Epoch::global().defer(|| drop(inner));
+        Epoch::global().defer(move || drop(deferred));
     }
 }
 
 impl<T: Send + 'static> ReceiverRegistration<T> {
+    fn inner(&self) -> &ReceiverRegistrationInner<T> {
+        // SAFETY: `self.0` was allocated in `PacketReceiverMap::register` and stays valid (with no
+        // mutable aliases) until `Drop` transfers it to `Epoch::global().defer`.
+        unsafe { self.0.as_ref() }
+    }
+
     /// The key with which `Packet`s destined for this receiver should be sent on the `zx::Port`.
     pub fn key(&self) -> u64 {
-        self.0.key
+        self.inner().key
     }
 
     /// The internal `PacketReceiver`.
     pub fn receiver(&self) -> &T {
-        &self.0.receiver
+        &self.inner().receiver
     }
 
     /// The `zx::Port` on which packets destined for this `PacketReceiver` should be queued.
     pub fn port(&self) -> &zx::Port {
-        &self.0.executor.port
+        &self.inner().executor.port
     }
 }
 
@@ -333,6 +370,7 @@ impl<T: Send + 'static> Deref for ReceiverRegistration<T> {
 mod tests {
     use super::*;
     use crate::LocalExecutor;
+    use futures::channel::oneshot;
 
     #[test]
     fn packet_receiver_map_does_not_reuse_keys() {
@@ -359,5 +397,36 @@ mod tests {
 
         let reg3 = EHandle::local().register_receiver(DummyPacketReceiver { id: 3 });
         assert_eq!(reg3.key(), 2);
+    }
+
+    #[test]
+    fn receiver_registration_traits_and_deferred_drop() {
+        #[derive(Debug)]
+        struct DropTracker(Option<oneshot::Sender<()>>);
+
+        impl PacketReceiver for DropTracker {
+            fn receive_packet(&self, _: zx::Packet) {}
+        }
+
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                let _ = self.0.take().expect("drop called once").send(());
+            }
+        }
+
+        fn assert_send_sync_unpin<T: Send + Sync + Unpin>() {}
+        assert_send_sync_unpin::<ReceiverRegistration<DropTracker>>();
+
+        let mut executor = LocalExecutor::default();
+        let (tx, mut rx) = oneshot::channel();
+        let reg = EHandle::local().register_receiver(DropTracker(Some(tx)));
+        assert!(format!("{reg:?}").contains("DropTracker"));
+
+        let guard = Epoch::global().guard();
+        drop(reg);
+        assert_eq!(rx.try_recv(), Ok(None));
+
+        drop(guard);
+        executor.run_singlethreaded(rx).expect("receiver should be dropped after epoch drains");
     }
 }
