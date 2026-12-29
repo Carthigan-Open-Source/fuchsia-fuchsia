@@ -59,6 +59,7 @@ group_with_no_dir_target_deps("workbench_x64_stable_tests") {
 group_with_no_dir_target_deps("workbench_x64_unstable_tests") {
   testonly = true
   public_deps = [
+    "//src/developer/ffx/tests/e2e/python:ffx_strict_host_tool_e2e_test($host_toolchain)",
     "//src/developer/fuchsia-controller/end_to_end_tests/mobly:fuchsia_controller_tests_staging",
     "//src/memory/attribution/monitor/tests/e2e:memory_monitor2_traces_e2e_test($host_toolchain)",
     "//src/power/bench:tests",
