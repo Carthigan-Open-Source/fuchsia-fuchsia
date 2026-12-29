@@ -85,6 +85,8 @@ class UsbVirtualHost
   void GetMaxTransferSize(GetMaxTransferSizeRequest& request,
                           GetMaxTransferSizeCompleter::Sync& completer) override;
   void Control(ControlRequest& request, ControlCompleter::Sync& completer) override;
+  void CancelControl(CancelControlRequest& request,
+                     CancelControlCompleter::Sync& completer) override;
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata,
                              fidl::UnknownMethodCompleter::Sync& completer) override;
 

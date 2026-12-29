@@ -1305,7 +1305,11 @@ void UsbXhci::FinishDeferredShutdownOnDispatcher() {
   // bus.AddDevice() is blocked on an undrained EP0 transfer (leaving xhci alive with pinned DMA
   // and blocking any subsequent Stop()).
   if (AssertControllerHaltedOrTerminate("Shutdown")) {
-    (void)DrainPendingOnce();
+    if (DrainPendingOnce()) {
+      for (auto& it : interrupters_) {
+        it.ring().RunUntilIdle();
+      }
+    }
   }
   if (deferred_shutdown_remove_status_.has_value()) {
     const zx_status_t status = *deferred_shutdown_remove_status_;
@@ -2564,7 +2568,11 @@ void UsbXhci::Shutdown(zx_status_t status) {
   }
   auto finish_shutdown = [this, was_running, status] {
     if (AssertControllerHaltedOrTerminate("Shutdown")) {
-      (void)DrainPendingOnce();
+      if (DrainPendingOnce()) {
+        for (auto& it : interrupters_) {
+          it.ring().RunUntilIdle();
+        }
+      }
     }
     if (was_running) {
       ScheduleRemoveControllerOnError(status);
@@ -3235,6 +3243,71 @@ void UsbXhci::Control(ControlRequest& request, ControlCompleter::Sync& completer
   };
 
   UsbHciRequestQueue(request_wrapper->take(), &complete_cb);
+}
+
+void UsbXhci::CancelControl(CancelControlRequest& request,
+                            CancelControlCompleter::Sync& completer) {
+  const uint32_t device_id = request.device_id();
+  if (!running_) {
+    fdf::debug("CancelControl(device_id={}): controller is not running", device_id);
+    completer.Reply(fit::as_error(ZX_ERR_IO_NOT_PRESENT));
+    return;
+  }
+  if (!IsValidDeviceId(device_id)) {
+    fdf::debug("CancelControl(device_id={}): invalid device_id (max_slots={})", device_id,
+               max_slots_);
+    completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+  if (kPrimaryInterrupter >= interrupters_.size()) {
+    fdf::debug("CancelControl(device_id={}): primary interrupter unavailable", device_id);
+    completer.Reply(fit::as_error(ZX_ERR_IO_NOT_PRESENT));
+    return;
+  }
+
+  // Wrap the async completer so that if the scheduled promise is ever abandoned during teardown
+  // without running its continuation, the completer still replies cleanly instead of asserting.
+  struct CancelControlContext {
+    CancelControlContext(CancelControlCompleter::Async completer, uint32_t device_id)
+        : completer(std::move(completer)), device_id(device_id) {}
+
+    ~CancelControlContext() {
+      if (completer.is_reply_needed()) {
+        completer.Reply(fit::as_error(ZX_ERR_IO_NOT_PRESENT));
+      }
+    }
+
+    CancelControlCompleter::Async completer;
+    uint32_t device_id;
+  };
+
+  auto ctx = std::make_shared<CancelControlContext>(completer.ToAsync(), device_id);
+
+  // Schedule UsbHciCancelAllAsync(device_id, 0) asynchronously on the primary interrupter's
+  // executor so we never block xhci's default driver dispatcher (which also handles Stop() and
+  // other UsbHci calls). Return fpromise::ok() from the continuation so EventRing::ScheduleTask()
+  // does not double-log or treat domain errors already returned to the FIDL caller as fatal.
+  auto continuation = UsbHciCancelAllAsync(device_id, 0)
+                          .then([ctx = std::move(ctx)](fpromise::result<void, zx_status_t>& result)
+                                    -> fpromise::result<void, zx_status_t> {
+                            if (result.is_error()) {
+                              const zx_status_t status = result.error();
+                              if (status == ZX_ERR_IO_NOT_PRESENT) {
+                                fdf::debug("CancelControl(device_id={}): {}", ctx->device_id,
+                                           zx_status_get_string(status));
+                              } else {
+                                fdf::warn("CancelControl(device_id={}): failed: {}", ctx->device_id,
+                                          zx_status_get_string(status));
+                              }
+                              ctx->completer.Reply(fit::as_error(status));
+                            } else {
+                              ctx->completer.Reply(fit::ok());
+                            }
+                            return fpromise::ok();
+                          });
+
+  ScheduleTask(kPrimaryInterrupter, continuation.box());
+  RunUntilIdle(kPrimaryInterrupter);
 }
 
 zx::result<TRBPromise> UsbXhci::TrySubmitCommand(const TRB& command,

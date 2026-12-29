@@ -6812,6 +6812,268 @@ TEST_F(XhciMmioHarness, DisableEndpointSkipsInactiveRing) {
   RunDeviceOffline(1);
 }
 
+TEST_F(XhciMmioHarness, CancelControlValidationAndStoppedErrors) {
+  bool cmd_doorbell_rang = false;
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t target) {
+    if (doorbell == 0) {
+      cmd_doorbell_rang = true;
+    }
+  });
+
+  zx::result hci_client_end =
+      driver_test().Connect<fuchsia_hardware_usb_hci::UsbHciService::Device>();
+  ASSERT_OK(hci_client_end);
+
+  std::optional<fidl::SyncClient<fuchsia_hardware_usb_hci::UsbHci>> hci_client;
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] {
+    hci_client.emplace(std::move(*hci_client_end));
+
+    // 1. Out-of-bounds device_id.
+    {
+      auto res = (*hci_client)->CancelControl({{.device_id = 1000}});
+      ASSERT_TRUE(res.is_error());
+      ASSERT_TRUE(res.error_value().is_domain_error()) << res.error_value().FormatDescription();
+      EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+    }
+
+    // 2. Valid device_id with no attached device.
+    {
+      auto res = (*hci_client)->CancelControl({{.device_id = 0}});
+      ASSERT_TRUE(res.is_error());
+      ASSERT_TRUE(res.error_value().is_domain_error()) << res.error_value().FormatDescription();
+      EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+    }
+  }));
+
+  // 3. Stopped controller.
+  driver_test().driver()->Shutdown(ZX_OK);
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] {
+    auto res = (*hci_client)->CancelControl({{.device_id = 0}});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error()) << res.error_value().FormatDescription();
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+  }));
+
+  EXPECT_FALSE(cmd_doorbell_rang);
+}
+
+TEST_F(XhciMmioHarness, CancelControlCancelsPendingControlBeforeReplying) {
+  ConnectDevice(1, USB_SPEED_HIGH);
+
+  auto cr = crcr_next();
+  ASSERT_EQ(Control::FromTRB(cr).Type(), Control::AddressDeviceCommand);
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+  ASSERT_OK(CompleteCommand(cr, &success_event));
+
+  size_t ep0_doorbells = 0;
+  size_t stop_ep_count = 0;
+  size_t set_dequeue_count = 0;
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t target) {
+    if (doorbell == 1 && target == 1) {
+      ep0_doorbells++;
+      return;
+    }
+    if (doorbell == 0) {
+      cr = FakeTRB::get(cr->next);
+      switch (Control::FromTRB(cr).Type()) {
+        case Control::StopEndpointCommand: {
+          auto* stop_cmd = reinterpret_cast<StopEndpoint*>(cr);
+          EXPECT_EQ(stop_cmd->ENDPOINT(), 1UL);
+          EXPECT_EQ(stop_cmd->SLOT(), 1UL);
+          stop_ep_count++;
+          EXPECT_OK(CompleteCommand(cr, &success_event));
+          break;
+        }
+        case Control::SetTrDequeuePointerCommand: {
+          auto* set_cmd = reinterpret_cast<SetTRDequeuePointer*>(cr);
+          EXPECT_EQ(set_cmd->ENDPOINT(), 1UL);
+          EXPECT_EQ(set_cmd->SLOT(), 1UL);
+          set_dequeue_count++;
+          EXPECT_OK(CompleteCommand(cr, &success_event));
+          break;
+        }
+        default:
+          ADD_FAILURE() << "Unexpected command TRB type: " << Control::FromTRB(cr).Type();
+          break;
+      }
+    }
+  });
+
+  zx::result hci_client_end =
+      driver_test().Connect<fuchsia_hardware_usb_hci::UsbHciService::Device>();
+  ASSERT_OK(hci_client_end);
+  fidl::Client<fuchsia_hardware_usb_hci::UsbHci> hci_client(
+      std::move(*hci_client_end), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  // 1. Pending Control transfer is replied with ZX_ERR_CANCELED strictly before CancelControl
+  // replies ZX_OK.
+  bool control_done = false;
+  bool cancel_done = false;
+  bool control_completed_before_cancel = false;
+  zx_status_t control_status = ZX_OK;
+
+  hci_client
+      ->Control({{
+          .device_id = 0,
+          .setup = fdescriptor::UsbSetup()
+                       .bm_request_type(kStandardDeviceIn)
+                       .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+                       .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+                       .w_index(0)
+                       .w_length(8),
+          .write = {},
+      }})
+      .ThenExactlyOnce([&](fidl::Result<fuchsia_hardware_usb_hci::UsbHci::Control>& result) {
+        ASSERT_TRUE(result.is_error());
+        ASSERT_TRUE(result.error_value().is_domain_error())
+            << result.error_value().FormatDescription();
+        control_status = result.error_value().domain_error();
+        control_done = true;
+      });
+
+  driver_test().runtime().RunUntil([&] { return ep0_doorbells == 1; });
+  EXPECT_FALSE(control_done);
+
+  hci_client->CancelControl({{.device_id = 0}})
+      .ThenExactlyOnce([&](fidl::Result<fuchsia_hardware_usb_hci::UsbHci::CancelControl>& result) {
+        EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+        control_completed_before_cancel = control_done;
+        cancel_done = true;
+      });
+
+  driver_test().runtime().RunUntil([&] { return control_done && cancel_done; });
+  EXPECT_EQ(control_status, ZX_ERR_CANCELED);
+  EXPECT_TRUE(control_completed_before_cancel);
+  EXPECT_EQ(stop_ep_count, 1u);
+  EXPECT_EQ(set_dequeue_count, 1u);
+
+  // 2. Calling CancelControl again with no pending EP0 transfers succeeds without issuing
+  // SetTRDequeuePointer.
+  bool idle_cancel_done = false;
+  hci_client->CancelControl({{.device_id = 0}})
+      .ThenExactlyOnce([&](fidl::Result<fuchsia_hardware_usb_hci::UsbHci::CancelControl>& result) {
+        EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+        idle_cancel_done = true;
+      });
+
+  driver_test().runtime().RunUntil([&] { return idle_cancel_done; });
+  EXPECT_EQ(stop_ep_count, 2u);
+  EXPECT_EQ(set_dequeue_count, 1u);
+}
+
+TEST_F(XhciMmioHarness, CancelControlPropagatesStopEndpointError) {
+  ConnectDevice(1, USB_SPEED_HIGH);
+
+  auto cr = crcr_next();
+  ASSERT_EQ(Control::FromTRB(cr).Type(), Control::AddressDeviceCommand);
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+  ASSERT_OK(CompleteCommand(cr, &success_event));
+
+  CommandCompletionEvent fail_event;
+  fail_event.set_CompletionCode(CommandCompletionEvent::ContextStateError);
+  bool got_stop_endpoint = false;
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t target) {
+    if (doorbell != 0) {
+      return;
+    }
+    cr = FakeTRB::get(cr->next);
+    if (Control::FromTRB(cr).Type() == Control::StopEndpointCommand) {
+      got_stop_endpoint = true;
+      EXPECT_OK(CompleteCommand(cr, &fail_event));
+    }
+  });
+
+  zx::result hci_client_end =
+      driver_test().Connect<fuchsia_hardware_usb_hci::UsbHciService::Device>();
+  ASSERT_OK(hci_client_end);
+
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] {
+    fidl::SyncClient<fuchsia_hardware_usb_hci::UsbHci> hci_client(std::move(*hci_client_end));
+    auto res = hci_client->CancelControl({{.device_id = 0}});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error()) << res.error_value().FormatDescription();
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_IO);
+  }));
+
+  EXPECT_TRUE(got_stop_endpoint);
+  EXPECT_TRUE(driver_test().driver()->Running());
+}
+
+TEST_F(XhciMmioHarness, CancelControlCompletesOnControllerShutdown) {
+  ConnectDevice(1, USB_SPEED_HIGH);
+
+  auto cr = crcr_next();
+  ASSERT_EQ(Control::FromTRB(cr).Type(), Control::AddressDeviceCommand);
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+  ASSERT_OK(CompleteCommand(cr, &success_event));
+
+  size_t ep0_doorbells = 0;
+  bool stop_ep_queued = false;
+  SetDoorbellListener([&](uint8_t doorbell, uint8_t target) {
+    if (doorbell == 1 && target == 1) {
+      ep0_doorbells++;
+      return;
+    }
+    if (doorbell == 0) {
+      cr = FakeTRB::get(cr->next);
+      if (Control::FromTRB(cr).Type() == Control::StopEndpointCommand) {
+        // Leave StopEndpoint pending on the command ring to simulate a halt before completion.
+        stop_ep_queued = true;
+      }
+    }
+  });
+
+  zx::result hci_client_end =
+      driver_test().Connect<fuchsia_hardware_usb_hci::UsbHciService::Device>();
+  ASSERT_OK(hci_client_end);
+  fidl::Client<fuchsia_hardware_usb_hci::UsbHci> hci_client(
+      std::move(*hci_client_end), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  bool control_done = false;
+  zx_status_t control_status = ZX_OK;
+  hci_client
+      ->Control({{
+          .device_id = 0,
+          .setup = fdescriptor::UsbSetup()
+                       .bm_request_type(kStandardDeviceIn)
+                       .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+                       .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+                       .w_index(0)
+                       .w_length(8),
+          .write = {},
+      }})
+      .ThenExactlyOnce([&](fidl::Result<fuchsia_hardware_usb_hci::UsbHci::Control>& result) {
+        ASSERT_TRUE(result.is_error());
+        ASSERT_TRUE(result.error_value().is_domain_error())
+            << result.error_value().FormatDescription();
+        control_status = result.error_value().domain_error();
+        control_done = true;
+      });
+
+  driver_test().runtime().RunUntil([&] { return ep0_doorbells == 1; });
+
+  bool cancel_done = false;
+  hci_client->CancelControl({{.device_id = 0}})
+      .ThenExactlyOnce([&](fidl::Result<fuchsia_hardware_usb_hci::UsbHci::CancelControl>& result) {
+        EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+        cancel_done = true;
+      });
+
+  driver_test().runtime().RunUntil([&] { return stop_ep_queued; });
+  EXPECT_FALSE(control_done);
+  EXPECT_FALSE(cancel_done);
+
+  // Halting/shutting down the controller drains both the pending StopEndpoint command and the
+  // pending EP0 Control request without requiring StopDriver().
+  driver_test().driver()->Shutdown(ZX_OK);
+
+  driver_test().runtime().RunUntil([&] { return control_done && cancel_done; });
+  EXPECT_EQ(control_status, ZX_ERR_IO_NOT_PRESENT);
+}
+
 TEST_F(XhciMmioHarness, RequestQueueBoundsCheck) {
   ConnectDevice(1, USB_SPEED_HIGH);
 
@@ -9432,11 +9694,11 @@ TEST_F(XhciMmioHarness, ConcurrentDisableSlotAndDeviceOfflineAwaitInFlightHardwa
   held_disable_completer.reset();
   xhci->RunUntilIdle();
 
-  // Once Shutdown(ZX_OK) sets !running_ and halts the controller (before StopDriver() calls
-  // ResetAllDevices()), DisableSlotCommand on an un-started slot takes the !running_ early-exit
-  // path (clearing dcbaa_[slot], signaling slot_disabled_, and returning ZX_ERR_IO_NOT_PRESENT),
-  // while an already in-flight DisableSlotCommand and its queued waiter stay pending until
-  // StopDriver() aborts pending commands (leaving dcbaa_[slot] non-zero). Calling
+  // Once Shutdown(ZX_OK) sets !running_, halts the controller, and drains pending commands (before
+  // StopDriver() calls ResetAllDevices()), an already in-flight DisableSlotCommand and its queued
+  // waiter complete with ZX_ERR_IO_NOT_PRESENT (leaving dcbaa_[slot] non-zero), while
+  // DisableSlotCommand on an un-started slot takes the !running_ early-exit path (clearing
+  // dcbaa_[slot], signaling slot_disabled_, and returning ZX_ERR_IO_NOT_PRESENT). Calling
   // DisableSlotCommand on an already completed DeviceState returns its cached status without
   // clobbering a reused dcbaa_[slot] entry.
   const uint8_t stop_slot = AllocateSlot();
@@ -9455,7 +9717,7 @@ TEST_F(XhciMmioHarness, ConcurrentDisableSlotAndDeviceOfflineAwaitInFlightHardwa
   ASSERT_NE(dcbaa[unstarted_slot], 0u);
 
   // Stop intercepting command ring TRBs so stop_slot's Disable Slot stays pending in command_ring_
-  // for StopDriver() to abort after halting the controller.
+  // for Shutdown() to abort after halting the controller.
   SetDoorbellListener([](uint8_t, uint8_t) {});
   auto stop_waiter = std::make_shared<PromiseOutcome>();
   xhci->ScheduleTask(0, xhci->DisableSlotCommand(*stop_state, stop_state));
@@ -9465,7 +9727,10 @@ TEST_F(XhciMmioHarness, ConcurrentDisableSlotAndDeviceOfflineAwaitInFlightHardwa
   EXPECT_FALSE(stop_waiter->done);
 
   xhci->Shutdown(ZX_OK);
-  EXPECT_FALSE(stop_waiter->done);
+  EXPECT_TRUE(stop_waiter->done);
+  EXPECT_STATUS(stop_waiter->status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_TRUE(stop_state->slot_disabled_.signaled());
+  EXPECT_NE(dcbaa[stop_slot], 0u);
   EXPECT_STATUS(
       xhci->RunSynchronously(0, xhci->DisableSlotCommand(*unstarted_state, unstarted_state)),
       ZX_ERR_IO_NOT_PRESENT);
@@ -9474,10 +9739,6 @@ TEST_F(XhciMmioHarness, ConcurrentDisableSlotAndDeviceOfflineAwaitInFlightHardwa
 
   stopped_ = true;
   ASSERT_TRUE(driver_test().StopDriver().is_ok());
-  EXPECT_TRUE(stop_waiter->done);
-  EXPECT_STATUS(stop_waiter->status, ZX_ERR_IO_NOT_PRESENT);
-  EXPECT_TRUE(stop_state->slot_disabled_.signaled());
-  EXPECT_NE(dcbaa[stop_slot], 0u);
 
   constexpr uint64_t kReusedSlotDcbaaSentinel = 0x12340000u;
   dcbaa[child_slot] = kReusedSlotDcbaaSentinel;

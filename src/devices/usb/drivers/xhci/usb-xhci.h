@@ -99,6 +99,8 @@ class UsbXhci : public fdf::DriverBase2,
   void ConnectToEndpoint(ConnectToEndpointRequest& request,
                          ConnectToEndpointCompleter::Sync& completer) override;
   void Control(ControlRequest& request, ControlCompleter::Sync& completer) override;
+  void CancelControl(CancelControlRequest& request,
+                     CancelControlCompleter::Sync& completer) override;
   void SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) override;
   // Stubs for FIDL HCI
   void GetMaxDeviceCount(GetMaxDeviceCountCompleter::Sync& completer) override {

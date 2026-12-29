@@ -228,6 +228,23 @@ void UsbVirtualHost::Control(ControlRequest& request, ControlCompleter::Sync& co
           });
 }
 
+void UsbVirtualHost::CancelControl(CancelControlRequest& request,
+                                   CancelControlCompleter::Sync& completer) {
+  if (bus_->GetConnectedState() != UsbVirtualBus::ConnectedState::kConnected &&
+      bus_->GetConnectedState() != UsbVirtualBus::ConnectedState::kConnecting) {
+    completer.Reply(zx::error(ZX_ERR_IO_NOT_PRESENT));
+    return;
+  }
+  if (request.device_id() >= UsbHciGetMaxDeviceCount()) {
+    completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
+    return;
+  }
+
+  CancelPendingControls(ZX_ERR_CANCELED);
+  bus_->ep(0).host().CommonCancelAll(ZX_ERR_CANCELED);
+  completer.Reply(zx::ok());
+}
+
 void UsbVirtualHost::handle_unknown_method(
     fidl::UnknownMethodMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata,
     fidl::UnknownMethodCompleter::Sync& completer) {
