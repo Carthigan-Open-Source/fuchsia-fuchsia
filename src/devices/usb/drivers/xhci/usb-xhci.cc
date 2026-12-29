@@ -2380,99 +2380,128 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
     }
   }
   return stop_promise
-      .then([this, device_id, ep_address, state, initial_ring_token,
-             drain_and_complete](fpromise::result<TRB*, zx_status_t>& result)
-                -> fpromise::promise<void, zx_status_t> {
-        if (result.is_error()) {
-          if (result.error() == ZX_ERR_IO_NOT_PRESENT && IsControllerHalted()) {
-            drain_and_complete();
-            return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
-          }
-          return fpromise::make_error_promise<zx_status_t>(result.error());
-        }
-        auto completion_event = static_cast<CommandCompletionEvent*>(result.value());
-        auto completion_code = completion_event->CompletionCode();
-        zx_status_t status =
-            (completion_code == CommandCompletionEvent::Success) ? ZX_OK : ZX_ERR_IO;
-        if (status != ZX_OK) {
-          return fpromise::make_error_promise<zx_status_t>(status);
-        }
-        // We can now move everything off of the transfer ring starting at the dequeue pointer
-        Endpoint::ScopedTransferCompletion completion_guard;
-        fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
-        std::optional<zx::result<CRCR>> new_dequeue_ptr;
-        Endpoint* ep = nullptr;
-        {
-          fbl::AutoLock _(&state->transaction_lock());
-          ep = GetEndpointForAddressLocked(*state, ep_address);
-          if (!IsDeviceStateInstalled(device_id, state.get()) || state->IsDisconnecting() ||
-              !state->GetSlot()) {
-            if (initial_ring_token.has_value() && ep && ep->transfer_ring().active() &&
-                ep->transfer_ring().token() == *initial_ring_token) {
-              trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
-            }
-          } else {
-            if (!initial_ring_token.has_value() || !ep || !ep->transfer_ring().active() ||
-                ep->transfer_ring().token() != *initial_ring_token) {
-              return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
-            }
-            auto& transfer_ring = ep->transfer_ring();
-            trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
-            if (!trbs.is_empty()) {
-              // Capture the enqueue pointer and PCS under transaction_lock()
-              // before CompleteCanceledTrbs() without expanding the ring so
-              // re-entrant queues cannot move SetTRDequeuePointer past them
-              // (endpoint doorbell fencing is tracked separately).
-              new_dequeue_ptr = transfer_ring.PeekEnqueueCommandRingControlRegister(CapLength());
-            }
-          }
-        }
-        CompleteCanceledTrbs(ep, trbs);
-        trbs.clear();
-        completion_guard = {};
-
-        if (!new_dequeue_ptr.has_value()) {
-          return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
-        }
-        if (new_dequeue_ptr->is_error()) {
-          return fpromise::make_error_promise<zx_status_t>(new_dequeue_ptr->error_value());
-        }
-
-        // Advance the hardware dequeue pointer and DCS past the drained TDs to
-        // the enqueue snapshot captured above.
-        TRBPromise dequeue_promise;
-        {
-          fbl::AutoLock _(&state->transaction_lock());
-          if (IsHaltedOrStopping() || !IsDeviceStateInstalled(device_id, state.get()) ||
-              state->IsDisconnecting() || !state->GetSlot() || !ep->transfer_ring().active() ||
-              ep->transfer_ring().token() != *initial_ring_token) {
-            return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
-          }
-          SetTRDequeuePointer cmd;
-          cmd.set_ENDPOINT(XhciEndpointIndex(ep_address) + 1);
-          cmd.set_SLOT(state->GetSlot());
-          cmd.SetPtr(new_dequeue_ptr->value());
-          auto context = command_ring_.AllocateContext();
-          if (!context) {
-            return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NO_MEMORY);
-          }
-          dequeue_promise = SubmitCommand(cmd, std::move(context));
-        }
-        return dequeue_promise.then(
-            [](fpromise::result<TRB*, zx_status_t>& result) -> fpromise::result<void, zx_status_t> {
-              if (result.is_error()) {
-                return fpromise::error(result.error());
+      .then(
+          [this, device_id, ep_address, state, initial_ring_token, drain_and_complete](
+              fpromise::result<TRB*, zx_status_t>& result) -> fpromise::promise<void, zx_status_t> {
+            if (result.is_error()) {
+              if (result.error() == ZX_ERR_IO_NOT_PRESENT && IsControllerHalted()) {
+                drain_and_complete();
+                return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
               }
-              auto completion_event = static_cast<CommandCompletionEvent*>(result.value());
-              auto completion_code = completion_event->CompletionCode();
-              bool command_success = completion_code == CommandCompletionEvent::Success;
-              zx_status_t status = command_success ? ZX_OK : ZX_ERR_IO;
-              if (status != ZX_OK) {
-                return fpromise::error(status);
+              return fpromise::make_error_promise<zx_status_t>(result.error());
+            }
+            auto completion_event = static_cast<CommandCompletionEvent*>(result.value());
+            auto completion_code = completion_event->CompletionCode();
+            zx_status_t status =
+                (completion_code == CommandCompletionEvent::Success) ? ZX_OK : ZX_ERR_IO;
+            if (status != ZX_OK) {
+              return fpromise::make_error_promise<zx_status_t>(status);
+            }
+            // We can now move everything off of the transfer ring starting at the dequeue pointer
+            Endpoint::ScopedTransferCompletion completion_guard;
+            fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
+            struct DequeueSnapshot {
+              CRCR crcr;
+              uint64_t dequeue_generation;
+            };
+            std::optional<zx::result<DequeueSnapshot>> new_dequeue;
+            Endpoint* ep = nullptr;
+            {
+              fbl::AutoLock _(&state->transaction_lock());
+              ep = GetEndpointForAddressLocked(*state, ep_address);
+              if (!IsDeviceStateInstalled(device_id, state.get()) || state->IsDisconnecting() ||
+                  !state->GetSlot()) {
+                if (initial_ring_token.has_value() && ep && ep->transfer_ring().active() &&
+                    ep->transfer_ring().token() == *initial_ring_token) {
+                  trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
+                }
+              } else {
+                if (!initial_ring_token.has_value() || !ep || !ep->transfer_ring().active() ||
+                    ep->transfer_ring().token() != *initial_ring_token) {
+                  return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+                }
+                auto& transfer_ring = ep->transfer_ring();
+                trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
+                if (!trbs.is_empty()) {
+                  // Capture the enqueue pointer, PCS, and dequeue generation under
+                  // transaction_lock() before CompleteCanceledTrbs() without
+                  // expanding the ring so re-entrant queues cannot move
+                  // SetTRDequeuePointer past them (endpoint doorbell fencing is
+                  // tracked separately).
+                  zx::result<CRCR> enqueue =
+                      transfer_ring.PeekEnqueueCommandRingControlRegister(CapLength());
+                  if (enqueue.is_error()) {
+                    new_dequeue = enqueue.take_error();
+                  } else {
+                    new_dequeue = zx::ok(DequeueSnapshot{
+                        .crcr = enqueue.value(),
+                        .dequeue_generation = transfer_ring.dequeue_generation(),
+                    });
+                  }
+                }
               }
-              return fpromise::ok();
-            });
-      })
+            }
+            CompleteCanceledTrbs(ep, trbs);
+            trbs.clear();
+            completion_guard = {};
+
+            if (!new_dequeue.has_value()) {
+              return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
+            }
+            if (new_dequeue->is_error()) {
+              return fpromise::make_error_promise<zx_status_t>(new_dequeue->error_value());
+            }
+
+            // Advance the hardware dequeue pointer and DCS past the drained TDs to
+            // the enqueue snapshot captured above.
+            TRBPromise dequeue_promise;
+            {
+              fbl::AutoLock _(&state->transaction_lock());
+              if (IsHaltedOrStopping() || !IsDeviceStateInstalled(device_id, state.get()) ||
+                  state->IsDisconnecting() || !state->GetSlot() || !ep->transfer_ring().active() ||
+                  ep->transfer_ring().token() != *initial_ring_token) {
+                return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+              }
+              SetTRDequeuePointer cmd;
+              cmd.set_ENDPOINT(XhciEndpointIndex(ep_address) + 1);
+              cmd.set_SLOT(state->GetSlot());
+              cmd.SetPtr(new_dequeue->value().crcr);
+              auto context = command_ring_.AllocateContext();
+              if (!context) {
+                return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NO_MEMORY);
+              }
+              dequeue_promise = SubmitCommand(cmd, std::move(context));
+            }
+            return dequeue_promise.then(
+                [this, device_id, state, ep_address, expected_ring_token = *initial_ring_token,
+                 target_phys = new_dequeue->value().crcr.PTR(),
+                 expected_dequeue_generation = new_dequeue->value().dequeue_generation](
+                    fpromise::result<TRB*, zx_status_t>& result)
+                    -> fpromise::result<void, zx_status_t> {
+                  if (result.is_error()) {
+                    return fpromise::error(result.error());
+                  }
+                  auto completion_event = static_cast<CommandCompletionEvent*>(result.value());
+                  auto completion_code = completion_event->CompletionCode();
+                  bool command_success = completion_code == CommandCompletionEvent::Success;
+                  zx_status_t status = command_success ? ZX_OK : ZX_ERR_IO;
+                  if (status != ZX_OK) {
+                    return fpromise::error(status);
+                  }
+                  {
+                    fbl::AutoLock _(&state->transaction_lock());
+                    Endpoint* ep = GetEndpointForAddressLocked(*state, ep_address);
+                    if (!IsHaltedOrStopping() && IsDeviceStateInstalled(device_id, state.get()) &&
+                        !state->IsDisconnecting() && state->GetSlot() && ep &&
+                        ep->transfer_ring().active() &&
+                        ep->transfer_ring().token() == expected_ring_token) {
+                      ep->transfer_ring().AdvanceDequeueIfUnchanged(expected_dequeue_generation,
+                                                                    target_phys);
+                    }
+                  }
+                  return fpromise::ok();
+                });
+          })
       .box();
 }
 

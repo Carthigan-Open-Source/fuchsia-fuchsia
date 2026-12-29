@@ -343,7 +343,7 @@ void TransferRing::DeinitLocked(
     fbl::DoublyLinkedList<std::unique_ptr<dma_buffer::ContiguousBuffer>>* out) {
   trbs_ = nullptr;
   trb_start_phys_ = 0;
-  dequeue_trb_ = nullptr;
+  SetDequeueTrbLocked(nullptr);
   capacity_ = 0;
   pcs_ = true;
   stalled_ = false;
@@ -400,6 +400,22 @@ zx::result<CRCR> TransferRing::PeekEnqueueCommandRingControlRegister(uint8_t cap
   CRCR cr = CRCR::Get(cap_length).FromValue(enqueue_phys);
   cr.set_RCS(pcs_);
   return zx::ok(cr);
+}
+
+void TransferRing::AdvanceDequeueIfUnchanged(uint64_t expected_generation,
+                                             zx_paddr_t dequeue_phys) {
+  fbl::AutoLock l(&mutex_);
+  if (!trbs_ || dequeue_generation_ != expected_generation || !dequeue_phys ||
+      (dequeue_phys & 0xf) != 0) {
+    return;
+  }
+  TRB* const target = PhysToVirtLocked(dequeue_phys);
+  // Segments are page-aligned, so 16-byte physical alignment also guarantees
+  // TRB virtual alignment.
+  if (!target || Control::FromTRB(target).Type() == Control::Link || dequeue_trb_ == target) {
+    return;
+  }
+  SetDequeueTrbLocked(target);
 }
 
 zx_paddr_t TransferRing::VirtToPhys(TRB* trb) {
@@ -468,7 +484,7 @@ zx_status_t TransferRing::CompleteTRB(TRB* trb, std::unique_ptr<TRBContext>* con
                static_cast<const void*>((*context)->trb), static_cast<const void*>(trb));
     return ZX_ERR_IO;
   }
-  dequeue_trb_ = trb;
+  SetDequeueTrbLocked(trb);
 
   if (trb != (*context)->trb) {
     fdf::warn(
@@ -489,7 +505,7 @@ zx_status_t TransferRing::CompleteCommandTRB(TRB* trb, std::unique_ptr<TRBContex
   }
   if (trb != nullptr && trb == pending_trbs_.front().trb) {
     *context = pending_trbs_.pop_front();
-    dequeue_trb_ = trb;
+    SetDequeueTrbLocked(trb);
     return ZX_OK;
   }
   if (trb != nullptr) {
@@ -509,7 +525,7 @@ fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs
 
 fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBsUntil(TRB* end) {
   fbl::AutoLock l(&mutex_);
-  dequeue_trb_ = end;
+  SetDequeueTrbLocked(end);
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> retval;
   while (!pending_trbs_.is_empty()) {
     if (pending_trbs_.front().trb == end) {
@@ -653,7 +669,7 @@ zx_status_t TransferRing::AllocBuffer(dma_buffer::ContiguousBuffer** out) {
     trbs_ = trbs;
     capacity_ = count;
     trb_start_phys_ = phys;
-    dequeue_trb_ = trbs_;
+    SetDequeueTrbLocked(trbs_);
   }
   control.set_EntTC(1);
   trbs[count - 1].ptr = trb_start_phys_;

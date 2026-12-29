@@ -807,6 +807,16 @@ class XhciHarness : public ::testing::Test {
     return fallback;
   }
 
+  FakeTRB* FindTRBByPhys(zx_paddr_t phys) __TA_EXCLUDES(trbs_lock_) {
+    fbl::AutoLock _(&trbs_lock_);
+    for (const auto& entry : trbs_) {
+      if (entry->phys() == phys) {
+        return entry.get();
+      }
+    }
+    return nullptr;
+  }
+
   size_t GetMaxDeviceCount() { return driver_test().driver()->UsbHciGetMaxDeviceCount(); }
 
   static void QueueRequestOn(TestRequest request, UsbXhci* xhci) {
@@ -2178,16 +2188,35 @@ zx::result<CRCR> TransferRing::PeekEnqueueCommandRingControlRegister(uint8_t cap
   return zx::ok(cr);
 }
 
+void TransferRing::AdvanceDequeueIfUnchanged(uint64_t expected_generation,
+                                             zx_paddr_t dequeue_phys) {
+  fbl::AutoLock l(&mutex_);
+  if (!trbs_ || !hci_ || dequeue_generation_ != expected_generation || !dequeue_phys ||
+      (dequeue_phys & 0xf) != 0) {
+    return;
+  }
+  FakeTRB* const fake_trb = hci_->GetTestHarness<XhciHarness>()->FindTRBByPhys(dequeue_phys);
+  if (!fake_trb) {
+    return;
+  }
+  TRB* const target =
+      fake_trb->contig.empty() ? static_cast<TRB*>(fake_trb) : fake_trb->contig.data();
+  if (Control::FromTRB(target).Type() == Control::Link || dequeue_trb_ == target) {
+    return;
+  }
+  SetDequeueTrbLocked(target);
+}
+
 zx_status_t TransferRing::CompleteTRB(TRB* trb, std::unique_ptr<TRBContext>* context) {
   fbl::AutoLock _(&mutex_);
   if (pending_trbs_.is_empty()) {
     return ZX_ERR_CANCELED;
   }
-  dequeue_trb_ = trb;
   *context = pending_trbs_.pop_front();
   if (trb != (*context)->trb) {
     return ZX_ERR_IO;
   }
+  SetDequeueTrbLocked(trb);
   return ZX_OK;
 }
 
@@ -2220,6 +2249,7 @@ zx_status_t TransferRing::Init(size_t page_size, const zx::bti& bti, EventRing* 
   stalled_ = false;
   hci_ = hci;
   trbs_ = hci_->GetTestHarness<XhciHarness>()->CreateTRB();
+  SetDequeueTrbLocked(trbs_);
   static_assert(sizeof(uint64_t) == sizeof(this));
   trbs_->ptr = reinterpret_cast<uint64_t>(this);
   trbs_->status = pcs_;
@@ -2276,7 +2306,7 @@ zx_status_t TransferRing::Deinit() {
   }
   trbs_ = nullptr;
   trb_start_phys_ = 0;
-  dequeue_trb_ = nullptr;
+  SetDequeueTrbLocked(nullptr);
   pcs_ = true;
   return ZX_OK;
 }
@@ -3818,6 +3848,381 @@ TEST_F(XhciMmioHarness, CancelAllAsyncSkipsSetTRDequeuePointerWhenEmpty) {
   EXPECT_TRUE(xhci->GetCommandRing()->TakePendingTRBs().is_empty());
   EXPECT_TRUE(outcome->done);
   EXPECT_OK(outcome->status);
+}
+
+class XhciCancelAllDequeueTest : public XhciMmioHarness {
+ protected:
+  static constexpr uint8_t kEpAddr = 0x01;
+
+  struct RingDeqState {
+    TRB* deq;
+    TRB* enq;
+    uint64_t gen;
+    bool at_enq;
+  };
+
+  struct PendingCancel {
+    std::shared_ptr<AsyncOutcome> outcome;
+    std::unique_ptr<TRBContext> deq_cmd;
+  };
+
+  static RingDeqState ReadRingDeq(const fbl::RefPtr<DeviceState>& state) {
+    fbl::AutoLock _(&state->transaction_lock());
+    auto& ring = state->GetEndpoint(0).transfer_ring();
+    return {ring.dequeue_trb_for_testing(), ring.SaveState().trbs, ring.dequeue_generation(),
+            ring.IsDequeueAtEnqueueForTesting()};
+  }
+
+  static size_t DrainPending(const fbl::RefPtr<DeviceState>& state) {
+    Endpoint* ep = nullptr;
+    fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> leftovers;
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      ep = &state->GetEndpoint(0);
+      leftovers = ep->transfer_ring().TakePendingTRBs();
+    }
+    const size_t count = leftovers.size_slow();
+    while (auto ctx = leftovers.pop_front()) {
+      if (ctx->request.has_value()) {
+        ep->RequestComplete(ZX_ERR_CANCELED, 0, std::move(*ctx->request));
+      }
+    }
+    return count;
+  }
+
+  PendingCancel StartCancelToDequeue(UsbXhci* xhci, CommandDoorbellControl* doorbell,
+                                     uint32_t dev_id) {
+    auto req = QueueTrackedRequest(dev_id, kEpAddr, xhci);
+    EXPECT_FALSE(req->done.signaled());
+    doorbell->command_queued.Reset();
+    auto outcome = ScheduleAsync(xhci->UsbHciCancelAllAsync(dev_id, kEpAddr));
+    EXPECT_TRUE(doorbell->command_queued.signaled());
+    auto pending = xhci->GetCommandRing()->TakePendingTRBs();
+    const size_t stop_count = pending.size_slow();
+    EXPECT_EQ(stop_count, 1u);
+    if (stop_count != 1u) {
+      return {outcome, nullptr};
+    }
+    auto stop = pending.pop_front();
+    EXPECT_EQ(Control::FromTRB(stop->trb).Type(), Control::StopEndpointCommand);
+    doorbell->command_queued.Reset();
+    stop->completer->complete_ok(&doorbell->success_event);
+    xhci->RunUntilIdle();
+    EXPECT_TRUE(req->done.signaled());
+    EXPECT_EQ(req->status.load(std::memory_order_acquire), ZX_ERR_CANCELED);
+    EXPECT_TRUE(doorbell->command_queued.signaled());
+    pending = xhci->GetCommandRing()->TakePendingTRBs();
+    const size_t deq_count = pending.size_slow();
+    EXPECT_EQ(deq_count, 1u);
+    if (deq_count != 1u) {
+      return {outcome, nullptr};
+    }
+    auto deq_cmd = pending.pop_front();
+    EXPECT_EQ(Control::FromTRB(deq_cmd->trb).Type(), Control::SetTrDequeuePointerCommand);
+    return {outcome, std::move(deq_cmd)};
+  }
+
+  void RunGuardCase(const char* label, uint8_t port,
+                    ScopedControl<CommandDoorbellControl>& doorbell,
+                    fit::function<void(uint32_t, const fbl::RefPtr<DeviceState>&)> mutate,
+                    bool reset_hci_on_exit = false) {
+    SCOPED_TRACE(label);
+    UsbXhci* xhci = driver_test().driver();
+    auto restore_enabled = fit::defer([this] { SetControllerEnabled(true); });
+    ConnectDevice(port, USB_SPEED_HIGH);
+    const uint32_t dev_id = port - 1;
+    EnableEndpoint(dev_id, kEpAddr, false);
+    xhci->RunUntilIdle();
+    auto state = xhci->GetDeviceState(dev_id);
+    ASSERT_TRUE(state);
+    auto defer_reset = fit::defer([reset_hci_on_exit, state] {
+      if (reset_hci_on_exit) {
+        state->ResetHci();
+      }
+    });
+    auto release_hold = HoldCommands(doorbell);
+    PendingCancel cancel = StartCancelToDequeue(xhci, doorbell.get(), dev_id);
+    ASSERT_NE(cancel.deq_cmd, nullptr);
+    ASSERT_NO_FATAL_FAILURE(mutate(dev_id, state));
+    const RingDeqState before = ReadRingDeq(state);
+
+    cancel.deq_cmd->completer->complete_ok(&doorbell->success_event);
+    xhci->RunUntilIdle();
+    EXPECT_TRUE(cancel.outcome->done);
+    EXPECT_OK(cancel.outcome->status);
+    const RingDeqState after = ReadRingDeq(state);
+    EXPECT_EQ(after.deq, before.deq);
+    EXPECT_EQ(after.gen, before.gen);
+  }
+};
+
+TEST_F(XhciCancelAllDequeueTest, AdvancesDequeueOnSuccessToCapturedEnqueue) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+  ConnectDevice(1, USB_SPEED_HIGH);
+  constexpr uint32_t kDevId = 0;
+  EnableEndpoint(kDevId, kEpAddr, false);
+  xhci->RunUntilIdle();
+  auto state = xhci->GetDeviceState(kDevId);
+  ASSERT_TRUE(state);
+
+  auto release_hold = HoldCommands(doorbell);
+  const RingDeqState initial = ReadRingDeq(state);
+  EXPECT_TRUE(initial.at_enq);
+
+  PendingCancel cancel = StartCancelToDequeue(xhci, doorbell.get(), kDevId);
+  ASSERT_NE(cancel.deq_cmd, nullptr);
+  const RingDeqState mid = ReadRingDeq(state);
+  EXPECT_EQ(mid.deq, initial.deq);
+  EXPECT_NE(mid.enq, initial.deq);
+  EXPECT_EQ(mid.gen, initial.gen);
+  EXPECT_FALSE(mid.at_enq);
+
+  // Queue a subsequent request while SetTRDequeuePointer is in flight; success
+  // must advance dequeue_trb_ to the captured snapshot, not past the new TRB.
+  auto later_req = QueueTrackedRequest(kDevId, kEpAddr, xhci);
+  auto drain_later = fit::defer([&] { DrainPending(state); });
+  EXPECT_NE(ReadRingDeq(state).enq, mid.enq);
+
+  cancel.deq_cmd->completer->complete_ok(&doorbell->success_event);
+  xhci->RunUntilIdle();
+  EXPECT_TRUE(cancel.outcome->done);
+  EXPECT_OK(cancel.outcome->status);
+  const RingDeqState after = ReadRingDeq(state);
+  EXPECT_EQ(after.deq, mid.enq);
+  EXPECT_EQ(after.gen, initial.gen + 1);
+  EXPECT_FALSE(after.at_enq);
+
+  drain_later.cancel();
+  EXPECT_EQ(DrainPending(state), 1u);
+  EXPECT_TRUE(later_req->done.signaled());
+  EXPECT_STATUS(later_req->status.load(std::memory_order_acquire), ZX_ERR_CANCELED);
+}
+
+TEST_F(XhciCancelAllDequeueTest, DoesNotAdvanceDequeueOnSetDequeueFailure) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+  ConnectDevice(1, USB_SPEED_HIGH);
+  constexpr uint32_t kDevId = 0;
+  EnableEndpoint(kDevId, kEpAddr, false);
+  xhci->RunUntilIdle();
+  auto state = xhci->GetDeviceState(kDevId);
+  ASSERT_TRUE(state);
+
+  auto release_hold = HoldCommands(doorbell);
+  {
+    const RingDeqState initial = ReadRingDeq(state);
+    PendingCancel cancel = StartCancelToDequeue(xhci, doorbell.get(), kDevId);
+    ASSERT_NE(cancel.deq_cmd, nullptr);
+    CommandCompletionEvent err_event{};
+    err_event.set_CompletionCode(CommandCompletionEvent::ContextStateError);
+    cancel.deq_cmd->completer->complete_ok(&err_event);
+    xhci->RunUntilIdle();
+    EXPECT_TRUE(cancel.outcome->done);
+    EXPECT_STATUS(cancel.outcome->status, ZX_ERR_IO);
+    const RingDeqState after = ReadRingDeq(state);
+    EXPECT_EQ(after.deq, initial.deq);
+    EXPECT_EQ(after.gen, initial.gen);
+    EXPECT_FALSE(after.at_enq);
+  }
+  {
+    const RingDeqState initial = ReadRingDeq(state);
+    PendingCancel cancel = StartCancelToDequeue(xhci, doorbell.get(), kDevId);
+    ASSERT_NE(cancel.deq_cmd, nullptr);
+    cancel.deq_cmd->completer->complete_error(ZX_ERR_CANCELED);
+    xhci->RunUntilIdle();
+    EXPECT_TRUE(cancel.outcome->done);
+    EXPECT_STATUS(cancel.outcome->status, ZX_ERR_CANCELED);
+    const RingDeqState after = ReadRingDeq(state);
+    EXPECT_EQ(after.deq, initial.deq);
+    EXPECT_EQ(after.gen, initial.gen);
+  }
+}
+
+TEST_F(XhciCancelAllDequeueTest, DoesNotRewindWhenGenerationChangesDuringCallback) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+  ConnectDevice(1, USB_SPEED_HIGH);
+  constexpr uint32_t kDevId = 0;
+  EnableEndpoint(kDevId, kEpAddr, false);
+  xhci->RunUntilIdle();
+  auto state = xhci->GetDeviceState(kDevId);
+  ASSERT_TRUE(state);
+
+  struct ReentrantState {
+    UsbXhci* xhci = nullptr;
+    fbl::RefPtr<DeviceState> state;
+    std::optional<TestRequest> newer_req;
+    std::atomic<zx_status_t> complete_status{ZX_ERR_INTERNAL};
+    std::atomic<TRB*> completed_trb{nullptr};
+    libsync::Completion done;
+    libsync::Completion newer_done;
+    std::atomic<zx_status_t> status{ZX_OK};
+    std::atomic<zx_status_t> newer_status{ZX_OK};
+  };
+  auto reentrant = std::make_shared<ReentrantState>();
+  reentrant->xhci = xhci;
+  reentrant->state = state;
+  auto clear_newer = fit::defer([reentrant] { reentrant->newer_req.reset(); });
+  ASSERT_OK(AllocateRequest(
+      &reentrant->newer_req, kDevId, zx_system_get_page_size(), kEpAddr,
+      [reentrant](TestRequest r) {
+        reentrant->newer_status.store(r.request()->response.status, std::memory_order_release);
+        reentrant->newer_done.Signal();
+      },
+      xhci));
+  std::optional<TestRequest> req;
+  ASSERT_OK(AllocateRequest(
+      &req, kDevId, zx_system_get_page_size(), kEpAddr,
+      [reentrant](TestRequest r) {
+        if (reentrant->newer_req.has_value() && r.request()->response.status == ZX_ERR_CANCELED) {
+          QueueRequestOn(std::move(*reentrant->newer_req), reentrant->xhci);
+          reentrant->newer_req.reset();
+          Endpoint* ep = nullptr;
+          std::unique_ptr<TRBContext> completed_ctx;
+          TRB* trb = nullptr;
+          zx_status_t st = ZX_ERR_INTERNAL;
+          {
+            fbl::AutoLock _(&reentrant->state->transaction_lock());
+            ep = &reentrant->state->GetEndpoint(0);
+            trb = ep->transfer_ring().SaveState().trbs;
+            st = ep->transfer_ring().CompleteTRB(trb, &completed_ctx);
+          }
+          if (completed_ctx && completed_ctx->request.has_value()) {
+            ep->RequestComplete(st == ZX_OK ? ZX_OK : ZX_ERR_CANCELED, 0,
+                                std::move(*completed_ctx->request));
+          }
+          reentrant->completed_trb.store(trb, std::memory_order_release);
+          reentrant->complete_status.store(st, std::memory_order_release);
+        }
+        reentrant->status.store(r.request()->response.status, std::memory_order_release);
+        reentrant->done.Signal();
+      },
+      xhci));
+  RequestQueue(std::move(*req), xhci);
+
+  const uint64_t initial_gen = ReadRingDeq(state).gen;
+  auto release_hold = HoldCommands(doorbell);
+  auto outcome = ScheduleAsync(xhci->UsbHciCancelAllAsync(kDevId, kEpAddr));
+  ASSERT_TRUE(doorbell->command_queued.signaled());
+  auto pending = xhci->GetCommandRing()->TakePendingTRBs();
+  ASSERT_EQ(pending.size_slow(), 1u);
+  auto stop = pending.pop_front();
+  ASSERT_EQ(Control::FromTRB(stop->trb).Type(), Control::StopEndpointCommand);
+
+  doorbell->command_queued.Reset();
+  stop->completer->complete_ok(&doorbell->success_event);
+  xhci->RunUntilIdle();
+  EXPECT_TRUE(reentrant->done.signaled());
+  EXPECT_STATUS(reentrant->status.load(std::memory_order_acquire), ZX_ERR_CANCELED);
+  EXPECT_OK(reentrant->complete_status.load(std::memory_order_acquire));
+  EXPECT_TRUE(reentrant->newer_done.signaled());
+  EXPECT_OK(reentrant->newer_status.load(std::memory_order_acquire));
+  // SetTRDequeuePointer is still submitted (an unordered generation bump may
+  // be from an older cancel), but Success must not rewind dequeue_trb_ back to
+  // the pre-callback snapshot.
+  ASSERT_TRUE(doorbell->command_queued.signaled());
+  pending = xhci->GetCommandRing()->TakePendingTRBs();
+  ASSERT_EQ(pending.size_slow(), 1u);
+  auto deq_cmd = pending.pop_front();
+  ASSERT_EQ(Control::FromTRB(deq_cmd->trb).Type(), Control::SetTrDequeuePointerCommand);
+  deq_cmd->completer->complete_ok(&doorbell->success_event);
+  xhci->RunUntilIdle();
+  EXPECT_TRUE(outcome->done);
+  EXPECT_OK(outcome->status);
+  const RingDeqState after = ReadRingDeq(state);
+  EXPECT_EQ(after.deq, reentrant->completed_trb.load(std::memory_order_acquire));
+  EXPECT_EQ(after.gen, initial_gen + 1);
+}
+
+TEST_F(XhciCancelAllDequeueTest, DoesNotRewindDequeueAfterInFlightCompletion) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+  ConnectDevice(1, USB_SPEED_HIGH);
+  constexpr uint32_t kDevId = 0;
+  EnableEndpoint(kDevId, kEpAddr, false);
+  xhci->RunUntilIdle();
+  auto state = xhci->GetDeviceState(kDevId);
+  ASSERT_TRUE(state);
+
+  auto release_hold = HoldCommands(doorbell);
+  PendingCancel cancel = StartCancelToDequeue(xhci, doorbell.get(), kDevId);
+  ASSERT_NE(cancel.deq_cmd, nullptr);
+  const RingDeqState pre_complete = ReadRingDeq(state);
+
+  auto newer_req = QueueTrackedRequest(kDevId, kEpAddr, xhci);
+  auto drain_newer = fit::defer([&] { DrainPending(state); });
+  std::unique_ptr<TRBContext> completed_ctx;
+  Endpoint* ep = nullptr;
+  TRB* newer_trb = nullptr;
+  zx_status_t complete_status = ZX_ERR_INTERNAL;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ep = &state->GetEndpoint(0);
+    newer_trb = ep->transfer_ring().SaveState().trbs;
+    complete_status = ep->transfer_ring().CompleteTRB(newer_trb, &completed_ctx);
+  }
+  if (completed_ctx && completed_ctx->request.has_value()) {
+    ep->RequestComplete(complete_status == ZX_OK ? ZX_OK : ZX_ERR_CANCELED, 0,
+                        std::move(*completed_ctx->request));
+  }
+  ASSERT_OK(complete_status);
+  drain_newer.cancel();
+  EXPECT_TRUE(newer_req->done.signaled());
+  EXPECT_OK(newer_req->status.load(std::memory_order_acquire));
+
+  const RingDeqState post_complete = ReadRingDeq(state);
+  EXPECT_EQ(post_complete.deq, newer_trb);
+  EXPECT_EQ(post_complete.gen, pre_complete.gen + 1);
+
+  cancel.deq_cmd->completer->complete_ok(&doorbell->success_event);
+  xhci->RunUntilIdle();
+  EXPECT_TRUE(cancel.outcome->done);
+  EXPECT_OK(cancel.outcome->status);
+  const RingDeqState final_state = ReadRingDeq(state);
+  EXPECT_EQ(final_state.deq, newer_trb);
+  EXPECT_NE(final_state.deq, pre_complete.enq);
+  EXPECT_EQ(final_state.gen, post_complete.gen);
+  EXPECT_TRUE(final_state.at_enq);
+}
+
+TEST_F(XhciCancelAllDequeueTest, SkipsDequeueAdvanceOnTeardownGuards) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  ASSERT_NO_FATAL_FAILURE(RunGuardCase(
+      "halted", 1, doorbell, [this](uint32_t, const auto&) { SetControllerEnabled(false); }));
+  ASSERT_NO_FATAL_FAILURE(RunGuardCase(
+      "uninstalled", 2, doorbell,
+      [xhci](uint32_t dev_id, const auto& state) {
+        xhci->ClearDeviceStateIfMatches(dev_id, state.get());
+      },
+      /*reset_hci_on_exit=*/true));
+  ASSERT_NO_FATAL_FAILURE(
+      RunGuardCase("disconnecting", 3, doorbell, [](uint32_t, const auto& state) {
+        fbl::AutoLock _(&state->transaction_lock());
+        state->Disconnect();
+      }));
+  ASSERT_NO_FATAL_FAILURE(RunGuardCase("slot_zero", 4, doorbell, [](uint32_t, const auto& state) {
+    fbl::AutoLock _(&state->transaction_lock());
+    state->SetDeviceInformation(0, 0, std::nullopt);
+  }));
+}
+
+TEST_F(XhciCancelAllDequeueTest, SkipsDequeueAdvanceOnRingLifecycleChange) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  ASSERT_NO_FATAL_FAILURE(RunGuardCase("reinit", 1, doorbell, [xhci](uint32_t, const auto& state) {
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_OK(state->GetEndpoint(0).transfer_ring().DeinitIfActive());
+    ASSERT_OK(state->InitEndpoint(kEpAddr, &xhci->interrupter(state->GetInterrupterTarget()).ring(),
+                                  nullptr));
+  }));
+  ASSERT_NO_FATAL_FAILURE(RunGuardCase("deinit", 2, doorbell, [](uint32_t, const auto& state) {
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_OK(state->GetEndpoint(0).transfer_ring().DeinitIfActive());
+  }));
 }
 
 TEST_F(XhciMmioHarness, CancelAllAsyncReturnsErrorAfterCompletingOnPeekFailure) {

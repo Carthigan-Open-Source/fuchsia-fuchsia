@@ -43,6 +43,21 @@ class TransferRing {
   TransferRing() : trb_context_allocator_(-1, true) {}
   bool IsIsochronous() { return isochronous_; }
   void SetIsochronous() { isochronous_ = true; }
+  // Monotonic counter incremented on every dequeue_trb_ update. Callers
+  // pairing this with PeekEnqueueCommandRingControlRegister() or
+  // AdvanceDequeueIfUnchanged() must hold DeviceState::transaction_lock().
+  uint64_t dequeue_generation() {
+    fbl::AutoLock l(&mutex_);
+    return dequeue_generation_;
+  }
+  bool IsDequeueAtEnqueueForTesting() {
+    fbl::AutoLock l(&mutex_);
+    return trbs_ != nullptr && dequeue_trb_ == trbs_;
+  }
+  TRB* dequeue_trb_for_testing() {
+    fbl::AutoLock l(&mutex_);
+    return dequeue_trb_;
+  }
   zx_status_t AddTRB(const TRB& trb, std::unique_ptr<TRBContext> context);
 
   // Assign a TRBContext to trb, and record that first_trb is the first TRB in the TD. trb should be
@@ -126,6 +141,12 @@ class TransferRing {
   // the ring. Returns ZX_ERR_BAD_STATE when the ring is inactive, unmapped,
   // misaligned, or parked on a Link TRB.
   zx::result<CRCR> PeekEnqueueCommandRingControlRegister(uint8_t cap_length);
+  // Advances dequeue_trb_ to dequeue_phys when the ring is active,
+  // dequeue_generation_ still equals expected_generation, and dequeue_phys
+  // is non-zero and maps to a 16-byte-aligned non-Link TRB different from
+  // dequeue_trb_. Caller must pass a snapshot captured and applied under
+  // DeviceState::transaction_lock() after draining pending TRBs.
+  void AdvanceDequeueIfUnchanged(uint64_t expected_generation, zx_paddr_t dequeue_phys);
   zx_paddr_t VirtToPhys(TRB* trb);
   zx_paddr_t VirtToPhysLocked(TRB* trb) __TA_REQUIRES(mutex_);
   TRB* PhysToVirt(zx_paddr_t paddr);
@@ -191,6 +212,10 @@ class TransferRing {
   TRB* AdvancePointerHelper(TRB* trb) __TA_REQUIRES(mutex_);
   // Checks if TRB is in range, start and end inclusive.
   bool IsTRBInRange(TRB* trb, TRB* start, TRB* end) __TA_REQUIRES(mutex_);
+  void SetDequeueTrbLocked(TRB* trb) __TA_REQUIRES(mutex_) {
+    dequeue_trb_ = trb;
+    ++dequeue_generation_;
+  }
   fbl::Mutex mutex_;
   uint64_t token_ __TA_GUARDED(mutex_) = 0;
   AllocatorType trb_context_allocator_ __TA_GUARDED(mutex_);
@@ -208,6 +233,7 @@ class TransferRing {
   // Producer cycle bit (section 4.9.2)
   bool pcs_ __TA_GUARDED(mutex_) = true;
   TRB* dequeue_trb_ __TA_GUARDED(mutex_) = nullptr;
+  uint64_t dequeue_generation_ __TA_GUARDED(mutex_) = 0;
   // Capacity (number of TRBs, including link TRBs in ring)
   size_t capacity_ __TA_GUARDED(mutex_) = 0;
   size_t page_size_ __TA_GUARDED(mutex_);

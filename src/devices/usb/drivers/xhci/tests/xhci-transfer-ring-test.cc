@@ -740,6 +740,131 @@ TEST_F(TransferRingHarness, PeekEnqueueCommandRingControlRegisterRejectsInvalidS
   EXPECT_STATUS(ring->PeekEnqueueCommandRingControlRegister(0).status_value(), ZX_ERR_BAD_STATE);
 }
 
+TEST_F(TransferRingHarness, AdvanceDequeueIfUnchangedAllowsWrapWithoutExpanding) {
+  TransferRing* ring = this->ring();
+  const size_t trb_per_segment = zx_system_get_page_size() / sizeof(TRB);
+  const size_t trb_per_segment_no_alloc = trb_per_segment - 3;
+
+  auto initial = ring->PeekEnqueueCommandRingControlRegister(0);
+  ASSERT_OK(initial.status_value());
+  EXPECT_TRUE(ring->IsDequeueAtEnqueueForTesting());
+  TRB* const segment_start = ring->PhysToVirt(initial->PTR());
+  ASSERT_NE(segment_start, nullptr);
+
+  // Fill to the expansion threshold without completing TRBs, then drain
+  // pending contexts as CancelAll does (leaving dequeue_trb_ behind).
+  for (size_t i = 0; i < trb_per_segment_no_alloc; ++i) {
+    auto ctx = ring->AllocateContext();
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_OK(ring->AddTRB(TRB(), std::move(ctx)));
+  }
+  EXPECT_EQ(ring->TakePendingTRBs().size_slow(), trb_per_segment_no_alloc);
+  EXPECT_FALSE(ring->IsDequeueAtEnqueueForTesting());
+
+  const uint64_t gen_before = ring->dequeue_generation();
+  auto enqueue = ring->PeekEnqueueCommandRingControlRegister(0);
+  ASSERT_OK(enqueue.status_value());
+  ring->AdvanceDequeueIfUnchanged(gen_before, enqueue->PTR());
+  EXPECT_TRUE(ring->IsDequeueAtEnqueueForTesting());
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), segment_start + trb_per_segment_no_alloc);
+  EXPECT_EQ(ring->dequeue_generation(), gen_before + 1);
+
+  // Adding two more TRBs wraps across the Link TRB onto segment_start with
+  // toggled RCS instead of allocating a second segment.
+  for (size_t i = 0; i < 2; ++i) {
+    auto ctx = ring->AllocateContext();
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_OK(ring->AddTRB(TRB(), std::move(ctx)));
+  }
+  auto wrapped = ring->PeekEnqueueCommandRingControlRegister(0);
+  ASSERT_OK(wrapped.status_value());
+  EXPECT_EQ(ring->PhysToVirt(wrapped->PTR()), segment_start);
+  EXPECT_FALSE(wrapped->RCS());
+  EXPECT_EQ(ring->TakePendingTRBs().size_slow(), 2u);
+}
+
+TEST_F(TransferRingHarness, AdvanceDequeueIfUnchangedIgnoresStaleAndInvalidTargets) {
+  TransferRing uninit_ring;
+  const uint64_t uninit_gen = uninit_ring.dequeue_generation();
+  EXPECT_FALSE(uninit_ring.IsDequeueAtEnqueueForTesting());
+  uninit_ring.AdvanceDequeueIfUnchanged(uninit_gen, 0x1000);
+  EXPECT_EQ(uninit_ring.dequeue_trb_for_testing(), nullptr);
+  EXPECT_EQ(uninit_ring.dequeue_generation(), uninit_gen);
+
+  TransferRing* ring = this->ring();
+  const size_t link_index = (zx_system_get_page_size() / sizeof(TRB)) - 1;
+  auto initial = ring->PeekEnqueueCommandRingControlRegister(0);
+  ASSERT_OK(initial.status_value());
+  TRB* const segment_start = ring->PhysToVirt(initial->PTR());
+  ASSERT_NE(segment_start, nullptr);
+
+  auto ctx1 = ring->AllocateContext();
+  ASSERT_NE(ctx1, nullptr);
+  ASSERT_OK(ring->AddTRB(TRB(), std::move(ctx1)));
+  auto ctx2 = ring->AllocateContext();
+  ASSERT_NE(ctx2, nullptr);
+  ASSERT_OK(ring->AddTRB(TRB(), std::move(ctx2)));
+
+  auto enqueue = ring->PeekEnqueueCommandRingControlRegister(0);
+  ASSERT_OK(enqueue.status_value());
+  const zx_paddr_t link_phys = ring->VirtToPhys(segment_start + link_index);
+  ASSERT_NE(link_phys, 0u);
+  const uint64_t gen = ring->dequeue_generation();
+
+  // Stale generation, inactive, unmapped, misaligned, Link-TRB, and unchanged
+  // targets must all be ignored without bumping dequeue_generation_.
+  auto expect_ignored = [&](const char* label, uint64_t expected_gen, zx_paddr_t target_phys) {
+    SCOPED_TRACE(label);
+    ring->AdvanceDequeueIfUnchanged(expected_gen, target_phys);
+    EXPECT_EQ(ring->dequeue_trb_for_testing(), segment_start);
+    EXPECT_EQ(ring->dequeue_generation(), gen);
+  };
+  expect_ignored("gen_minus_1", gen - 1, enqueue->PTR());
+  expect_ignored("gen_plus_1", gen + 1, enqueue->PTR());
+  expect_ignored("zero_phys", gen, 0);
+  expect_ignored("unmapped_phys", gen, 0x1000);
+  for (zx_paddr_t offset : {zx_paddr_t{1}, zx_paddr_t{2}, zx_paddr_t{4}, zx_paddr_t{8}}) {
+    SCOPED_TRACE(offset);
+    expect_ignored("misaligned", gen, enqueue->PTR() + offset);
+  }
+  expect_ignored("link_trb", gen, link_phys);
+  expect_ignored("unchanged_target", gen, initial->PTR());
+
+  const TransferRing::State saved = ring->SaveState();
+  ring->Restore(TransferRing::State{.trbs = nullptr, .pcs = saved.pcs});
+  expect_ignored("inactive_null_trbs", gen, enqueue->PTR());
+  ring->Restore(saved);
+
+  // CompleteTRB, CompleteCommandTRB, TakePendingTRBsUntil, Deinit, and Init
+  // each bump dequeue_generation_.
+  std::unique_ptr<TRBContext> done1;
+  ASSERT_OK(ring->CompleteTRB(segment_start, &done1));
+  const uint64_t gen_after_trb = ring->dequeue_generation();
+  EXPECT_EQ(gen_after_trb, gen + 1);
+  ring->AdvanceDequeueIfUnchanged(gen, enqueue->PTR());
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), segment_start);
+
+  std::unique_ptr<TRBContext> done2;
+  ASSERT_OK(ring->CompleteCommandTRB(segment_start + 1, &done2));
+  const uint64_t gen_after_cmd = ring->dequeue_generation();
+  EXPECT_EQ(gen_after_cmd, gen_after_trb + 1);
+
+  EXPECT_TRUE(ring->TakePendingTRBsUntil(segment_start + 2).is_empty());
+  const uint64_t gen_after_until = ring->dequeue_generation();
+  EXPECT_EQ(gen_after_until, gen_after_cmd + 1);
+
+  ASSERT_OK(ring->Deinit());
+  const uint64_t gen_after_deinit = ring->dequeue_generation();
+  EXPECT_EQ(gen_after_deinit, gen_after_until + 1);
+  ring->AdvanceDequeueIfUnchanged(gen_after_deinit, enqueue->PTR());
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), nullptr);
+  EXPECT_EQ(ring->dequeue_generation(), gen_after_deinit);
+
+  ASSERT_OK(ring->Init(zx_system_get_page_size(), driver_test().driver()->bti(), &event_ring(),
+                       /*is_32bit=*/false, /*mmio=*/nullptr, driver_test().driver()));
+  EXPECT_EQ(ring->dequeue_generation(), gen_after_deinit + 1);
+}
+
 }  // namespace
 
 }  // namespace usb_xhci
