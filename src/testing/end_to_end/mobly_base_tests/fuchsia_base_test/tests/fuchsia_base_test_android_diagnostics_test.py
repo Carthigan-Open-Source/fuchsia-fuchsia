@@ -44,8 +44,9 @@ _NON_BLACK_IMAGE: ScreenshotImage = ScreenshotImage(
 
 
 class _TestWithOwnTimestampHelpers(fuchsia_base_test.FuchsiaBaseTest):
-    """Overrides the timestamp helpers like product-specific base test classes
-    do. Type-checked, so that the base signatures stay compatible with them."""
+    """Overrides the timestamp and screenshot helpers like product-specific base
+    test classes do. Type-checked, so that the base signatures stay compatible
+    with them."""
 
     def _local_time_str(self) -> str:
         return "13-00-00"
@@ -56,6 +57,14 @@ class _TestWithOwnTimestampHelpers(fuchsia_base_test.FuchsiaBaseTest):
 
     def screenshot_file_path(self, screenshot_name: str) -> pathlib.Path:
         return self.timestamped_output_file_path(screenshot_name, "png")
+
+    def take_screenshot(
+        self,
+        name: str,
+        standardize: bool = True,
+        check_black_screen: bool = True,
+    ) -> ScreenshotImage:
+        return super().take_screenshot(name, standardize)
 
 
 def _failure_record(exception: Exception) -> records.TestResultRecord:
@@ -169,6 +178,76 @@ class AndroidDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             test_cases.screenshot_file_path("home"),
             self._test_case_file(f"{_TIME}_home.png"),
+        )
+
+    def test_take_screenshot(self) -> None:
+        """Test take_screenshot() saves and returns a screenshot of the DUT,
+        standardized if the caller or the DUT asks for it."""
+        android_dev = self.android_devs[0]
+        for dut_standardizes, standardize, expected in (
+            (False, False, False),
+            (False, True, True),
+            (True, False, True),
+        ):
+            with self.subTest(
+                dut_standardizes=dut_standardizes, standardize=standardize
+            ):
+                android_dev.standardize_screenshots = dut_standardizes
+                android_dev.screenshot.take.reset_mock()
+                self.test_obj.dut = android_dev
+
+                with self.assertNoLogs(level="WARNING"):
+                    image = self.test_obj.take_screenshot("home", standardize)
+
+                self.assertIs(image, _NON_BLACK_IMAGE)
+                android_dev.screenshot.take.assert_called_once_with(
+                    standardize=expected
+                )
+                path = self._test_case_file(f"{_TIME}_home.png")
+                self.assertEqual(
+                    ScreenshotImage.load_from_path(str(path)), _NON_BLACK_IMAGE
+                )
+                path.unlink()
+
+    def test_take_screenshot_warns_if_all_black(self) -> None:
+        """Test take_screenshot() saves an all black screenshot of a device that
+        isn't an AndroidDevice, with a warning."""
+        self.fuchsia_dev.screenshot.take.return_value = _BLACK_IMAGE
+        self.test_obj.dut = self.fuchsia_dev
+
+        with self.assertLogs(level="WARNING") as logs:
+            image = self.test_obj.take_screenshot("home")
+
+        self.assertIs(image, _BLACK_IMAGE)
+        self.assertIn("home is all black", logs.output[0])
+        self.fuchsia_dev.screenshot.take.assert_called_once_with(
+            standardize=False
+        )
+        self.assertTrue(self._test_case_file(f"{_TIME}_home.png").exists())
+
+    def test_take_screenshot_propagates_errors(self) -> None:
+        """Test take_screenshot() propagates a failure to take the screenshot."""
+        self.fuchsia_dev.screenshot.take.side_effect = (
+            ffx_errors.FfxCommandError("no display")
+        )
+        self.test_obj.dut = self.fuchsia_dev
+
+        with self.assertRaises(ffx_errors.FfxCommandError):
+            self.test_obj.take_screenshot("home")
+
+    def test_fuchsia_test_cases_take_screenshot(self) -> None:
+        """Test FuchsiaTestCases delegates take_screenshot() to its parent
+        FuchsiaBaseTest."""
+        self.fuchsia_dev.screenshot.take.return_value = _NON_BLACK_IMAGE
+        self.test_obj.dut = self.fuchsia_dev
+        test_cases = fuchsia_base_test.FuchsiaTestCases()
+        test_cases._mobly_test = self.test_obj
+
+        image = test_cases.take_screenshot("home", standardize=True)
+
+        self.assertIs(image, _NON_BLACK_IMAGE)
+        self.fuchsia_dev.screenshot.take.assert_called_once_with(
+            standardize=True
         )
 
     def test_collect_android_diagnostics_uses_overridden_helpers(
