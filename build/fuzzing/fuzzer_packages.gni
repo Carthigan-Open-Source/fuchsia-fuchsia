@@ -32,6 +32,8 @@ core_common_fuzzer_base_packages = [
   "//src/graphics/display:display-fuzzers_package",
   "//src/lib/chunked-compression:chunked-compression-fuzzers_package",
   "//src/lib/cmdline/test:cmdline-fuzzers_package",
+  "//src/lib/diagnostics/inspect/ringbuffer/reader/rust:inspect-ringbuffer-reader-fuzzers_package",
+  "//src/lib/diagnostics/inspect/ringbuffer/rust:inspect-ringbuffer-fuzzers_package",
   "//src/lib/diagnostics/log/encoding/rust:diagnostics-log-encoding-fuzzers_package",
   "//src/lib/digest/test:digest-fuzzers_package",
   "//src/lib/elfldltl/test:elfldltl-fuzzers_package",
