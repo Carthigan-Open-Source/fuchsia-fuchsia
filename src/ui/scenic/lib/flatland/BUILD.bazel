@@ -99,9 +99,13 @@ fx_cc_library(
     hdrs = ["image_formats.h"],
     visibility = [
         "//src/ui/scenic/lib/flatland/renderer:__pkg__",
+        "//src/ui/scenic/lib/flatland/renderer/tests:__pkg__",
         "//src/ui/scenic/lib/utils:__pkg__",
     ],
-    deps = ["//src/lib/vulkan"],
+    deps = [
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//src/lib/vulkan",
+    ],
     alwayslink = True,
 )
 

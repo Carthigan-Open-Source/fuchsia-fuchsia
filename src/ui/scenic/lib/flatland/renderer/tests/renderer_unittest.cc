@@ -16,6 +16,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <latch>
 #include <memory_resource>
@@ -25,8 +26,12 @@
 
 #include "src/lib/fsl/handles/object_info.h"
 #include "src/ui/lib/escher/impl/command_buffer_pool.h"
+#include "src/ui/lib/escher/impl/vulkan_utils.h"
+#include "src/ui/lib/escher/renderer/sampler_cache.h"
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
 #include "src/ui/lib/escher/third_party/granite/vk/render_pass.h"
+#include "src/ui/lib/escher/util/fuchsia_utils.h"
+#include "src/ui/lib/escher/util/image_utils.h"
 #include "src/ui/lib/escher/vk/gpu_allocator.h"
 #include "src/ui/lib/escher/vk/impl/render_pass_cache.h"
 #include "src/ui/lib/escher/vk/render_pass_info.h"
@@ -35,6 +40,7 @@
 #include "src/ui/scenic/lib/allocation/id.h"
 #include "src/ui/scenic/lib/flatland/buffers/util.h"
 #include "src/ui/scenic/lib/flatland/global_resolved_layers.h"
+#include "src/ui/scenic/lib/flatland/image_formats.h"
 #include "src/ui/scenic/lib/flatland/image_import/testing/image_import_test_peer.h"
 #include "src/ui/scenic/lib/flatland/renderer/null_renderer.h"
 #include "src/ui/scenic/lib/flatland/renderer/tests/common.h"
@@ -44,6 +50,7 @@
 #include "src/ui/scenic/lib/screen_capture/screen_capture.h"
 #include "src/ui/scenic/lib/utils/check_is_on_thread.h"
 #include "src/ui/scenic/lib/utils/helpers.h"
+#include "src/ui/scenic/lib/utils/shader_warmup.h"
 #include "src/ui/scenic/tests/utils/promise.h"
 
 #include <glm/glm.hpp>
@@ -316,6 +323,9 @@ class ScopedSetBufferCollectionImageConstraintsHook {
 
   uint32_t call_count() const { return call_count_; }
   VkImageConstraintsInfoFlagsFUCHSIA last_observed_flags() const { return last_observed_flags_; }
+  const std::vector<std::pair<vk::Format, uint32_t>>& last_observed_format_constraints() const {
+    return last_observed_format_constraints_;
+  }
 
  private:
   static VkResult VKAPI_CALL
@@ -324,6 +334,13 @@ class ScopedSetBufferCollectionImageConstraintsHook {
     ScopedSetBufferCollectionImageConstraintsHook* self = active_instance_;
     ++self->call_count_;
     self->last_observed_flags_ = image_constraints_info->flags;
+    self->last_observed_format_constraints_.clear();
+    self->last_observed_format_constraints_.reserve(image_constraints_info->formatConstraintsCount);
+    for (uint32_t i = 0; i < image_constraints_info->formatConstraintsCount; ++i) {
+      const VkImageFormatConstraintsInfoFUCHSIA& fc = image_constraints_info->pFormatConstraints[i];
+      self->last_observed_format_constraints_.emplace_back(
+          static_cast<vk::Format>(fc.imageCreateInfo.format), fc.sysmemPixelFormat);
+    }
     if (self->or_in_protected_optional_) {
       VkImageConstraintsInfoFUCHSIA modified = *image_constraints_info;
       modified.flags |= VK_IMAGE_CONSTRAINTS_INFO_PROTECTED_OPTIONAL_FUCHSIA;
@@ -337,7 +354,52 @@ class ScopedSetBufferCollectionImageConstraintsHook {
   const bool or_in_protected_optional_;
   uint32_t call_count_ = 0;
   VkImageConstraintsInfoFlagsFUCHSIA last_observed_flags_ = 0;
+  std::vector<std::pair<vk::Format, uint32_t>> last_observed_format_constraints_;
   static inline ScopedSetBufferCollectionImageConstraintsHook* active_instance_ = nullptr;
+};
+
+class ScopedGetBufferCollectionPropertiesHook {
+ public:
+  // Overrides `samplerYcbcrConversionComponents` returned by
+  // `loader.vkGetBufferCollectionPropertiesFUCHSIA` for the lifetime of this guard.
+  ScopedGetBufferCollectionPropertiesHook(vk::detail::DispatchLoaderDynamic& loader,
+                                          VkComponentMapping override_components)
+      : loader_(loader),
+        original_(loader.vkGetBufferCollectionPropertiesFUCHSIA),
+        override_components_(override_components) {
+    FX_CHECK(active_instance_ == nullptr);
+    active_instance_ = this;
+    loader_.vkGetBufferCollectionPropertiesFUCHSIA = &Trampoline;
+  }
+
+  ~ScopedGetBufferCollectionPropertiesHook() {
+    loader_.vkGetBufferCollectionPropertiesFUCHSIA = original_;
+    active_instance_ = nullptr;
+  }
+
+  ScopedGetBufferCollectionPropertiesHook(const ScopedGetBufferCollectionPropertiesHook&) = delete;
+  ScopedGetBufferCollectionPropertiesHook& operator=(
+      const ScopedGetBufferCollectionPropertiesHook&) = delete;
+
+  uint32_t call_count() const { return call_count_; }
+
+ private:
+  static VkResult VKAPI_CALL Trampoline(VkDevice device, VkBufferCollectionFUCHSIA collection,
+                                        VkBufferCollectionPropertiesFUCHSIA* properties) {
+    ScopedGetBufferCollectionPropertiesHook* self = active_instance_;
+    const VkResult result = self->original_(device, collection, properties);
+    if (result == VK_SUCCESS && properties != nullptr) {
+      ++self->call_count_;
+      properties->samplerYcbcrConversionComponents = self->override_components_;
+    }
+    return result;
+  }
+
+  vk::detail::DispatchLoaderDynamic& loader_;
+  PFN_vkGetBufferCollectionPropertiesFUCHSIA original_;
+  const VkComponentMapping override_components_;
+  uint32_t call_count_ = 0;
+  static inline ScopedGetBufferCollectionPropertiesHook* active_instance_ = nullptr;
 };
 
 static constexpr float kDegreesToRadians = glm::pi<float>() / 180.f;
@@ -3527,6 +3589,87 @@ INSTANTIATE_TEST_SUITE_P(BlendModes, VulkanRendererParameterizedMultiplyColorTes
                          ::testing::Values(BlendMode::kPremultipliedAlpha(),
                                            BlendMode::kStraightAlpha()));
 
+// Probes whether the Vulkan ICD itself accepts `fuchsia.images2/PixelFormat::kYv12` in
+// `vkSetBufferCollectionImageConstraintsFUCHSIA`, independent of `VkRenderer`'s format list.
+// Tests skip only when the GPU driver lacks `YV12` support (for example, Qualcomm Adreno or
+// Lavapipe), so regressions in Scenic's `YV12` constraints fail instead of silently skipping.
+static bool DeviceSupportsSysmemYv12(
+    const escher::VulkanDeviceQueues& vk_device_queues,
+    fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator) {
+  auto [token_client, token_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  fidl::Arena arena;
+  if (!sysmem_allocator
+           ->AllocateSharedCollection(
+               fuchsia_sysmem2::wire::AllocatorAllocateSharedCollectionRequest::Builder(arena)
+                   .token_request(std::move(token_server))
+                   .Build())
+           .ok()) {
+    return false;
+  }
+  if (!fidl::WireCall(token_client)->Sync().ok()) {
+    return false;
+  }
+
+  vk::Device vk_device = vk_device_queues.vk_device();
+  const auto& vk_loader = vk_device_queues.dispatch_loader();
+  vk::BufferCollectionCreateInfoFUCHSIA bc_create_info;
+  bc_create_info.collectionToken = token_client.TakeChannel().release();
+  auto create_res = vk_device.createBufferCollectionFUCHSIA(bc_create_info, nullptr, vk_loader);
+  if (create_res.result != vk::Result::eSuccess) {
+    return false;
+  }
+  vk::BufferCollectionFUCHSIA vk_collection = create_res.value;
+  auto destroy_collection = fit::defer(
+      [&] { vk_device.destroyBufferCollectionFUCHSIA(vk_collection, nullptr, vk_loader); });
+
+  vk::ImageCreateInfo image_create_info = escher::RectangleCompositor::GetDefaultImageConstraints(
+      vk::Format::eG8B8R83Plane420Unorm, escher::RectangleCompositor::kTextureUsageFlags);
+  vk::ImageFormatConstraintsInfoFUCHSIA format_info =
+      escher::GetDefaultImageFormatConstraintsInfo(image_create_info);
+  format_info.setSysmemPixelFormat(fidl::ToUnderlying(fuchsia_images2::PixelFormat::kYv12));
+  vk::ImageConstraintsInfoFUCHSIA constraints_info;
+  constraints_info.setFormatConstraintsCount(1)
+      .setPFormatConstraints(&format_info)
+      .setBufferCollectionConstraints(
+          vk::BufferCollectionConstraintsInfoFUCHSIA().setMinBufferCount(1u));
+
+  return vk_device.setBufferCollectionImageConstraintsFUCHSIA(vk_collection, constraints_info,
+                                                              vk_loader) == vk::Result::eSuccess;
+}
+
+static void FillPlanarYuv420Vmo(const fuchsia_sysmem2::BufferCollectionInfo& collection_info,
+                                uint32_t vmo_index, uint32_t width, uint32_t height,
+                                fuchsia_images2::PixelFormat pixel_format,
+                                const std::array<uint8_t, 3>& yuv_values) {
+  FX_DCHECK(pixel_format == fuchsia_images2::PixelFormat::kI420 ||
+            pixel_format == fuchsia_images2::PixelFormat::kYv12);
+  const size_t bytes_per_row = utils::GetBytesPerRow(collection_info.settings().value(), width);
+  const size_t uv_bytes_per_row = (bytes_per_row + 1) / 2;
+  const size_t uv_height = (height + 1) / 2;
+  const size_t plane1_offset = bytes_per_row * height;
+  const size_t plane2_offset = plane1_offset + (uv_bytes_per_row * uv_height);
+  // `I420` stores Y, U, V; `YV12` stores Y, V, U.
+  const uint8_t plane1_val =
+      pixel_format == fuchsia_images2::PixelFormat::kYv12 ? yuv_values[2] : yuv_values[1];
+  const uint8_t plane2_val =
+      pixel_format == fuchsia_images2::PixelFormat::kYv12 ? yuv_values[1] : yuv_values[2];
+
+  MapHostPointer(collection_info, vmo_index, HostPointerAccessMode::kWriteOnly,
+                 [&](uint8_t* vmo_host, uint32_t num_bytes) {
+                   ASSERT_GE(num_bytes, plane2_offset + (uv_bytes_per_row * uv_height));
+                   for (size_t y = 0; y < height; ++y) {
+                     std::memset(vmo_host + (y * bytes_per_row), yuv_values[0], width);
+                   }
+                   for (size_t y = 0; y < uv_height; ++y) {
+                     std::memset(vmo_host + plane1_offset + (y * uv_bytes_per_row), plane1_val,
+                                 (width + 1) / 2);
+                     std::memset(vmo_host + plane2_offset + (y * uv_bytes_per_row), plane2_val,
+                                 (width + 1) / 2);
+                   }
+                 });
+}
+
 class VulkanRendererParameterizedYuvTest
     : public VulkanRendererTest,
       public ::testing::WithParamInterface<fuchsia_images2::PixelFormat> {};
@@ -3539,8 +3682,16 @@ VK_TEST_P(VulkanRendererParameterizedYuvTest, YuvTest) {
   SKIP_TEST_IF_ESCHER_USES_DEVICE(SoftwareGpu);
 
   async::TestLoop loop;
-  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  if (GetParam() == fuchsia_images2::PixelFormat::kYv12 &&
+      !DeviceSupportsSysmemYv12(
+          *escher::test::EscherEnvironment::GetGlobalTestEnvironment()->GetVulkanDevice(),
+          sysmem_allocator)) {
+    GTEST_SKIP() << "Vulkan ICD does not support sysmem YV12.";
+  }
+
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
 
   // Create a pair of tokens for the Image allocation.
   auto image_tokens = SysmemTokens::Create(sysmem_allocator);
@@ -3640,32 +3791,25 @@ VK_TEST_P(VulkanRendererParameterizedYuvTest, YuvTest) {
   const uint8_t kFuchsiaYuvValues[] = {110U, 192U, 192U};
   const uint8_t kFuchsiaRgbaValues[] = {228U, 68U, 246U, 255U};
   // Have the client write pixel values to the renderable Image's texture.
-  MapHostPointer(image_collection_info, image_metadata.vmo_index, HostPointerAccessMode::kWriteOnly,
-                 [&](uint8_t* vmo_host, uint32_t num_bytes) mutable {
-                   for (uint32_t i = 0; i < num_pixels; ++i) {
-                     vmo_host[i] = kFuchsiaYuvValues[0];
-                   }
-                   switch (GetParam()) {
-                     case fuchsia_images2::PixelFormat::kNv12:
-                       for (uint32_t i = num_pixels; i < num_pixels + num_pixels / 2; i += 2) {
-                         vmo_host[i] = kFuchsiaYuvValues[1];
-                         vmo_host[i + 1] = kFuchsiaYuvValues[2];
-                       }
-                       break;
-                       break;
-                     case fuchsia_images2::PixelFormat::kI420:
-                       for (uint32_t i = num_pixels; i < num_pixels + num_pixels / 4; ++i) {
-                         vmo_host[i] = kFuchsiaYuvValues[1];
-                       }
-                       for (uint32_t i = num_pixels + num_pixels / 4;
-                            i < num_pixels + num_pixels / 2; ++i) {
-                         vmo_host[i] = kFuchsiaYuvValues[2];
-                       }
-                       break;
-                     default:
-                       FX_NOTREACHED();
-                   }
-                 });
+  if (GetParam() == fuchsia_images2::PixelFormat::kI420 ||
+      GetParam() == fuchsia_images2::PixelFormat::kYv12) {
+    FillPlanarYuv420Vmo(image_collection_info, image_metadata.vmo_index, kTargetWidth,
+                        kTargetHeight, GetParam(),
+                        {kFuchsiaYuvValues[0], kFuchsiaYuvValues[1], kFuchsiaYuvValues[2]});
+  } else {
+    FX_DCHECK(GetParam() == fuchsia_images2::PixelFormat::kNv12);
+    MapHostPointer(image_collection_info, image_metadata.vmo_index,
+                   HostPointerAccessMode::kWriteOnly,
+                   [&](uint8_t* vmo_host, uint32_t num_bytes) mutable {
+                     for (uint32_t i = 0; i < num_pixels; ++i) {
+                       vmo_host[i] = kFuchsiaYuvValues[0];
+                     }
+                     for (uint32_t i = num_pixels; i < num_pixels + num_pixels / 2; i += 2) {
+                       vmo_host[i] = kFuchsiaYuvValues[1];
+                       vmo_host[i + 1] = kFuchsiaYuvValues[2];
+                     }
+                   });
+  }
 
   // Render the renderable to the render target.
   renderer->Render(render_target_metadata,
@@ -3692,7 +3836,504 @@ VK_TEST_P(VulkanRendererParameterizedYuvTest, YuvTest) {
 
 INSTANTIATE_TEST_SUITE_P(YuvPixelFormats, VulkanRendererParameterizedYuvTest,
                          ::testing::Values(fuchsia_images2::PixelFormat::kNv12,
-                                           fuchsia_images2::PixelFormat::kI420));
+                                           fuchsia_images2::PixelFormat::kI420,
+                                           fuchsia_images2::PixelFormat::kYv12));
+
+// Verifies that `I420` (Y, U, V) and `YV12` (Y, V, U) textures rendered together in the same
+// prewarmed `VkRenderer` sample their U and V chroma planes without swapping red and blue or
+// colliding in `SamplerCache`. `YuvTest` above uses `U == V` (fuchsia), which would pass even
+// if chroma planes were swapped.
+VK_TEST_F(VulkanRendererTest, YuvI420AndYv12ChromaPlaneOrdering) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+  // TODO(https://fxbug.dev/321072153)
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(SoftwareGpu);
+
+  async::TestLoop loop;
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  if (!DeviceSupportsSysmemYv12(
+          *escher::test::EscherEnvironment::GetGlobalTestEnvironment()->GetVulkanDevice(),
+          sysmem_allocator)) {
+    GTEST_SKIP() << "Vulkan ICD does not support sysmem YV12.";
+  }
+
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+
+  constexpr uint32_t kTileWidth = 16;
+  constexpr uint32_t kTileHeight = 16;
+  constexpr uint32_t kTargetWidth = 32;
+  constexpr uint32_t kTargetHeight = 32;
+  // Strictly in-range ITU-R BT.709 narrow-range YUV values (`Y` in [16, 235], `U`/`V` in [16, 240],
+  // `U != V`) whose raw BT.709 RGB outputs are all non-negative so `flat_main.frag`'s squaring of
+  // unclamped YCbCr values on hardware ICDs produces pure blue `(0, 0, 255, 255)` and pure red
+  // `(255, 0, 0, 255)`, whereas swapped chroma planes flip red and blue by >220 LSB.
+  constexpr std::array<uint8_t, 3> kBlueYuv = {33U, 240U, 118U};
+  constexpr std::array<uint8_t, 3> kRedYuv = {64U, 102U, 240U};
+
+  auto [buffer_usage, memory_constraints] = GetUsageAndMemoryConstraintsForCpuWriteOften();
+
+  struct PlanarCollection {
+    fidl::SyncClient<fuchsia_sysmem2::BufferCollection> sysmem_collection;
+    fuchsia_sysmem2::BufferCollectionInfo info;
+    ScopedClientCollection client_collection;
+    ImageMetadata blue_metadata;
+    ImageMetadata red_metadata;
+    ImportedImage* blue_image = nullptr;
+    ImportedImage* red_image = nullptr;
+  };
+
+  auto allocate_planar = [&](fuchsia_images2::PixelFormat format, PlanarCollection* out) {
+    auto tokens = SysmemTokens::Create(sysmem_allocator);
+    const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+    auto gpu_col = renderer->CreateGpuCollection(collection_id, std::move(tokens.dup_token));
+    ASSERT_TRUE(gpu_col.is_ok());
+
+    auto sysmem_collection = CreateBufferCollectionSyncPtrAndSetConstraints(
+        sysmem_allocator, std::move(tokens.local_token), /*image_count=*/2, kTileWidth, kTileHeight,
+        buffer_usage, format, std::make_optional(memory_constraints),
+        std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+    auto wait_result = sysmem_collection->WaitForAllBuffersAllocated();
+    ASSERT_TRUE(wait_result.is_ok());
+    auto info = std::move(wait_result->buffer_collection_info().value());
+    EXPECT_EQ(info.settings()->image_format_constraints()->pixel_format().value(), format);
+
+    const uint64_t per_buffer_bytes = info.settings()->buffer_settings()->raw_vmo_size().value();
+    ScopedClientCollection client_collection = ScopedClientCollection::CreateFromAllocated(
+        collection_id, std::move(gpu_col.value()), per_buffer_bytes);
+
+    FillPlanarYuv420Vmo(info, /*vmo_index=*/0, kTileWidth, kTileHeight, format, kBlueYuv);
+    FillPlanarYuv420Vmo(info, /*vmo_index=*/1, kTileWidth, kTileHeight, format, kRedYuv);
+
+    ImageMetadata blue_metadata = {.collection_id = collection_id,
+                                   .identifier = allocation::GenerateUniqueImageId(),
+                                   .vmo_index = 0,
+                                   .width = kTileWidth,
+                                   .height = kTileHeight};
+    ImageMetadata red_metadata = {.collection_id = collection_id,
+                                  .identifier = allocation::GenerateUniqueImageId(),
+                                  .vmo_index = 1,
+                                  .width = kTileWidth,
+                                  .height = kTileHeight};
+    ImportedImage* blue_image = client_collection.ImportImage(renderer.get(), blue_metadata);
+    ImportedImage* red_image = client_collection.ImportImage(renderer.get(), red_metadata);
+    *out = PlanarCollection{
+        .sysmem_collection = std::move(sysmem_collection),
+        .info = std::move(info),
+        .client_collection = std::move(client_collection),
+        .blue_metadata = blue_metadata,
+        .red_metadata = red_metadata,
+        .blue_image = blue_image,
+        .red_image = red_image,
+    };
+  };
+
+  PlanarCollection i420;
+  PlanarCollection yv12;
+  ASSERT_NO_FATAL_FAILURE(allocate_planar(fuchsia_images2::PixelFormat::kI420, &i420));
+  ASSERT_NO_FATAL_FAILURE(allocate_planar(fuchsia_images2::PixelFormat::kYv12, &yv12));
+
+  auto render_target_tokens = SysmemTokens::Create(sysmem_allocator);
+  const auto render_target_collection_id = allocation::GenerateUniqueBufferCollectionId();
+  ASSERT_TRUE(RunPromise(
+      loop, renderer->ImportBufferCollection(render_target_collection_id, sysmem_allocator,
+                                             std::move(render_target_tokens.dup_token),
+                                             BufferCollectionUsage::kRenderTarget, std::nullopt)));
+  auto render_target_collection = CreateBufferCollectionSyncPtrAndSetConstraints(
+      sysmem_allocator, std::move(render_target_tokens.local_token), /*image_count=*/1,
+      kTargetWidth, kTargetHeight, buffer_usage, fuchsia_images2::PixelFormat::kR8G8B8A8,
+      std::make_optional(memory_constraints),
+      std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+  auto rt_wait = render_target_collection->WaitForAllBuffersAllocated();
+  ASSERT_TRUE(rt_wait.is_ok());
+  auto render_target_info = std::move(rt_wait->buffer_collection_info().value());
+
+  ImageMetadata render_target_metadata = {.collection_id = render_target_collection_id,
+                                          .identifier = allocation::GenerateUniqueImageId(),
+                                          .vmo_index = 0,
+                                          .width = kTargetWidth,
+                                          .height = kTargetHeight};
+  ASSERT_TRUE(RunPromise(loop, renderer->ImportBufferImage(render_target_metadata,
+                                                           BufferCollectionUsage::kRenderTarget)));
+
+  // Quadrants:
+  //   top-left:     I420 blue    | top-right:    YV12 red
+  //   bottom-left:  YV12 blue    | bottom-right: I420 red
+  const types::RectangleF tile_src({.x = 0, .y = 0, .width = kTileWidth, .height = kTileHeight});
+  std::vector<SrcToDest> rects = {
+      SrcToDest(tile_src, types::RectangleF({.x = 0, .y = 0, .width = 16, .height = 16}),
+                types::RotateFlip::kIdentity()),
+      SrcToDest(tile_src, types::RectangleF({.x = 16, .y = 0, .width = 16, .height = 16}),
+                types::RotateFlip::kIdentity()),
+      SrcToDest(tile_src, types::RectangleF({.x = 0, .y = 16, .width = 16, .height = 16}),
+                types::RotateFlip::kIdentity()),
+      SrcToDest(tile_src, types::RectangleF({.x = 16, .y = 16, .width = 16, .height = 16}),
+                types::RotateFlip::kIdentity()),
+  };
+  std::vector<TestLayerInfo> layer_infos = {
+      {.metadata = i420.blue_metadata, .image = i420.blue_image},
+      {.metadata = yv12.red_metadata, .image = yv12.red_image},
+      {.metadata = yv12.blue_metadata, .image = yv12.blue_image},
+      {.metadata = i420.red_metadata, .image = i420.red_image},
+  };
+
+  renderer->Render(render_target_metadata, MakeLayers(rects, layer_infos), {});
+  renderer->WaitIdle();
+
+  const glm::ivec4 kExpectedBlue(0, 0, 255, 255);
+  const glm::ivec4 kExpectedRed(255, 0, 0, 255);
+  const uint32_t target_stride =
+      utils::GetPixelsPerRow(render_target_info.settings().value(), kTargetWidth);
+  MapHostPointer(render_target_info, render_target_metadata.vmo_index,
+                 HostPointerAccessMode::kReadOnly,
+                 [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+                   for (uint32_t y = 0; y < kTargetHeight; ++y) {
+                     for (uint32_t x = 0; x < kTargetWidth; ++x) {
+                       const glm::ivec4 actual = GetPixel(vmo_host, target_stride, x, y);
+                       const glm::ivec4 expected = (x < 16) ? kExpectedBlue : kExpectedRed;
+                       EXPECT_NEAR(actual.r, expected.r, 1) << "at (" << x << ", " << y << ")";
+                       EXPECT_NEAR(actual.g, expected.g, 1) << "at (" << x << ", " << y << ")";
+                       EXPECT_NEAR(actual.b, expected.b, 1) << "at (" << x << ", " << y << ")";
+                       EXPECT_EQ(actual.a, expected.a) << "at (" << x << ", " << y << ")";
+                     }
+                   }
+                 });
+}
+
+// Verifies that `VkRenderer::SetConstraintsAndCreateVulkanBufferCollection()` wires the exact
+// `(format, sysmemPixelFormat)` constraints for `kClientImage` (trailing `kYv12`, all earlier `0`),
+// `kRenderTarget`, and `kReadback` (omitting `kYv12`, all `0`) regardless of whether the ICD
+// supports `YV12`.
+VK_TEST_F(VulkanRendererTest, VulkanImageFormatConstraintsSetSysmemPixelFormat) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  auto make_token = [&] {
+    auto [token_client, token_server] =
+        fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+    fidl::Arena arena;
+    EXPECT_TRUE(
+        sysmem_allocator
+            ->AllocateSharedCollection(
+                fuchsia_sysmem2::wire::AllocatorAllocateSharedCollectionRequest::Builder(arena)
+                    .token_request(std::move(token_server))
+                    .Build())
+            .ok());
+    EXPECT_TRUE(fidl::WireCall(token_client)->Sync().ok());
+    return std::move(token_client);
+  };
+
+  auto& dispatch_loader =
+      const_cast<vk::detail::DispatchLoaderDynamic&>(escher->device()->dispatch_loader());
+  ScopedSetBufferCollectionImageConstraintsHook hook(dispatch_loader,
+                                                     /*or_in_protected_optional=*/false);
+
+  const auto client_col_id = allocation::GenerateUniqueBufferCollectionId();
+  auto gpu_col = renderer->CreateGpuCollection(client_col_id, make_token());
+  ASSERT_TRUE(gpu_col.is_ok());
+  EXPECT_EQ(hook.call_count(), 1u);
+
+  const auto expected_client_formats = SupportedClientImageFormats();
+  ASSERT_EQ(hook.last_observed_format_constraints().size(), expected_client_formats.size());
+  for (size_t i = 0; i < expected_client_formats.size(); ++i) {
+    SCOPED_TRACE(::testing::Message() << "client constraint index=" << i);
+    const auto [vk_format, sysmem_pixel_format] = hook.last_observed_format_constraints()[i];
+    EXPECT_EQ(vk_format, expected_client_formats[i].vk_format);
+    if (i + 1 == expected_client_formats.size()) {
+      EXPECT_EQ(vk_format, vk::Format::eG8B8R83Plane420Unorm);
+      EXPECT_EQ(sysmem_pixel_format, fidl::ToUnderlying(fuchsia_images2::PixelFormat::kYv12));
+    } else {
+      EXPECT_EQ(sysmem_pixel_format, 0u);
+    }
+  }
+
+  const std::vector<std::pair<vk::Format, uint32_t>> kExpectedRgbOnlyConstraints = {
+      {vk::Format::eR8G8B8A8Srgb, 0u},
+      {vk::Format::eB8G8R8A8Srgb, 0u},
+  };
+
+  const auto rt_col_id = allocation::GenerateUniqueBufferCollectionId();
+  ASSERT_TRUE(RunPromise(
+      loop, renderer->ImportBufferCollection(rt_col_id, sysmem_allocator, make_token(),
+                                             BufferCollectionUsage::kRenderTarget, std::nullopt)));
+  EXPECT_EQ(hook.call_count(), 2u);
+  EXPECT_EQ(hook.last_observed_format_constraints(), kExpectedRgbOnlyConstraints);
+
+  const auto rb_col_id = allocation::GenerateUniqueBufferCollectionId();
+  ASSERT_TRUE(RunPromise(
+      loop, renderer->ImportBufferCollection(rb_col_id, sysmem_allocator, make_token(),
+                                             BufferCollectionUsage::kReadback, std::nullopt)));
+  EXPECT_EQ(hook.call_count(), 3u);
+  EXPECT_EQ(hook.last_observed_format_constraints(), kExpectedRgbOnlyConstraints);
+}
+
+// Verifies that `VkRenderer::CreateGpuImage()` and `WrapGpuImage()` pass reported
+// `samplerYcbcrConversionComponents` (including explicit `{eB, eG, eR, eA}`) to `SamplerCache`
+// for YUV images with zero lazy pipeline creation under `VkRenderer::WarmPipelineCache()`
+// (`eLinear`), while ignoring non-identity reported components on non-YUV images.
+VK_TEST_F(VulkanRendererTest, YuvSamplerUsesReportedYcbcrComponents) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+  // TODO(https://fxbug.dev/321072153)
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(SoftwareGpu);
+
+  const auto vk_device =
+      escher::test::EscherEnvironment::GetGlobalTestEnvironment()->GetVulkanDevice();
+  if (!vk_device->caps().allow_ycbcr ||
+      !escher::impl::IsYuvConversionSupported(vk_device->vk_physical_device(),
+                                              vk::Format::eG8B8R83Plane420Unorm)) {
+    GTEST_SKIP() << "3-plane 4:2:0 YCbCr conversion not supported on this device.";
+  }
+
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  constexpr uint32_t kTileWidth = 16;
+  constexpr uint32_t kTileHeight = 16;
+  constexpr uint32_t kTargetWidth = 32;
+  constexpr uint32_t kTargetHeight = 16;
+
+  auto [buffer_usage, memory_constraints] = GetUsageAndMemoryConstraintsForCpuWriteOften();
+
+  // Allocate and import the render target before installing the properties hook so only the two
+  // client image collections are intercepted.
+  auto rt_tokens = SysmemTokens::Create(sysmem_allocator);
+  const auto rt_collection_id = allocation::GenerateUniqueBufferCollectionId();
+  ASSERT_TRUE(RunPromise(
+      loop, renderer->ImportBufferCollection(rt_collection_id, sysmem_allocator,
+                                             std::move(rt_tokens.dup_token),
+                                             BufferCollectionUsage::kRenderTarget, std::nullopt)));
+  auto rt_collection = CreateBufferCollectionSyncPtrAndSetConstraints(
+      sysmem_allocator, std::move(rt_tokens.local_token), /*image_count=*/1, kTargetWidth,
+      kTargetHeight, buffer_usage, fuchsia_images2::PixelFormat::kR8G8B8A8,
+      std::make_optional(memory_constraints),
+      std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+  auto rt_wait = rt_collection->WaitForAllBuffersAllocated();
+  ASSERT_TRUE(rt_wait.is_ok());
+  auto rt_info = std::move(rt_wait->buffer_collection_info().value());
+  const ImageMetadata rt_metadata = {.collection_id = rt_collection_id,
+                                     .identifier = allocation::GenerateUniqueImageId(),
+                                     .vmo_index = 0,
+                                     .width = kTargetWidth,
+                                     .height = kTargetHeight};
+  ASSERT_TRUE(RunPromise(
+      loop, renderer->ImportBufferImage(rt_metadata, BufferCollectionUsage::kRenderTarget)));
+
+  // Allocate an `I420` collection filled with an asymmetric-chroma BT.709 color whose raw RGB
+  // channels are strictly inside `(0.15, 0.96)` both unswapped and swapped:
+  //   unswapped (Y=110, U=192, V=96) -> sRGB `(58, 122, 246, 255)`
+  //   swapped   (Y=110, U=96, V=192) -> sRGB `(228, 91, 46, 255)`
+  constexpr std::array<uint8_t, 3> kAsymmetricYuv = {110U, 192U, 96U};
+  auto i420_tokens = SysmemTokens::Create(sysmem_allocator);
+  const auto i420_collection_id = allocation::GenerateUniqueBufferCollectionId();
+  auto i420_gpu_col =
+      renderer->CreateGpuCollection(i420_collection_id, std::move(i420_tokens.dup_token));
+  ASSERT_TRUE(i420_gpu_col.is_ok());
+  auto i420_sysmem_col = CreateBufferCollectionSyncPtrAndSetConstraints(
+      sysmem_allocator, std::move(i420_tokens.local_token), /*image_count=*/1, kTileWidth,
+      kTileHeight, buffer_usage, fuchsia_images2::PixelFormat::kI420,
+      std::make_optional(memory_constraints),
+      std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+  auto i420_wait = i420_sysmem_col->WaitForAllBuffersAllocated();
+  ASSERT_TRUE(i420_wait.is_ok());
+  auto i420_info = std::move(i420_wait->buffer_collection_info().value());
+  const uint64_t i420_per_buffer_bytes =
+      i420_info.settings()->buffer_settings()->raw_vmo_size().value();
+  ScopedClientCollection i420_client_col = ScopedClientCollection::CreateFromAllocated(
+      i420_collection_id, std::move(i420_gpu_col.value()), i420_per_buffer_bytes);
+  FillPlanarYuv420Vmo(i420_info, /*vmo_index=*/0, kTileWidth, kTileHeight,
+                      fuchsia_images2::PixelFormat::kI420, kAsymmetricYuv);
+
+  // Allocate an `RGBA` collection filled with solid blue `(0, 0, 255, 255)`.
+  constexpr uint8_t kSolidBlueRgba[4] = {0U, 0U, 255U, 255U};
+  auto rgba_tokens = SysmemTokens::Create(sysmem_allocator);
+  const auto rgba_collection_id = allocation::GenerateUniqueBufferCollectionId();
+  auto rgba_gpu_col =
+      renderer->CreateGpuCollection(rgba_collection_id, std::move(rgba_tokens.dup_token));
+  ASSERT_TRUE(rgba_gpu_col.is_ok());
+  auto rgba_sysmem_col = CreateBufferCollectionSyncPtrAndSetConstraints(
+      sysmem_allocator, std::move(rgba_tokens.local_token), /*image_count=*/1, kTileWidth,
+      kTileHeight, buffer_usage, fuchsia_images2::PixelFormat::kR8G8B8A8,
+      std::make_optional(memory_constraints),
+      std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+  auto rgba_wait = rgba_sysmem_col->WaitForAllBuffersAllocated();
+  ASSERT_TRUE(rgba_wait.is_ok());
+  auto rgba_info = std::move(rgba_wait->buffer_collection_info().value());
+  const uint64_t rgba_per_buffer_bytes =
+      rgba_info.settings()->buffer_settings()->raw_vmo_size().value();
+  ScopedClientCollection rgba_client_col = ScopedClientCollection::CreateFromAllocated(
+      rgba_collection_id, std::move(rgba_gpu_col.value()), rgba_per_buffer_bytes);
+  MapHostPointer(rgba_info, /*vmo_index=*/0, HostPointerAccessMode::kWriteOnly,
+                 [&](uint8_t* vmo_host, uint32_t /*num_bytes*/) {
+                   const uint32_t pixels_per_row =
+                       utils::GetPixelsPerRow(rgba_info.settings().value(), kTileWidth);
+                   for (uint32_t y = 0; y < kTileHeight; ++y) {
+                     for (uint32_t x = 0; x < kTileWidth; ++x) {
+                       std::memcpy(
+                           &vmo_host[((size_t{y} * pixels_per_row) + x) * kBytesPerRGBAPixel],
+                           kSolidBlueRgba, kBytesPerRGBAPixel);
+                     }
+                   }
+                 });
+
+  const ImageMetadata i420_metadata = {.collection_id = i420_collection_id,
+                                       .identifier = allocation::GenerateUniqueImageId(),
+                                       .vmo_index = 0,
+                                       .width = kTileWidth,
+                                       .height = kTileHeight};
+  const ImageMetadata rgba_metadata = {.collection_id = rgba_collection_id,
+                                       .identifier = allocation::GenerateUniqueImageId(),
+                                       .vmo_index = 0,
+                                       .width = kTileWidth,
+                                       .height = kTileHeight};
+
+  // Inject `{eB, eG, eR, eA}` into `vkGetBufferCollectionPropertiesFUCHSIA` while importing both
+  // client images so `VkRenderer::CreateGpuImage()` observes it on both YUV and RGBA paths.
+  ImportedImage* i420_image = nullptr;
+  ImportedImage* rgba_image = nullptr;
+  {
+    auto& dispatch_loader =
+        const_cast<vk::detail::DispatchLoaderDynamic&>(escher->device()->dispatch_loader());
+    const VkComponentMapping kInjectedYv12Swizzle = {
+        .r = VK_COMPONENT_SWIZZLE_B,
+        .g = VK_COMPONENT_SWIZZLE_G,
+        .b = VK_COMPONENT_SWIZZLE_R,
+        .a = VK_COMPONENT_SWIZZLE_A,
+    };
+    ScopedGetBufferCollectionPropertiesHook hook(dispatch_loader, kInjectedYv12Swizzle);
+    i420_image = i420_client_col.ImportImage(renderer.get(), i420_metadata);
+    rgba_image = rgba_client_col.ImportImage(renderer.get(), rgba_metadata);
+    EXPECT_EQ(hook.call_count(), 2u);
+  }
+
+  // Left half: `I420` with injected `{eB, eG, eR, eA}` -> swapped red-ish `(228, 91, 46, 255)`.
+  // Right half: `RGBA` ignoring the injected swizzle -> solid blue `(0, 0, 255, 255)`.
+  const types::RectangleF tile_src({.x = 0, .y = 0, .width = kTileWidth, .height = kTileHeight});
+  std::vector<SrcToDest> rects = {
+      SrcToDest(tile_src, types::RectangleF({.x = 0, .y = 0, .width = 16, .height = 16}),
+                types::RotateFlip::kIdentity()),
+      SrcToDest(tile_src, types::RectangleF({.x = 16, .y = 0, .width = 16, .height = 16}),
+                types::RotateFlip::kIdentity()),
+  };
+  std::vector<TestLayerInfo> layer_infos = {
+      {.metadata = i420_metadata, .image = i420_image},
+      {.metadata = rgba_metadata, .image = rgba_image},
+  };
+
+  renderer->Render(rt_metadata, MakeLayers(rects, layer_infos), {});
+  renderer->WaitIdle();
+
+  const glm::ivec4 kExpectedSwappedYuv(228, 91, 46, 255);
+  const glm::ivec4 kExpectedRgbaBlue(0, 0, 255, 255);
+  const uint32_t target_stride = utils::GetPixelsPerRow(rt_info.settings().value(), kTargetWidth);
+  MapHostPointer(
+      rt_info, rt_metadata.vmo_index, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t /*num_bytes*/) {
+        for (uint32_t y = 0; y < kTargetHeight; ++y) {
+          for (uint32_t x = 0; x < kTargetWidth; ++x) {
+            const glm::ivec4 actual = GetPixel(vmo_host, target_stride, x, y);
+            if (x < kTileWidth) {
+              EXPECT_NEAR(actual.r, kExpectedSwappedYuv.r, 3) << "at (" << x << ", " << y << ")";
+              EXPECT_NEAR(actual.g, kExpectedSwappedYuv.g, 3) << "at (" << x << ", " << y << ")";
+              EXPECT_NEAR(actual.b, kExpectedSwappedYuv.b, 3) << "at (" << x << ", " << y << ")";
+              EXPECT_EQ(actual.a, kExpectedSwappedYuv.a) << "at (" << x << ", " << y << ")";
+            } else {
+              EXPECT_EQ(actual, kExpectedRgbaBlue) << "at (" << x << ", " << y << ")";
+            }
+          }
+        }
+      });
+}
+
+// Verifies that `SupportedClientImageFormats()` preserves preference order by placing `YV12` after
+// `I420` and `NV12`, and that `SupportedClientYuvImageFormats()` equals the exact YUV subset of
+// `SupportedClientImageFormats()` (covering `I420`, `NV12`, and `YV12`).
+TEST(ImageFormatsTest, Yv12FollowsI420AndNv12) {
+  const auto all_formats = SupportedClientImageFormats();
+  const auto yuv_formats = SupportedClientYuvImageFormats();
+
+  auto find_index = [&](vk::Format vk_format, fuchsia_images2::PixelFormat sysmem_format) {
+    for (size_t i = 0; i < all_formats.size(); ++i) {
+      if (all_formats[i].vk_format == vk_format &&
+          all_formats[i].sysmem_pixel_format == sysmem_format) {
+        return i;
+      }
+    }
+    return all_formats.size();
+  };
+
+  const size_t i420_idx =
+      find_index(vk::Format::eG8B8R83Plane420Unorm, fuchsia_images2::PixelFormat::kInvalid);
+  const size_t nv12_idx =
+      find_index(vk::Format::eG8B8R82Plane420Unorm, fuchsia_images2::PixelFormat::kInvalid);
+  const size_t yv12_idx =
+      find_index(vk::Format::eG8B8R83Plane420Unorm, fuchsia_images2::PixelFormat::kYv12);
+
+  ASSERT_LT(i420_idx, all_formats.size());
+  ASSERT_LT(nv12_idx, all_formats.size());
+  ASSERT_LT(yv12_idx, all_formats.size());
+  EXPECT_LT(i420_idx, yv12_idx);
+  EXPECT_LT(nv12_idx, yv12_idx);
+
+  std::vector<VulkanSysmemFormat> expected_yuv_formats;
+  for (const auto& fmt : all_formats) {
+    if (escher::image_utils::IsYuvFormat(fmt.vk_format)) {
+      expected_yuv_formats.push_back(fmt);
+    }
+  }
+  ASSERT_EQ(yuv_formats.size(), expected_yuv_formats.size());
+  ASSERT_EQ(yuv_formats.size(), 3u);
+  for (size_t i = 0; i < expected_yuv_formats.size(); ++i) {
+    SCOPED_TRACE(::testing::Message()
+                 << "index=" << i << " vk_format="
+                 << vk::to_string(expected_yuv_formats[i].vk_format) << " sysmem_pixel_format="
+                 << fidl::ToUnderlying(expected_yuv_formats[i].sysmem_pixel_format));
+    EXPECT_EQ(yuv_formats[i].vk_format, expected_yuv_formats[i].vk_format);
+    EXPECT_EQ(yuv_formats[i].sysmem_pixel_format, expected_yuv_formats[i].sysmem_pixel_format);
+  }
+  EXPECT_EQ(yuv_formats[0].vk_format, vk::Format::eG8B8R83Plane420Unorm);
+  EXPECT_EQ(yuv_formats[0].sysmem_pixel_format, fuchsia_images2::PixelFormat::kInvalid);
+  EXPECT_EQ(yuv_formats[1].vk_format, vk::Format::eG8B8R82Plane420Unorm);
+  EXPECT_EQ(yuv_formats[1].sysmem_pixel_format, fuchsia_images2::PixelFormat::kInvalid);
+  EXPECT_EQ(yuv_formats[2].vk_format, vk::Format::eG8B8R83Plane420Unorm);
+  EXPECT_EQ(yuv_formats[2].sysmem_pixel_format, fuchsia_images2::PixelFormat::kYv12);
+}
+
+// Verifies that `ImmutableSamplersForShaderWarmup()` prewarms both identity (`I420`) and
+// `r`/`b`-swapped (`YV12`) immutable samplers for `kRec709` and `kRec601Ntsc`, and that querying
+// explicit-identity-channel `YV12` swizzles hits the prewarmed cache entries without growing it.
+VK_TEST_F(VulkanRendererTest, ImmutableSamplersForShaderWarmupIncludesYv12) {
+  auto env = escher::test::EscherEnvironment::GetGlobalTestEnvironment();
+  auto escher = std::make_unique<escher::Escher>(env->GetVulkanDevice(), env->GetFilesystem(),
+                                                 /*gpu_allocator=*/nullptr);
+  if (!escher->allow_ycbcr() ||
+      !escher::impl::IsYuvConversionSupported(escher->vk_physical_device(),
+                                              vk::Format::eG8B8R83Plane420Unorm)) {
+    GTEST_SKIP() << "3-plane 4:2:0 YCbCr conversion not supported on this device.";
+  }
+
+  const auto samplers =
+      utils::ImmutableSamplersForShaderWarmup(escher->GetWeakPtr(), vk::Filter::eNearest);
+  const size_t warmed_cache_size = escher->sampler_cache()->size();
+
+  const vk::ComponentMapping kYv12ExplicitGA{vk::ComponentSwizzle::eB, vk::ComponentSwizzle::eG,
+                                             vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eA};
+  constexpr std::array<std::pair<escher::ColorSpace, const char*>, 2> kWarmupColorSpaces = {{
+      {escher::ColorSpace::kRec709, "kRec709"},
+      {escher::ColorSpace::kRec601Ntsc, "kRec601Ntsc"},
+  }};
+  for (const auto& [color_space, color_space_name] : kWarmupColorSpaces) {
+    SCOPED_TRACE(color_space_name);
+    auto i420_sampler = escher->sampler_cache()->ObtainYuvSampler(
+        vk::Format::eG8B8R83Plane420Unorm, vk::Filter::eNearest, color_space);
+    auto yv12_sampler = escher->sampler_cache()->ObtainYuvSampler(
+        vk::Format::eG8B8R83Plane420Unorm, vk::Filter::eNearest, color_space, kYv12ExplicitGA);
+    EXPECT_NE(i420_sampler, yv12_sampler);
+    EXPECT_NE(std::ranges::find(samplers, i420_sampler), samplers.end());
+    EXPECT_NE(std::ranges::find(samplers, yv12_sampler), samplers.end());
+  }
+  EXPECT_EQ(escher->sampler_cache()->size(), warmed_cache_size);
+}
 
 // This test actually renders a protected memory backed image using the VKRenderer.
 VK_TEST_F(VulkanRendererTest, ProtectedMemoryTest) {

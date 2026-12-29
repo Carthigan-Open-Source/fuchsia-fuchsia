@@ -7,6 +7,8 @@
 #include <lib/fdio/directory.h>
 #include <lib/trace/event.h>
 
+#include <vector>
+
 #include "src/lib/fsl/handles/object_info.h"
 #include "src/ui/lib/escher/vk/pipeline_builder.h"
 #include "src/ui/scenic/lib/flatland/renderer/vk_renderer.h"
@@ -47,7 +49,25 @@ CreateEscherAndPrewarmedRenderer(bool use_protected_memory) {
   }
 
   {
-    auto pipeline_builder = std::make_unique<escher::PipelineBuilder>(escher->vk_device());
+    std::unique_ptr<escher::PipelineBuilder> pipeline_builder;
+    if (use_protected_memory) {
+      pipeline_builder = std::make_unique<escher::PipelineBuilder>(escher->vk_device());
+    } else {
+      // Reuse serialized `VkPipelineCache` bytes across sequential tests on the shared
+      // `EscherEnvironment` `vk::Device` so repeated `WarmPipelineCache()` calls do not recompile
+      // every shader/pipeline from scratch on slow arm64 debug hardware.
+      static vk::Device cached_device;
+      static auto* cached_pipeline_data = new std::vector<uint8_t>();
+      if (cached_device != escher->vk_device()) {
+        cached_device = escher->vk_device();
+        cached_pipeline_data->clear();
+      }
+      pipeline_builder = std::make_unique<escher::PipelineBuilder>(
+          escher->vk_device(),
+          cached_pipeline_data->empty() ? nullptr : cached_pipeline_data->data(),
+          cached_pipeline_data->size(),
+          [](std::vector<uint8_t> data) { *cached_pipeline_data = std::move(data); });
+    }
     pipeline_builder->set_log_pipeline_creation_callback(
         [](const vk::GraphicsPipelineCreateInfo* graphics_info,
            const vk::ComputePipelineCreateInfo* compute_info) {
@@ -62,6 +82,7 @@ CreateEscherAndPrewarmedRenderer(bool use_protected_memory) {
   }
   auto renderer = std::make_unique<VkRenderer>(escher->GetWeakPtr());
   renderer->WarmPipelineCache();
+  escher->pipeline_builder()->MaybeStorePipelineCacheData();
   renderer->set_disable_lazy_pipeline_creation(true);
 
   return {std::move(escher), std::move(renderer)};

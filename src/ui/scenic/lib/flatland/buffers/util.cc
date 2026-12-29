@@ -291,6 +291,10 @@ fidl::SyncClient<fuchsia_sysmem2::BufferCollection> CreateBufferCollectionSyncPt
       image_constraints.pixel_format(fuchsia_images2::PixelFormat::kI420);
       image_constraints.color_spaces(std::vector{fuchsia_images2::ColorSpace::kRec709});
       break;
+    case fuchsia_images2::PixelFormat::kYv12:
+      image_constraints.pixel_format(fuchsia_images2::PixelFormat::kYv12);
+      image_constraints.color_spaces(std::vector{fuchsia_images2::ColorSpace::kRec709});
+      break;
     case fuchsia_images2::PixelFormat::kNv12:
       image_constraints.pixel_format(fuchsia_images2::PixelFormat::kNv12);
       image_constraints.color_spaces(std::vector{fuchsia_images2::ColorSpace::kRec709});
