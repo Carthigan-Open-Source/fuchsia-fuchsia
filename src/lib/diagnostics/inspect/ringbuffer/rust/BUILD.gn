@@ -99,10 +99,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 group("rust") {
   public_deps = [ ":inspect-ringbuffer" ]
-  visibility = [
-    ":*",
-    "//src/lib/diagnostics/*",
-  ]
+  visibility = [ "//*" ]
 }
 
 rustc_library("inspect-ringbuffer") {
