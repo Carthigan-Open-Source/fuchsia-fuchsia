@@ -130,6 +130,17 @@ void OtRadioDevice::LowpanSpinelDeviceFidlImpl::SendFrame(SendFrameRequestView r
       (void)fidl::WireSendEvent(*ot_radio_obj_.fidl_binding_)
           ->OnError(lowpan_spinel_fidl::wire::Error::kClosed, false);
     }
+  } else if (request->data.empty()) {
+    zxlogf(ERROR, "ot-radio: ignoring empty outbound frame");
+    fbl::AutoLock lock(&ot_radio_obj_.fidl_lock_);
+    if (ot_radio_obj_.fidl_binding_.has_value()) {
+      fidl::Status result = fidl::WireSendEvent(*ot_radio_obj_.fidl_binding_)
+                                ->OnError(lowpan_spinel_fidl::wire::Error::kUnspecified, false);
+      if (!result.ok()) {
+        zxlogf(ERROR, "ot-radio: failed to send OnError event: %s",
+               result.FormatDescription().c_str());
+      }
+    }
   } else if (request->data.size() > kMaxFrameSize) {
     // TODO(https://fxbug.dev/42176667): Consider handling errors instead of ignoring them.
     fbl::AutoLock lock(&ot_radio_obj_.fidl_lock_);

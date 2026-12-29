@@ -97,6 +97,14 @@ class OtRadioDevice : public DeviceType {
   void SetInboundFrameAvailableForTest(bool available) {
     inbound_frame_available_.store(available);
   }
+  void SetPowerStatusForTest(ot_radio_power_status_e status) { power_status_ = status; }
+  void SetOutboundAllowanceForTest(uint32_t allowance) { outbound_allowance_.store(allowance); }
+  uint32_t GetOutboundAllowanceForTest() const { return outbound_allowance_.load(); }
+  size_t GetTxQueueSizeForTest() {
+    fbl::AutoLock lock(&spi_tx_lock_);
+    return spi_tx_queue_.size();
+  }
+  async::Loop& LoopForTest() { return loop_; }
 
   zx::port port_;
   zx::interrupt interrupt_;
