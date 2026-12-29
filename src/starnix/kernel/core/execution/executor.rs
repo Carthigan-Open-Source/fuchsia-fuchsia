@@ -6,7 +6,7 @@ use crate::execution::loop_entry::enter_syscall_loop;
 use crate::task::{CurrentTask, DelayedReleaser, ExitStatus, TaskBuilder, ZirconThread};
 use anyhow::Error;
 use fuchsia_sync::oneshot::{self, Oneshot, Receiver};
-use starnix_logging::{log_error, log_warn};
+use starnix_logging::{log_error, log_warn, set_zx_name};
 use starnix_sync::{ExecutorVmarManagerLock, LockDepMutex};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::{errno, error};
@@ -180,6 +180,10 @@ where
             .duplicate_handle(zx::Rights::SAME_RIGHTS)
             .expect("must have RIGHT_DUPLICATE on handle we created"),
     );
+    // Name the thread here, before its handle is published. From then on, `set_command_name`
+    // applies Linux renames to the Zircon thread, so the spawned thread must not name itself:
+    // a name set from the new thread could overwrite a rename its creator already applied.
+    set_zx_name(thread.as_ref(), USER_THREAD_NAME);
     running_state.thread.set(ZirconThread::new(thread)).expect("thread should only be set once");
     // Now that the task has a thread handle, update the thread's role using the policy configured.
     if let Err(err) = ref_task.sync_scheduler_state_to_role() {
@@ -199,8 +203,14 @@ where
     Ok(())
 }
 
+/// Placeholder Zircon name of a user thread until its task's command name is applied.
+const USER_THREAD_NAME: &[u8] = b"user-thread";
+
 /// Spawns the thread that runs a user task. The `TaskBuilder` and callbacks are sent over
 /// `receiver` only after the spawn succeeds, so a failed spawn can be retried.
+///
+/// The thread is spawned without a `std` name, because `std` applies the name from the new thread
+/// when it starts. `execute_task` sets the placeholder Zircon name instead.
 fn spawn_user_thread<F, G>(
     receiver: Receiver<'static, (TaskBuilder, F, G)>,
 ) -> std::io::Result<JoinHandle<()>>
@@ -208,7 +218,7 @@ where
     F: FnOnce(&mut CurrentTask) -> Result<(), Errno> + Send + Sync + 'static,
     G: FnOnce(Result<ExitStatus, Error>) + Send + Sync + 'static,
 {
-    std::thread::Builder::new().name("user-thread".to_string()).spawn(move || {
+    std::thread::Builder::new().spawn(move || {
         let _rcu_registration = fuchsia_rcu::register_thread();
 
         // Note, cross-process shared resources allocated in this function that aren't freed by the
@@ -266,7 +276,51 @@ mod tests {
     use crate::ptrace::StopState;
     use crate::signals::SignalInfo;
     use crate::testing::*;
+    use starnix_task_command::TaskCommand;
     use starnix_uapi::signals::{SIGCONT, SIGSTOP};
+
+    #[::fuchsia::test]
+    async fn test_spawned_thread_keeps_name_set_by_creator() {
+        spawn_kernel_and_run(async |current_task| {
+            let child_builder = current_task.clone_task_builder_for_test(0, None);
+            let child = Arc::clone(&child_builder.task);
+            let renamed = zx::Event::create();
+            let renamed_for_child =
+                renamed.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate event");
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            execute_task(
+                child_builder,
+                move |child_task| {
+                    renamed_for_child
+                        .wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE)
+                        .expect("wait for rename");
+                    let name = fuchsia_runtime::with_thread_self(|thread| thread.get_name())
+                        .expect("get thread name");
+                    tx.send(name).expect("send thread name");
+                    child_task.write().set_exiting(ExitStatus::Exit(0));
+                    error!(EHWPOISON)
+                },
+                |_| {},
+            )
+            .expect("execute_task");
+
+            // The creator names the thread before publishing its handle.
+            let thread = Arc::clone(
+                &child.running_state().expect("running state").thread.get().expect("thread").thread,
+            );
+            assert_eq!(
+                thread.get_name().expect("get thread name"),
+                zx::Name::new_lossy("user-thread")
+            );
+
+            // A rename by the creator, such as `pthread_setname_np` on a new thread, is not
+            // overwritten when the spawned thread starts running.
+            assert!(child.set_command_name(TaskCommand::new(b"renamed")));
+            renamed.signal(zx::Signals::NONE, zx::Signals::USER_0).expect("signal rename");
+            assert_eq!(rx.recv().expect("recv thread name"), zx::Name::new_lossy("renamed"));
+        })
+        .await;
+    }
 
     #[::fuchsia::test]
     async fn test_block_if_stopped_stop_and_continue() {
