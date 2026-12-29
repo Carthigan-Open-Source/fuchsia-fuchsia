@@ -22,6 +22,7 @@ use std::fmt::{Debug, Display};
 use async_utils::{fold, stream};
 use fidl_fuchsia_net_ext::{self as fnet_ext, IntoExt as _, TryIntoExt as _};
 use flex_fuchsia_net as fnet;
+use flex_fuchsia_net_resources as fnet_resources;
 use flex_fuchsia_net_routes as fnet_routes;
 use flex_fuchsia_net_routes_admin as fnet_routes_admin;
 use futures::{Future, Stream, TryStreamExt as _};
@@ -843,37 +844,47 @@ macro_rules! impl_responder {
 pub(crate) use impl_responder;
 
 /// Options for getting a route watcher.
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub struct WatcherOptions {
     /// The route table the watcher is interested in.
     pub table_interest: Option<fnet_routes::TableInterest>,
+    /// The wake group to attach to the watcher, if any.
+    pub wake_group: Option<fnet_resources::WakeGroupToken>,
 }
 
 impl From<WatcherOptions> for fnet_routes::WatcherOptionsV4 {
-    fn from(WatcherOptions { table_interest }: WatcherOptions) -> Self {
-        Self { table_interest, __source_breaking: fidl::marker::SourceBreaking }
+    fn from(WatcherOptions { table_interest, wake_group }: WatcherOptions) -> Self {
+        Self { table_interest, wake_group, __source_breaking: fidl::marker::SourceBreaking }
     }
 }
 
 impl From<WatcherOptions> for fnet_routes::WatcherOptionsV6 {
-    fn from(WatcherOptions { table_interest }: WatcherOptions) -> Self {
-        Self { table_interest, __source_breaking: fidl::marker::SourceBreaking }
+    fn from(WatcherOptions { table_interest, wake_group }: WatcherOptions) -> Self {
+        Self { table_interest, wake_group, __source_breaking: fidl::marker::SourceBreaking }
     }
 }
 
 impl From<fnet_routes::WatcherOptionsV4> for WatcherOptions {
     fn from(
-        fnet_routes::WatcherOptionsV4 { table_interest, __source_breaking: _ }: fnet_routes::WatcherOptionsV4,
+        fnet_routes::WatcherOptionsV4 {
+            table_interest,
+            wake_group,
+            __source_breaking: _,
+        }: fnet_routes::WatcherOptionsV4,
     ) -> Self {
-        Self { table_interest }
+        Self { table_interest, wake_group }
     }
 }
 
 impl From<fnet_routes::WatcherOptionsV6> for WatcherOptions {
     fn from(
-        fnet_routes::WatcherOptionsV6 { table_interest, __source_breaking: _ }: fnet_routes::WatcherOptionsV6,
+        fnet_routes::WatcherOptionsV6 {
+            table_interest,
+            wake_group,
+            __source_breaking: _,
+        }: fnet_routes::WatcherOptionsV6,
     ) -> Self {
-        Self { table_interest }
+        Self { table_interest, wake_group }
     }
 }
 
@@ -896,10 +907,10 @@ pub fn get_watcher<I: FidlRouteIpExt>(
     let result = I::map_ip_in(
         GetWatcherInputs::<'_, I> { watcher_server_end, state_proxy, options },
         |GetWatcherInputs { watcher_server_end, state_proxy, options }| {
-            state_proxy.get_watcher_v4(watcher_server_end, &options.into())
+            state_proxy.get_watcher_v4(watcher_server_end, options.into())
         },
         |GetWatcherInputs { watcher_server_end, state_proxy, options }| {
-            state_proxy.get_watcher_v6(watcher_server_end, &options.into())
+            state_proxy.get_watcher_v6(watcher_server_end, options.into())
         },
     );
 

@@ -1619,7 +1619,7 @@ async fn shutdown_with_open_resources_routes(detach_route_table: bool) {
 
         let state = stack.connect_proxy::<fnet_routes::StateV4Marker>();
         let (routes_watcher, server_end) = fidl::endpoints::create_proxy();
-        state.get_watcher_v4(server_end, &Default::default()).expect("calling get_watcher_v4");
+        state.get_watcher_v4(server_end, Default::default()).expect("calling get_watcher_v4");
         let _: Vec<fnet_routes::EventV4> = routes_watcher.watch().await.expect("calling watch");
         let (rules_watcher, server_end) = fidl::endpoints::create_proxy();
         state
