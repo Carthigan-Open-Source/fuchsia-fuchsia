@@ -612,6 +612,9 @@ impl DeliveryQueueProcessor {
                     receiver,
                 )
             }
+            DeliveryCommand::ChildCompressedData { .. } => {
+                bail!("ChildCompressedData delivery is not yet implemented")
+            }
         }
     }
 }
