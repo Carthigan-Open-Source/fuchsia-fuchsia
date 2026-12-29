@@ -135,6 +135,13 @@ void MdnsDeprecatedServiceImpl::PublishServiceInstance(
     return;
   }
 
+  if (!perform_probe) {
+    // Always probe for FIDL-initiated publications so clients cannot bypass RFC 6762 conflict
+    // resolution and emit cache-flush records for an existing instance on the subnet.
+    FX_LOGS(WARNING) << "PublishServiceInstance called with perform_probe=false for service "
+                     << service_name << "; ignoring and probing anyway.";
+  }
+
   // TODO(https://fxbug.dev/42134330): Review this approach to conflicts.
   DnsName instance_full_name = MdnsNames::InstanceFullName(instance, service_name);
 
@@ -152,8 +159,9 @@ void MdnsDeprecatedServiceImpl::PublishServiceInstance(
   auto* publisher_ptr = publisher.get();
   publishers_by_instance_full_name_.emplace(instance_full_name, std::move(publisher));
 
-  bool result = mdns_.PublishServiceInstance(service_name, instance, fidl::To<Media>(media),
-                                             IpVersions::kBoth, perform_probe, publisher_ptr);
+  bool result =
+      mdns_.PublishServiceInstance(service_name, instance, fidl::To<Media>(media),
+                                   IpVersions::kBoth, /*perform_probe=*/true, publisher_ptr);
   // Because of the erase call above, |PublishServiceInstance| should always succeed.
   FX_DCHECK(result);
 }

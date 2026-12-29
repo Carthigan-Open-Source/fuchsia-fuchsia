@@ -6,6 +6,10 @@
 
 #include <fuchsia/net/mdns/cpp/fidl.h>
 
+#include <optional>
+#include <vector>
+
+#include "src/connectivity/network/mdns/service/encoding/dns_formatting.h"
 #include "src/connectivity/network/mdns/service/encoding/dns_message.h"
 #include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 
@@ -24,7 +28,17 @@ class ServiceInstancePublisherServiceImplTests
       on_publication_handler_();
     }
     if (auto_respond_) {
-      callback(fpromise::error(fuchsia::net::mdns::OnPublicationError::DO_NOT_RESPOND));
+      if (publication_port_.has_value()) {
+        fuchsia::net::mdns::ServiceInstancePublication publication;
+        publication.set_port(*publication_port_);
+        callback(
+            fuchsia::net::mdns::ServiceInstancePublicationResponder_OnPublication_Result::
+                WithResponse(
+                    fuchsia::net::mdns::ServiceInstancePublicationResponder_OnPublication_Response(
+                        std::move(publication))));
+      } else {
+        callback(fpromise::error(fuchsia::net::mdns::OnPublicationError::DO_NOT_RESPOND));
+      }
     } else {
       pending_publication_callbacks_.push_back(std::move(callback));
     }
@@ -42,6 +56,8 @@ class ServiceInstancePublisherServiceImplTests
 
   void set_auto_respond(bool auto_respond) { auto_respond_ = auto_respond; }
 
+  void set_publication_port(std::optional<uint16_t> port) { publication_port_ = port; }
+
   std::vector<OnPublicationCallback>& pending_publication_callbacks() {
     return pending_publication_callbacks_;
   }
@@ -50,6 +66,7 @@ class ServiceInstancePublisherServiceImplTests
   size_t on_publication_request_count_ = 0;
   fit::closure on_publication_handler_;
   bool auto_respond_ = true;
+  std::optional<uint16_t> publication_port_;
   std::vector<OnPublicationCallback> pending_publication_callbacks_;
 };
 
@@ -73,11 +90,19 @@ class TestTransceiver : public Mdns::Transceiver {
 
   void SendMessages(
       std::unordered_map<ReplyAddress, Mdns::DnsMessageBuilder, Mdns::ReplyAddressHash> messages)
-      override {}
+      override {
+    for (const auto& [reply_address, builder] : messages) {
+      DnsMessage message;
+      builder.Build(message);
+      sent_messages_.push_back(std::move(message));
+    }
+  }
 
   void LogTraffic() override {}
 
   std::vector<HostAddress> LocalHostAddresses() override { return std::vector<HostAddress>(); }
+
+  const std::vector<DnsMessage>& sent_messages() const { return sent_messages_; }
 
   void InjectQuestion(const DnsName& name, DnsType type) {
     auto message = std::make_unique<DnsMessage>();
@@ -85,9 +110,49 @@ class TestTransceiver : public Mdns::Transceiver {
     inbound_message_callback_(std::move(message), ReplyAddress());
   }
 
+  void InjectConflictingSrv(const DnsName& instance_full_name, const DnsName& target_full_name,
+                            uint16_t port) {
+    auto message = std::make_unique<DnsMessage>();
+    message->header_.SetResponse(true);
+    message->header_.SetAuthoritativeAnswer(true);
+    auto srv = std::make_shared<DnsResource>(instance_full_name, DnsType::kSrv);
+    srv->srv_.port_ = inet::IpPort::From_uint16_t(port);
+    srv->srv_.target_ = target_full_name;
+    message->answers_.push_back(std::move(srv));
+    message->UpdateCounts();
+    ReplyAddress sender(inet::SocketAddress(192, 168, 1, 1, inet::IpPort::From_uint16_t(5353)),
+                        inet::IpAddress(192, 168, 1, 100), /*interface_id=*/1, Media::kWired,
+                        IpVersions::kV4);
+    inbound_message_callback_(std::move(message), sender);
+  }
+
  private:
   InboundMessageCallback inbound_message_callback_;
+  std::vector<DnsMessage> sent_messages_;
 };
+
+void ExpectProbeMessage(const DnsMessage& message, const DnsName& instance_full_name,
+                        const DnsName& host_full_name) {
+  EXPECT_FALSE(message.header_.response());
+  ASSERT_EQ(1u, message.questions_.size());
+  EXPECT_EQ(instance_full_name, message.questions_[0]->name_);
+  EXPECT_EQ(DnsType::kAny, message.questions_[0]->type_);
+  EXPECT_TRUE(message.questions_[0]->unicast_response_);
+  EXPECT_TRUE(message.answers_.empty());
+  EXPECT_TRUE(message.additionals_.empty());
+  ASSERT_EQ(1u, message.authorities_.size());
+  EXPECT_EQ(instance_full_name, message.authorities_[0]->name_);
+  EXPECT_EQ(DnsType::kSrv, message.authorities_[0]->type_);
+  EXPECT_EQ(host_full_name, message.authorities_[0]->srv_.target_);
+}
+
+void ExpectNoResponseMessages(const std::vector<DnsMessage>& messages) {
+  for (const auto& message : messages) {
+    EXPECT_FALSE(message.header_.response());
+    EXPECT_TRUE(message.answers_.empty());
+    EXPECT_TRUE(message.additionals_.empty());
+  }
+}
 
 }  // namespace
 
@@ -183,15 +248,19 @@ TEST_F(ServiceInstancePublisherServiceImplTests, DoNotRespond) {
   zx_status_t binding_status = ZX_OK;
   binding.set_error_handler([&binding_status](zx_status_t status) { binding_status = status; });
 
-  auto options = fuchsia::net::mdns::ServiceInstancePublicationOptions();
-  options.set_perform_probe(false);
-
-  // Register the publisher with the |Mdns| instance.
+  // Register the publisher with the |Mdns| instance and wait for the initial probe to complete.
+  bool published = false;
   publisher_ptr->PublishServiceInstance(
-      "_testservice._tcp.", "TestInstanceName", std::move(options), std::move(responder_handle),
-      [](fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result result) {});
+      "_testservice._tcp.", "TestInstanceName",
+      fuchsia::net::mdns::ServiceInstancePublicationOptions(), std::move(responder_handle),
+      [&published](
+          fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result result) {
+        EXPECT_TRUE(result.is_response());
+        published = true;
+      });
 
   // Expect the responder binding is fine.
+  RunLoopUntil([&published] { return published; });
   RunLoopUntilIdle();
   EXPECT_EQ(ZX_OK, binding_status);
 
@@ -252,25 +321,28 @@ TEST_F(ServiceInstancePublisherServiceImplTests, DisconnectionDuringGetPublicati
   // Close the responder binding when OnPublication is invoked.
   set_on_publication_handler([&binding]() { binding.Unbind(); });
 
-  auto options = fuchsia::net::mdns::ServiceInstancePublicationOptions();
-  options.set_perform_probe(false);
-
-  // Register the publisher with the |Mdns| instance.
+  // Register the publisher with the |Mdns| instance and wait for the initial probe to complete.
   bool callback_called = false;
   publisher_ptr->PublishServiceInstance(
-      "_testservice._tcp.", "TestInstanceName", std::move(options), std::move(responder_handle),
+      "_testservice._tcp.", "TestInstanceName",
+      fuchsia::net::mdns::ServiceInstancePublicationOptions(), std::move(responder_handle),
       [&callback_called](
           fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result result) {
+        EXPECT_TRUE(result.is_response());
         callback_called = true;
       });
 
+  RunLoopUntil([&callback_called] { return callback_called; });
   RunLoopUntilIdle();
 
-  // The publisher callback should be called (meaning ResponderPublisher was deleted).
+  // The publisher callback should be called and OnPublication should have run and disconnected.
   EXPECT_TRUE(callback_called);
+  EXPECT_EQ(1u, on_publication_request_count());
 
   // Clean up.
   set_on_publication_handler(nullptr);
+  publisher_ptr = nullptr;
+  RunLoopUntilIdle();
 }
 
 // Tests that queries with invalid UTF-8 subtypes are ignored.
@@ -302,15 +374,19 @@ TEST_F(ServiceInstancePublisherServiceImplTests, InvalidSubtypeUtf8) {
   zx_status_t binding_status = ZX_OK;
   binding.set_error_handler([&binding_status](zx_status_t status) { binding_status = status; });
 
-  auto options = fuchsia::net::mdns::ServiceInstancePublicationOptions();
-  options.set_perform_probe(false);
-
-  // Register the publisher with the |Mdns| instance.
+  // Register the publisher with the |Mdns| instance and wait for the initial probe to complete.
+  bool published = false;
   publisher_ptr->PublishServiceInstance(
-      "_testservice._tcp.", "TestInstanceName", std::move(options), std::move(responder_handle),
-      [](fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result result) {});
+      "_testservice._tcp.", "TestInstanceName",
+      fuchsia::net::mdns::ServiceInstancePublicationOptions(), std::move(responder_handle),
+      [&published](
+          fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result result) {
+        EXPECT_TRUE(result.is_response());
+        published = true;
+      });
 
-  // Run the loop until the initial announcement is done.
+  // Run the loop until the initial probe and announcement are done.
+  RunLoopUntil([&published] { return published; });
   RunLoopUntilIdle();
   EXPECT_EQ(ZX_OK, binding_status);
 
@@ -365,15 +441,19 @@ TEST_F(ServiceInstancePublisherServiceImplTests, MaxPublicationsInQueue) {
   zx_status_t binding_status = ZX_OK;
   binding.set_error_handler([&binding_status](zx_status_t status) { binding_status = status; });
 
-  auto options = fuchsia::net::mdns::ServiceInstancePublicationOptions();
-  options.set_perform_probe(false);
-
-  // Register the publisher with the |Mdns| instance.
+  // Register the publisher with the |Mdns| instance and wait for the initial probe to complete.
+  bool published = false;
   publisher_ptr->PublishServiceInstance(
-      "_testservice._tcp.", "TestInstanceName", std::move(options), std::move(responder_handle),
-      [](fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result result) {});
+      "_testservice._tcp.", "TestInstanceName",
+      fuchsia::net::mdns::ServiceInstancePublicationOptions(), std::move(responder_handle),
+      [&published](
+          fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result result) {
+        EXPECT_TRUE(result.is_response());
+        published = true;
+      });
 
-  // Run loop for initial announcement.
+  // Run loop for initial probe and announcement.
+  RunLoopUntil([&published] { return published; });
   RunLoopUntilIdle();
   EXPECT_EQ(ZX_OK, binding_status);
 
@@ -421,6 +501,229 @@ TEST_F(ServiceInstancePublisherServiceImplTests, MaxPublicationsInQueue) {
     pending_publication_callbacks().erase(pending_publication_callbacks().begin());
     RunLoopUntilIdle();
   }
+
+  publisher_ptr = nullptr;
+  binding.Close(ZX_ERR_PEER_CLOSED);
+  RunLoopUntilIdle();
+}
+
+// Tests that |perform_probe=false| is ignored and a conflicting instance on the subnet is rejected
+// with |ALREADY_PUBLISHED_ON_SUBNET| without sending any announcement or goodbye records.
+TEST_F(ServiceInstancePublisherServiceImplTests, AlwaysProbesWhenPerformProbeFalseConflict) {
+  const DnsName kInstanceFullName("TestInstanceName._testservice._tcp.local.");
+  const DnsName kHostFullName("TestHostName.local.");
+  set_publication_port(1234);
+
+  TestTransceiver transceiver;
+  Mdns mdns(transceiver);
+  bool ready_callback_called = false;
+  mdns.Start(nullptr, DnsName("TestHostName"), /*perform_address_probe=*/false,
+             [&ready_callback_called] { ready_callback_called = true; }, {});
+
+  fuchsia::net::mdns::ServiceInstancePublisherPtr publisher_ptr;
+  auto under_test = std::make_unique<ServiceInstancePublisherServiceImpl>(
+      mdns, publisher_ptr.NewRequest(), [] {});
+
+  RunLoopUntilIdle();
+  ASSERT_TRUE(ready_callback_called);
+
+  fuchsia::net::mdns::ServiceInstancePublicationResponderHandle responder_handle;
+  fidl::Binding<fuchsia::net::mdns::ServiceInstancePublicationResponder> binding(
+      this, responder_handle.NewRequest());
+
+  fuchsia::net::mdns::ServiceInstancePublicationOptions options;
+  options.set_perform_probe(false);
+
+  std::optional<fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result>
+      publish_result;
+  publisher_ptr->PublishServiceInstance(
+      "_testservice._tcp.", "TestInstanceName", std::move(options), std::move(responder_handle),
+      [&publish_result](
+          fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result result) {
+        publish_result = std::move(result);
+      });
+
+  // Requesting a reannouncement while probing is underway must not emit records either.
+  binding.events().Reannounce();
+
+  RunLoopUntilIdle();
+  EXPECT_FALSE(publish_result.has_value());
+  EXPECT_EQ(0u, on_publication_request_count());
+  ExpectNoResponseMessages(transceiver.sent_messages());
+
+  // Wait for the first probe and confirm only probe queries have been sent.
+  RunLoopUntil([&transceiver] { return !transceiver.sent_messages().empty(); });
+  EXPECT_FALSE(publish_result.has_value());
+  EXPECT_EQ(0u, on_publication_request_count());
+  for (const auto& message : transceiver.sent_messages()) {
+    ExpectProbeMessage(message, kInstanceFullName, kHostFullName);
+  }
+
+  // Simulate another host on the subnet defending the instance name.
+  transceiver.InjectConflictingSrv(kInstanceFullName, DnsName("OtherHost.local."), 4321);
+
+  RunLoopUntil([&publish_result] { return publish_result.has_value(); });
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(publish_result.has_value());
+  ASSERT_TRUE(publish_result->is_err());
+  EXPECT_EQ(fuchsia::net::mdns::PublishServiceInstanceError::ALREADY_PUBLISHED_ON_SUBNET,
+            publish_result->err());
+  EXPECT_EQ(0u, on_publication_request_count());
+
+  // Subsequent queries and closing the responder must not emit responses or goodbyes.
+  transceiver.InjectQuestion(DnsName("_testservice._tcp.local."), DnsType::kPtr);
+  RunLoopUntilIdle();
+  EXPECT_EQ(0u, on_publication_request_count());
+
+  publisher_ptr = nullptr;
+  binding.Close(ZX_ERR_PEER_CLOSED);
+  RunLoopUntilIdle();
+  ExpectNoResponseMessages(transceiver.sent_messages());
+}
+
+// Tests that |perform_probe=false| is also ignored for proxy-host |ServiceInstancePublisher|
+// instances.
+TEST_F(ServiceInstancePublisherServiceImplTests, AlwaysProbesForProxyHostWhenPerformProbeFalse) {
+  const DnsName kInstanceFullName("TestInstanceName._testservice._tcp.local.");
+  const DnsName kProxyHostName("ProxyHost");
+  const DnsName kProxyHostFullName("ProxyHost.local.");
+  set_publication_port(1234);
+
+  TestTransceiver transceiver;
+  Mdns mdns(transceiver);
+  bool ready_callback_called = false;
+  mdns.Start(nullptr, DnsName("TestHostName"), /*perform_address_probe=*/false,
+             [&ready_callback_called] { ready_callback_called = true; }, {});
+
+  fuchsia::net::mdns::ServiceInstancePublisherPtr publisher_ptr;
+  auto under_test = std::make_unique<ServiceInstancePublisherServiceImpl>(
+      mdns, kProxyHostName, std::vector<inet::IpAddress>{inet::IpAddress(192, 168, 1, 200)},
+      Media::kBoth, IpVersions::kBoth, publisher_ptr.NewRequest(), [] {});
+
+  RunLoopUntilIdle();
+  ASSERT_TRUE(ready_callback_called);
+
+  fuchsia::net::mdns::ServiceInstancePublicationResponderHandle responder_handle;
+  fidl::Binding<fuchsia::net::mdns::ServiceInstancePublicationResponder> binding(
+      this, responder_handle.NewRequest());
+
+  fuchsia::net::mdns::ServiceInstancePublicationOptions options;
+  options.set_perform_probe(false);
+
+  std::optional<fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result>
+      publish_result;
+  publisher_ptr->PublishServiceInstance(
+      "_testservice._tcp.", "TestInstanceName", std::move(options), std::move(responder_handle),
+      [&publish_result](
+          fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result result) {
+        publish_result = std::move(result);
+      });
+
+  RunLoopUntil([&transceiver] { return !transceiver.sent_messages().empty(); });
+  EXPECT_FALSE(publish_result.has_value());
+  EXPECT_EQ(0u, on_publication_request_count());
+  for (const auto& message : transceiver.sent_messages()) {
+    ExpectProbeMessage(message, kInstanceFullName, kProxyHostFullName);
+  }
+
+  transceiver.InjectConflictingSrv(kInstanceFullName, DnsName("OtherHost.local."), 4321);
+
+  RunLoopUntil([&publish_result] { return publish_result.has_value(); });
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(publish_result.has_value());
+  ASSERT_TRUE(publish_result->is_err());
+  EXPECT_EQ(fuchsia::net::mdns::PublishServiceInstanceError::ALREADY_PUBLISHED_ON_SUBNET,
+            publish_result->err());
+  EXPECT_EQ(0u, on_publication_request_count());
+
+  publisher_ptr = nullptr;
+  binding.Close(ZX_ERR_PEER_CLOSED);
+  RunLoopUntilIdle();
+  ExpectNoResponseMessages(transceiver.sent_messages());
+}
+
+// Tests that when |perform_probe=false| and there is no conflict, all three probe messages are
+// sent before the publication succeeds and the initial announcement is transmitted.
+TEST_F(ServiceInstancePublisherServiceImplTests, AlwaysProbesWhenPerformProbeFalseNoConflict) {
+  const DnsName kServiceFullName("_testservice._tcp.local.");
+  const DnsName kInstanceFullName("TestInstanceName._testservice._tcp.local.");
+  const DnsName kHostFullName("TestHostName.local.");
+  constexpr uint16_t kPort = 1234;
+  set_publication_port(kPort);
+
+  TestTransceiver transceiver;
+  Mdns mdns(transceiver);
+  bool ready_callback_called = false;
+  mdns.Start(nullptr, DnsName("TestHostName"), /*perform_address_probe=*/false,
+             [&ready_callback_called] { ready_callback_called = true; }, {});
+
+  fuchsia::net::mdns::ServiceInstancePublisherPtr publisher_ptr;
+  auto under_test = std::make_unique<ServiceInstancePublisherServiceImpl>(
+      mdns, publisher_ptr.NewRequest(), [] {});
+
+  RunLoopUntilIdle();
+  ASSERT_TRUE(ready_callback_called);
+
+  fuchsia::net::mdns::ServiceInstancePublicationResponderHandle responder_handle;
+  fidl::Binding<fuchsia::net::mdns::ServiceInstancePublicationResponder> binding(
+      this, responder_handle.NewRequest());
+
+  fuchsia::net::mdns::ServiceInstancePublicationOptions options;
+  options.set_perform_probe(false);
+
+  std::optional<fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result>
+      publish_result;
+  publisher_ptr->PublishServiceInstance(
+      "_testservice._tcp.", "TestInstanceName", std::move(options), std::move(responder_handle),
+      [&publish_result](
+          fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result result) {
+        publish_result = std::move(result);
+      });
+
+  RunLoopUntilIdle();
+  EXPECT_FALSE(publish_result.has_value());
+  EXPECT_EQ(0u, on_publication_request_count());
+  ExpectNoResponseMessages(transceiver.sent_messages());
+
+  RunLoopUntil([&publish_result] { return publish_result.has_value(); });
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(publish_result.has_value());
+  ASSERT_TRUE(publish_result->is_response());
+  EXPECT_EQ(1u, on_publication_request_count());
+
+  const auto& messages = transceiver.sent_messages();
+  ASSERT_EQ(4u, messages.size());
+  for (size_t i = 0; i < 3; ++i) {
+    ExpectProbeMessage(messages[i], kInstanceFullName, kHostFullName);
+  }
+
+  const DnsMessage& announcement = messages[3];
+  EXPECT_TRUE(announcement.header_.response());
+  EXPECT_TRUE(announcement.header_.authoritative_answer());
+  EXPECT_TRUE(announcement.questions_.empty());
+  ASSERT_EQ(1u, announcement.answers_.size());
+  EXPECT_EQ(kServiceFullName, announcement.answers_[0]->name_);
+  EXPECT_EQ(DnsType::kPtr, announcement.answers_[0]->type_);
+  EXPECT_EQ(kInstanceFullName, announcement.answers_[0]->ptr_.pointer_domain_name_);
+
+  bool saw_srv = false;
+  bool saw_txt = false;
+  for (const auto& resource : announcement.additionals_) {
+    if (resource->type_ == DnsType::kSrv && resource->name_ == kInstanceFullName) {
+      saw_srv = true;
+      EXPECT_TRUE(resource->cache_flush_);
+      EXPECT_EQ(inet::IpPort::From_uint16_t(kPort), resource->srv_.port_);
+      EXPECT_EQ(kHostFullName, resource->srv_.target_);
+    } else if (resource->type_ == DnsType::kTxt && resource->name_ == kInstanceFullName) {
+      saw_txt = true;
+      EXPECT_TRUE(resource->cache_flush_);
+    }
+  }
+  EXPECT_TRUE(saw_srv);
+  EXPECT_TRUE(saw_txt);
 
   publisher_ptr = nullptr;
   binding.Close(ZX_ERR_PEER_CLOSED);

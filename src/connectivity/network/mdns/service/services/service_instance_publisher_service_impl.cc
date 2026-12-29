@@ -58,12 +58,17 @@ void ServiceInstancePublisherServiceImpl::PublishServiceInstance(
   Media media = options.has_media() ? fidl::To<Media>(options.media()) : default_media_;
   IpVersions ip_versions = options.has_ip_versions() ? fidl::To<IpVersions>(options.ip_versions())
                                                      : default_ip_versions_;
-  bool perform_probe = options.has_perform_probe() ? options.perform_probe() : true;
+  if (options.has_perform_probe() && !options.perform_probe()) {
+    // Always probe for FIDL-initiated publications so clients cannot bypass RFC 6762 conflict
+    // resolution and emit cache-flush records for an existing instance on the subnet.
+    FX_LOGS(WARNING) << "PublishServiceInstance called with perform_probe=false for service "
+                     << service_name << "; ignoring and probing anyway.";
+  }
 
   auto publisher = new ResponderPublisher(publication_responder.Bind(), callback.share());
 
   if (!mdns().PublishServiceInstance(host_name_, addresses_, service_name, instance, media,
-                                     ip_versions, perform_probe, publisher)) {
+                                     ip_versions, /*perform_probe=*/true, publisher)) {
     delete publisher;
     callback(fpromise::error(
         fuchsia::net::mdns::PublishServiceInstanceError::ALREADY_PUBLISHED_LOCALLY));

@@ -85,9 +85,9 @@ closed protocol Publisher {
     /// The service is published until the `publication_responder` channel closes. In
     /// addition to announcements and queries for the service type, all queries
     /// for subtypes are answered subject to filtering through the responder.
-    /// `perform_probe` indicates whether a probe for a conflicting instance
-    /// should be performed before publishing the instance. This value should
-    /// be `true` unless the instance name is known to be unique.
+    /// `perform_probe` is ignored; a probe for a conflicting instance is
+    /// always performed before publishing the instance, even when `false`, to
+    /// enforce RFC 6762 conflict resolution.
     ///
     /// If a service with the same service and instance names is already published, the
     /// old publication will be terminated, and the responder channel for the old
