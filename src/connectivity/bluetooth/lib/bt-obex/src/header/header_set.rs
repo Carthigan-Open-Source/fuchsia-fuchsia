@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use crate::error::{Error, PacketError};
 use crate::header::{
     ConnectionIdentifier, Header, HeaderIdentifier, SingleResponseMode,
-    SingleResponseModeParameters,
+    SingleResponseModeParameters, TagLengthValue,
 };
 
 /// Maintains a collection of OBEX Headers that are sent & received in an OBEX packet.
@@ -143,6 +143,14 @@ impl HeaderSet {
     pub fn srmp(&self) -> Option<SingleResponseModeParameters> {
         match self.get(&HeaderIdentifier::SingleResponseModeParameters) {
             Some(Header::SingleResponseModeParameters(srmp)) => Some(*srmp),
+            _ => None,
+        }
+    }
+
+    /// Returns the `ApplicationParameters` header value if present in the set.
+    pub fn application_parameters(&self) -> Option<&TagLengthValue> {
+        match self.get(&HeaderIdentifier::ApplicationParameters) {
+            Some(Header::ApplicationParameters(tlv)) => Some(tlv),
             _ => None,
         }
     }
@@ -677,5 +685,15 @@ mod tests {
             headers.get(&HeaderIdentifier::ConnectionId),
             Some(&Header::ConnectionId(ConnectionIdentifier(7)))
         );
+    }
+
+    #[fuchsia::test]
+    fn application_parameters_lookup() {
+        let mut headers = HeaderSet::from_header(Header::ConnectionId(ConnectionIdentifier(1)));
+        assert_eq!(headers.application_parameters(), None);
+
+        let expected: TagLengthValue = vec![(0x01, vec![0x0a, 0x00])].into();
+        headers.add(Header::ApplicationParameters(expected.clone())).expect("add app params");
+        assert_eq!(headers.application_parameters(), Some(&expected));
     }
 }
