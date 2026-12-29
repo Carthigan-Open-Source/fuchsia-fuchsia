@@ -56,9 +56,6 @@ impl FfxMain for SetTool {
     type Writer = VerifiedMachineWriter<SetOutput>;
 
     async fn main(self, mut writer: Self::Writer) -> Result<(), RegistryError> {
-        if !self.context.is_strict() {
-            return Err(RegistryError::RequiresStrict);
-        }
         let output = self.set(&self.cmd).await?;
         writer.machine_or(&output, &output)?;
         Ok(())
@@ -307,16 +304,16 @@ mod test {
     }
 
     #[fuchsia::test]
-    async fn test_requires_strict() {
+    async fn test_set_allows_non_strict() {
         let env = ffx_config::test_init().unwrap();
-        let cmd = SetCommand { queries: vec!["id:SERIAL-A".to_string()] };
+        let cmd = SetCommand { queries: vec!["".to_string()] };
         let tool = SetTool { cmd, context: env.context.clone() };
         let buffers = TestBuffers::default();
         let writer = VerifiedMachineWriter::new_test(None, &buffers);
 
         let err = tool.main(writer).await.unwrap_err();
 
-        assert_matches!(err, RegistryError::RequiresStrict);
+        assert_matches!(err, RegistryError::InvalidQuery { query, .. } if query.is_empty());
     }
 
     #[fuchsia::test]

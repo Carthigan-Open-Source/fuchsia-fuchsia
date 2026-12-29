@@ -15,10 +15,6 @@ use thiserror::Error;
 #[derive(FfxError, Error, Debug)]
 pub enum RegistryError {
     #[user]
-    #[error("`ffx target registry` is only supported in strict mode (`ffx --strict`).")]
-    RequiresStrict,
-
-    #[user]
     #[error(
         "No queries given. Pass a serial number (`id:<serial>`), nodename, or address for each target to register."
     )]

@@ -58,9 +58,6 @@ impl FfxMain for WatchTool {
     type Writer = VerifiedMachineWriter<WatchOutput>;
 
     async fn main(self, mut writer: Self::Writer) -> Result<(), RegistryError> {
-        if !self.context.is_strict() {
-            return Err(RegistryError::RequiresStrict);
-        }
         self.watch(&mut writer).await
     }
 }
@@ -292,5 +289,20 @@ mod test {
 
         assert_matches!(err, RegistryError::AddressQuery(_));
         assert_eq!(buffers.into_stdout_str(), "");
+    }
+
+    #[fuchsia::test]
+    async fn test_watch_allows_non_strict() {
+        let env = ffx_config::test_init().unwrap();
+        let tool = WatchTool {
+            cmd: WatchCommand { queries: strings(&["127.0.0.1:8022"]) },
+            context: env.context.clone(),
+        };
+        let buffers = TestBuffers::default();
+        let writer = VerifiedMachineWriter::new_test(None, &buffers);
+
+        let err = tool.main(writer).await.unwrap_err();
+
+        assert_matches!(err, RegistryError::AddressQuery(_));
     }
 }
