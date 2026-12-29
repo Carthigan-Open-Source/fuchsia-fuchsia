@@ -6,6 +6,7 @@ use super::node_cache::CacheSlot;
 use super::*;
 use crate::fuchsia::driver_pager::{DriverPagerImpl, TestVmoDriverPager};
 use crate::fuchsia::errors::map_to_status;
+use crate::fuchsia::paged_object_handle::FLUSH_BATCH_SIZE;
 use crate::fuchsia::pager::{PageInRange, PagerBacked as _};
 use crate::fuchsia::volume::READ_AHEAD_SIZE;
 use block_server_testing::DeviceMapper;
@@ -4923,12 +4924,14 @@ async fn test_remote_volume_wait_for_verity_transition_commit_and_rollback() {
         let mut sync_fut = pin!(proxy.sync(commit_oid, ffxfs::SyncMode::Full));
         let mut truncate_fut = pin!(proxy.truncate(commit_oid, 0));
         let mut get_descriptor_fut = pin!(proxy.get_verity_descriptor(commit_oid));
+        let mut take_modified_fut = pin!(proxy.take_modified(commit_oid));
 
         assert!(futures::poll!(&mut get_read_fut).is_pending());
         assert!(futures::poll!(&mut get_write_fut).is_pending());
         assert!(futures::poll!(&mut sync_fut).is_pending());
         assert!(futures::poll!(&mut truncate_fut).is_pending());
         assert!(futures::poll!(&mut get_descriptor_fut).is_pending());
+        assert!(futures::poll!(&mut take_modified_fut).is_pending());
 
         // Give the server tasks time to enter `wait_for_verity_transition` and verify they remain
         // parked until `enable_verity` finishes.
@@ -4938,6 +4941,7 @@ async fn test_remote_volume_wait_for_verity_transition_commit_and_rollback() {
         assert!(futures::poll!(&mut sync_fut).is_pending());
         assert!(futures::poll!(&mut truncate_fut).is_pending());
         assert!(futures::poll!(&mut get_descriptor_fut).is_pending());
+        assert!(futures::poll!(&mut take_modified_fut).is_pending());
 
         drop(commit_guard);
 
@@ -4978,10 +4982,19 @@ async fn test_remote_volume_wait_for_verity_transition_commit_and_rollback() {
         assert_eq!(got_opts.hash_algorithm, Some(fio::HashAlgorithm::Sha256));
         assert_eq!(got_opts.salt, verity_options.salt);
         assert_eq!(got_root.len(), 32);
+        assert_eq!(
+            take_modified_fut.await.unwrap().map_err(zx::Status::err_from_raw),
+            Ok(false),
+            "parked TakeModified should observe false once enable_verity commits"
+        );
     }
 
-    // Part 2: Fail `enable_verity` on commit and verify parked `GetBackingMemory(READ | WRITE)`
-    // and `Truncate` waiters unblock on `abort_verity_transition` and succeed on the restored file.
+    // Part 2: Fail `enable_verity` on commit and verify parked `GetBackingMemory(READ | WRITE)`,
+    // `GetVerityDescriptor`, `TakeModified`, and `Truncate` waiters unblock on
+    // `abort_verity_transition` and succeed on the restored file. `rollback_vmo` keeps the
+    // cached `RemoteVmo` alive across rollback (with `num_children == 0`), and `TakeModified` is
+    // verified in a separate rollback pass from `Truncate` so `Truncate` clearing `modified` on
+    // success cannot race with `TakeModified`.
     {
         let fail_next_commit = Arc::new(AtomicBool::new(true));
         let fail_flag = fail_next_commit.clone();
@@ -5013,38 +5026,72 @@ async fn test_remote_volume_wait_for_verity_transition_commit_and_rollback() {
         let mut get_write_fut = pin!(
             proxy.get_backing_memory(rollback_oid, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
         );
-        let mut truncate_fut = pin!(proxy.truncate(rollback_oid, 16));
         let mut get_descriptor_fut = pin!(proxy.get_verity_descriptor(rollback_oid));
+        let mut take_modified_fut = pin!(proxy.take_modified(rollback_oid));
 
         assert!(futures::poll!(&mut get_write_fut).is_pending());
-        assert!(futures::poll!(&mut truncate_fut).is_pending());
         assert!(futures::poll!(&mut get_descriptor_fut).is_pending());
+        assert!(futures::poll!(&mut take_modified_fut).is_pending());
         fasync::Timer::new(Duration::from_millis(20)).await;
         assert!(futures::poll!(&mut get_write_fut).is_pending());
-        assert!(futures::poll!(&mut truncate_fut).is_pending());
         assert!(futures::poll!(&mut get_descriptor_fut).is_pending());
+        assert!(futures::poll!(&mut take_modified_fut).is_pending());
 
         drop(lock_txn);
 
         assert_eq!(enable_task.await, Err(zx::Status::NO_SPACE));
         assert!(!fail_next_commit.load(Ordering::Relaxed));
         assert!(!rollback_vmo.is_verity_transition());
+        assert!(remote_vol.node_cache.contains_key(rollback_oid));
 
+        assert_eq!(
+            take_modified_fut.await.unwrap().map_err(zx::Status::err_from_raw),
+            Ok(true),
+            "parked TakeModified should preserve live kernel modified state after rollback"
+        );
         let restored_vmo = get_write_fut
             .await
             .unwrap()
             .map_err(zx::Status::err_from_raw)
             .expect("parked GetBackingMemory(WRITE) should succeed after rollback");
-        truncate_fut
-            .await
-            .unwrap()
-            .map_err(zx::Status::err_from_raw)
-            .expect("parked Truncate should succeed after rollback");
         assert_eq!(
             get_descriptor_fut.await.unwrap().map_err(zx::Status::err_from_raw),
             Err(zx::Status::NOT_SUPPORTED)
         );
         drop(restored_vmo);
+        wait_until(|| async { rollback_vmo.open_count() == 0 }).await;
+
+        // Second rollback pass: verify parked `Truncate` unblocks and succeeds on rollback.
+        fail_next_commit.store(true, Ordering::Relaxed);
+        let lock_txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), rollback_oid)],
+                Options::default(),
+            )
+            .await
+            .unwrap();
+        let enable_fut = proxy.enable_verity(rollback_oid, &verity_options);
+        let enable_task = fasync::Task::spawn(async move {
+            enable_fut.await.unwrap().map_err(zx::Status::err_from_raw)
+        });
+
+        wait_until(|| async { rollback_vmo.is_verity_transition() }).await;
+
+        let mut truncate_fut = pin!(proxy.truncate(rollback_oid, 16));
+        assert!(futures::poll!(&mut truncate_fut).is_pending());
+        fasync::Timer::new(Duration::from_millis(20)).await;
+        assert!(futures::poll!(&mut truncate_fut).is_pending());
+
+        drop(lock_txn);
+
+        assert_eq!(enable_task.await, Err(zx::Status::NO_SPACE));
+        assert!(!fail_next_commit.load(Ordering::Relaxed));
+        assert!(!rollback_vmo.is_verity_transition());
+        truncate_fut
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("parked Truncate should succeed after rollback");
     }
 
     drop((commit_vmo, rollback_vmo));
@@ -7542,4 +7589,372 @@ async fn test_get_verity_descriptor() {
 
         enc_env.close_and_fsck().await;
     }
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_take_modified_tracks_vmo_writes_across_flushes() {
+    let salt = vec![0x4d; 8];
+    let verity_opts = fio::VerificationOptions {
+        hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+        salt: Some(salt),
+        ..Default::default()
+    };
+
+    let (snapshot, uncached_file_id, verity_file_id) = {
+        let env = TestEnv::new_with_driver_pager().await;
+
+        let file_id = env.create_file("mmap_file").await;
+        let uncached_file_id = env.create_file("uncached_file").await;
+        let verity_file_id = env.create_file("verity_file").await;
+        env.write_file_bytes(verity_file_id, &vec![0x33; 4096]).await;
+        env.proxy.enable_verity(verity_file_id, &verity_opts).await.unwrap().unwrap();
+        let dir_id = env.create_dir("dir").await;
+        let sym_id = env.create_symlink("sym", b"target").await;
+
+        // Edge cases.
+        assert_eq!(
+            env.proxy.take_modified(INVALID_OBJECT_ID).await.unwrap(),
+            Err(zx::Status::INVALID_ARGS.into_raw())
+        );
+        assert_eq!(
+            env.proxy.take_modified(env.client.graveyard_dir_id).await.unwrap(),
+            Err(zx::Status::INVALID_ARGS.into_raw())
+        );
+        assert_eq!(
+            env.proxy.take_modified(env.store.internal_directory_object_id()).await.unwrap(),
+            Err(zx::Status::INVALID_ARGS.into_raw())
+        );
+        assert_eq!(
+            env.proxy.take_modified(999_999).await.unwrap(),
+            Err(zx::Status::NOT_FOUND.into_raw())
+        );
+
+        // Uncached file, directory, symlink, and verity file return `false`.
+        assert_eq!(env.proxy.take_modified(uncached_file_id).await.unwrap(), Ok(false));
+        assert!(!env.remote_vol.node_cache.contains_key(uncached_file_id));
+        assert_eq!(env.proxy.take_modified(dir_id).await.unwrap(), Ok(false));
+        assert_eq!(env.proxy.take_modified(sym_id).await.unwrap(), Ok(false));
+        assert_eq!(env.proxy.take_modified(verity_file_id).await.unwrap(), Ok(false));
+
+        // Freshly opened child VMO reports unmodified before any writes or resizes.
+        let rw_vmo =
+            env.get_vmo(file_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+        assert_eq!(env.proxy.take_modified(file_id).await.unwrap(), Ok(false));
+
+        // Direct VMO writes set `modified = true`, which resets to `false` on the second query.
+        rw_vmo.write(&[0x11; 16], 0).unwrap();
+        assert_eq!(env.proxy.take_modified(file_id).await.unwrap(), Ok(true));
+        assert_eq!(env.proxy.take_modified(file_id).await.unwrap(), Ok(false));
+
+        // Flushes (`FlushType::Background` and `Sync`) must NOT consume the kernel modified flag.
+        // Dirty a full `FLUSH_BATCH_SIZE` so `FlushType::Background` actually flushes pages.
+        let batch_payload = vec![0x22u8; FLUSH_BATCH_SIZE as usize];
+        env.proxy.truncate(file_id, FLUSH_BATCH_SIZE).await.unwrap().unwrap();
+        assert_eq!(env.proxy.take_modified(file_id).await.unwrap(), Ok(false));
+        rw_vmo.write(&batch_payload, 0).unwrap();
+        env.remote_vol.flush_all_files(FlushType::Background).await;
+        env.sync(file_id).await.unwrap();
+        assert_eq!(env.proxy.take_modified(file_id).await.unwrap(), Ok(true));
+        assert_eq!(env.proxy.take_modified(file_id).await.unwrap(), Ok(false));
+        env.proxy.truncate(file_id, 4096).await.unwrap().unwrap();
+        assert_eq!(env.proxy.take_modified(file_id).await.unwrap(), Ok(false));
+
+        // Dropping the child VMO while dirty pages remain retains the cached `RemoteVmo`.
+        rw_vmo.write(&[0x33; 16], 0).unwrap();
+        drop(rw_vmo);
+        wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(file_id) }).await;
+        assert_eq!(env.proxy.take_modified(file_id).await.unwrap(), Ok(true));
+        assert_eq!(env.proxy.take_modified(file_id).await.unwrap(), Ok(false));
+        env.sync(file_id).await.unwrap();
+        wait_until(|| async { !env.remote_vol.node_cache.contains_key(file_id) }).await;
+
+        // 1. Clean eviction after `Sync` without calling `TakeModified` first does not retain
+        // server-side `modified` state (clients must drain before releasing the last child VMO).
+        let sync_evict_id = env.create_file("sync_evict").await;
+        env.proxy.truncate(sync_evict_id, 4096).await.unwrap().unwrap();
+        let sync_evict_vmo =
+            env.get_vmo(sync_evict_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+        sync_evict_vmo.write(&[0x55; 16], 0).unwrap();
+        env.sync(sync_evict_id).await.unwrap();
+        drop(sync_evict_vmo);
+        wait_until(|| async { !env.remote_vol.node_cache.contains_key(sync_evict_id) }).await;
+        assert_eq!(env.proxy.take_modified(sync_evict_id).await.unwrap(), Ok(false));
+
+        // 2. Write >= `FLUSH_BATCH_SIZE` -> drop child VMO (dirty-retained) -> background flush
+        // cleans dirty pages and evicts `RemoteVmo`; once evicted, `TakeModified` returns `false`.
+        let bg_evict_id = env.create_file("bg_evict").await;
+        env.proxy.truncate(bg_evict_id, FLUSH_BATCH_SIZE).await.unwrap().unwrap();
+        let bg_evict_vmo =
+            env.get_vmo(bg_evict_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+        bg_evict_vmo.write(&batch_payload, 0).unwrap();
+        drop(bg_evict_vmo);
+        wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(bg_evict_id) }).await;
+        env.remote_vol.flush_all_files(FlushType::Background).await;
+        assert!(!env.remote_vol.node_cache.is_dirty_retained(bg_evict_id));
+        assert!(!env.remote_vol.node_cache.contains_key(bg_evict_id));
+        assert_eq!(env.proxy.take_modified(bg_evict_id).await.unwrap(), Ok(false));
+
+        // Pending FIFO creation referencing an object is drained before `TakeModified` checks
+        // existence.
+        let queued_id = env.client.alloc_object_id().await;
+        env.client.write_tx(&env.client.make_create_file_tx(queued_id, "queued")).unwrap();
+        assert_eq!(env.proxy.take_modified(queued_id).await.unwrap(), Ok(false));
+
+        // Enabling fs-verity after VMO writes ignores modification tracking (`Ok(false)`) for
+        // driver-paged `Verity` nodes.
+        let rw_before_verity =
+            env.get_vmo(file_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+        rw_before_verity.write(&[0x44; 16], 0).unwrap();
+        drop(rw_before_verity);
+        wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(file_id) }).await;
+        env.proxy.enable_verity(file_id, &verity_opts).await.unwrap().unwrap();
+        assert_eq!(env.proxy.take_modified(file_id).await.unwrap(), Ok(false));
+        let cached_verity = env.get_vmo(file_id, fio::VmoFlags::READ).await.unwrap();
+        match env.remote_vol.node_cache.get_if_cached(file_id).unwrap() {
+            Some(TryOpenResult::Opened(vmo)) => {
+                assert!(vmo.paged_handle().is_none());
+                assert!(vmo.is_verity());
+            }
+            _ => panic!("expected cached driver-paged Verity RemoteVmo for file_id"),
+        }
+        assert_eq!(env.proxy.take_modified(file_id).await.unwrap(), Ok(false));
+        drop(cached_verity);
+
+        // Purging object fails with `NOT_FOUND` even while an open child VMO keeps it live.
+        let purging_id = env.client.alloc_object_id().await;
+        env.client.write_tx(&env.client.make_create_file_tx(purging_id, "purging")).unwrap();
+        let purging_vmo =
+            env.get_vmo(purging_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+        env.client.write_tx(&env.client.make_unlink_file_tx(purging_id, "purging")).unwrap();
+        env.client.write_purge(purging_id).unwrap();
+        assert_eq!(
+            env.proxy.take_modified(purging_id).await.unwrap(),
+            Err(zx::Status::NOT_FOUND.into_raw())
+        );
+        drop(purging_vmo);
+        env.wait_object_missing(purging_id).await;
+
+        let (snapshot, _, _) = env.close_and_take_device().await;
+        (snapshot, uncached_file_id, verity_file_id)
+    };
+
+    // Reopen with driver pager (RW for cached Verity & closed FIFO, then RO).
+    let (fs, _mapper) = open_test_fs_with_driver_pager(snapshot, false).await;
+    let root_vol = root_volume(fs.clone()).await.unwrap();
+    let store = root_vol.volume("remote_test_vol", StoreOptions::default()).await.unwrap();
+    let (remote_vol, client) = attach_remote_volume(store, None, None, false).await;
+
+    let cached_verity_vmo = client.get_vmo(verity_file_id, fio::VmoFlags::READ).await.unwrap();
+    assert!(remote_vol.node_cache.contains_key(verity_file_id));
+    assert_eq!(client.proxy.take_modified(verity_file_id).await.unwrap(), Ok(false));
+    drop(cached_verity_vmo);
+
+    // Closed FIFO returns `BAD_STATE`.
+    remote_vol.close_fifo().await;
+    assert_eq!(
+        client.proxy.take_modified(uncached_file_id).await.unwrap(),
+        Err(zx::Status::BAD_STATE.into_raw())
+    );
+    let _ = client.proxy.close().await;
+    remote_vol.wait().await;
+    let ro_snap = fs.device().snapshot().unwrap();
+    fs.close().await.unwrap();
+
+    // Read-only mount returns `Ok(false)` on uncached and cached objects, `NOT_FOUND` on missing.
+    let (ro_fs, _ro_mapper) = open_test_fs_with_driver_pager(ro_snap, true).await;
+    let ro_root_vol = root_volume(ro_fs.clone()).await.unwrap();
+    let ro_store = ro_root_vol.volume("remote_test_vol", StoreOptions::default()).await.unwrap();
+    let (ro_remote_vol, ro_client) = attach_remote_volume(ro_store, None, None, true).await;
+    assert!(!ro_remote_vol.node_cache.contains_key(uncached_file_id));
+    assert_eq!(ro_client.proxy.take_modified(uncached_file_id).await.unwrap(), Ok(false));
+    let ro_vmo = ro_client.get_vmo(uncached_file_id, fio::VmoFlags::READ).await.unwrap();
+    assert!(ro_remote_vol.node_cache.contains_key(uncached_file_id));
+    assert_eq!(ro_client.proxy.take_modified(uncached_file_id).await.unwrap(), Ok(false));
+    drop(ro_vmo);
+    assert_eq!(
+        ro_client.proxy.take_modified(999_999).await.unwrap(),
+        Err(zx::Status::NOT_FOUND.into_raw())
+    );
+    let _ = ro_client.proxy.close().await;
+    ro_remote_vol.wait().await;
+    ro_fs.close().await.unwrap();
+
+    // Non-empty `Paged`-fallback verity file (`EncryptionKey::FxfsSingleKey` causes
+    // `open_verity_with_driver_info` to return `Ok(None)` and `supports_driver_fsverity` to return
+    // `Ok(false)`): verify `handle_take_modified` returns `Ok(false)` on a `RemoteVmoBacking::Paged`
+    // node with `vmo.is_verity() == true` even when the underlying kernel `modified` bit was set
+    // prior to `enable_verity`.
+    {
+        let enc_env = {
+            let (fs, mapper) = format_test_fs_with_driver_pager(32768).await;
+            let root_vol = root_volume(fs.clone()).await.unwrap();
+            let crypt = Arc::new(new_insecure_crypt());
+            let store = root_vol
+                .new_volume(
+                    "remote_test_vol",
+                    NewChildStoreOptions {
+                        options: StoreOptions {
+                            crypt: Some(crypt.clone() as Arc<dyn Crypt>),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let mut env = TestEnv::from_store_with_config(
+                fs,
+                store,
+                Some(crypt),
+                Some((16, 16 * TRANSACTION_METADATA_MAX_AMOUNT)),
+                true,
+            )
+            .await;
+            env.mapper = Some(mapper);
+            env
+        };
+        let crypt = enc_env.crypt.as_ref().unwrap().clone();
+        let paged_verity_id = enc_env.create_file("paged_verity_modified").await;
+        let (fxfs_key, _unwrapped) =
+            crypt.create_key(paged_verity_id, KeyPurpose::Data).await.unwrap();
+        let mut key_txn = enc_env
+            .store
+            .new_transaction(
+                lock_keys![LockKey::object(enc_env.store.store_object_id(), paged_verity_id)],
+                Options::default(),
+            )
+            .await
+            .unwrap();
+        key_txn.add(
+            enc_env.store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::keys(paged_verity_id),
+                ObjectValue::keys(
+                    vec![(VOLUME_DATA_KEY_ID, EncryptionKey::FxfsSingleKey(fxfs_key))].into(),
+                ),
+            ),
+        );
+        key_txn.commit().await.unwrap();
+        let _ = enc_env.store.key_manager().remove(paged_verity_id).await;
+        enc_env.proxy.truncate(paged_verity_id, 4096).await.unwrap().unwrap();
+
+        let pv_vmo = enc_env
+            .get_vmo(paged_verity_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+            .await
+            .unwrap();
+        pv_vmo.write(&[0x44; 4096], 0).unwrap();
+        let pinned_paged_vmo =
+            match enc_env.remote_vol.node_cache.get_if_cached(paged_verity_id).unwrap() {
+                Some(TryOpenResult::Opened(vmo)) => vmo,
+                _ => panic!("expected cached RemoteVmo for paged_verity_id"),
+            };
+        drop(pv_vmo);
+        wait_until(|| async {
+            pinned_paged_vmo.paged_handle().unwrap().vmo().info().unwrap().num_children == 0
+                && pinned_paged_vmo.open_count() == 1
+        })
+        .await;
+
+        enc_env.proxy.enable_verity(paged_verity_id, &verity_opts).await.unwrap().unwrap();
+        assert!(
+            pinned_paged_vmo.paged_handle().is_some(),
+            "expected legacy FxfsSingleKey verity file to stay on RemoteVmoBacking::Paged"
+        );
+        assert!(pinned_paged_vmo.is_verity());
+        assert!(enc_env.remote_vol.node_cache.is_cached(&pinned_paged_vmo));
+        // Even while the same `Paged` `RemoteVmo` still carries the pre-verity kernel `modified`
+        // bit, `TakeModified` must return `Ok(false)` because `vmo.is_verity()` is true.
+        assert_eq!(enc_env.proxy.take_modified(paged_verity_id).await.unwrap(), Ok(false));
+        assert!(
+            pinned_paged_vmo.paged_handle().unwrap().take_modified().unwrap(),
+            "expected underlying kernel modified bit to remain set until checked directly"
+        );
+        drop(pinned_paged_vmo);
+        wait_until(|| async { !enc_env.remote_vol.node_cache.contains_key(paged_verity_id) }).await;
+
+        let cached_paged_verity =
+            enc_env.get_vmo(paged_verity_id, fio::VmoFlags::READ).await.unwrap();
+        match enc_env.remote_vol.node_cache.get_if_cached(paged_verity_id).unwrap() {
+            Some(TryOpenResult::Opened(vmo)) => {
+                assert!(
+                    vmo.paged_handle().is_some(),
+                    "expected reopened FxfsSingleKey verity file to use RemoteVmoBacking::Paged"
+                );
+                assert!(vmo.is_verity());
+            }
+            _ => panic!("expected cached Paged RemoteVmo for paged_verity_id"),
+        }
+        assert_eq!(enc_env.proxy.take_modified(paged_verity_id).await.unwrap(), Ok(false));
+        drop(cached_paged_verity);
+
+        enc_env.close_and_fsck().await;
+    }
+}
+
+#[fuchsia::test(threads = 4)]
+async fn test_take_modified_truncate_allocate_and_explicit_mtime_drain() {
+    let env = TestEnv::new_with_driver_pager().await;
+
+    // 1. `Truncate` (grow and shrink) resets cached kernel `modified` state on success, while
+    // subsequent VMO writes set it again.
+    let trunc_id = env.create_file("trunc_file").await;
+    let trunc_vmo =
+        env.get_vmo(trunc_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+    trunc_vmo.write(&[0x11; 16], 0).unwrap();
+    env.proxy.truncate(trunc_id, 4096).await.unwrap().unwrap();
+    assert_eq!(env.proxy.take_modified(trunc_id).await.unwrap(), Ok(false));
+    trunc_vmo.write(&[0x22; 16], 0).unwrap();
+    env.proxy.truncate(trunc_id, 2048).await.unwrap().unwrap();
+    assert_eq!(env.proxy.take_modified(trunc_id).await.unwrap(), Ok(false));
+
+    // Dirty-retained `modified` is also cleared on `Truncate`.
+    trunc_vmo.write(&[0x33; 16], 0).unwrap();
+    drop(trunc_vmo);
+    wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(trunc_id) }).await;
+    env.proxy.truncate(trunc_id, 8192).await.unwrap().unwrap();
+    assert_eq!(env.proxy.take_modified(trunc_id).await.unwrap(), Ok(false));
+
+    // Subsequent writes after `Truncate` still report `true`.
+    let trunc_vmo2 =
+        env.get_vmo(trunc_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+    trunc_vmo2.write(&[0x44; 16], 0).unwrap();
+    assert_eq!(env.proxy.take_modified(trunc_id).await.unwrap(), Ok(true));
+    drop(trunc_vmo2);
+
+    // 2. Size-extending `Allocate` clears cached `modified`, whereas in-bounds `Allocate` leaves
+    // it untouched.
+    let alloc_id = env.create_file("alloc_file").await;
+    let alloc_vmo =
+        env.get_vmo(alloc_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+    alloc_vmo.write(&[0x55; 16], 0).unwrap();
+    env.proxy.allocate(alloc_id, 0, 8192, fio::AllocateMode::empty()).await.unwrap().unwrap();
+    assert_eq!(env.proxy.take_modified(alloc_id).await.unwrap(), Ok(false));
+
+    // In-bounds `Allocate` leaves cached `modified == true` intact.
+    alloc_vmo.write(&[0x66; 16], 0).unwrap();
+    env.proxy.allocate(alloc_id, 0, 4096, fio::AllocateMode::empty()).await.unwrap().unwrap();
+    assert_eq!(env.proxy.take_modified(alloc_id).await.unwrap(), Ok(true));
+
+    // Subsequent extending `Allocate` clears cached `modified`, and later VMO writes set it again.
+    alloc_vmo.write(&[0x77; 16], 0).unwrap();
+    env.proxy.allocate(alloc_id, 8192, 4096, fio::AllocateMode::empty()).await.unwrap().unwrap();
+    assert_eq!(env.proxy.take_modified(alloc_id).await.unwrap(), Ok(false));
+    alloc_vmo.write(&[0x88; 16], 8192).unwrap();
+    assert_eq!(env.proxy.take_modified(alloc_id).await.unwrap(), Ok(true));
+    drop(alloc_vmo);
+
+    // 3. Explicit-mtime (`utimensat`) drain pattern: draining `TakeModified` before committing the
+    // transaction updating the timestamps discards prior `zx::Stream` writes without hiding
+    // post-`utimensat` writes.
+    let stream_id = env.create_file("stream_utimens").await;
+    let stream_vmo =
+        env.get_vmo(stream_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+    stream_write(&stream_vmo, 0, b"stream write").await;
+    assert_eq!(env.proxy.take_modified(stream_id).await.unwrap(), Ok(true));
+    assert_eq!(env.proxy.take_modified(stream_id).await.unwrap(), Ok(false));
+    stream_write(&stream_vmo, 0, b"after utimensat").await;
+    assert_eq!(env.proxy.take_modified(stream_id).await.unwrap(), Ok(true));
+    drop(stream_vmo);
+
+    env.close_and_fsck().await;
 }

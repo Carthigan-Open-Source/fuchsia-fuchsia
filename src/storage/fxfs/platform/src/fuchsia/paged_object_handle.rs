@@ -948,6 +948,15 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         Ok(stats.was_vmo_modified())
     }
 
+    /// Queries and resets whether the VMO was modified since the last call.
+    ///
+    /// Only valid for owners that do not manage timestamps internally (`!O::MANAGE_TIMESTAMPS`),
+    /// because `flush_locked` otherwise consumes the kernel modified flag during flushes.
+    pub fn take_modified(&self) -> Result<bool, zx::Status> {
+        const { assert!(!O::MANAGE_TIMESTAMPS) };
+        self.was_file_modified_since_last_call()
+    }
+
     /// Calls `query_dirty_ranges` to collect the ranges of the VMO that need to be flushed.
     fn collect_modified_ranges(&self) -> Result<Vec<VmoDirtyRange>, Error> {
         let mut modified_ranges: Vec<VmoDirtyRange> = Vec::new();
@@ -1752,8 +1761,9 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         self.inner.lock().needs_flush()
     }
 
-    /// Pre-allocate a region of this file on-disk.
-    pub async fn allocate(&self, range: Range<u64>) -> Result<(), Error> {
+    /// Allocates disk space for `range`, returning `Ok(true)` if the VMO stream size was extended
+    /// or `Ok(false)` otherwise.
+    pub async fn allocate(&self, range: Range<u64>) -> Result<bool, Error> {
         ensure!(range.start < range.end, FxfsError::InvalidArgs);
         // Allocate can grow the file to `range.end`, so it must respect the same limit as truncate.
         // MAX_FILE_SIZE is page aligned, so the block-aligned allocation end stays within it too.
@@ -1784,7 +1794,8 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         // Allocate extends the file if the range is beyond the current file size, so update the
         // stream size in that case as well. Unwrap safe as this can't fail if the vmo is in a valid
         // state.
-        if self.vmo.get_stream_size().unwrap() < range.end {
+        let extended = self.vmo.get_stream_size().unwrap() < range.end;
+        if extended {
             let vmo = self.vmo.temp_clone();
             // Similar to truncate above, this unblock is to break an executor ordering deadlock
             // situation. Vmo::set_stream_size() may trigger a blocking call back into Fxfs on the
@@ -1807,7 +1818,7 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         // bypassing the paged handle increased the work needed), the VMO stream size can be left
         // ahead of disk. We don't roll it back because concurrent stream writes don't take
         // `truncate_guard`, so shrinking back could clobber a racing write.
-        prepared.commit().await
+        prepared.commit().await.map(|()| extended)
     }
 
     /// Gives up the tracked dirty bytes back to the volume and the reservation to the allocator.
