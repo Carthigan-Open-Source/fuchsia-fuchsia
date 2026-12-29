@@ -64,7 +64,8 @@ StatusOr<HTTPResponse> ReadResponse(fuchsia::net::http::Response fx_response, zx
   }
 
   if (fx_response.has_body()) {
-    std::vector<char> buffer(static_cast<size_t>(64 * 1024));
+    constexpr size_t kSocketReadBufferBytes = 4096;
+    std::vector<char> buffer(kSocketReadBufferBytes);
     size_t num_bytes = 0;
     bool more_data = true;
     while (more_data) {
