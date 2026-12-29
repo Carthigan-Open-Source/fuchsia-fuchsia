@@ -401,7 +401,7 @@
              path="third_party/perfetto/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/perfetto"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="7e86efa66417f88aac4d9d92ad495165ffbe1b42" />
+             revision="2779c74bf5ec03067fef0c9d4864632bb8c7d011" />
     <project name="third_party/pigweed"
              path="third_party/pigweed/src"
              remote="https://fuchsia.googlesource.com/third_party/pigweed.googlesource.com/pigweed/pigweed"
