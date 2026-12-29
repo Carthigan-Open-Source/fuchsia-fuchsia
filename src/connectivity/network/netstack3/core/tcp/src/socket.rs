@@ -6052,7 +6052,12 @@ mod tests {
         Icmpv6TimeExceededCode,
     };
     use packet_formats::ip::{IpProto, Ipv4Proto, Ipv6Proto};
-    use packet_formats::tcp::{TcpParseArgs, TcpSegment, TcpSegmentBuilder};
+    use packet_formats::tcp::options::{
+        TcpOptions as _, TcpOptionsBuilder, TimestampOption as WireTimestampOption,
+    };
+    use packet_formats::tcp::{
+        TcpParseArgs, TcpSegment, TcpSegmentBuilder, TcpSegmentBuilderWithOptions,
+    };
     use packet_formats::utils::NonZeroDuration;
     use rand::RngExt as _;
     use test_case::test_case;
@@ -6069,6 +6074,7 @@ mod tests {
         CounterExpectations, CounterExpectationsWithoutSocket,
     };
     use crate::internal::state::{Established, MSL, TimeWait};
+    use crate::internal::timestamp::{RecentTimestamp, TimestampOptionState};
 
     pub(crate) trait TcpTestIpExt:
         DualStackIpExt + TestIpExt + IpDeviceStateIpExt + DualStackIpExt
@@ -9658,7 +9664,7 @@ mod tests {
                 TcpBindingsCtx<FakeDeviceId>,
                 SingleStackConverter = I::SingleStackConverter,
                 DualStackConverter = I::DualStackConverter,
-            >,
+            > + TcpContext<I::OtherVersion, TcpBindingsCtx<FakeDeviceId>>,
     {
         set_logger_for_test();
         const CLIENT_PORT: NonZeroU16 = NonZeroU16::new(2).unwrap();
@@ -9723,7 +9729,7 @@ mod tests {
         assert!(!net.step().is_idle());
         assert!(!net.step().is_idle());
         // The connection should go to TIME-WAIT.
-        let (tw_last_seq, tw_last_ack, tw_expiry) = {
+        let (tw_last_seq, tw_last_ack, tw_expiry, tw_ts_recent) = {
             assert_matches!(
                 &weak_local.upgrade().unwrap().get().deref().socket_state,
                 TcpSocketStateInner::Connected { conn, .. } => {
@@ -9737,7 +9743,16 @@ mod tests {
                             expiry,
                             ..
                         }), ..
-                        } => (*last_seq, closed_rcv.ack, *expiry)
+                        } => {
+                            let ts_recent = assert_matches!(
+                                closed_rcv.ts_opt(),
+                                TimestampOptionState::Enabled {
+                                    ts_recent: RecentTimestamp { value, .. },
+                                    ..
+                                } => *value
+                            );
+                            (*last_seq, closed_rcv.ack, *expiry, ts_recent)
+                        }
                     )
                 }
             )
@@ -9774,6 +9789,68 @@ mod tests {
             let _accepted =
                 ctx.tcp_api().accept(&listener).expect("failed to accept a new connection");
         });
+
+        // Before testing valid reuse, inject a stale SYN from REMOTE whose
+        // sequence number passes `SEQ >= RCV.NXT` but whose TSval trails
+        // TS.Recent by 1 tick (violating TIME-WAIT's 0-tick PAWS check). The
+        // TIME-WAIT socket must NOT be reused and must reply with an ACK.
+        net.with_context(LOCAL, |ctx| {
+            deliver_segment::<I>(
+                ctx,
+                SERVER_PORT,
+                CLIENT_PORT,
+                u32::from(tw_last_ack + 10),
+                true,
+                TcpOptionsBuilder {
+                    timestamp: Some(WireTimestampOption::new(
+                        tw_ts_recent.get().wrapping_sub(1),
+                        0,
+                    )),
+                    ..Default::default()
+                },
+            );
+        });
+        let tw_id = weak_local.upgrade().expect("TIME-WAIT socket must remain alive");
+        assert_matches!(
+            &tw_id.get().deref().socket_state,
+            TcpSocketStateInner::Connected { conn, .. } => {
+                let (conn, _addr) =
+                    assert_this_stack_conn::<I, _, TcpCoreCtx<_, _>>(conn, &I::converter());
+                assert_matches!(conn.state, State::TimeWait(_));
+            }
+        );
+        drop(tw_id);
+        net.with_context(LOCAL, |ctx| {
+            assert_matches!(ctx.tcp_api::<I>().accept(&listener), Err(AcceptError::WouldBlock));
+            assert_eq!(
+                CounterContext::<TcpCountersWithSocket<I>>::counters(&ctx.core_ctx)
+                    .as_ref()
+                    .paws_rejected
+                    .get(),
+                1
+            );
+        });
+        net.collect_frames();
+        assert_matches!(
+            &net.iter_pending_frames().collect::<Vec<_>>()[..],
+            [InstantAndData(_instant, frame)] => {
+                let parsed = parse_pending_tcp_segment::<I, _, _>(frame);
+                assert!(!parsed.syn());
+                assert!(!parsed.rst());
+                assert_eq!(SeqNum::new(parsed.seq_num()), tw_last_seq);
+                assert_eq!(parsed.ack_num().map(SeqNum::new), Some(tw_last_ack));
+                assert_eq!(
+                    parsed.options().timestamp().map(|t| t.ts_echo_reply()),
+                    Some(tw_ts_recent.get())
+                );
+            }
+        );
+        // `iter_pending_frames()` only peeks without removing frames. Drop the
+        // PAWS challenge ACK so it neither stays in `pending_frames` for the
+        // assertion below nor gets delivered to REMOTE.
+        net.drop_pending_frames();
+
+        // Now verify valid TIME-WAIT reuse with a fresh connection from REMOTE.
         let conn = net.with_context(REMOTE, |ctx| {
             let mut api = ctx.tcp_api::<I>();
             let socket = api.create(Default::default());
@@ -10246,15 +10323,16 @@ mod tests {
         segment
     }
 
-    /// Delivers an empty segment with sequence number `seq` and no ACK from
-    /// `src_port` on the remote test address to `dst_port` on the local test
-    /// address, with the SYN flag set if `syn` is true.
+    /// Delivers an empty segment with sequence number `seq`, no ACK, and
+    /// `options` from `src_port` on the remote test address to `dst_port` on
+    /// the local test address, with the SYN flag set if `syn` is true.
     fn deliver_segment<I: TcpTestIpExt>(
         ctx: &mut TcpCtx<FakeDeviceId>,
         src_port: NonZeroU16,
         dst_port: NonZeroU16,
         seq: u32,
         syn: bool,
+        options: TcpOptionsBuilder<'_>,
     ) where
         TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<I, TcpBindingsCtx<FakeDeviceId>>
             + TcpContext<I::OtherVersion, TcpBindingsCtx<FakeDeviceId>>,
@@ -10269,7 +10347,8 @@ mod tests {
             u16::MAX,
         );
         builder.syn(syn);
-        let segment = builder
+        let segment = TcpSegmentBuilderWithOptions::new(builder, options)
+            .expect("options fit")
             .wrap_body(Buf::new(vec![], ..))
             .serialize_vec_outer(&mut NetworkSerializationContext::default())
             .unwrap()
@@ -10297,7 +10376,7 @@ mod tests {
         TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<I, TcpBindingsCtx<FakeDeviceId>>
             + TcpContext<I::OtherVersion, TcpBindingsCtx<FakeDeviceId>>,
     {
-        deliver_segment::<I>(ctx, src_port, dst_port, 1, true)
+        deliver_segment::<I>(ctx, src_port, dst_port, 1, true, Default::default())
     }
 
     /// Asserts the number of ready and pending entries in `listener`'s accept
@@ -10465,7 +10544,7 @@ mod tests {
         net.with_context(LOCAL, |ctx| {
             ctx.tcp_api::<I>().close(client);
             ctx.bindings_ctx.timers.instant.sleep(USER_TIMEOUT * 2);
-            deliver_segment::<I>(ctx, PORT_1, PORT_2, rcv_nxt.into(), false);
+            deliver_segment::<I>(ctx, PORT_1, PORT_2, rcv_nxt.into(), false, Default::default());
 
             // The closed connection must be destroyed, and its timer must be
             // cancelled.

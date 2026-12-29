@@ -1508,6 +1508,11 @@ impl<I: Instant> RecvParams<I> {
     fn timestamp_option_for_non_ack(&self, now: I) -> Option<TimestampOption> {
         self.ts_opt.make_option_for_non_ack(now).map(TxTimestampOption::into)
     }
+
+    #[cfg(test)]
+    pub(super) fn ts_opt(&self) -> &TimestampOptionState<I> {
+        &self.ts_opt
+    }
 }
 
 /// Abstracts over [`Recv`] and [`RecvParams`] with a cached window calculation.
@@ -2762,6 +2767,18 @@ pub struct TimeWait<I> {
     pub(super) expiry: I,
     pub(super) closed_rcv: RecvParams<I>,
     pub(super) snd_info: info::SendInfo<I>,
+}
+
+impl<I: Instant> TimeWait<I> {
+    /// Checks an incoming non-RST segment against PAWS using this `TIME-WAIT`
+    /// socket's receive timestamp state.
+    pub(super) fn check_paws(
+        &self,
+        now: I,
+        received_option: Option<RxTimestampOption>,
+    ) -> PawsCheckResult {
+        self.closed_rcv.ts_opt.check_paws(now, received_option, PawsReplayWindow::Zero)
+    }
 }
 
 fn new_time_wait_expiry<I: Instant>(now: I) -> I {
