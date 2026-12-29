@@ -4,7 +4,7 @@
 
 use crate::output::{
     ArtifactType, DirectoryArtifactType, DirectoryWrite, DynArtifact, DynDirectoryArtifact,
-    EntityId, EntityInfo, ReportedOutcome, Reporter, Timestamp,
+    DynLogArtifact, EntityId, EntityInfo, ReportedOutcome, Reporter, TextLogWriter, Timestamp,
 };
 use fuchsia_sync::Mutex;
 use std::collections::HashMap;
@@ -147,6 +147,10 @@ impl Reporter for InMemoryReporter {
         e.artifacts.push((*artifact_type, artifact.clone()));
 
         Ok(Box::new(artifact))
+    }
+
+    fn new_log_artifact(&self, id: &EntityId) -> Result<Box<DynLogArtifact>, Error> {
+        Ok(Box::new(TextLogWriter(self.new_artifact(id, &ArtifactType::Syslog)?)))
     }
 
     fn new_directory_artifact(

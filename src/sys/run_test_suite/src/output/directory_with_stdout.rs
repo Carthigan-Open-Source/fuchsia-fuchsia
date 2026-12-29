@@ -3,11 +3,11 @@
 // found in the LICENSE file.
 
 use crate::output::directory::{DirectoryReporter, SchemaVersion};
-use crate::output::mux::{MultiplexedDirectoryWriter, MultiplexedWriter};
+use crate::output::mux::{MultiplexedDirectoryWriter, MultiplexedLogWriter, MultiplexedWriter};
 use crate::output::shell::ShellReporter;
 use crate::output::{
-    ArtifactType, DirectoryArtifactType, DynArtifact, DynDirectoryArtifact, EntityId, EntityInfo,
-    ReportedOutcome, Reporter, Timestamp,
+    ArtifactType, DirectoryArtifactType, DynArtifact, DynDirectoryArtifact, DynLogArtifact,
+    EntityId, EntityInfo, ReportedOutcome, Reporter, Timestamp,
 };
 use fuchsia_sync::Mutex;
 use std::fs::File;
@@ -154,6 +154,20 @@ impl Reporter for DirectoryWithStdoutReporter {
         }
     }
 
+    fn new_log_artifact(&self, entity: &EntityId) -> Result<Box<DynLogArtifact>, Error> {
+        let shell_log = match entity {
+            EntityId::Suite | EntityId::Case { .. } => {
+                Some(self.shell_reporter.lock().as_ref().unwrap().new_log_artifact(entity)?)
+            }
+            EntityId::TestRun => None,
+        };
+        let dir_log = self.directory_reporter.new_log_artifact(entity)?;
+        match shell_log {
+            Some(log) => Ok(Box::new(MultiplexedLogWriter::new(log, dir_log))),
+            None => Ok(dir_log),
+        }
+    }
+
     fn new_directory_artifact(
         &self,
         entity: &EntityId,
@@ -188,11 +202,15 @@ impl Reporter for DirectoryWithStdoutReporter {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::output::{CaseId, RunReporter};
+    use crate::output::{
+        CaseId, InMemoryReporter, LogRecord, LogWrite, MultiplexedReporter, RunReporter,
+    };
+    use ansi_term::Color;
+    use diagnostics_data::{BuilderArgs, LogsDataBuilder, Severity, Timestamp as LogTimestamp};
     use tempfile::tempdir;
     use test_output_directory as directory;
     use test_output_directory::testing::{
-        assert_run_result, ExpectedSuite, ExpectedTestCase, ExpectedTestRun,
+        ExpectedSuite, ExpectedTestCase, ExpectedTestRun, assert_run_result,
     };
 
     // these tests are intended to verify that events are routed correctly. The actual contents
@@ -248,5 +266,58 @@ mod test {
         expected_test = expected_test.with_suite(suite);
 
         assert_run_result(dir.path(), &expected_test);
+    }
+
+    #[fuchsia::test]
+    async fn ansi_filtered_multiplexed_log_reaches_memory_and_directory() {
+        let dir = tempdir().expect("create temp directory");
+        let memory = InMemoryReporter::new();
+        let dir_reporter =
+            DirectoryWithStdoutReporter::new(dir.path().to_path_buf(), SchemaVersion::V1).unwrap();
+        let run_reporter =
+            RunReporter::new_ansi_filtered(MultiplexedReporter::new(memory.clone(), dir_reporter));
+
+        let suite_reporter = run_reporter.new_suite("test-suite").expect("create suite");
+        suite_reporter.started(Timestamp::Unknown).expect("start suite");
+        let mut syslog = suite_reporter.new_log_artifact().expect("create syslog");
+        let log = LogsDataBuilder::new(BuilderArgs {
+            moniker: "child".try_into().unwrap(),
+            timestamp: LogTimestamp::from_nanos(0),
+            component_url: Some("test-url".into()),
+            severity: Severity::Info,
+        })
+        .set_message("hello")
+        .build();
+        let colored = format!("{}", Color::Blue.paint("plain log"));
+        syslog
+            .write_log(&LogRecord { data: &log, text: &colored, is_restricted: false })
+            .expect("write log");
+        drop(syslog);
+
+        suite_reporter.stopped(&ReportedOutcome::Passed, Timestamp::Unknown).expect("stop suite");
+        suite_reporter.finished().expect("finish suite");
+        run_reporter.stopped(&ReportedOutcome::Passed, Timestamp::Unknown).expect("stop run");
+        run_reporter.finished().expect("finish run");
+
+        let suite_mem = memory.entities.lock().get(&EntityId::Suite).unwrap().clone();
+        let (_, mem_syslog) =
+            suite_mem.artifacts.iter().find(|(t, _)| *t == ArtifactType::Syslog).unwrap();
+        assert_eq!(String::from_utf8(mem_syslog.get_contents()).unwrap(), "plain log\n");
+
+        let expected_report = "Running test 'test-suite'\n\
+            plain log\n\
+            \n\
+            0 out of 0 tests passed...\n\
+            test-suite completed with result: PASSED\n";
+        let expected = ExpectedTestRun::new(directory::Outcome::Passed).with_suite(
+            ExpectedSuite::new("test-suite", directory::Outcome::Passed)
+                .with_artifact(directory::ArtifactType::Syslog, "syslog.txt".into(), "plain log\n")
+                .with_artifact(
+                    directory::ArtifactType::Report,
+                    "report.txt".into(),
+                    expected_report,
+                ),
+        );
+        assert_run_result(dir.path(), &expected);
     }
 }

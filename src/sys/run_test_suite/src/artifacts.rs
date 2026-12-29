@@ -57,7 +57,7 @@ where
             Ok(copy_socket_artifact(socket, stderr).map_ok(|_| None).named("stderr").boxed())
         }
         ftest_manager::Artifact::Log(syslog) => {
-            let syslog_artifact = reporter.new_artifact(&ArtifactType::Syslog)?;
+            let syslog_artifact = reporter.new_log_artifact()?;
             Ok(diagnostics::collect_logs(
                 test_diagnostics::LogStream::from_syslog(syslog)
                     .map_err(|e| RunTestSuiteError::Connection(ConnectionError(e.into())))?,
