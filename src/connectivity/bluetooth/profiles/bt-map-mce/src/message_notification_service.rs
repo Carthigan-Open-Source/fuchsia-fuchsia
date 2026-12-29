@@ -5,6 +5,7 @@
 use async_trait::async_trait;
 use bt_map::packets::event_report::*;
 use bt_map::{Error, MapSupportedFeatures};
+use bt_obex::TransportType;
 use bt_obex::header::{Header, HeaderIdentifier, HeaderSet};
 use bt_obex::operation::{OpCode, ResponseCode as OperationResponseCode};
 use bt_obex::profile::transport_type_from_protocol;

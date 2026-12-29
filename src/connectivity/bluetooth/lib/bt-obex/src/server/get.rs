@@ -208,18 +208,27 @@ pub struct GetOperation {
 
 impl GetOperation {
     /// `max_packet_size` is the max number of bytes that can fit in a single packet.
-    pub fn new(max_packet_size: u16, srm_supported: bool) -> Self {
-        let max_headers_size = max_packet_size - ResponsePacket::MIN_PACKET_SIZE as u16;
-        Self {
+    /// Returns `Error::PacketTooLarge` if `max_packet_size` cannot fit the minimum response header.
+    pub fn new(max_packet_size: u16, srm_supported: bool) -> Result<Self, Error> {
+        let max_headers_size = max_packet_size
+            .checked_sub(ResponsePacket::MIN_PACKET_SIZE as u16)
+            .ok_or_else(|| {
+                Error::packet_too_large(
+                    ResponsePacket::MIN_PACKET_SIZE,
+                    usize::from(max_packet_size),
+                )
+            })?;
+        Ok(Self {
             max_headers_size,
             srm_state: SrmState::NotNegotiated { srm_supported },
             state: State::Request { headers: HeaderSet::new() },
-        }
+        })
     }
 
     #[cfg(test)]
     fn new_at_state(max_packet_size: u16, state: State) -> Self {
-        let max_headers_size = max_packet_size - ResponsePacket::MIN_PACKET_SIZE as u16;
+        let max_headers_size =
+            max_packet_size.checked_sub(ResponsePacket::MIN_PACKET_SIZE as u16).expect("valid max");
         Self {
             max_headers_size,
             srm_state: SrmState::NotNegotiated { srm_supported: false },
@@ -440,7 +449,7 @@ mod tests {
     #[fuchsia::test]
     fn single_packet_get_operation() {
         let max_packet_size = 50;
-        let mut operation = GetOperation::new(max_packet_size, false);
+        let mut operation = GetOperation::new(max_packet_size, false).expect("valid max");
         assert!(!operation.is_complete());
 
         // First (and final) request with informational headers.
@@ -467,7 +476,7 @@ mod tests {
     #[fuchsia::test]
     fn single_packet_bodyless_get_operation() {
         let max_packet_size = 50;
-        let mut operation = GetOperation::new(max_packet_size, false);
+        let mut operation = GetOperation::new(max_packet_size, false).expect("valid max");
 
         let request = RequestPacket::new_get_final(HeaderSet::from_header(Header::name("default")));
         let response1 = operation.handle_peer_request(request).expect("valid request");
@@ -491,7 +500,7 @@ mod tests {
     #[fuchsia::test]
     fn multi_packet_get_operation() {
         let max_packet_size = 50;
-        let mut operation = GetOperation::new(max_packet_size, false);
+        let mut operation = GetOperation::new(max_packet_size, false).expect("valid max");
         assert!(!operation.is_complete());
 
         // First request provides informational headers. Expect to ask the application for a
@@ -552,7 +561,7 @@ mod tests {
     #[fuchsia::test]
     fn multi_packet_get_operation_srm_enabled() {
         let max_packet_size = 50;
-        let mut operation = GetOperation::new(max_packet_size, true);
+        let mut operation = GetOperation::new(max_packet_size, true).expect("valid max");
         assert!(!operation.is_complete());
         assert_eq!(operation.srm_status(), SingleResponseMode::Disable);
 
@@ -639,7 +648,7 @@ mod tests {
     #[fuchsia::test]
     fn srm_enable_request_during_get_final_success() {
         let max_packet_size = 50;
-        let mut operation = GetOperation::new(max_packet_size, true);
+        let mut operation = GetOperation::new(max_packet_size, true).expect("valid max");
 
         // First (and final) request contains a SRM enable request. Expect to get the data from
         // the application and respond.
@@ -677,7 +686,7 @@ mod tests {
     #[fuchsia::test]
     fn srm_enable_request_during_single_packet_and_bodyless_get_final_success() {
         // Single-packet response completes in one Ok packet with SRM=Enable, headers, and EndOfBody.
-        let mut op = GetOperation::new(100, true);
+        let mut op = GetOperation::new(100, true).expect("valid max");
         let req =
             RequestPacket::new_get_final(HeaderSet::from_header(SingleResponseMode::Enable.into()));
         assert_matches!(op.handle_peer_request(req), Ok(OperationRequest::GetApplicationData(_)));
@@ -698,7 +707,7 @@ mod tests {
         assert!(op.is_complete());
 
         // Bodyless response completes in one Ok packet with SRM=Enable + headers and no EndOfBody.
-        let mut op_empty = GetOperation::new(100, true);
+        let mut op_empty = GetOperation::new(100, true).expect("valid max");
         let req_empty =
             RequestPacket::new_get_final(HeaderSet::from_header(SingleResponseMode::Enable.into()));
         assert_matches!(
@@ -725,7 +734,7 @@ mod tests {
     #[fuchsia::test]
     fn srm_disable_request_during_get_final_success() {
         let max_packet_size = 50;
-        let mut operation = GetOperation::new(max_packet_size, false);
+        let mut operation = GetOperation::new(max_packet_size, false).expect("valid max");
 
         // First (and final) request contains a SRM enable request. Expect to get the data from
         // the application and respond.
@@ -762,7 +771,7 @@ mod tests {
     #[fuchsia::test]
     fn srm_disable_request_during_get_final_preserves_response_headers() {
         let max_packet_size = 50;
-        let mut operation = GetOperation::new(max_packet_size, false);
+        let mut operation = GetOperation::new(max_packet_size, false).expect("valid max");
 
         let headers1 = HeaderSet::from_header(SingleResponseMode::Enable.into());
         let request1 = RequestPacket::new_get_final(headers1);
@@ -802,7 +811,7 @@ mod tests {
         for (srm_supported, peer_srm) in
             [(false, SingleResponseMode::Enable), (true, SingleResponseMode::Disable)]
         {
-            let mut op = GetOperation::new(50, srm_supported);
+            let mut op = GetOperation::new(50, srm_supported).expect("valid max");
             let req = RequestPacket::new_get_final(HeaderSet::from_header(peer_srm.into()));
             assert_matches!(
                 op.handle_peer_request(req),
@@ -824,7 +833,7 @@ mod tests {
         }
 
         // 2. Multi-packet GET [SRM=Enable] -> GET_FINAL with bodyless response when SRM unsupported.
-        let mut op_multi = GetOperation::new(50, false);
+        let mut op_multi = GetOperation::new(50, false).expect("valid max");
         assert_matches!(
             op_multi.handle_peer_request(RequestPacket::new_get(HeaderSet::from_header(
                 SingleResponseMode::Enable.into()
@@ -872,7 +881,7 @@ mod tests {
     fn handle_application_response_error() {
         let max_packet_size = 15;
         // Receiving the application data response before the request phase is complete is an Error.
-        let mut operation = GetOperation::new(max_packet_size, false);
+        let mut operation = GetOperation::new(max_packet_size, false).expect("valid max");
         let data = vec![1, 2, 3];
         assert_matches!(
             operation.handle_application_response(ApplicationResponse::accept_get(
@@ -911,7 +920,7 @@ mod tests {
 
     #[fuchsia::test]
     fn non_get_request_is_error() {
-        let mut operation = GetOperation::new(50, false);
+        let mut operation = GetOperation::new(50, false).expect("valid max");
         let random_request1 = RequestPacket::new_put(HeaderSet::new());
         assert_matches!(
             operation.handle_peer_request(random_request1),
@@ -1138,5 +1147,14 @@ mod tests {
         let _ = staged.next_response(HeaderSet::new()).expect("has first response");
         assert!(staged.is_complete());
         assert_matches!(staged.next_response(HeaderSet::new()), Err(Error::OperationError { .. }));
+    }
+
+    #[fuchsia::test]
+    fn get_operation_new_below_min_packet_size_is_error() {
+        assert_matches!(
+            GetOperation::new(2, false).err(),
+            Some(Error::PacketTooLarge { size: ResponsePacket::MIN_PACKET_SIZE, max: 2 })
+        );
+        assert!(GetOperation::new(ResponsePacket::MIN_PACKET_SIZE as u16, false).is_ok());
     }
 }
