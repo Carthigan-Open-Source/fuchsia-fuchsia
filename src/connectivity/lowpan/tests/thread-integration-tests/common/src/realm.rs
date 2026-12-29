@@ -9,6 +9,7 @@
 use anyhow::Context as _;
 use fidl_fuchsia_hardware_network as fhwnet;
 use fidl_fuchsia_net as fnet;
+use fidl_fuchsia_net_interfaces as fnet_interfaces;
 use fidl_fuchsia_net_interfaces_ext as fnet_interfaces_ext;
 use fidl_fuchsia_net_routes as fnet_routes;
 use fidl_fuchsia_net_routes_ext as fnet_routes_ext;
@@ -125,38 +126,135 @@ pub(crate) async fn wait_for_interface_id(
     .context("watching interfaces")
 }
 
-/// Waits until the netstack of `realm` has an IPv6 address `matches` accepts on the interface named
-/// `interface_name`, and returns it.
+/// An IPv6 address on an interface, with what the waits below tell addresses apart by.
+struct Ipv6AddressStatus {
+    addr: Ipv6Addr,
+    assignment_state: fnet_interfaces::AddressAssignmentState,
+    /// Whether the netstack prefers the address, rather than having deprecated it.
+    preferred: bool,
+}
+
+/// Waits until `matches` maps the IPv6 addresses of the interface named `interface_name`, in the
+/// netstack of `realm`, to a value, and returns it. `matches` sees every address, whatever its
+/// state, in no particular order. It is not called while the netstack has no such interface.
 ///
 /// Panics if the netstack's interface watcher fails.
-pub(crate) async fn wait_for_ipv6_address(
+async fn wait_for_ipv6_address_statuses<T>(
     realm: &netemul::TestRealm<'_>,
     interface_name: &str,
-    matches: impl Fn(&Ipv6Addr) -> bool,
-) -> Ipv6Addr {
+    mut matches: impl FnMut(&[Ipv6AddressStatus]) -> Option<T>,
+) -> T {
     let mut interfaces = HashMap::<
         u64,
-        fnet_interfaces_ext::PropertiesAndState<(), fnet_interfaces_ext::DefaultInterest>,
+        fnet_interfaces_ext::PropertiesAndState<(), fnet_interfaces_ext::AllInterest>,
     >::new();
-    let stream = realm.get_interface_event_stream().unwrap_or_else(|e| {
+    let state = realm.connect_to_protocol::<fnet_interfaces::StateMarker>().unwrap_or_else(|e| {
+        panic!("connecting to fuchsia.net.interfaces.State on {:?}: {e:?}", realm.name())
+    });
+    let stream = fnet_interfaces_ext::event_stream_from_state::<fnet_interfaces_ext::AllInterest>(
+        &state,
+        fnet_interfaces_ext::WatchOptions {
+            included_addresses: fnet_interfaces_ext::IncludedAddresses::All,
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| {
         panic!("opening interface watcher on {:?} ({interface_name:?}): {e:?}", realm.name())
     });
     fnet_interfaces_ext::wait_interface(stream, &mut interfaces, |interfaces| {
-        interfaces
-            .values()
-            .filter(|interface| interface.properties.name == interface_name)
-            .flat_map(|interface| interface.properties.addresses.iter())
-            .find_map(|address| match address.addr.addr {
-                fnet::IpAddress::Ipv6(fnet::Ipv6Address { addr }) => {
-                    Some(Ipv6Addr::from(addr)).filter(|addr| matches(addr))
-                }
-                fnet::IpAddress::Ipv4(_) => None,
+        // The watcher reports interfaces one at a time: `matches` must not see the addresses of an
+        // interface it hasn't reported yet as none.
+        let interface =
+            interfaces.values().find(|interface| interface.properties.name == interface_name)?;
+        let addresses = interface
+            .properties
+            .addresses
+            .iter()
+            .filter_map(|address| {
+                let addr = match address.addr.addr {
+                    fnet::IpAddress::Ipv6(fnet::Ipv6Address { addr }) => Ipv6Addr::from(addr),
+                    fnet::IpAddress::Ipv4(_) => return None,
+                };
+                let preferred = match address.preferred_lifetime_info {
+                    fnet_interfaces_ext::PreferredLifetimeInfo::PreferredUntil(_) => true,
+                    fnet_interfaces_ext::PreferredLifetimeInfo::Deprecated => false,
+                };
+                Some(Ipv6AddressStatus {
+                    addr,
+                    assignment_state: address.assignment_state,
+                    preferred,
+                })
             })
+            .collect::<Vec<_>>();
+        matches(&addresses)
     })
     .await
     .unwrap_or_else(|e| {
-        panic!("waiting for IPv6 address on {:?} ({interface_name:?}): {e:?}", realm.name())
+        panic!("waiting for IPv6 addresses on {:?} ({interface_name:?}): {e:?}", realm.name())
     })
+}
+
+/// Waits until the netstack of `realm` has an IPv6 address `matches` accepts on the interface named
+/// `interface_name`, and returns it.
+///
+/// Only addresses that can be used count: assigned ones, deprecated ones included, and optimistic
+/// ones, which can be used while duplicate address detection still runs (RFC 4429), but not
+/// tentative ones.
+///
+/// Panics if the netstack's interface watcher fails.
+pub async fn wait_for_ipv6_address(
+    realm: &netemul::TestRealm<'_>,
+    interface_name: &str,
+    mut matches: impl FnMut(&Ipv6Addr) -> bool,
+) -> Ipv6Addr {
+    wait_for_ipv6_address_statuses(realm, interface_name, |addresses| {
+        addresses
+            .iter()
+            .filter(|address| match address.assignment_state {
+                fnet_interfaces::AddressAssignmentState::Assigned
+                | fnet_interfaces::AddressAssignmentState::Optimistic => true,
+                fnet_interfaces::AddressAssignmentState::Tentative
+                | fnet_interfaces::AddressAssignmentState::Unavailable => false,
+            })
+            .map(|address| address.addr)
+            .find(|addr| matches(addr))
+    })
+    .await
+}
+
+/// Waits until the IPv6 addresses beyond link-local that the netstack of `realm` prefers on the
+/// interface named `interface_name` are ones `matches` maps to a value, and returns it. `matches`
+/// sees them in no particular order.
+///
+/// The netstack prefers an address it formed from a prefix a router advertises for stateless
+/// address autoconfiguration while the prefix's preferred lifetime lasts, and deprecates it after
+/// (RFC 4862, section 5.5.4). Assigned, optimistic and tentative addresses count: duplicate address
+/// detection keeps an address it just formed tentative after the routes of the same Router
+/// Advertisement are installed, so a wait that follows a route wait would otherwise miss it.
+/// Tentative addresses can't be used as a source yet.
+///
+/// Panics if the netstack's interface watcher fails.
+pub async fn wait_for_preferred_ipv6_addresses<T>(
+    realm: &netemul::TestRealm<'_>,
+    interface_name: &str,
+    mut matches: impl FnMut(&[Ipv6Addr]) -> Option<T>,
+) -> T {
+    wait_for_ipv6_address_statuses(realm, interface_name, |addresses| {
+        let preferred = addresses
+            .iter()
+            .filter(|address| match address.assignment_state {
+                fnet_interfaces::AddressAssignmentState::Assigned
+                | fnet_interfaces::AddressAssignmentState::Optimistic
+                | fnet_interfaces::AddressAssignmentState::Tentative => true,
+                fnet_interfaces::AddressAssignmentState::Unavailable => false,
+            })
+            .filter(|address| address.preferred)
+            .map(|address| address.addr)
+            .filter(|addr| !addr.is_unicast_link_local())
+            .collect::<Vec<_>>();
+        matches(&preferred)
+    })
+    .await
 }
 
 /// Waits until the netstack of `realm` has an IPv6 address beyond link-local on the interface named
@@ -254,4 +352,44 @@ pub async fn wait_for_ipv6_route(
             )
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WLAN_INTERFACE_NAME, wait_for_preferred_ipv6_addresses};
+    use crate::WLAN_NETWORK_NAME;
+    use crate::wifi_node::WifiNode;
+    use crate::wlan_router::{WLAN_ROUTER_PREFIX, WlanRouter, WlanRouterOptions};
+    use net_types::ip;
+    use std::net::Ipv6Addr;
+
+    /// A Wi-Fi node prefers the address it forms from the prefix the router advertises, and the
+    /// addresses `matches` sees leave out its link-local one.
+    #[fuchsia::test]
+    async fn wait_for_preferred_ipv6_addresses_returns_router_prefix_address() {
+        let sandbox = netemul::TestSandbox::new().expect("create sandbox");
+        let wlan =
+            sandbox.create_network(WLAN_NETWORK_NAME).await.expect("creating the WLAN network");
+        let _router = WlanRouter::new(&sandbox, &wlan, WlanRouterOptions { ipv4_enabled: false })
+            .await
+            .expect("creating the WLAN router");
+        let wifi_node =
+            WifiNode::new(&sandbox, &wlan, "wifi-1").await.expect("creating the Wi-Fi node");
+
+        let _: Ipv6Addr = wait_for_preferred_ipv6_addresses(
+            wifi_node.realm(),
+            WLAN_INTERFACE_NAME,
+            |preferred| {
+                assert!(
+                    preferred.iter().all(|addr| !addr.is_unicast_link_local()),
+                    "unexpected link-local address in {preferred:?}",
+                );
+                preferred
+                    .iter()
+                    .copied()
+                    .find(|addr| WLAN_ROUTER_PREFIX.contains(&ip::Ipv6Addr::from(*addr)))
+            },
+        )
+        .await;
+    }
 }

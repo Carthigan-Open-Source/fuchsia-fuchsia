@@ -41,8 +41,14 @@ pub mod utilities;
 mod wifi_node;
 mod wlan_router;
 
-pub use node::{LOWPAN_INTERFACE_NAME, Nat64Prefix, Node, OperationalDataset, ThreadNodeKind};
-pub use realm::{RouteKind, WLAN_INTERFACE_NAME, wait_for_ipv6_route};
+pub use node::{
+    FavoredPrefix, FavoredPrefixes, LOWPAN_INTERFACE_NAME, Nat64Prefix, Node, OperationalDataset,
+    ThreadNodeKind, parse_ipv6_prefix,
+};
+pub use realm::{
+    RouteKind, WLAN_INTERFACE_NAME, wait_for_ipv6_address, wait_for_ipv6_route,
+    wait_for_preferred_ipv6_addresses,
+};
 pub use test_services::{MasqueradeInstance, TestServices};
 pub use wifi_node::WifiNode;
 pub use wlan_router::{INTERNET_HOST_V4, INTERNET_HOST_V6, WLAN_ROUTER_PREFIX, WlanRouterOptions};

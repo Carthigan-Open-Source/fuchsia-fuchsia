@@ -19,6 +19,7 @@ use fidl_fuchsia_lowpan_device as flowpan_device;
 use fidl_fuchsia_lowpan_experimental as flowpan_experimental;
 use fidl_fuchsia_lowpan_thread as flowpan_thread;
 use fidl_fuchsia_net as fnet;
+use fidl_fuchsia_net_ext::TryIntoExt as _;
 use fidl_fuchsia_net_filter as fnet_filter;
 use fidl_fuchsia_net_interfaces_admin as fnet_interfaces_admin;
 use fidl_fuchsia_net_resources as fnet_resources;
@@ -419,6 +420,69 @@ impl<'a> Node<'a> {
         self.realm.stop_child_component(child::MDNS).await.context("stopping mdns")
     }
 
+    /// Connects to `fuchsia.lowpan.experimental.TelemetryProvider` on the node's LoWPAN interface.
+    #[track_caller]
+    fn connect_telemetry(&self) -> flowpan_experimental::TelemetryProviderProxy {
+        let connector = self
+            .connect_to_lowpanservice::<flowpan_experimental::TelemetryProviderConnectorMarker>();
+        let (proxy, server) =
+            fidl::endpoints::create_proxy::<flowpan_experimental::TelemetryProviderMarker>();
+        connector.connect(LOWPAN_INTERFACE_NAME, server).unwrap_or_else(|e| {
+            panic!("TelemetryProviderConnector.Connect on {:?}: {e:?}", self.name)
+        });
+        proxy
+    }
+
+    /// Snapshot of the Thread Border Router's favored OMR, on-link, and NAT64 prefixes.
+    ///
+    /// A field is `None` when the driver doesn't report it, such as before border routing runs (see
+    /// `fuchsia.lowpan.experimental/BorderRoutingFavoredPrefixes`). Panics if `lowpan-ot-driver`
+    /// reports a non-canonical or zero-length subnet.
+    ///
+    /// Panics if the node is not a [`ThreadNodeKind::BorderRouter`]: a Thread-only node has no
+    /// backbone interface, so border routing never runs on it and a caller waiting for a favored
+    /// prefix would hang.
+    pub async fn favored_prefixes(&self) -> FavoredPrefixes {
+        let name = &self.name;
+        assert_eq!(
+            self.kind,
+            ThreadNodeKind::BorderRouter,
+            "favored prefixes requested from {name:?}, which is not a Thread Border Router"
+        );
+        let connector = self
+            .connect_to_lowpanservice::<flowpan_experimental::DeviceRouteExtraConnectorMarker>();
+        let (route_extra, server) =
+            fidl::endpoints::create_proxy::<flowpan_experimental::DeviceRouteExtraMarker>();
+        connector
+            .connect(LOWPAN_INTERFACE_NAME, server)
+            .unwrap_or_else(|e| panic!("DeviceRouteExtraConnector.Connect on {name:?}: {e:?}"));
+        let flowpan_experimental::BorderRoutingFavoredPrefixes { omr, on_link, nat64, .. } =
+            route_extra.get_border_routing_favored_prefixes().await.unwrap_or_else(|e| {
+                panic!("DeviceRouteExtra.GetBorderRoutingFavoredPrefixes on {name:?}: {e:?}")
+            });
+        let parse_non_zero = |label: &str, subnet: fnet::Ipv6AddressWithPrefix| {
+            let parsed: Subnet<net_types::ip::Ipv6Addr> =
+                subnet.try_into_ext().unwrap_or_else(|e| {
+                    panic!("invalid favored {label} prefix {subnet:?} on {name:?}: {e:?}")
+                });
+            assert_ne!(
+                parsed.prefix(),
+                0,
+                "favored {label} prefix on {name:?} has zero prefix length: {parsed}"
+            );
+            parsed
+        };
+        let parse_favored = |label: &str, favored: flowpan_experimental::FavoredPrefix| {
+            let flowpan_experimental::FavoredPrefix { subnet, preference } = favored;
+            FavoredPrefix { subnet: parse_non_zero(label, subnet), preference }
+        };
+        FavoredPrefixes {
+            omr: omr.map(|favored| parse_favored("OMR", favored)),
+            on_link: on_link.map(|subnet| parse_non_zero("on-link", subnet)),
+            nat64: nat64.map(|favored| parse_favored("NAT64", favored)),
+        }
+    }
+
     /// Connects to `fuchsia.lowpan.device.Device` on the node's LoWPAN interface.
     #[track_caller]
     pub fn connect_lowpan_device(&self) -> flowpan_device::DeviceProxy {
@@ -531,7 +595,7 @@ impl<'a> Node<'a> {
             .unwrap_or_else(|e| panic!("DeviceExtraConnector.Connect on {name:?}: {e:?}"));
         // The first call returns the current identity, and each next one the whole identity once
         // it changes.
-        let fnet::Ipv6AddressWithPrefix { addr: fnet::Ipv6Address { addr }, prefix_len } = loop {
+        let prefix = loop {
             let flowpan_device::Identity { mesh_local_prefix, .. } = device_extra
                 .watch_identity()
                 .await
@@ -540,8 +604,7 @@ impl<'a> Node<'a> {
                 break prefix;
             }
         };
-        Subnet::new(net_types::ip::Ipv6Addr::from_bytes(addr), prefix_len)
-            .unwrap_or_else(|e| panic!("mesh-local prefix on {name:?}: {e:?}"))
+        prefix.try_into_ext().unwrap_or_else(|e| panic!("mesh-local prefix on {name:?}: {e:?}"))
     }
 
     /// Enables or disables NAT64 on the node. A Thread Border Router with NAT64 enabled publishes
@@ -562,45 +625,73 @@ impl<'a> Node<'a> {
             .unwrap_or_else(|e| panic!("Feature.UpdateFeatureConfig on {:?}: {e:?}", self.name));
     }
 
-    /// Waits until the network data the node has holds a NAT64 prefix, and returns it.
-    pub async fn wait_for_nat64_prefix(&self) -> Nat64Prefix {
-        let connector = self
-            .connect_to_lowpanservice::<flowpan_experimental::TelemetryProviderConnectorMarker>();
-        let (provider, server) =
-            fidl::endpoints::create_proxy::<flowpan_experimental::TelemetryProviderMarker>();
-        connector.connect(LOWPAN_INTERFACE_NAME, server).unwrap_or_else(|e| {
-            panic!("TelemetryProviderConnector.Connect on {:?}: {e:?}", self.name)
-        });
-        // `TelemetryProvider.GetTelemetry` has no hanging-get or watcher protocol for Thread
-        // network data / external routes, so poll until the NAT64 prefix appears.
+    /// Polls the network data the node has until `matches` maps it to a value, and returns that.
+    ///
+    /// `TelemetryProvider.GetTelemetry` has no hanging-get or watcher protocol for Thread network
+    /// data, hence the polling.
+    pub async fn wait_for_network_data<T>(
+        &self,
+        mut matches: impl FnMut(flowpan_experimental::NetworkData) -> Option<T>,
+    ) -> T {
+        let provider = self.connect_telemetry();
         loop {
             let flowpan_experimental::Telemetry { network_data, .. } =
                 provider.get_telemetry().await.unwrap_or_else(|e| {
                     panic!("TelemetryProvider.GetTelemetry on {:?}: {e:?}", self.name)
                 });
-            let flowpan_experimental::NetworkData { external_routes, .. } = network_data
+            let network_data = network_data
                 .unwrap_or_else(|| panic!("Telemetry.network_data missing on {:?}", self.name));
-            let external_routes = external_routes.unwrap_or_else(|| {
-                panic!("NetworkData.external_routes missing on {:?}", self.name)
-            });
-            let prefix = external_routes.into_iter().find_map(|route| {
-                let flowpan_experimental::ExternalRouteConfig { prefix, nat64, .. } = route;
-                let nat64 = nat64.unwrap_or_else(|| {
-                    panic!("ExternalRouteConfig.nat64 missing on {:?}", self.name)
-                });
-                let prefix = prefix.unwrap_or_else(|| {
-                    panic!("ExternalRouteConfig.prefix missing on {:?}", self.name)
-                });
-                nat64.then_some(prefix)
-            });
-            if let Some(prefix) = prefix {
-                return Nat64Prefix::parse(&prefix).unwrap_or_else(|e| {
-                    panic!("parsing NAT64 prefix {prefix:?} on {:?}: {e:?}", self.name)
-                });
+            if let Some(value) = matches(network_data) {
+                return value;
             }
             fasync::Timer::new(fasync::MonotonicInstant::after(utilities::POLL_INTERVAL)).await;
         }
     }
+
+    /// Waits until the network data the node has holds a NAT64 prefix, and returns it.
+    pub async fn wait_for_nat64_prefix(&self) -> Nat64Prefix {
+        let prefix = self
+            .wait_for_network_data(|network_data| {
+                let flowpan_experimental::NetworkData { external_routes, .. } = network_data;
+                let external_routes = external_routes.unwrap_or_else(|| {
+                    panic!("NetworkData.external_routes missing on {:?}", self.name)
+                });
+                external_routes.into_iter().find_map(|route| {
+                    let flowpan_experimental::ExternalRouteConfig { prefix, nat64, .. } = route;
+                    let nat64 = nat64.unwrap_or_else(|| {
+                        panic!("ExternalRouteConfig.nat64 missing on {:?}", self.name)
+                    });
+                    let prefix = prefix.unwrap_or_else(|| {
+                        panic!("ExternalRouteConfig.prefix missing on {:?}", self.name)
+                    });
+                    nat64.then_some(prefix)
+                })
+            })
+            .await;
+        Nat64Prefix::parse(&prefix)
+            .unwrap_or_else(|e| panic!("parsing NAT64 prefix {prefix:?} on {:?}: {e:?}", self.name))
+    }
+}
+
+/// A Thread Border Router's favored prefix and its route preference, as [`Node::favored_prefixes`]
+/// returns it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FavoredPrefix {
+    /// The favored IPv6 prefix.
+    pub subnet: Subnet<net_types::ip::Ipv6Addr>,
+    /// Route preference advertised for the prefix.
+    pub preference: flowpan_experimental::RoutePreference,
+}
+
+/// Snapshot of a Thread Border Router's favored prefixes returned by [`Node::favored_prefixes`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FavoredPrefixes {
+    /// Favored off-mesh routable (OMR) prefix, if border routing has picked one.
+    pub omr: Option<FavoredPrefix>,
+    /// Favored infrastructure link on-link prefix, if border routing has picked one.
+    pub on_link: Option<Subnet<net_types::ip::Ipv6Addr>>,
+    /// Favored NAT64 prefix, if border routing has picked one.
+    pub nat64: Option<FavoredPrefix>,
 }
 
 /// A NAT64 prefix of length 96, the length OpenThread publishes.
@@ -608,6 +699,12 @@ impl<'a> Node<'a> {
 pub struct Nat64Prefix(Subnet<net_types::ip::Ipv6Addr>);
 
 impl Nat64Prefix {
+    /// The underlying `/96` subnet.
+    pub fn subnet(&self) -> Subnet<net_types::ip::Ipv6Addr> {
+        let Self(subnet) = *self;
+        subnet
+    }
+
     /// The IPv4-embedded IPv6 address of `addr` in this prefix: the prefix followed by `addr`
     /// (RFC 6052, section 2.2).
     pub fn embed(&self, addr: Ipv4Addr) -> Ipv6Addr {
@@ -621,16 +718,23 @@ impl Nat64Prefix {
     fn parse(s: &str) -> Result<Self, anyhow::Error> {
         // `embed` relies on it: only in a /96 is the IPv4 address the last 32 bits.
         const PREFIX_LEN: u8 = 96;
-        let (addr, len) = s.split_once('/').ok_or_else(|| format_err!("no prefix length"))?;
-        let addr: Ipv6Addr = addr.parse().context("parsing the address")?;
-        let len: u8 = len.parse().context("parsing the prefix length")?;
+        let subnet = parse_ipv6_prefix(s)?;
+        let len = subnet.prefix();
         if len != PREFIX_LEN {
             return Err(format_err!("prefix length is {len}, not {PREFIX_LEN}"));
         }
-        let subnet = Subnet::new(net_types::ip::Ipv6Addr::from(addr), len)
-            .map_err(|e| format_err!("invalid prefix: {e:?}"))?;
         Ok(Self(subnet))
     }
+}
+
+/// Parses an IPv6 prefix in the form `lowpan-ot-driver` reports Thread network data prefixes in,
+/// e.g. `fd00:0:0:1::/64`. Fails if the host bits beyond the prefix length aren't zero.
+pub fn parse_ipv6_prefix(s: &str) -> Result<Subnet<net_types::ip::Ipv6Addr>, anyhow::Error> {
+    let (addr, len) = s.split_once('/').ok_or_else(|| format_err!("no prefix length"))?;
+    let addr: Ipv6Addr = addr.parse().context("parsing the address")?;
+    let len: u8 = len.parse().context("parsing the prefix length")?;
+    Subnet::new(net_types::ip::Ipv6Addr::from(addr), len)
+        .map_err(|e| format_err!("invalid prefix: {e:?}"))
 }
 
 impl std::fmt::Display for Nat64Prefix {
@@ -712,5 +816,49 @@ impl std::fmt::Debug for Node<'_> {
             .field("kind", kind)
             .field("node_id", node_id)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Nat64Prefix, parse_ipv6_prefix};
+    use net_declare::net_subnet_v6;
+    use net_types::ip::{Ipv6Addr, Subnet};
+    use test_case::test_case;
+
+    /// Prefixes of any length, in the form `lowpan-ot-driver` reports them, parse to their subnet.
+    #[test_case("fd00:0:0:1::/64", net_subnet_v6!("fd00:0:0:1::/64") ; "slash_64")]
+    #[test_case("::/0", net_subnet_v6!("::/0") ; "default_route")]
+    #[test_case("2001:db8::1/128", net_subnet_v6!("2001:db8::1/128") ; "host_prefix")]
+    #[fuchsia::test]
+    fn parse_ipv6_prefix_accepts_valid_prefixes(input: &str, expected: Subnet<Ipv6Addr>) {
+        assert_eq!(parse_ipv6_prefix(input).expect("valid prefix"), expected);
+    }
+
+    /// Each malformed prefix fails for its own reason.
+    #[test_case("fd00:0:0:1::", "no prefix length" ; "missing_slash")]
+    #[test_case("not-an-addr/64", "parsing the address" ; "invalid_address")]
+    #[test_case("fd00:0:0:1::/not-a-len", "parsing the prefix length" ; "non_numeric_length")]
+    #[test_case("fd00:0:0:1::/129", "PrefixTooLong" ; "length_above_128")]
+    #[test_case("fd00:0:0:1::1/64", "HostBitsSet" ; "non_zero_host_bits")]
+    #[fuchsia::test]
+    fn parse_ipv6_prefix_rejects_invalid_prefixes(input: &str, cause: &str) {
+        let err = parse_ipv6_prefix(input).expect_err("expected invalid prefix");
+        assert!(format!("{err:#}").contains(cause), "{err:#}");
+    }
+
+    /// A /96 NAT64 prefix parses to its subnet.
+    #[fuchsia::test]
+    fn nat64_prefix_accepts_96() {
+        let prefix = Nat64Prefix::parse("fd00:0:0:2::/96").expect("valid /96 NAT64 prefix");
+        assert_eq!(prefix.subnet(), net_subnet_v6!("fd00:0:0:2::/96"));
+    }
+
+    /// A NAT64 prefix of any length other than 96 is rejected: only in a /96 is the IPv4 address
+    /// the last 32 bits.
+    #[fuchsia::test]
+    fn nat64_prefix_rejects_non_96() {
+        let err = Nat64Prefix::parse("fd00:0:0:1::/64").expect_err("non-/96 NAT64 prefix");
+        assert!(format!("{err:#}").contains("prefix length is 64, not 96"), "{err:#}");
     }
 }
