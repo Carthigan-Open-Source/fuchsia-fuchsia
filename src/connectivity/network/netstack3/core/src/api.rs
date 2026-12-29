@@ -8,12 +8,14 @@ use net_types::ip::Ip;
 use netstack3_base::{
     ContextPair as _, ContextProvider, CtxPair, TimerBindingsTypes, TimerHandler as _,
 };
+use netstack3_device::ipsec::IpsecDevice;
 use netstack3_device::queue::{ReceiveQueueApi, TransmitQueueApi};
 use netstack3_device::socket::DeviceSocketApi;
 use netstack3_device::{DeviceAnyApi, DeviceApi};
 use netstack3_filter::FilterApi;
 use netstack3_icmp_echo::IcmpEchoSocketApi;
 use netstack3_ip::device::{DeviceIpAnyApi, DeviceIpApi};
+use netstack3_ip::ipsec::IpsecApi;
 use netstack3_ip::multicast_forwarding::MulticastForwardingApi;
 use netstack3_ip::nud::NeighborApi;
 use netstack3_ip::raw::RawIpSocketApi;
@@ -89,6 +91,12 @@ where
     pub fn routes_any(self) -> RoutesAnyApi<CoreApiCtxPair<'a, BP>> {
         let Self(ctx) = self;
         RoutesAnyApi::new(ctx)
+    }
+
+    /// Gets access to the IPsec API for IP version `I`.
+    pub fn ipsec<I: Ip>(self) -> IpsecApi<I, IpsecDevice, CoreApiCtxPair<'a, BP>> {
+        let Self(ctx) = self;
+        IpsecApi::new(ctx)
     }
 
     /// Gets access to the multicast forwarding API for IP version `I`.

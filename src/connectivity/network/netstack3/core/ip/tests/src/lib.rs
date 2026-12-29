@@ -26,4 +26,5 @@ mod forwarding;
 mod gmp;
 mod gro_gso;
 mod icmp;
+mod ipsec;
 mod socket;

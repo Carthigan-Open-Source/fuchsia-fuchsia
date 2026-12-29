@@ -16,6 +16,7 @@ use netstack3_datagram as datagram;
 use netstack3_device::ethernet::{
     EthernetDeviceEventBindingsContext, EthernetDeviceId, EthernetLinkDevice, EthernetWeakDeviceId,
 };
+use netstack3_device::ipsec::{IpsecDevice, IpsecDeviceId, IpsecWeakDeviceId};
 use netstack3_device::{self as device, DeviceId, DeviceLayerTypes, WeakDeviceId};
 use netstack3_filter::{FilterBindingsContext, FilterBindingsTypes, SocketOpsFilterBindingContext};
 use netstack3_icmp_echo::{IcmpEchoBindingsContext, IcmpEchoBindingsTypes, IcmpEchoStateContext};
@@ -24,6 +25,7 @@ use netstack3_ip::device::{
     IpDeviceIpExt,
 };
 use netstack3_ip::icmp::{IcmpBindingsContext, IcmpBindingsTypes};
+use netstack3_ip::ipsec::IpsecInboundSadContext;
 use netstack3_ip::multicast_forwarding::{
     MulticastForwardingBindingsContext, MulticastForwardingBindingsTypes,
     MulticastForwardingStateContext,
@@ -98,6 +100,12 @@ pub trait CoreContext<I, BC>:
     > + RawIpSocketMapContext<I, BC>
     + RawIpSocketStateContext<I, BC>
     + MulticastForwardingStateContext<I, BC>
+    + IpsecInboundSadContext<
+        I,
+        IpsecDevice,
+        DeviceId = IpsecDeviceId<BC>,
+        WeakDeviceId = IpsecWeakDeviceId<BC>,
+    >
 where
     I: IpExt,
     BC: IpBindingsContext<I>,
@@ -125,7 +133,13 @@ where
             WeakDeviceId = EthernetWeakDeviceId<BC>,
         > + RawIpSocketMapContext<I, BC>
         + RawIpSocketStateContext<I, BC>
-        + MulticastForwardingStateContext<I, BC>,
+        + MulticastForwardingStateContext<I, BC>
+        + IpsecInboundSadContext<
+            I,
+            IpsecDevice,
+            DeviceId = IpsecDeviceId<BC>,
+            WeakDeviceId = IpsecWeakDeviceId<BC>,
+        >,
 {
 }
 

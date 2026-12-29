@@ -27,6 +27,7 @@ mod internal {
     pub(super) mod gmp;
     pub(super) mod gso;
     pub(super) mod icmp;
+    pub(super) mod ipsec;
     pub(super) mod ipv6;
     pub(super) mod local_delivery;
     pub(super) mod multicast_forwarding;
@@ -209,6 +210,15 @@ pub mod socket {
             FakeDeviceConfig, FakeDualStackIpSocketCtx, FakeIpSocketCtx, InnerFakeIpSocketCtx,
         };
     }
+}
+
+/// IPsec.
+pub mod ipsec {
+    pub use crate::internal::ipsec::api::IpsecApi;
+    pub use crate::internal::ipsec::sa::{
+        InboundSa, InboundSaKey, InboundSad, IpsecDeviceMarker, IpsecInboundSadContext, IpsecState,
+        SaAddr,
+    };
 }
 
 /// Multicast Forwarding
