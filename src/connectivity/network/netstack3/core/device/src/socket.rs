@@ -4,14 +4,16 @@
 
 //! Link-layer sockets (analogous to Linux's AF_PACKET sockets).
 
+use core::cell::OnceCell;
 use core::fmt::Debug;
 use core::hash::Hash;
 use core::num::NonZeroU16;
 
 use derivative::Derivative;
 use lock_order::lock::{OrderedLockAccess, OrderedLockRef};
+use log::error;
 use net_types::ethernet::Mac;
-use net_types::ip::IpVersion;
+use net_types::ip::{IpVersion, Ipv4, Ipv6};
 use netstack3_base::socket::SocketCookie;
 use netstack3_base::sync::{BindingsSyncTypes, Mutex, PrimaryRc, RwLock, StrongRc, WeakRc};
 use netstack3_base::{
@@ -22,10 +24,11 @@ use netstack3_base::{
     TxMetadataBindingsTypes, WeakDeviceIdentifier as _,
 };
 use netstack3_hashmap::{HashMap, HashSet};
-use netstack3_ip::DeviceIpLayerMetadata;
+use netstack3_ip::{DeviceIpLayerMetadata, GsoError, GsoIpExt, GsoSegments};
 use packet::{BufferMut, ParsablePacket as _};
 use packet_formats::error::ParseError;
 use packet_formats::ethernet::{EtherType, EthernetFrameLengthCheck};
+use packet_formats::ip::{IpPacket as _, IpProto};
 
 use crate::internal::base::DeviceLayerTypes;
 use crate::internal::id::WeakDeviceId;
@@ -889,6 +892,101 @@ impl<B> Frame<B> {
     }
 }
 
+/// Extracts `(ip_version, ip_bytes, link_prefix)` from a received frame for
+/// UDP GRO segmentation, or `None` if the frame is not IP.
+fn split_frame_inputs<'a>(
+    frame: ReceivedFrame<&'a [u8]>,
+    whole_frame: &'a [u8],
+) -> Option<(IpVersion, &'a [u8], &'a [u8])> {
+    match frame {
+        ReceivedFrame::Ethernet {
+            destination: _,
+            frame: eth_frame,
+            packet_type: _,
+            gso_info: _,
+        } => {
+            let ip_version = eth_frame.ethertype.and_then(EtherType::to_ip_version)?;
+            let link_header = whole_frame.get(..eth_frame.body_offset)?;
+            Some((ip_version, eth_frame.body, link_header))
+        }
+        ReceivedFrame::Ip { frame: IpFrame { ip_version, body }, gso_info: _ } => {
+            Some((ip_version, body, &[]))
+        }
+    }
+}
+
+/// Parses `ip_bytes` and, if it carries UDP, segments it with `prefix`
+/// prepended to each segment.
+///
+/// Returns `None` for non-UDP packets, or if parsing or segmentation fails.
+fn maybe_segment_udp_ip_packet<I: GsoIpExt>(
+    mut ip_bytes: &[u8],
+    gso_info: GsoInfo,
+    prefix: &[u8],
+) -> Option<GsoSegments> {
+    let result =
+        I::Packet::parse(&mut ip_bytes, ()).map_err(|_| GsoError::Parse).and_then(|packet| {
+            // Only split coalesced UDP packets: UDP is message-framed so GRO
+            // coalescing loses per-datagram boundaries, whereas TCP is
+            // stream-oriented and can be delivered coalesced.
+            if packet.proto() != IpProto::Udp.into() {
+                return Ok(None);
+            }
+            netstack3_ip::segment_packet_with_prefix::<I>(packet, gso_info, prefix).map(Some)
+        });
+    match result {
+        Ok(segments) => segments,
+        Err(err) => {
+            // GRO should always produce packets that can be resegmented.
+            // Assert in debug builds to catch violations, and fall back to
+            // unsplit delivery in production for robustness.
+            debug_assert!(
+                false,
+                "GRO produced a frame that can't be resegmented for packet socket delivery: \
+                 {err:?}"
+            );
+            error!(
+                "GRO produced a frame that can't be resegmented for packet socket delivery: \
+                 {err:?}"
+            );
+            None
+        }
+    }
+}
+
+/// Constructs a per-segment [`ReceivedFrame`] from `template` metadata and a
+/// segmented `seg_whole_frame` buffer, with `gso_info` cleared to `None`.
+fn segment_frame<'a>(
+    template: ReceivedFrame<&[u8]>,
+    seg_whole_frame: &'a [u8],
+) -> ReceivedFrame<&'a [u8]> {
+    match template {
+        ReceivedFrame::Ethernet {
+            destination,
+            frame: EthernetFrame { src_mac, dst_mac, ethertype, body_offset, body: _ },
+            packet_type,
+            gso_info: _,
+        } => ReceivedFrame::Ethernet {
+            destination,
+            frame: EthernetFrame {
+                src_mac,
+                dst_mac,
+                ethertype,
+                body_offset,
+                body: &seg_whole_frame[body_offset..],
+            },
+            packet_type,
+            gso_info: None,
+        },
+        ReceivedFrame::Ip { frame: IpFrame { ip_version, body: _ }, gso_info: _ } => {
+            ReceivedFrame::Ip {
+                frame: IpFrame { ip_version, body: seg_whole_frame },
+                gso_info: None,
+            }
+        }
+    }
+}
+
 impl<
     D: Device,
     BC: DeviceSocketBindingsContext<<CC as DeviceIdContext<AnyDevice>>::DeviceId>,
@@ -925,10 +1023,15 @@ where
             //   A) lock D's sockets
             //   A) deliver to socket X in D's table (!)
             core_ctx.with_device_sockets(&device, |DeviceSockets(device_sockets), core_ctx| {
+                // Lazily segment at most once on the first matching socket:
+                // avoids segmentation work when no matching socket delivers,
+                // and reuses the segments (or cached failure) across multiple
+                // matching sockets.
+                let split_frames = OnceCell::new();
                 for socket in any_device_sockets.iter().chain(device_sockets) {
-                    let delivered =
+                    let should_deliver =
                         core_ctx.with_socket_state(socket, |Target { protocol, device: _ }| {
-                            let should_deliver = match protocol {
+                            match protocol {
                                 None => false,
                                 Some(p) => match p {
                                     // Sent frames are only delivered to sockets
@@ -940,31 +1043,82 @@ where
                                     },
                                     Protocol::All => true,
                                 },
-                            };
-                            should_deliver.then(|| {
-                                bindings_ctx.receive_frame(socket, &device, frame, whole_frame)
-                            })
-                        });
-                    match delivered {
-                        None => {}
-                        Some(result) => {
-                            core_ctx.increment_both(socket, |counters: &DeviceSocketCounters| {
-                                &counters.rx_frames
-                            });
-                            match result {
-                                Ok(()) => {}
-                                Err(ReceiveFrameError::QueueFull) => {
-                                    core_ctx.increment_both(
-                                        socket,
-                                        |counters: &DeviceSocketCounters| &counters.rx_queue_full,
-                                    );
-                                }
                             }
-                        }
+                        });
+                    if should_deliver {
+                        deliver_frame_to_socket(
+                            core_ctx,
+                            bindings_ctx,
+                            socket,
+                            &device,
+                            frame,
+                            whole_frame,
+                            &split_frames,
+                        );
                     }
                 }
             })
         })
+    }
+}
+
+/// Delivers `frame` to a single packet socket, lazily splitting coalesced UDP
+/// GRO frames via `split_frames` and falling back to unsplit delivery if
+/// segmentation fails.
+fn deliver_frame_to_socket<
+    D: StrongDeviceIdentifier,
+    BC: DeviceSocketBindingsContext<D>,
+    CC: ResourceCounterContext<DeviceSocketId<D::Weak, BC>, DeviceSocketCounters>,
+>(
+    core_ctx: &CC,
+    bindings_ctx: &BC,
+    socket: &DeviceSocketId<D::Weak, BC>,
+    device: &D,
+    frame: Frame<&[u8]>,
+    whole_frame: &[u8],
+    split_frames: &OnceCell<Option<GsoSegments>>,
+) {
+    let deliver = |frame, whole_frame| {
+        core_ctx.increment_both(socket, |counters: &DeviceSocketCounters| &counters.rx_frames);
+        match bindings_ctx.receive_frame(socket, device, frame, whole_frame) {
+            Ok(()) => {}
+            Err(ReceiveFrameError::QueueFull) => {
+                core_ctx.increment_both(socket, |counters: &DeviceSocketCounters| {
+                    &counters.rx_queue_full
+                });
+            }
+        }
+    };
+    let split = match frame {
+        Frame::Received(received_frame) => frame.gso_info().and_then(|gso_info| {
+            split_frames
+                .get_or_init(|| {
+                    let (ip_version, body, prefix) =
+                        split_frame_inputs(received_frame, whole_frame)?;
+                    match ip_version {
+                        IpVersion::V4 => {
+                            maybe_segment_udp_ip_packet::<Ipv4>(body, gso_info, prefix)
+                        }
+                        IpVersion::V6 => {
+                            maybe_segment_udp_ip_packet::<Ipv6>(body, gso_info, prefix)
+                        }
+                    }
+                })
+                .as_ref()
+                .map(|segments| (received_frame, segments))
+        }),
+        Frame::Sent(_) => None,
+    };
+    match split {
+        Some((received_frame, segments)) => {
+            for seg_whole_frame in segments.iter() {
+                deliver(
+                    Frame::Received(segment_frame(received_frame, seg_whole_frame)),
+                    seg_whole_frame,
+                );
+            }
+        }
+        None => deliver(frame, whole_frame),
     }
 }
 
@@ -1177,14 +1331,21 @@ mod tests {
     use core::ops::Deref;
 
     use crate::internal::socket::testutil::{ExternalSocketState, ReceivedFrame};
+    use net_types::ip::{Ipv4Addr, Ipv6Addr};
     use netstack3_base::testutil::{
         FakeReferencyDeviceId, FakeStrongDeviceId, FakeWeakDeviceId, MultipleDevicesId,
     };
     use netstack3_base::{
-        CounterContext, CtxPair, NetworkSerializationContext, SendFrameError, SendableFrameMeta,
+        CounterContext, CtxPair, Ipv4IdMode, NetworkSerializationContext, SendFrameError,
+        SendableFrameMeta,
     };
     use netstack3_hashmap::HashMap;
-    use packet::ParsablePacket;
+    use packet::{Buf, NestableSerializer as _, ParsablePacket, Serializer};
+    use packet_formats::ethernet::EthernetFrameBuilder;
+    use packet_formats::ipv4::Ipv4PacketBuilder;
+    use packet_formats::ipv6::Ipv6PacketBuilder;
+    use packet_formats::tcp::TcpSegmentBuilder;
+    use packet_formats::udp::UdpPacketBuilder;
     use test_case::test_case;
 
     use super::*;
@@ -2001,18 +2162,27 @@ mod tests {
         assert_eq!(counters.rx_frames.get(), u64::try_from(RECEIVE_COUNT).unwrap());
     }
 
-    #[test]
-    fn deliver_frame_queue_full() {
+    #[test_case(None, 0, 1, 1; "single_frame")]
+    #[test_case(Some(GSO_SIZE), 1, 3, 2; "udp_gro_mid_burst")]
+    fn deliver_frame_queue_full(
+        gso_size: Option<NonZeroU16>,
+        sock1_max_size: usize,
+        expected_rx_per_sock: u64,
+        expected_sock1_drops: u64,
+    ) {
         let mut ctx = FakeCtx::with_core_ctx(FakeCoreCtx::with_state(FakeSockets::new(
             MultipleDevicesId::all(),
         )));
 
-        // Simulate a full RX queue for sock1.
+        // Simulate a bounded RX queue for sock1.
         let sock1 = make_bound(
             &mut ctx,
             TargetDevice::AnyDevice,
             Some(Protocol::All),
-            ExternalSocketState(Mutex::new(testutil::RxQueue { frames: vec![], max_size: 0 })),
+            ExternalSocketState(Mutex::new(testutil::RxQueue {
+                frames: vec![],
+                max_size: sock1_max_size,
+            })),
         );
         let sock2 = make_bound(
             &mut ctx,
@@ -2021,28 +2191,36 @@ mod tests {
             ExternalSocketState::default(),
         );
 
+        let kind = TestFrameKind::Ethernet;
+        let payload = netstack3_base::testutil::test_payload(
+            usize::try_from(expected_rx_per_sock).unwrap() * usize::from(GSO_SIZE.get()),
+        );
+        let ip_bytes = build_udp_ip_packet(IpVersion::V4, &payload, BASE_IPV4_ID);
+        let whole = wrap_link_frame(kind, IpVersion::V4, &ip_bytes);
+        let info =
+            gso_size.map(|_| gso_info(IpVersion::V4, u16::try_from(expected_rx_per_sock).unwrap()));
+
         let FakeCtx { mut core_ctx, mut bindings_ctx } = ctx;
 
         DeviceSocketHandler::handle_frame(
             &mut core_ctx,
             &mut bindings_ctx,
             &MultipleDevicesId::A,
-            super::ReceivedFrame::from_ethernet(
-                TestData::frame(),
-                FrameDestination::Individual { local: true },
-                PacketType::Host,
-                None,
-            )
-            .into(),
-            TestData::BUFFER,
+            make_received_frame(kind, IpVersion::V4, &whole, info),
+            &whole,
         );
 
-        assert_eq!(core_ctx.state.counters.rx_frames.get(), 2);
-        assert_eq!(core_ctx.state.counters.rx_queue_full.get(), 1);
-        assert_eq!(sock1.counters().rx_frames.get(), 1);
-        assert_eq!(sock1.counters().rx_queue_full.get(), 1);
-        assert_eq!(sock2.counters().rx_frames.get(), 1);
+        assert_eq!(core_ctx.state.counters.rx_frames.get(), expected_rx_per_sock * 2);
+        assert_eq!(core_ctx.state.counters.rx_queue_full.get(), expected_sock1_drops);
+        assert_eq!(sock1.counters().rx_frames.get(), expected_rx_per_sock);
+        assert_eq!(sock1.counters().rx_queue_full.get(), expected_sock1_drops);
+        assert_eq!(sock2.counters().rx_frames.get(), expected_rx_per_sock);
         assert_eq!(sock2.counters().rx_queue_full.get(), 0);
+        let sock1_frames = received_frames(&sock1);
+        let sock2_frames = received_frames(&sock2);
+        assert_eq!(sock1_frames.len(), sock1_max_size);
+        assert_eq!(sock2_frames.len(), usize::try_from(expected_rx_per_sock).unwrap());
+        assert_eq!(sock1_frames[..], sock2_frames[..sock1_max_size]);
 
         // Drop our strong references to the sockets so that `core_ctx` can tear
         // down successfully.
@@ -2114,5 +2292,272 @@ mod tests {
         assert_eq!(ctx.core_ctx().state.sent_frames, vec![PAYLOAD.to_vec(); SEND_COUNT]);
 
         assert_eq!(socket.counters().tx_frames.get(), u64::try_from(SEND_COUNT).unwrap());
+    }
+
+    const SRC_IPV4: Ipv4Addr = Ipv4Addr::new([192, 0, 2, 1]);
+    const DST_IPV4: Ipv4Addr = Ipv4Addr::new([192, 0, 2, 2]);
+    const SRC_IPV6: Ipv6Addr = Ipv6Addr::new([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]);
+    const DST_IPV6: Ipv6Addr = Ipv6Addr::new([0x2001, 0xdb8, 0, 0, 0, 0, 0, 2]);
+    const SRC_PORT: NonZeroU16 = NonZeroU16::new(12345).unwrap();
+    const DST_PORT: NonZeroU16 = NonZeroU16::new(54321).unwrap();
+    const TTL: u8 = 64;
+    const BASE_IPV4_ID: u16 = 0x1234;
+    const GSO_SIZE: NonZeroU16 = NonZeroU16::new(10).unwrap();
+
+    #[derive(Clone, Copy, Debug)]
+    enum TestFrameKind {
+        Ethernet,
+        PureIp,
+    }
+
+    fn serialize_packet<S: Serializer<NetworkSerializationContext>>(serializer: S) -> Vec<u8> {
+        serializer
+            .serialize_new_buf(
+                &mut NetworkSerializationContext::default(),
+                packet::PacketConstraints::UNCONSTRAINED,
+                packet::new_buf_vec,
+            )
+            .expect("serialize packet")
+            .into_inner()
+    }
+
+    fn build_udp_ip_packet(ip_version: IpVersion, payload: &[u8], ipv4_id: u16) -> Vec<u8> {
+        match ip_version {
+            IpVersion::V4 => {
+                let mut ip_builder =
+                    Ipv4PacketBuilder::new(SRC_IPV4, DST_IPV4, TTL, IpProto::Udp.into());
+                ip_builder.id(ipv4_id);
+                serialize_packet(
+                    Buf::new(payload.to_vec(), ..)
+                        .wrap_in(UdpPacketBuilder::new(
+                            SRC_IPV4,
+                            DST_IPV4,
+                            Some(SRC_PORT),
+                            DST_PORT,
+                        ))
+                        .wrap_in(ip_builder),
+                )
+            }
+            IpVersion::V6 => serialize_packet(
+                Buf::new(payload.to_vec(), ..)
+                    .wrap_in(UdpPacketBuilder::new(SRC_IPV6, DST_IPV6, Some(SRC_PORT), DST_PORT))
+                    .wrap_in(Ipv6PacketBuilder::new(SRC_IPV6, DST_IPV6, TTL, IpProto::Udp.into())),
+            ),
+        }
+    }
+
+    fn build_tcp_ip_packet(ip_version: IpVersion, payload: &[u8]) -> Vec<u8> {
+        match ip_version {
+            IpVersion::V4 => {
+                let mut ip_builder =
+                    Ipv4PacketBuilder::new(SRC_IPV4, DST_IPV4, TTL, IpProto::Tcp.into());
+                ip_builder.id(BASE_IPV4_ID);
+                serialize_packet(
+                    Buf::new(payload.to_vec(), ..)
+                        .wrap_in(TcpSegmentBuilder::new(
+                            SRC_IPV4,
+                            DST_IPV4,
+                            SRC_PORT,
+                            DST_PORT,
+                            1000,
+                            None,
+                            u16::MAX,
+                        ))
+                        .wrap_in(ip_builder),
+                )
+            }
+            IpVersion::V6 => serialize_packet(
+                Buf::new(payload.to_vec(), ..)
+                    .wrap_in(TcpSegmentBuilder::new(
+                        SRC_IPV6,
+                        DST_IPV6,
+                        SRC_PORT,
+                        DST_PORT,
+                        1000,
+                        None,
+                        u16::MAX,
+                    ))
+                    .wrap_in(Ipv6PacketBuilder::new(SRC_IPV6, DST_IPV6, TTL, IpProto::Tcp.into())),
+            ),
+        }
+    }
+
+    fn wrap_link_frame(kind: TestFrameKind, ip_version: IpVersion, ip_packet: &[u8]) -> Vec<u8> {
+        let ethertype = EtherType::from_ip_version(ip_version);
+        match kind {
+            TestFrameKind::Ethernet => serialize_packet(Buf::new(ip_packet.to_vec(), ..).wrap_in(
+                EthernetFrameBuilder::new(TestData::SRC_MAC, TestData::DST_MAC, ethertype, 0),
+            )),
+            TestFrameKind::PureIp => ip_packet.to_vec(),
+        }
+    }
+
+    fn make_received_frame<'a>(
+        kind: TestFrameKind,
+        ip_version: IpVersion,
+        whole_frame: &'a [u8],
+        gso_info: Option<GsoInfo>,
+    ) -> Frame<&'a [u8]> {
+        match kind {
+            TestFrameKind::Ethernet => {
+                let mut view = whole_frame;
+                let parsed = packet_formats::ethernet::EthernetFrame::parse(
+                    &mut view,
+                    EthernetFrameLengthCheck::NoCheck,
+                )
+                .expect("parse ethernet frame");
+                super::ReceivedFrame::from_ethernet(
+                    parsed,
+                    FrameDestination::Individual { local: true },
+                    PacketType::Host,
+                    gso_info,
+                )
+                .into()
+            }
+            TestFrameKind::PureIp => super::ReceivedFrame::Ip {
+                frame: IpFrame { ip_version, body: whole_frame },
+                gso_info,
+            }
+            .into(),
+        }
+    }
+
+    fn expected_received(
+        kind: TestFrameKind,
+        ip_version: IpVersion,
+        whole_frame: Vec<u8>,
+        gso_info: Option<GsoInfo>,
+    ) -> ReceivedFrame<FakeWeakDeviceId<MultipleDevicesId>> {
+        let frame = make_received_frame(kind, ip_version, &whole_frame, gso_info).cloned();
+        ReceivedFrame { device: FakeWeakDeviceId(MultipleDevicesId::A), frame, raw: whole_frame }
+    }
+
+    fn gso_info(ip_version: IpVersion, gso_segs: u16) -> GsoInfo {
+        GsoInfo {
+            gso_size: GSO_SIZE,
+            gso_segs: NonZeroU16::new(gso_segs).unwrap(),
+            ipv4_id_mode: match ip_version {
+                IpVersion::V4 => Some(Ipv4IdMode::Incrementing),
+                IpVersion::V6 => None,
+            },
+        }
+    }
+
+    fn received_frames(
+        socket: &DeviceSocketId<FakeWeakDeviceId<MultipleDevicesId>, FakeBindingsCtx>,
+    ) -> Vec<ReceivedFrame<FakeWeakDeviceId<MultipleDevicesId>>> {
+        let ExternalSocketState(queue) = socket.socket_state();
+        queue.lock().frames.clone()
+    }
+
+    #[test_case(TestFrameKind::Ethernet, IpVersion::V4; "eth_ipv4")]
+    #[test_case(TestFrameKind::Ethernet, IpVersion::V6; "eth_ipv6")]
+    #[test_case(TestFrameKind::PureIp, IpVersion::V4; "pure_ip_ipv4")]
+    #[test_case(TestFrameKind::PureIp, IpVersion::V6; "pure_ip_ipv6")]
+    fn deliver_udp_gro_split(kind: TestFrameKind, ip_version: IpVersion) {
+        let mut ctx = FakeCtx::with_core_ctx(FakeCoreCtx::with_state(FakeSockets::new(
+            MultipleDevicesId::all(),
+        )));
+        let matching_proto =
+            NonZeroU16::new(u16::from(EtherType::from_ip_version(ip_version))).unwrap();
+        let arp_proto = NonZeroU16::new(u16::from(EtherType::Arp)).unwrap();
+
+        let sock_any_all = make_bound(
+            &mut ctx,
+            TargetDevice::AnyDevice,
+            Some(Protocol::All),
+            ExternalSocketState::default(),
+        );
+        let sock_a_proto = make_bound(
+            &mut ctx,
+            TargetDevice::SpecificDevice(MultipleDevicesId::A),
+            Some(Protocol::Specific(matching_proto)),
+            ExternalSocketState::default(),
+        );
+        let sock_a_arp = make_bound(
+            &mut ctx,
+            TargetDevice::SpecificDevice(MultipleDevicesId::A),
+            Some(Protocol::Specific(arp_proto)),
+            ExternalSocketState::default(),
+        );
+
+        let seg_len = usize::from(GSO_SIZE.get());
+        let payload = netstack3_base::testutil::test_payload(2 * seg_len + 4);
+        let coalesced_ip = build_udp_ip_packet(ip_version, &payload, BASE_IPV4_ID);
+        let coalesced_whole = wrap_link_frame(kind, ip_version, &coalesced_ip);
+        let info = gso_info(ip_version, 3);
+
+        let (core_ctx, bindings_ctx) = ctx.contexts();
+        DeviceSocketHandler::handle_frame(
+            core_ctx,
+            bindings_ctx,
+            &MultipleDevicesId::A,
+            make_received_frame(kind, ip_version, &coalesced_whole, Some(info)),
+            &coalesced_whole,
+        );
+
+        let expected: Vec<_> = payload
+            .chunks(seg_len)
+            .enumerate()
+            .map(|(idx, chunk)| {
+                let id = BASE_IPV4_ID.wrapping_add(u16::try_from(idx).unwrap());
+                let seg_ip = build_udp_ip_packet(ip_version, chunk, id);
+                let seg_whole = wrap_link_frame(kind, ip_version, &seg_ip);
+                expected_received(kind, ip_version, seg_whole, None)
+            })
+            .collect();
+        assert_eq!(expected.len(), 3);
+
+        for sock in [&sock_any_all, &sock_a_proto] {
+            assert_eq!(received_frames(sock), expected);
+            assert_eq!(sock.counters().rx_frames.get(), 3);
+            assert_eq!(sock.counters().rx_queue_full.get(), 0);
+        }
+        assert_eq!(received_frames(&sock_a_arp), vec![]);
+        assert_eq!(sock_a_arp.counters().rx_frames.get(), 0);
+        assert_eq!(core_ctx.state.counters.rx_frames.get(), 6);
+        assert_eq!(core_ctx.state.counters.rx_queue_full.get(), 0);
+    }
+
+    #[test_case(TestFrameKind::Ethernet, IpVersion::V4; "eth_ipv4")]
+    #[test_case(TestFrameKind::PureIp, IpVersion::V6; "pure_ip_ipv6")]
+    fn deliver_tcp_gro_frame_unsplit(kind: TestFrameKind, ip_version: IpVersion) {
+        let mut ctx = FakeCtx::with_core_ctx(FakeCoreCtx::with_state(FakeSockets::new(
+            MultipleDevicesId::all(),
+        )));
+        let sock_any = make_bound(
+            &mut ctx,
+            TargetDevice::AnyDevice,
+            Some(Protocol::All),
+            ExternalSocketState::default(),
+        );
+        let sock_a = make_bound(
+            &mut ctx,
+            TargetDevice::SpecificDevice(MultipleDevicesId::A),
+            Some(Protocol::All),
+            ExternalSocketState::default(),
+        );
+
+        let ip_bytes = build_tcp_ip_packet(ip_version, &netstack3_base::testutil::test_payload(25));
+        let whole = wrap_link_frame(kind, ip_version, &ip_bytes);
+        let info = gso_info(ip_version, 3);
+
+        let (core_ctx, bindings_ctx) = ctx.contexts();
+        DeviceSocketHandler::handle_frame(
+            core_ctx,
+            bindings_ctx,
+            &MultipleDevicesId::A,
+            make_received_frame(kind, ip_version, &whole, Some(info)),
+            &whole,
+        );
+
+        let expected = vec![expected_received(kind, ip_version, whole, Some(info))];
+        for sock in [&sock_any, &sock_a] {
+            assert_eq!(received_frames(sock), expected);
+            assert_eq!(sock.counters().rx_frames.get(), 1);
+            assert_eq!(sock.counters().rx_queue_full.get(), 0);
+        }
+        assert_eq!(core_ctx.state.counters.rx_frames.get(), 2);
+        assert_eq!(core_ctx.state.counters.rx_queue_full.get(), 0);
     }
 }
