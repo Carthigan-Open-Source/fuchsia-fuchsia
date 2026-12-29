@@ -392,4 +392,41 @@ TEST(ElfldltlSegmentWithVmoTests, VmarLoaderMoveAssignment) {
   EXPECT_DEATH({ [[maybe_unused]] volatile uint64_t v = *old_ptr; }, "");
 }
 
+TEST(ElfldltlSegmentWithVmoTests, AlignSegmentsMakeMutableErrorKeepGoing) {
+  constexpr size_type kPageSize = 0x1000;
+  constexpr size_type kSegmentOffset = 0x1000;
+  constexpr size_type kSegmentFilesz = 0x1234;
+  constexpr size_type kSegmentMemsz = 0x3000;
+
+  zx::vmo file_vmo, no_rights_vmo;
+  ASSERT_EQ(zx::vmo::create(kSegmentOffset + kSegmentMemsz, 0, &file_vmo), ZX_OK);
+  ASSERT_EQ(file_vmo.duplicate(ZX_RIGHT_NONE, &no_rights_vmo), ZX_OK);
+
+  for (bool readonly : {false, true}) {
+    auto ok_diag = elfldltl::testing::ExpectOkDiagnostics();
+    LoadInfo info;
+    ASSERT_TRUE(info.AddSegment(ok_diag, kPageSize,
+                                Phdr{
+                                    .flags = Phdr::kRead | Phdr::kWrite,
+                                    .offset = kSegmentOffset,
+                                    .vaddr = kSegmentOffset,
+                                    .filesz = kSegmentFilesz,
+                                    .memsz = kSegmentMemsz,
+                                }));
+    ASSERT_EQ(info.segments().size(), 1u);
+    auto& segment = std::get<LoadInfo::DataWithZeroFillSegment>(info.segments()[0]);
+    ASSERT_FALSE(segment.vmo());
+
+    elfldltl::testing::ExpectedSingleError expected_error{
+        "cannot create copy-on-write VMO for segment contents",
+        elfldltl::FileOffset{kSegmentOffset},
+        ": ",
+        elfldltl::ZirconError{ZX_ERR_ACCESS_DENIED},
+    };
+    EXPECT_TRUE(elfldltl::SegmentWithVmo::AlignSegments(
+        expected_error, info, no_rights_vmo.borrow(), kPageSize, readonly));
+    EXPECT_FALSE(segment.vmo());
+  }
+}
+
 }  // namespace
