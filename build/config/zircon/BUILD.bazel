@@ -70,15 +70,6 @@ compiler_build_flags(
 )
 # LINT.ThenChange(BUILD.gn:nolibc)
 
-# LINT.IfChange(data_sections)
-build_flags(
-    name = "data_sections",
-    cflags = ["-fdata-sections"],
-    ldflags = ["-fdata-sections"],
-    visibility = ["//visibility:public"],
-)
-# LINT.ThenChange(BUILD.gn:data_sections)
-
 # LINT.IfChange(assert_levels)
 # The 'default_assert_level' will point to one of the assert_level_<n> values
 # below. This allows targets or toolchains to opt out from the default and
