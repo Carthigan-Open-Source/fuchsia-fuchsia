@@ -183,6 +183,25 @@ pub enum MappingPayload<E = Extents> {
         /// Child file data extents relative to offset 0 in `parent_key`.
         data_extents: E,
     },
+    /// Compressed EROFS child file mapped over `parent_key` in the parent session.
+    ChildCompressed {
+        /// Key of the backing parent file in the parent session.
+        parent_key: u64,
+        /// Logical uncompressed byte size of the child file.
+        stored_size: u64,
+        /// Byte offset in the backing parent file where the EROFS image begins (`fsoffset`).
+        image_offset: u64,
+        /// Byte offset in the backing parent file where the inode's zmap index table starts.
+        zmap_offset: u64,
+        /// Exact byte length of the inode's zmap index table.
+        zmap_length: u32,
+        /// EROFS block size in bytes (power of two in `512..=4096`).
+        block_size: u32,
+        /// Wire encoding of [`erofs_zmap::ZmapLayout`].
+        layout: u8,
+        /// Whether `EROFS_FEATURE_INCOMPAT_ZERO_PADDING` is set in the EROFS superblock.
+        zero_padding: bool,
+    },
 }
 
 /// Variant discriminant tags emitted by `#[derive(FxfsSerialization)]` for [`MappingPayload`].
@@ -226,7 +245,10 @@ impl<E: FxfsSerialization> MappingPayload<E> {
         match self {
             Self::Encrypted { .. } => Some(ENCRYPTED_KEY_OFFSET),
             Self::Fsverity { raw_key: Some(_), .. } => Some(FSVERITY_KEY_OFFSET),
-            Self::Blob { .. } | Self::Fsverity { raw_key: None, .. } | Self::Child { .. } => None,
+            Self::Blob { .. }
+            | Self::Fsverity { raw_key: None, .. }
+            | Self::Child { .. }
+            | Self::ChildCompressed { .. } => None,
         }
     }
 
@@ -260,6 +282,22 @@ impl<E: FxfsSerialization> MappingPayload<E> {
         let offset = payload.offset();
         serialize_into(self, payload.data().subslice_mut(0..size))?;
         Ok(payload.commit(RawMappingCommand::payload(key, offset, len)).await?)
+    }
+}
+
+impl MappingPayload {
+    /// Creates a [`MappingPayload::ChildCompressed`] payload from `parent_key` and `spec`.
+    pub fn child_compressed(parent_key: u64, spec: &erofs_zmap::ErofsZmapSpec) -> Self {
+        Self::ChildCompressed {
+            parent_key,
+            stored_size: spec.file_size,
+            image_offset: spec.image_offset,
+            zmap_offset: spec.zmap_offset,
+            zmap_length: spec.zmap_length,
+            block_size: spec.block_size,
+            layout: spec.layout as u8,
+            zero_padding: spec.zero_padding,
+        }
     }
 }
 
@@ -355,6 +393,7 @@ pub const DELIVERY_CHILD_DATA_COMMAND: u32 = 3;
 pub const DELIVERY_CHILD_INLINE_TAIL_COMMAND: u32 = 4;
 pub const DELIVERY_FAIL_BLOB_COMMAND: u32 = 5;
 pub const DELIVERY_FAIL_RANGE_COMMAND: u32 = 6;
+pub const DELIVERY_CHILD_COMPRESSED_DATA_COMMAND: u32 = 7;
 
 // The Delivery Queue ring buffer holds `RawDeliveryCommand` structures, which are 64 bytes each
 // (aligned to a 64-byte cache line). With a 16 MiB (16,777,216 bytes) VMO and a capacity of 256
@@ -511,6 +550,27 @@ pub enum DeliveryCommand {
         /// Non-OK status describing the failure.
         status: zx::Status,
     },
+    /// Informs the verifier that compressed EROFS parent runs plus a trailing 4 KiB window
+    /// metadata page have been delivered into `delivery_vmo` for `child_key` covering
+    /// `child_target_offset..child_target_offset + child_length`.
+    ///
+    /// `[offset .. offset + length)` holds the concatenated verification-aligned parent runs
+    /// followed by a trailing 4 KiB metadata page containing
+    /// `erofs_zmap::CompressedWindowHeader`, `RawParentRun[K]`, and `RawWindowExtent[E]`.
+    ///
+    /// Range failures before or during delivery use [`DeliveryCommand::FailRange`].
+    ChildCompressedData {
+        /// Identifies the child VMO (and its associated parent blob in the verifier).
+        child_key: u64,
+        /// Byte offset in the delivery queue VMO where the payload begins.
+        offset: u32,
+        /// Total byte length of the delivery payload including the trailing 4 KiB metadata page.
+        length: u32,
+        /// Page-aligned logical byte offset in the child VMO where decompressed pages belong.
+        child_target_offset: u64,
+        /// Page-aligned logical byte length to supply in the child VMO.
+        child_length: u32,
+    },
 }
 
 impl From<DeliveryCommand> for RawDeliveryCommand {
@@ -582,6 +642,21 @@ impl From<DeliveryCommand> for RawDeliveryCommand {
                     ..Default::default()
                 }
             }
+            DeliveryCommand::ChildCompressedData {
+                child_key,
+                offset,
+                length,
+                child_target_offset,
+                child_length,
+            } => RawDeliveryCommand {
+                opcode: DELIVERY_CHILD_COMPRESSED_DATA_COMMAND,
+                key: child_key,
+                offset,
+                length,
+                child_target_offset,
+                child_length,
+                ..Default::default()
+            },
         }
     }
 }
@@ -627,6 +702,13 @@ impl TryFrom<RawDeliveryCommand> for DeliveryCommand {
                 target_offset: cmd.target_offset,
                 length: cmd.length,
                 status: zx::Status::try_from_raw(cmd.status).unwrap_or(zx::Status::IO),
+            }),
+            DELIVERY_CHILD_COMPRESSED_DATA_COMMAND => Ok(DeliveryCommand::ChildCompressedData {
+                child_key: cmd.key,
+                offset: cmd.offset,
+                length: cmd.length,
+                child_target_offset: cmd.child_target_offset,
+                child_length: cmd.child_length,
             }),
             _ => Err(anyhow!("Unknown opcode: {}", cmd.opcode)),
         }
@@ -1044,5 +1126,39 @@ mod tests {
     fn test_expected_merkle_leaf_bytes() {
         assert_eq!(expected_merkle_leaf_bytes(0), 0);
         assert_eq!(expected_merkle_leaf_bytes(MAX_BLOB_SIZE), 8 * 1024 * 1024);
+    }
+
+    #[fuchsia::test]
+    fn test_child_compressed_mappings_and_delivery_round_trip() {
+        let (_vmo, mut sender, receiver) = make_fifo();
+        let spec = erofs_zmap::ErofsZmapSpec {
+            image_offset: 4096,
+            zmap_offset: 8192,
+            zmap_length: 64,
+            file_size: 100_000,
+            block_size: 4096,
+            layout: erofs_zmap::ZmapLayout::Compact4B,
+            zero_padding: true,
+        };
+        let payload = MappingPayload::child_compressed(66, &spec);
+        payload.send_sync(&mut sender, 55).expect("send ChildCompressed failed");
+        let msg = receiver.claim().expect("claim ChildCompressed failed");
+        assert_eq!(
+            MappingCommand::decode(&msg).expect("decode ChildCompressed failed"),
+            MappingCommand::Payload { key: 55, payload }
+        );
+        msg.pop().expect("pop ChildCompressed failed");
+
+        let del_ok = DeliveryCommand::ChildCompressedData {
+            child_key: 55,
+            offset: 4096,
+            length: 36864,
+            child_target_offset: 131072,
+            child_length: 131072,
+        };
+        let raw_ok = RawDeliveryCommand::from(del_ok).with_trace_flow_id(0xabc);
+        assert_eq!(raw_ok.opcode, DELIVERY_CHILD_COMPRESSED_DATA_COMMAND);
+        assert_eq!(raw_ok.trace_flow_id, 0xabc);
+        assert_eq!(DeliveryCommand::try_from(raw_ok).unwrap(), del_ok);
     }
 }

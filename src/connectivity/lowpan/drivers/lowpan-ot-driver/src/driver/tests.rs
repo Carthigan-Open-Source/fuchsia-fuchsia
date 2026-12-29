@@ -10,8 +10,9 @@ use fuchsia_sync::Mutex;
 use futures::prelude::*;
 use lowpan_driver_common::Driver as _;
 use lowpan_driver_common::lowpan_fidl::{
-    BorderRoutingFavoredPrefixes, ConnectivityState, Credential, Identity, NET_TYPE_THREAD_1_X,
-    ProvisioningParams,
+    BorderRoutingFavoredPrefixes, ConnectivityState, Credential,
+    DeviceTestSetSrpServerLeaseConfigRequest, Identity, NET_TYPE_THREAD_1_X, ProvisioningParams,
+    SrpServerState,
 };
 use lowpan_driver_common::net::*;
 use lowpan_driver_common::spinel::mock::*;
@@ -1486,5 +1487,62 @@ async fn test_init_ot_enables_unicast_icmp6_echo_and_receive_filter() {
             driver_state.ot_instance.icmp6_get_echo_mode(),
             ot::Icmp6EchoMode::HandleUnicastOnly
         );
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_server_enable_and_lease_config() {
+    with_ot_driver(|driver| {
+        driver
+            .set_srp_server_enabled(true)
+            .now_or_never()
+            .expect("set_srp_server_enabled is ready")
+            .expect("enable SRP server");
+        let enabled_telemetry = driver
+            .get_telemetry()
+            .now_or_never()
+            .expect("get_telemetry is ready")
+            .expect("get_telemetry");
+        assert_eq!(
+            enabled_telemetry.srp_server_info.expect("srp_server_info present").state,
+            Some(SrpServerState::Stopped),
+        );
+
+        driver
+            .set_srp_server_enabled(false)
+            .now_or_never()
+            .expect("set_srp_server_enabled is ready")
+            .expect("disable SRP server");
+        let disabled_telemetry = driver
+            .get_telemetry()
+            .now_or_never()
+            .expect("get_telemetry is ready")
+            .expect("get_telemetry");
+        assert_eq!(
+            disabled_telemetry.srp_server_info.expect("srp_server_info present").state,
+            Some(SrpServerState::Disabled),
+        );
+
+        driver
+            .set_srp_server_lease_config(DeviceTestSetSrpServerLeaseConfigRequest {
+                min_lease_secs: 4,
+                max_lease_secs: 10,
+                min_key_lease_secs: 10,
+                max_key_lease_secs: 20,
+            })
+            .now_or_never()
+            .expect("set_srp_server_lease_config is ready")
+            .expect("valid lease config accepted");
+
+        let invalid = driver
+            .set_srp_server_lease_config(DeviceTestSetSrpServerLeaseConfigRequest {
+                min_lease_secs: 20,
+                max_lease_secs: 10,
+                min_key_lease_secs: 10,
+                max_key_lease_secs: 20,
+            })
+            .now_or_never()
+            .expect("set_srp_server_lease_config is ready");
+        assert_eq!(invalid, Err(ZxStatus::INVALID_ARGS));
     });
 }

@@ -4,7 +4,7 @@
 
 use crate::output::{
     ArtifactType, DirectoryArtifactType, DirectoryWrite, DynArtifact, DynDirectoryArtifact,
-    EntityId, EntityInfo, ReportedOutcome, Reporter, Timestamp,
+    DynLogArtifact, EntityId, EntityInfo, ReportedOutcome, Reporter, TextLogWriter, Timestamp,
 };
 use std::io::Error;
 use std::path::Path;
@@ -38,6 +38,10 @@ impl Reporter for NoopReporter {
         _type: &ArtifactType,
     ) -> Result<Box<DynArtifact>, Error> {
         Ok(Box::new(std::io::sink()))
+    }
+
+    fn new_log_artifact(&self, entity: &EntityId) -> Result<Box<DynLogArtifact>, Error> {
+        Ok(Box::new(TextLogWriter(self.new_artifact(entity, &ArtifactType::Syslog)?)))
     }
 
     fn new_directory_artifact(

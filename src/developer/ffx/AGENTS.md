@@ -4,7 +4,7 @@ Follow these always-on invariants when writing, refactoring, or reviewing code u
 
 | Task | Reference |
 | :--- | :--- |
-| Subtool scaffold, FHO DI, target holders | [docs/subtools.md](docs/subtools.md) |
+| Subtool scaffold, suites (`SubtoolSuite`), FHO DI, target holders | [docs/subtools.md](docs/subtools.md) |
 | Machine output, `VerifiedMachineWriter`, goldens | [docs/json-machine-schemas.md](docs/json-machine-schemas.md) |
 | Error handling (`thiserror`, `fho::Error`, `FfxContext`) | [docs/error_handling.md](docs/error_handling.md) |
 | Config priority levels & registered keys | [docs/configuration.md](docs/configuration.md) |
@@ -17,7 +17,8 @@ Follow these always-on invariants when writing, refactoring, or reviewing code u
 
 * **External subtools (`tools/`) over built-ins (`plugins/`)**: Place new subtools in `//src/developer/ffx/tools/` (or the owning team's directory with `file:/src/developer/ffx/OWNERS` in `OWNERS`) using the `ffx_tool` GN template (`//src/developer/ffx/build/ffx_tool.gni`). Avoid adding new commands to legacy `//src/developer/ffx/plugins/` unless explicitly required.
 * **Shared libraries in `lib/`**: Reusable domain logic, target handling, protocol wrappers, and config schemas belong in `//src/developer/ffx/lib/`.
-* **Split `lib.rs` and `main.rs`**: Build each subtool as `rustc_library("lib")` (`with_unit_tests = true`, defining the `argh` `ArgsInfo`+`FromArgs` command, `#[derive(FfxTool)]`, `FfxMain`, and tests) paired with a minimal `ffx_tool` `src/main.rs` calling `Tool::execute_tool().await`.
+* **Split `lib.rs` and `main.rs`**: Build each subtool as `rustc_library("lib")` (`with_unit_tests = true`, defining the `argh` `ArgsInfo`+`FromArgs` command, `#[derive(FfxTool)]`, `FfxMain`, and tests) paired with a minimal `ffx_tool` `src/main.rs` calling `fho::execute_tool!(Tool).await`.
+* **Subtool suites (`SubtoolSuite`)**: For multi-subcommand tools, implement `fho::SubtoolSuite` directly on the top-level `argh` command struct (returning `fho::Subtool::new::<T>(cmd)` for leaf tools, delegating nested suites via `cmd.into_subtool()`, and running via `fho::execute_suite!(MyCommand).await`). Never use the legacy `ffx_plugin` GN template (`plugin_deps`), `#[ffx_command()]`, or `fho::embedded_plugin!` for new suites (see [docs/subtools.md](docs/subtools.md)).
 * **Rust edition**: Use `edition = "2024"` in all new `BUILD.gn` targets.
 
 ---

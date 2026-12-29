@@ -172,6 +172,20 @@ class Connection : public fbl::DoublyLinkedListable<Connection*> {
     return result;
   }
 
+  // Closes a node-reference vnode connection. Safe to be called if the vnode has already been
+  // closed. This should only be called from the dispatcher thread.
+  zx::result<> CloseNodeReference() {
+    zx::result<> result = zx::ok();
+    if (vnode_) {
+      result = zx::make_result(vnode_->CloseNodeReference());
+      // Clear |vnode_ptr_| before releasing |vnode_| so concurrent |IsForVnode()| calls cannot
+      // observe a newly allocated vnode at the same address.
+      vnode_ptr_.store(nullptr, std::memory_order_release);
+      vnode_ = nullptr;
+    }
+    return result;
+  }
+
  private:
   // The Vfs instance which owns this connection.
   FuchsiaVfs::WeakPtr vfs_;

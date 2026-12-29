@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use diagnostics_data::LogsData;
 use flex_fuchsia_test_manager as ftest_manager;
 use std::borrow::Borrow;
 use std::io::{Error, Write};
@@ -27,6 +28,7 @@ pub use shell::{ShellReporter, ShellWriterView};
 
 pub(crate) type DynArtifact = dyn 'static + Write + Send + Sync;
 pub(crate) type DynDirectoryArtifact = dyn 'static + DirectoryWrite + Send + Sync;
+pub(crate) type DynLogArtifact = dyn 'static + LogWrite + Send + Sync;
 pub(crate) type DynReporter = dyn 'static + Reporter + Send + Sync;
 
 pub struct EntityReporter<E, T: Borrow<DynReporter>> {
@@ -57,6 +59,11 @@ impl<E, T: Borrow<DynReporter>> EntityReporter<E, T> {
     /// Create a new artifact scoped to the suite.
     pub fn new_artifact(&self, artifact_type: &ArtifactType) -> Result<Box<DynArtifact>, Error> {
         self.reporter.borrow().new_artifact(&self.entity, artifact_type)
+    }
+
+    /// Create a new structured syslog artifact scoped to the entity.
+    pub fn new_log_artifact(&self) -> Result<Box<DynLogArtifact>, Error> {
+        self.reporter.borrow().new_log_artifact(&self.entity)
     }
 
     /// Create a new directory artifact scoped to the suite.
@@ -308,6 +315,9 @@ pub trait Reporter: Send + Sync {
         artifact_type: &ArtifactType,
     ) -> Result<Box<DynArtifact>, Error>;
 
+    /// Create a new structured syslog artifact scoped to the referenced entity.
+    fn new_log_artifact(&self, entity: &EntityId) -> Result<Box<DynLogArtifact>, Error>;
+
     /// Create a new artifact consisting of multiple files.
     fn new_directory_artifact(
         &self,
@@ -315,6 +325,35 @@ pub trait Reporter: Send + Sync {
         artifact_type: &DirectoryArtifactType,
         component_moniker: Option<String>,
     ) -> Result<Box<DynDirectoryArtifact>, Error>;
+}
+
+/// A structured syslog record alongside its formatted text representation.
+#[derive(Clone, Copy, Debug)]
+pub struct LogRecord<'a> {
+    pub data: &'a LogsData,
+    pub text: &'a str,
+    pub is_restricted: bool,
+}
+
+/// A trait for writing structured syslog records.
+pub trait LogWrite: Send + Sync {
+    /// Writes one syslog record. `record.text` has no trailing newline.
+    fn write_log(&mut self, record: &LogRecord<'_>) -> Result<(), Error>;
+}
+
+impl LogWrite for Box<DynLogArtifact> {
+    fn write_log(&mut self, record: &LogRecord<'_>) -> Result<(), Error> {
+        (**self).write_log(record)
+    }
+}
+
+/// Adapts a byte-oriented `DynArtifact` into a `LogWrite` by writing each formatted line verbatim.
+pub(crate) struct TextLogWriter(pub(crate) Box<DynArtifact>);
+
+impl LogWrite for TextLogWriter {
+    fn write_log(&mut self, record: &LogRecord<'_>) -> Result<(), Error> {
+        writeln!(self.0, "{}", record.text)
+    }
 }
 
 /// A trait for writing artifacts that consist of multiple files organized in a directory.

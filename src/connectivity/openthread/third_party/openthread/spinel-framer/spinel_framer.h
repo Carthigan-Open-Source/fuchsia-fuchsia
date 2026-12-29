@@ -8,6 +8,8 @@
 #include <fidl/fuchsia.hardware.spi/cpp/wire.h>
 #include <zircon/types.h>
 
+#include <atomic>
+
 #include "spinel_inspector.h"
 
 namespace ot {
@@ -24,6 +26,7 @@ class SpinelFramer {
   bool IsPacketPresent(void);
   void TrySpiTransaction(void);
   void SetInboundAllowanceStatus(bool status);
+  bool HasInboundAllowance() const { return has_inbound_allowance_.load(); }
   ::zx::vmo InspectorDuplicateVmo() const;
 
  private:
@@ -71,7 +74,7 @@ class SpinelFramer {
   zx_status_t DoSpiXfer(uint16_t len);
   bool CheckAndClearInterrupt(void);
   void DebugSpiHeader(const char* hint);
-  bool has_inbound_allowance_ = false;
+  std::atomic<bool> has_inbound_allowance_ = false;
   bool did_print_rate_limit_log_ = false;
   SpinelFramerInspector inspector_;
 };

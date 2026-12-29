@@ -176,6 +176,15 @@ pub trait Driver: Send + Sync {
     /// Returns a snapshot of the current neighbor table.
     async fn get_neighbor_table(&self) -> ZxResult<Vec<NeighborInfo>>;
 
+    /// Enables or disables the SRP server.
+    async fn set_srp_server_enabled(&self, enabled: bool) -> ZxResult<()>;
+
+    /// Sets the SRP server lease and key-lease bounds.
+    async fn set_srp_server_lease_config(
+        &self,
+        config: DeviceTestSetSrpServerLeaseConfigRequest,
+    ) -> ZxResult<()>;
+
     /// Returns a snapshot of the counters without resetting the counters.
     async fn get_counters(&self) -> ZxResult<AllCounters>;
 
@@ -995,6 +1004,35 @@ impl<T: Driver> ServeTo<DeviceTestRequestStream> for T {
                         .and_then(|x| ready(responder.unwrap().send(&x).map_err(Error::from)))
                         .await
                         .context("error in get_neighbor_table_snapshot request")?;
+                }
+                DeviceTestRequest::SetSrpServerEnabled { enabled, responder } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    self.set_srp_server_enabled(enabled)
+                        .err_into::<Error>()
+                        .and_then(|()| ready(responder.unwrap().send().map_err(Error::from)))
+                        .await
+                        .context("error in set_srp_server_enabled request")?;
+                }
+                DeviceTestRequest::SetSrpServerLeaseConfig {
+                    min_lease_secs,
+                    max_lease_secs,
+                    min_key_lease_secs,
+                    max_key_lease_secs,
+                    responder,
+                } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    let result = self
+                        .set_srp_server_lease_config(DeviceTestSetSrpServerLeaseConfigRequest {
+                            min_lease_secs,
+                            max_lease_secs,
+                            min_key_lease_secs,
+                            max_key_lease_secs,
+                        })
+                        .await;
+                    responder
+                        .unwrap()
+                        .send(result.map_err(ZxStatus::into_raw))
+                        .context("error in set_srp_server_lease_config request")?;
                 }
             }
             Result::<(), Error>::Ok(())

@@ -36,14 +36,16 @@ pub fn create_attr(
     }
 }
 
-/// Create a FUSE-style directory attribute with specified size and timestamps.
+/// Create a FUSE-style directory attribute with specified size, timestamps and number of hard
+/// links.
 pub fn create_dir_attr(
     id: u64,
     size: u64,
     creation_time: Timestamp,
     modification_time: Timestamp,
+    nlink: u32,
 ) -> FileAttr {
-    create_attr(id, FileType::Directory, size, creation_time, modification_time, 1)
+    create_attr(id, FileType::Directory, size, creation_time, modification_time, nlink)
 }
 
 /// Create a FUSE-style file attribute with specified size, timestamps and number of hard links.

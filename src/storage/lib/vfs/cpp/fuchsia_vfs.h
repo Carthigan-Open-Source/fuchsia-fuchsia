@@ -68,7 +68,7 @@ struct FilesystemInfo {
 // Vfs specialization that adds Fuchsia-specific
 class FuchsiaVfs : public Vfs {
  private:
-  friend class internal::DirectoryConnection;  // To allow access to ServeResult
+  friend class internal::DirectoryConnection;  // To allow access to ServeResult and ServeDeprecated
 
   // To deal with the lifetime issues with connections, we roll our own (limited) shared/weak
   // pointers.  We can't easily use shared_ptr because that would involve changing all the clients,
@@ -166,19 +166,6 @@ class FuchsiaVfs : public Vfs {
   void SetDispatcher(async_dispatcher_t* dispatcher);
 
   // Begins serving VFS messages over the specified channel. The protocol to use will be determined
-  // by the intersection of the protocols requested in |options| and those supported by |vnode|.
-  // |server_end| usually speaks a protocol that composes |fuchsia.io/Node|, but may speak an
-  // arbitrary arbitrary protocol for service connections.
-  //
-  // On failure, |server_end| will be closed with an epitaph matching the returned error.
-  //
-  // *NOTE*: |vnode| must be opened before calling this function, and will be automatically closed
-  // on failure. This does not apply to node reference connections, which should not open |vnode|.
-  // TODO(https://fxbug.dev/324080864): Remove this method when we no longer need to support Open1.
-  zx_status_t ServeDeprecated(const fbl::RefPtr<Vnode>& vnode, zx::channel server_end,
-                              DeprecatedOptions options) __TA_EXCLUDES(vfs_lock_);
-
-  // Begins serving VFS messages over the specified channel. The protocol to use will be determined
   // by the intersection of the protocols requested in |flags| and those supported by |vnode|.
   // The connection rights will be set to the |fuchsia.io/Flags.PERM_*| bits present in |flags|.
   // |server_end| usually speaks a protocol that composes |fuchsia.io/Node|, but may speak an
@@ -247,6 +234,20 @@ class FuchsiaVfs : public Vfs {
   void WaitTillDone() { sync_completion_wait(&done_, ZX_TIME_INFINITE); }
 
  private:
+  // Begins serving VFS messages over the specified channel. The protocol to use will be determined
+  // by the intersection of the protocols requested in |options| and those supported by |vnode|.
+  // |server_end| usually speaks a protocol that composes |fuchsia.io/Node|, but may speak an
+  // arbitrary protocol for service connections.
+  //
+  // On failure, |server_end| will be closed with an epitaph matching the returned error.
+  //
+  // *NOTE*: |vnode| must be opened before calling this function (with |OpenNodeReference()| for
+  // |kNodeReference| connections, or |Open()| otherwise), and will be automatically closed (via
+  // |CloseNodeReference()| or |Close()|, respectively) on failure.
+  // TODO(https://fxbug.dev/324080864): Remove this method when we no longer need to support Open1.
+  zx_status_t ServeDeprecated(const fbl::RefPtr<Vnode>& vnode, zx::channel server_end,
+                              DeprecatedOptions options) __TA_EXCLUDES(vfs_lock_);
+
   zx_status_t TokenToVnode(zx::event token, fbl::RefPtr<Vnode>* out) __TA_REQUIRES(vfs_lock_);
 
   fbl::HashTable<zx_koid_t, std::unique_ptr<VnodeToken>> vnode_tokens_;

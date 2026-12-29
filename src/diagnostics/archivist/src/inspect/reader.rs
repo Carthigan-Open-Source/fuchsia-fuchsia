@@ -110,6 +110,9 @@ pub fn stream_filtered_inspect_data(
 /// the task that polls the stream. The snapshots are read on that task in both cases, and one
 /// that comes from a `fuchsia.inspect.Tree` connection is also parsed there. One that comes from
 /// a VMO is parsed as part of the filtering.
+///
+/// Each component's snapshots are filtered in that component's own stream, so the other components
+/// are still read while a filter job waits for the worker.
 pub fn stream_filtered_inspect_data_with_offload(
     unpopulated_diagnostics_sources: Vec<UnpopulatedInspectDataContainer>,
     performance_configuration: PerformanceConfig,
@@ -124,20 +127,19 @@ pub fn stream_filtered_inspect_data_with_offload(
     futures::stream::iter(unpopulated_diagnostics_sources)
         .map(move |unpopulated| {
             let global_stats = Arc::clone(stats.global_stats());
-            unpopulated.populate(batch_timeout, global_stats, parent_trace_id).boxed()
-        })
-        // snapshot a small number of components concurrently so that a component that
-        // times out doesn't block the components after it
-        .flatten_unordered(maximum_concurrent_snapshots_per_reader as usize)
-        // filter each component's inspect
-        // TODO(https://fxbug.dev/598578231): While a snapshot is filtered, this stage does not
-        // poll the stage above, so the reads that are in flight there make no progress and can
-        // time out. Filter concurrently with the reads. The stage that serializes items in
-        // `BatchIterator::new` waits in the same way.
-        .filter_map(move |populated| {
             let offload_worker = offload_worker.clone();
-            run_maybe_offloaded(offload_worker, move || filter_snapshot(populated, parent_trace_id))
+            unpopulated
+                .populate(batch_timeout, global_stats, parent_trace_id)
+                .filter_map(move |populated| {
+                    run_maybe_offloaded(offload_worker.clone(), move || {
+                        filter_snapshot(populated, parent_trace_id)
+                    })
+                })
+                .boxed()
         })
+        // snapshot and filter a small number of components concurrently so that a component that
+        // times out or waits for the worker doesn't block the components after it
+        .flatten_unordered(maximum_concurrent_snapshots_per_reader as usize)
 }
 
 fn filter_single_components_snapshot(
@@ -713,5 +715,124 @@ mod tests {
         let end = executor.run_until_stalled(&mut stream.next());
         assert_matches!(end, std::task::Poll::Ready(None));
         assert!(jobs.try_recv().is_err());
+    }
+
+    /// Adds a component with the given moniker to `inspect_repo` and returns the requests that its
+    /// `fuchsia.inspect.Tree` receives. Its reads make no progress until they are served.
+    fn add_unserved_tree(
+        inspect_repo: &Arc<InspectRepository>,
+        moniker: &str,
+    ) -> TreeRequestStream {
+        let (proxy, requests) = create_proxy_and_stream::<TreeMarker>();
+        let identity = Arc::new(ComponentIdentity::new(
+            ExtendedMoniker::parse_str(moniker).unwrap(),
+            TEST_URL,
+        ));
+        inspect_repo.add_inspect_handle(identity, InspectHandle::tree(proxy, None::<&str>));
+        requests
+    }
+
+    fn serve_tree(requests: TreeRequestStream, scope: &fasync::Scope) {
+        service::spawn_tree_server_with_stream(
+            inspector_for_reader_test(),
+            TreeServerSendPreference::default(),
+            requests,
+            scope,
+        );
+    }
+
+    #[fuchsia::test]
+    fn stream_filtered_inspect_data_with_offload_reads_while_filter_job_waits() {
+        let mut executor = fasync::TestExecutor::new();
+        let scope = fasync::Scope::new();
+        let pipeline = Arc::new(Pipeline::for_test(None));
+        let inspect_repo =
+            Arc::new(InspectRepository::new(vec![Arc::downgrade(&pipeline)], scope.new_child()));
+        let fast_requests = add_unserved_tree(&inspect_repo, "./fast");
+        let slow_requests = add_unserved_tree(&inspect_repo, "./slow");
+        let sources = inspect_repo.fetch_inspect_data(&None, pipeline.static_hierarchy_allowlist());
+
+        let accessor_stats = AccessorStats::new(Default::default());
+        let (worker, jobs) = InspectOffloadWorker::manual();
+        let mut stream = stream_filtered_inspect_data_with_offload(
+            sources,
+            PerformanceConfig {
+                batch_timeout_sec: BATCH_RETRIEVAL_TIMEOUT_SECONDS,
+                aggregated_content_limit_bytes: None,
+                maximum_concurrent_snapshots_per_reader: 2,
+            },
+            Arc::new(accessor_stats.new_inspect_batch_iterator()),
+            ftrace::Id::new(),
+            Some(worker),
+        )
+        .boxed();
+
+        // Only the fast component is served, so only its snapshot reaches the worker.
+        serve_tree(fast_requests, &scope);
+        let mut next_fut = stream.next();
+        assert!(executor.run_until_stalled(&mut next_fut).is_pending());
+        let fast_job = jobs.try_recv().expect("fast component's filter job queued");
+        assert!(jobs.try_recv().is_err());
+
+        // The slow component is read to the end although the fast one's job has not run.
+        serve_tree(slow_requests, &scope);
+        assert!(executor.run_until_stalled(&mut next_fut).is_pending());
+        let slow_job = jobs.try_recv().expect("slow component read while the fast job waits");
+
+        for (job, moniker) in [(slow_job, "./slow"), (fast_job, "./fast")] {
+            job();
+            let item = assert_matches!(
+                executor.run_until_stalled(&mut stream.next()),
+                std::task::Poll::Ready(Some(item)) => item
+            );
+            assert_eq!(item.moniker.to_string(), moniker_string(moniker));
+            assert!(item.payload.is_some());
+        }
+        let end = executor.run_until_stalled(&mut stream.next());
+        assert_matches!(end, std::task::Poll::Ready(None));
+    }
+
+    #[fuchsia::test]
+    fn dropped_stream_frees_all_snapshots_with_queued_filter_jobs() {
+        let mut executor = fasync::TestExecutor::new();
+        let scope = fasync::Scope::new();
+        let pipeline = Arc::new(Pipeline::for_test(None));
+        let inspect_repo =
+            Arc::new(InspectRepository::new(vec![Arc::downgrade(&pipeline)], scope.new_child()));
+        for moniker in ["./one", "./two"] {
+            serve_tree(add_unserved_tree(&inspect_repo, moniker), &scope);
+        }
+        let selectors = ["one:root", "two:root"]
+            .map(|selector| selectors::parse_selector::<VerboseError>(selector).unwrap());
+        let sources = inspect_repo
+            .fetch_inspect_data(&Some(selectors.into()), pipeline.static_hierarchy_allowlist());
+        // A filter job owns the matcher of its component, so the matcher shows when it is freed.
+        let matchers: Vec<_> = sources
+            .iter()
+            .map(|source| Arc::downgrade(source.dynamic_matcher.as_ref().expect("has a matcher")))
+            .collect();
+        assert_eq!(matchers.len(), 2);
+
+        let accessor_stats = AccessorStats::new(Default::default());
+        let (worker, jobs) = InspectOffloadWorker::manual();
+        let mut stream = stream_filtered_inspect_data_with_offload(
+            sources,
+            PerformanceConfig {
+                batch_timeout_sec: BATCH_RETRIEVAL_TIMEOUT_SECONDS,
+                aggregated_content_limit_bytes: None,
+                maximum_concurrent_snapshots_per_reader: 2,
+            },
+            Arc::new(accessor_stats.new_inspect_batch_iterator()),
+            ftrace::Id::new(),
+            Some(worker),
+        )
+        .boxed();
+        assert!(executor.run_until_stalled(&mut stream.next()).is_pending());
+        let queued_jobs: Vec<_> = jobs.try_iter().collect();
+        assert_eq!(queued_jobs.len(), 2);
+        assert!(matchers.iter().all(|matcher| matcher.upgrade().is_some()));
+
+        drop(stream);
+        assert!(matchers.iter().all(|matcher| matcher.upgrade().is_none()));
     }
 }

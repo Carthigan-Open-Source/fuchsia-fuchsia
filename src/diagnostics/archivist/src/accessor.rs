@@ -38,6 +38,7 @@ use log::warn;
 use selectors::FastError;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::num::NonZero;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use thiserror::Error;
@@ -224,6 +225,11 @@ impl ArchiveAccessorServer {
                 if let Some(max_snapshot_size) = performance_config.aggregated_content_limit_bytes {
                     stats.global_stats().record_max_snapshot_size_config(max_snapshot_size);
                 }
+                // The product configuration does not rule out 0.
+                let max_concurrent_serializations = NonZero::new(
+                    performance_config.maximum_concurrent_snapshots_per_reader as usize,
+                )
+                .unwrap_or(NonZero::new(1).unwrap());
                 BatchIterator::new(
                     stream_filtered_inspect_data_with_offload(
                         unpopulated_container_vec,
@@ -240,6 +246,7 @@ impl ArchiveAccessorServer {
                         format,
                         per_component_byte_limit: per_component_budget_opt,
                         offload_worker: Some(inspect_offload_worker),
+                        max_concurrent_serializations,
                     },
                 )?
                 .run()
@@ -714,40 +721,63 @@ fn maybe_update_budget(
     }
 }
 
-/// Serializes one item of a [`BatchIterator`] and counts it in `result_stats` and
-/// `truncation_counter`.
+/// An item of a [`BatchIterator`] that has been serialized but not counted yet.
+struct SerializedItem<D: DiagnosticsData> {
+    has_errors: bool,
+    serialized: Result<SerializedVmo, AccessorError>,
+    /// The item without its payload. Only set when there is a byte limit: an item that exceeds the
+    /// limit is serialized again, with an error in place of its payload.
+    retained: Option<Data<D>>,
+}
+
+/// Serializes one item of a [`BatchIterator`]. Does not depend on the other items, so several
+/// items can be serialized at a time.
+fn serialize_item<D: DiagnosticsData>(
+    mut data: Data<D>,
+    format: Format,
+    retain_data_for_budget: bool,
+) -> SerializedItem<D> {
+    let has_errors = data.metadata.has_errors();
+    let serialized = SerializedVmo::serialize(&data, D::DATA_TYPE, format);
+    let retained = retain_data_for_budget.then(|| {
+        data.payload = None;
+        data
+    });
+    SerializedItem { has_errors, serialized, retained }
+}
+
+/// Counts a serialized item in `result_stats` and `truncation_counter`, and returns what to send
+/// for it. Has to be called in the order of the stream, because earlier items use up the budget.
 ///
 /// Without a byte limit, returns the serialized item. With one, the item has to fit into what
 /// is left of its component's budget in `budget_tracker`. If it fits, its size is taken from
 /// the budget and the serialized item is returned. If it does not, the budget stays as it was,
 /// the payload is replaced by an error that says so, and the item is serialized again and
 /// counted as truncated. Returns an error if a serialization fails.
-fn serialize_data_item<D: DiagnosticsData>(
-    mut data: Data<D>,
+fn finalize_serialized_item<D: DiagnosticsData>(
+    item: SerializedItem<D>,
     format: Format,
     per_component_byte_limit_opt: Option<usize>,
     result_stats: &BatchIteratorConnectionStats,
     truncation_counter: &Mutex<SchemaTruncationCounter>,
-    budget_tracker: &Mutex<HashMap<ExtendedMoniker, usize>>,
+    budget_tracker: &mut HashMap<ExtendedMoniker, usize>,
 ) -> Result<SerializedVmo, AccessorError> {
+    let SerializedItem { has_errors, serialized, retained } = item;
     truncation_counter.lock().total_schemas += 1;
-    if data.metadata.has_errors() {
+    if has_errors {
         result_stats.add_result_error();
     }
 
-    let contents = SerializedVmo::serialize(&data, D::DATA_TYPE, format).inspect_err(|_| {
+    let contents = serialized.inspect_err(|_| {
         result_stats.add_result_error();
     })?;
     result_stats.add_result(1);
-    let Some(byte_limit) = per_component_byte_limit_opt else {
+    let (Some(byte_limit), Some(mut data)) = (per_component_byte_limit_opt, retained) else {
         return Ok(contents);
     };
-    let exceeded = {
-        let mut tracker_guard = budget_tracker.lock();
-        maybe_update_budget(&mut tracker_guard, &data.moniker, contents.size as usize, byte_limit)
-            .err()
-    };
-    let Some(exceeded) = exceeded else {
+    let Err(exceeded) =
+        maybe_update_budget(budget_tracker, &data.moniker, contents.size as usize, byte_limit)
+    else {
         return Ok(contents);
     };
     result_stats.add_schema_truncated();
@@ -770,6 +800,9 @@ pub(crate) struct BatchIteratorConfig {
     /// With a worker, every item is serialized as a job of that worker. Without one, it is
     /// serialized on the task that polls the iterator.
     pub offload_worker: Option<InspectOffloadWorker>,
+    /// At most this many items are serialized at a time. While there are fewer, the iterator
+    /// keeps polling the stream of items.
+    pub max_concurrent_serializations: NonZero<usize>,
 }
 
 impl<R> BatchIterator<R>
@@ -794,44 +827,49 @@ where
             format,
             per_component_byte_limit: per_component_byte_limit_opt,
             offload_worker,
+            max_concurrent_serializations,
         } = config;
-        let result_stats_for_fut = Arc::clone(&stats);
-
-        let budget_tracker_shared = Arc::new(Mutex::new(HashMap::new()));
+        let result_stats = Arc::clone(&stats);
+        let mut budget_tracker = HashMap::new();
+        let retain_data_for_budget = per_component_byte_limit_opt.is_some();
 
         let truncation_counter = SchemaTruncationCounter::new();
-        let stream_owned_counter_for_fut = Arc::clone(&truncation_counter);
+        let stream_owned_counter = Arc::clone(&truncation_counter);
 
-        let data = data.then(move |d| {
-            let stream_owned_counter = Arc::clone(&stream_owned_counter_for_fut);
-            let result_stats = Arc::clone(&result_stats_for_fut);
-            let budget_tracker = Arc::clone(&budget_tracker_shared);
-            let offload_worker = offload_worker.clone();
-            async move {
-                let trace_id = ftrace::Id::new();
-                let _trace_guard = ftrace::async_enter!(
-                    trace_id,
-                    TRACE_CATEGORY,
-                    c"BatchIterator::new.serialize",
-                    // An async duration cannot have multiple concurrent child async durations
-                    // so we include the nonce as metadata to manually determine relationship.
-                    "parent_trace_id" => u64::from(parent_trace_id),
-                    "trace_id" => u64::from(trace_id),
-                    "moniker" => d.moniker.to_string().as_ref()
-                );
-                run_maybe_offloaded(offload_worker, move || {
-                    serialize_data_item(
-                        d,
-                        format,
-                        per_component_byte_limit_opt,
-                        &result_stats,
-                        &stream_owned_counter,
-                        &budget_tracker,
-                    )
-                })
-                .await
-            }
-        });
+        let data = data
+            .map(move |d| {
+                let offload_worker = offload_worker.clone();
+                async move {
+                    let trace_id = ftrace::Id::new();
+                    let _trace_guard = ftrace::async_enter!(
+                        trace_id,
+                        TRACE_CATEGORY,
+                        c"BatchIterator::new.serialize",
+                        // An async duration cannot have multiple concurrent child async durations
+                        // so we include the nonce as metadata to manually determine relationship.
+                        "parent_trace_id" => u64::from(parent_trace_id),
+                        "trace_id" => u64::from(trace_id),
+                        "moniker" => d.moniker.to_string().as_ref()
+                    );
+                    run_maybe_offloaded(offload_worker, move || {
+                        serialize_item(d, format, retain_data_for_budget)
+                    })
+                    .await
+                }
+            })
+            // Keep polling `data` while items wait for the worker, so that the snapshots that are
+            // being read there make progress and don't time out.
+            .buffered(max_concurrent_serializations.get())
+            .map(move |item| {
+                finalize_serialized_item(
+                    item,
+                    format,
+                    per_component_byte_limit_opt,
+                    &result_stats,
+                    &stream_owned_counter,
+                    &mut budget_tracker,
+                )
+            });
 
         Self::new_inner(
             new_batcher(data, Arc::clone(&stats), mode),
@@ -1039,6 +1077,7 @@ mod tests {
     use diagnostics_hierarchy::hierarchy;
     use fidl_fuchsia_diagnostics::{ArchiveAccessorMarker, BatchIteratorMarker};
     use fuchsia_inspect::{Inspector, Node};
+    use futures::channel::mpsc;
     use inspect_runtime::{TreeServerSendPreference, service};
     use std::task::Poll;
     use test_case::test_case;
@@ -1249,6 +1288,7 @@ mod tests {
                 format: Format::Json,
                 per_component_byte_limit: None,
                 offload_worker: None,
+                max_concurrent_serializations: NonZero::<usize>::MIN,
             },
         )
         .expect("create batch iterator");
@@ -1865,6 +1905,7 @@ mod tests {
                 format,
                 per_component_byte_limit: Some(budget),
                 offload_worker: None,
+                max_concurrent_serializations: NonZero::<usize>::MIN,
             },
         )
         .expect("create batch iterator");
@@ -1981,6 +2022,7 @@ mod tests {
                 format: Format::Json,
                 per_component_byte_limit: None,
                 offload_worker: None,
+                max_concurrent_serializations: NonZero::<usize>::MIN,
             },
         )
         .expect("create batch iterator");
@@ -2033,6 +2075,7 @@ mod tests {
                 format: Format::Json,
                 per_component_byte_limit: Some(10),
                 offload_worker: Some(worker.clone()),
+                max_concurrent_serializations: NonZero::new(4).unwrap(),
             },
         )
         .expect("create iterator 1");
@@ -2049,6 +2092,7 @@ mod tests {
                 format: Format::Json,
                 per_component_byte_limit: None,
                 offload_worker: Some(worker),
+                max_concurrent_serializations: NonZero::new(4).unwrap(),
             },
         )
         .expect("create iterator 2");
@@ -2195,6 +2239,7 @@ mod tests {
                 format: Format::Json,
                 per_component_byte_limit: None,
                 offload_worker: Some(worker),
+                max_concurrent_serializations: NonZero::new(4).unwrap(),
             },
         )
         .expect("create batch iterator");
@@ -2222,5 +2267,120 @@ mod tests {
             }
         });
         assert!(jobs.try_recv().is_ok(), "the job was queued and has not run");
+    }
+
+    fn make_inspect_data(moniker: &str, value: &str) -> Data<diagnostics_data::Inspect> {
+        InspectDataBuilder::new(
+            ExtendedMoniker::parse_str(moniker).unwrap(),
+            "fuchsia-pkg://test",
+            Timestamp::from_nanos(1),
+        )
+        .with_hierarchy(hierarchy! { root: { key: value } })
+        .build()
+    }
+
+    #[fuchsia::test]
+    fn batch_iterator_with_offload_polls_items_while_serialize_jobs_wait() {
+        let mut executor = fasync::TestExecutor::new();
+        let (worker, jobs) = InspectOffloadWorker::manual();
+        let (items_sender, items) = mpsc::unbounded();
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<BatchIteratorMarker>();
+        let iterator = BatchIterator::new(
+            items,
+            stream.peekable(),
+            StreamMode::Snapshot,
+            Arc::new(AccessorStats::new(Node::default()).new_inspect_batch_iterator()),
+            ftrace::Id::new(),
+            BatchIteratorConfig {
+                format: Format::Json,
+                per_component_byte_limit: None,
+                offload_worker: Some(worker),
+                max_concurrent_serializations: NonZero::new(2).unwrap(),
+            },
+        )
+        .expect("create batch iterator");
+        let _server = fasync::Task::spawn(async move { iterator.run().await.unwrap() });
+        let mut next_fut = proxy.get_next();
+
+        items_sender.unbounded_send(make_inspect_data("./one", "a")).unwrap();
+        assert!(executor.run_until_stalled(&mut next_fut).is_pending());
+        let job1 = jobs.try_recv().expect("first job queued");
+
+        // The next item is taken from the stream although the first job has not run.
+        items_sender.unbounded_send(make_inspect_data("./two", "b")).unwrap();
+        assert!(executor.run_until_stalled(&mut next_fut).is_pending());
+        let job2 = jobs.try_recv().expect("second job queued while the first one waits");
+
+        // Two jobs wait, which is the limit, so the third item has to wait for the first job.
+        items_sender.unbounded_send(make_inspect_data("./three", "c")).unwrap();
+        drop(items_sender);
+        assert!(executor.run_until_stalled(&mut next_fut).is_pending());
+        assert!(jobs.try_recv().is_err());
+        job1();
+        assert!(executor.run_until_stalled(&mut next_fut).is_pending());
+        let job3 = jobs.try_recv().expect("third job queued after the first one ran");
+
+        // The items keep their order even if their jobs finish in another one.
+        job3();
+        job2();
+        let batch = assert_matches!(
+            executor.run_until_stalled(&mut next_fut),
+            Poll::Ready(Ok(Ok(batch))) => batch
+        );
+        let monikers: Vec<_> = batch
+            .into_iter()
+            .map(|content| deserialize_inspect(content, Format::Json).moniker)
+            .collect();
+        let expected =
+            ["./one", "./two", "./three"].map(|m| ExtendedMoniker::parse_str(m).unwrap());
+        assert_eq!(monikers, expected);
+    }
+
+    #[fuchsia::test]
+    fn batch_iterator_with_offload_takes_budget_in_stream_order() {
+        let mut executor = fasync::TestExecutor::new();
+        let (worker, jobs) = InspectOffloadWorker::manual();
+        let first = make_inspect_data("./component", "first");
+        let second = make_inspect_data("./component", "second");
+        let size_of = |data: &Data<diagnostics_data::Inspect>| {
+            SerializedVmo::serialize(data, DataType::Inspect, Format::Json).unwrap().size as usize
+        };
+        // Either item fits alone, but not both, so the one that is counted second is truncated.
+        let budget = size_of(&first).max(size_of(&second));
+
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<BatchIteratorMarker>();
+        let iterator = BatchIterator::new(
+            futures::stream::iter([first, second]),
+            stream.peekable(),
+            StreamMode::Snapshot,
+            Arc::new(AccessorStats::new(Node::default()).new_inspect_batch_iterator()),
+            ftrace::Id::new(),
+            BatchIteratorConfig {
+                format: Format::Json,
+                per_component_byte_limit: Some(budget),
+                offload_worker: Some(worker),
+                max_concurrent_serializations: NonZero::new(2).unwrap(),
+            },
+        )
+        .expect("create batch iterator");
+        let _server = fasync::Task::spawn(async move { iterator.run().await.unwrap() });
+        let mut next_fut = proxy.get_next();
+        assert!(executor.run_until_stalled(&mut next_fut).is_pending());
+
+        let queued_jobs: Vec<_> = jobs.try_iter().collect();
+        assert_eq!(queued_jobs.len(), 2);
+        for job in queued_jobs.into_iter().rev() {
+            job();
+        }
+        let batch = assert_matches!(
+            executor.run_until_stalled(&mut next_fut),
+            Poll::Ready(Ok(Ok(batch))) => batch
+        );
+        let [first, second] = <[_; 2]>::try_from(batch)
+            .expect("two items")
+            .map(|content| deserialize_inspect(content, Format::Json));
+        assert_eq!(first.payload, Some(hierarchy! { root: { key: "first" } }));
+        assert_eq!(second.payload, None);
+        assert!(second.metadata.errors.is_some());
     }
 }

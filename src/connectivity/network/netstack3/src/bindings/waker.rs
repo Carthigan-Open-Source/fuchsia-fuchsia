@@ -44,28 +44,17 @@ const WAITER_ASLEEP_SIGNAL: zx::Signals =
 /// client acknowledging wakeup.
 const WAKE_WARN_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(10);
 
-pub(crate) struct WakeGroups<C: CounterContext<PowerCounters>>(Arc<CoreMutex<WakeGroupsInner<C>>>);
+#[derive(Default, Clone)]
+pub(crate) struct WakeGroups(Arc<CoreMutex<WakeGroupsInner>>);
 
-impl<C: CounterContext<PowerCounters>> Default for WakeGroups<C> {
-    fn default() -> Self {
-        Self(Arc::new(CoreMutex::new(WakeGroupsInner { wake_groups: HashMap::new() })))
-    }
+#[derive(Default)]
+struct WakeGroupsInner {
+    wake_groups: HashMap<zx::Koid, WakeGroupInputs>,
 }
 
-impl<C: CounterContext<PowerCounters>> Clone for WakeGroups<C> {
-    fn clone(&self) -> Self {
-        let Self(inner) = self;
-        Self(Arc::clone(inner))
-    }
-}
-
-struct WakeGroupsInner<C: CounterContext<PowerCounters>> {
-    wake_groups: HashMap<zx::Koid, WakeGroupInputs<C>>,
-}
-
-struct WakeGroupInputs<C: CounterContext<PowerCounters>> {
+struct WakeGroupInputs {
     data_notifier: DataNotifier,
-    rx_leases: mpsc::UnboundedSender<Arc<DelegatedRxLease<C>>>,
+    rx_leases: mpsc::UnboundedSender<WakeLease>,
     suspend_events: mpsc::UnboundedSender<SuspendEvent>,
     metrics: Arc<WakeGroupMetrics>,
 }
@@ -177,7 +166,7 @@ enum SuspendEvent {
     Resumed,
 }
 
-impl<C: CounterContext<PowerCounters>> Inspectable for WakeGroups<C> {
+impl Inspectable for WakeGroups {
     fn record<I: Inspector>(&self, inspector: &mut I) {
         let Self(inner) = self;
 
@@ -197,13 +186,13 @@ impl<C: CounterContext<PowerCounters>> Inspectable for WakeGroups<C> {
     }
 }
 
-impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroups<C> {
+impl WakeGroups {
     /// Notifies every wake group that the system is about to suspend. The
     /// returned future completes once every group has acknowledged.
     ///
     /// NOTE: Must be followed by [`WakeGroups::resume`] once the system
     /// resumes.
-    pub(crate) fn suspend(&self) -> impl Future<Output = ()> + use<C> {
+    pub(crate) fn suspend(&self) -> impl Future<Output = ()> + use<> {
         let Self(inner) = self;
         let acks = inner
             .lock()
@@ -242,7 +231,7 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroups<C> {
         &self,
         debug_name: String,
         wake_watcher: zx::EventPair,
-    ) -> (WakeGroup<C>, WakeGroupId) {
+    ) -> (WakeGroup, WakeGroupId) {
         let WakeGroups(inner) = self;
 
         let (data_watcher, data_notifier) = DataWatcher::new();
@@ -298,21 +287,20 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroups<C> {
     ///
     /// Callers must only delegate a lease once every frame it covers has been
     /// processed to avoid lost wakeups (see [`wait_for_data`]).
-    pub(crate) fn delegate_rx_lease(&self, lease: RxLease, ctx: C) {
+    pub(crate) fn delegate_rx_lease(&self, lease: WakeLease) {
         let Self(inner) = self;
-        let lease = Arc::new(DelegatedRxLease::new(lease, ctx));
         for WakeGroupInputs { data_notifier: _, rx_leases, suspend_events: _, metrics: _ } in
             inner.lock().wake_groups.values()
         {
             // The group's task may have been dropped before it started
             // serving.
-            let _: Result<(), mpsc::TrySendError<Arc<DelegatedRxLease<C>>>> =
-                rx_leases.unbounded_send(Arc::clone(&lease));
+            let _: Result<(), mpsc::TrySendError<WakeLease>> =
+                rx_leases.unbounded_send(lease.clone());
         }
     }
 }
 
-impl WakeGroups<BindingsCtx> {
+impl WakeGroups {
     pub(crate) async fn serve_provider(
         ctx: BindingsCtx,
         mut stream: fnet_power::WakeGroupProviderRequestStream,
@@ -416,6 +404,29 @@ impl From<fnet_resources::WakeGroupToken> for WakeGroupId {
     }
 }
 
+/// A shareable handle to a delegated [`RxLease`].
+///
+/// The underlying lease is relinquished once all clones are dropped.
+#[derive(Clone)]
+pub(crate) struct WakeLease {
+    _lease: Arc<dyn Send + Sync>,
+}
+
+impl fmt::Debug for WakeLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WakeLease").finish_non_exhaustive()
+    }
+}
+
+impl WakeLease {
+    pub(crate) fn new<C: CounterContext<PowerCounters> + Send + Sync + 'static>(
+        lease: RxLease,
+        ctx: C,
+    ) -> Self {
+        Self { _lease: Arc::new(DelegatedRxLease::new(lease, ctx)) }
+    }
+}
+
 /// An [`RxLease`] delegated to the netstack, which counts itself as
 /// delegated on creation and dropped once relinquished.
 struct DelegatedRxLease<C: CounterContext<PowerCounters>> {
@@ -462,12 +473,12 @@ impl Drop for WakeSignalGuard<'_> {
 }
 
 #[derive(Debug)]
-struct WakeGroup<C: CounterContext<PowerCounters>> {
+struct WakeGroup {
     metrics: Arc<WakeGroupMetrics>,
     id: WakeGroupId,
     data_watcher: DataWatcher,
     wake_watcher: zx::EventPair,
-    rx_leases: mpsc::UnboundedReceiver<Arc<DelegatedRxLease<C>>>,
+    rx_leases: mpsc::UnboundedReceiver<WakeLease>,
     suspend_events: mpsc::UnboundedReceiver<SuspendEvent>,
 }
 
@@ -548,12 +559,12 @@ async fn wait_for_client_state(
     }
 }
 
-impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
+impl WakeGroup {
     fn new(
         name: String,
         data_watcher: DataWatcher,
         wake_watcher: zx::EventPair,
-        rx_leases: mpsc::UnboundedReceiver<Arc<DelegatedRxLease<C>>>,
+        rx_leases: mpsc::UnboundedReceiver<WakeLease>,
         suspend_events: mpsc::UnboundedReceiver<SuspendEvent>,
     ) -> Self {
         let id = WakeGroupId::new();
@@ -564,7 +575,7 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
 
     async fn serve(
         self,
-        wake_groups: WakeGroups<C>,
+        wake_groups: WakeGroups,
         ctx: impl CounterContext<PowerCounters>,
     ) -> Result<!, WakeGroupShutdownReason> {
         let Self { metrics, id, data_watcher, wake_watcher, mut rx_leases, mut suspend_events } =
@@ -572,20 +583,20 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
         let name = &metrics.name;
         let WakeGroupId { token, koid: _ } = &id;
 
-        struct WakingState<'a, L> {
+        struct WakingState<'a> {
             // NOTE: Drop signal before held_lease so GROUP_WAKEUP_SIGNAL is
             // cleared and GROUP_IDLE_SIGNAL is raised before releasing the
             // RX wake lease.
             signal: WakeSignalGuard<'a>,
-            held_lease: Option<L>,
+            held_lease: Option<WakeLease>,
             waking_since: fasync::MonotonicInstant,
             warn_timer: fasync::Interval,
         }
 
-        enum WakeGroupState<'a, L> {
+        enum WakeGroupState<'a> {
             Awake,
             Asleep,
-            Waking(WakingState<'a, L>),
+            Waking(WakingState<'a>),
             SystemSuspended,
         }
 
@@ -643,7 +654,7 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
                             }
                         }
                         lease = rx_leases.next() => {
-                            let _: Arc<DelegatedRxLease<C>> =
+                            let _: WakeLease =
                                 lease.expect("rx lease channel outlives wake group task");
 
                             WakeGroupState::Awake
@@ -824,18 +835,12 @@ pub(crate) mod testutils {
     }
 
     impl TestWakeGroup {
-        pub(crate) fn new<C: CounterContext<PowerCounters> + Send + Sync + 'static>(
-            wake_groups: &WakeGroups<C>,
-            name: &str,
-        ) -> Self {
+        pub(crate) fn new(wake_groups: &WakeGroups, name: &str) -> Self {
             Self::new_with_counters(wake_groups, name, Arc::<PowerCounters>::default())
         }
 
-        pub(super) fn new_with_counters<
-            C: CounterContext<PowerCounters> + Send + Sync + 'static,
-            CC: CounterContext<PowerCounters> + 'static,
-        >(
-            wake_groups: &WakeGroups<C>,
+        pub(super) fn new_with_counters<CC: CounterContext<PowerCounters> + 'static>(
+            wake_groups: &WakeGroups,
             name: &str,
             ctx: CC,
         ) -> Self {
@@ -888,7 +893,7 @@ pub(crate) mod testutils {
             self.id.koid
         }
 
-        pub(super) fn is_registered(&self, wake_groups: &WakeGroups<Arc<PowerCounters>>) -> bool {
+        pub(super) fn is_registered(&self, wake_groups: &WakeGroups) -> bool {
             wake_groups.0.lock().wake_groups.contains_key(&self.id.koid)
         }
 
@@ -922,14 +927,12 @@ mod tests {
         TestWakeGroup, assert_wake_signal_clear, assert_wake_signal_set,
     };
 
-    type WakeGroups = super::WakeGroups<Arc<PowerCounters>>;
-
     /// Delegates a newly created lease to `wake_groups` and returns the peer
     /// handle.
     fn delegate_rx_lease(wake_groups: &WakeGroups, counters: &Arc<PowerCounters>) -> zx::EventPair {
         let (lease, peer) = zx::EventPair::create();
         let lease = RxLease::new(fhardware_network::DelegatedRxLeaseHandle::Eventpair(lease));
-        wake_groups.delegate_rx_lease(lease, Arc::clone(counters));
+        wake_groups.delegate_rx_lease(WakeLease::new(lease, Arc::clone(counters)));
         peer
     }
 

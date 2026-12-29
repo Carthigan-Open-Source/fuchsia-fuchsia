@@ -6,11 +6,11 @@
 #define SRC_DEVICES_USB_DRIVERS_USB_BUS_TESTS_COMMON_H_
 
 #include <fidl/fuchsia.hardware.usb.hci/cpp/wire.h>
-#include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <fuchsia/hardware/usb/hci/cpp/banjo.h>
 #include <lib/async/dispatcher.h>
 #include <lib/fit/function.h>
 #include <lib/sync/completion.h>
+#include <lib/sync/cpp/completion.h>
 #include <lib/zx/time.h>
 
 #include <atomic>
@@ -123,9 +123,7 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
 
   virtual zx_status_t UsbHciCancelAll(uint32_t device_id, uint8_t ep_address);
 
-  virtual void UsbHciSetBusInterface(const usb_bus_interface_protocol_t* bus_intf) {
-    bus_intf_ = ddk::UsbBusInterfaceProtocolClient(bus_intf);
-  }
+  virtual void UsbHciSetBusInterface(const usb_bus_interface_protocol_t* bus_intf) {}
 
   virtual size_t UsbHciGetMaxDeviceCount() { return 10; }
 
@@ -168,6 +166,7 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   void SetEmptyState(bool should_return_empty) { should_return_empty_.store(should_return_empty); }
   void SetErrorState(zx_status_t error) { error_state_.store(error); }
   void set_cancel_all_status(zx_status_t status) { cancel_all_status_.store(status); }
+  void set_set_interface_status(zx_status_t status) { set_interface_status_.store(status); }
 
   const usb_hci_protocol_t* proto() { return &proto_; }
   uint8_t configuration() const { return selected_configuration_.load(); }
@@ -269,9 +268,14 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   // Counts all `UsbHciRequestQueue` calls (including errors and control).
   size_t request_queue_count() const { return request_queue_count_.load(); }
   size_t connect_to_endpoint_count() const { return connect_to_endpoint_count_.load(); }
-  ddk::UsbBusInterfaceProtocolClient& bus_intf() { return bus_intf_; }
   fidl::WireSharedClient<fuchsia_hardware_usb_hci::UsbHciInterface>& hci_interface_client() {
     return hci_interface_client_;
+  }
+  std::shared_ptr<libsync::Completion> hci_interface_closed() const {
+    return hci_interface_closed_;
+  }
+  std::shared_ptr<std::atomic<zx_status_t>> hci_interface_close_status() const {
+    return hci_interface_close_status_;
   }
 
   // Arguments of the most recent banjo hub calls, as (device_id, port).
@@ -288,6 +292,7 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   std::atomic<bool> should_return_empty_ = false;
   std::atomic<zx_status_t> error_state_ = ZX_OK;
   std::atomic<zx_status_t> cancel_all_status_ = ZX_OK;
+  std::atomic<zx_status_t> set_interface_status_ = ZX_OK;
   std::atomic<bool> device_reset_ = false;
   std::atomic<bool> custom_control_ = false;
   std::atomic<bool> include_endpoints_in_config_ = false;
@@ -314,7 +319,8 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   std::optional<uint32_t> configured_hub_id_;
   std::optional<std::pair<uint32_t, uint32_t>> hub_device_added_;
   std::optional<std::pair<uint32_t, uint32_t>> hub_device_removed_;
-  ddk::UsbBusInterfaceProtocolClient bus_intf_;
+  std::shared_ptr<libsync::Completion> hci_interface_closed_;
+  std::shared_ptr<std::atomic<zx_status_t>> hci_interface_close_status_;
   fidl::WireSharedClient<fuchsia_hardware_usb_hci::UsbHciInterface> hci_interface_client_;
 };
 

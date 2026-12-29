@@ -19,6 +19,7 @@
 #include <lib/sysmem-version/sysmem-version.h>
 #include <lib/trace/event.h>
 #include <lib/zx/clock.h>
+#include <lib/zx/handle.h>
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
 #include <lib/zx/vmo.h>
@@ -788,29 +789,29 @@ void Client::SetLayerColorConfig(SetLayerColorConfigRequestView request,
   // One-way call. No reply required.
 }
 
-void Client::SetLayerImage2(SetLayerImage2RequestView request,
-                            SetLayerImage2Completer::Sync& completer) {
-  TRACE_DURATION("gfx", "Display::Client::SetLayerImage2");
-
-  display::LayerId layer_id(request->layer_id);
-  display::ImageId image_id(request->image_id);
-  display::EventId wait_event_id(request->wait_event_id);
-
+zx_status_t Client::SetLayerImageImpl(display::LayerId layer_id, display::ImageId image_id,
+                                      fbl::RefPtr<Fence> wait_fence) {
   auto layers_it = layers_.find(layer_id);
   if (!layers_it.IsValid()) {
     fdf::error("SetLayerImage called with unknown layer ID: {}", layer_id.value());
-    completer.Close(ZX_ERR_INVALID_ARGS);
-    return;
+    return ZX_ERR_INVALID_ARGS;
   }
   Layer& layer = *layers_it;
 
   auto images_it = images_.find(image_id);
   if (!images_it.IsValid()) {
     fdf::error("SetLayerImage called with unknown image ID: {}", image_id.value());
-    completer.Close(ZX_ERR_INVALID_ARGS);
-    return;
+    return ZX_ERR_INVALID_ARGS;
   }
   Image& image = *images_it;
+
+  // Reject non-primary layers before comparing metadata: color and unconfigured
+  // layers have empty 0x0 linear metadata, which would otherwise match an
+  // imported 0x0 linear image instead of closing with `ZX_ERR_BAD_STATE`.
+  if (!layer.is_primary()) {
+    fdf::error("SetLayerImage called on a non-primary layer: {}", layer_id.value());
+    return ZX_ERR_BAD_STATE;
+  }
 
   // TODO(https://fxbug.dev/42076907): Currently this logic only compares size
   // and usage type between the current `Image` and a given `Layer`'s accepted
@@ -830,13 +831,85 @@ void Client::SetLayerImage2(SetLayerImage2RequestView request,
   // `Layer`'s format support.
   if (image.metadata() != display::ImageMetadata(layer.draft_image_metadata())) {
     fdf::error("SetLayerImage with mismatching layer and image metadata");
-    completer.Close(ZX_ERR_BAD_STATE);
+    return ZX_ERR_BAD_STATE;
+  }
+
+  layer.SetImage(images_it.CopyPointer(), std::move(wait_fence));
+  return ZX_OK;
+}
+
+void Client::SetLayerImage(SetLayerImageRequestView request,
+                           SetLayerImageCompleter::Sync& completer) {
+  TRACE_DURATION("gfx", "Display::Client::SetLayerImage");
+
+  if (!request->has_layer_id()) {
+    fdf::error("SetLayerImage called without a layer ID");
+    completer.Close(ZX_ERR_INVALID_ARGS);
+    return;
+  }
+  if (!request->has_image_id()) {
+    fdf::error("SetLayerImage called without an image ID");
+    completer.Close(ZX_ERR_INVALID_ARGS);
     return;
   }
 
-  // TODO(https://fxbug.dev/42080337): Check if the IDs are valid (i.e. imported but not
-  // yet released) before calling `SetImage()`.
-  layer.SetImage(images_it.CopyPointer(), wait_event_id);
+  fbl::RefPtr<Fence> wait_fence;
+  if (request->has_wait_fence()) {
+    zx::handle fence_handle;
+    zx_signals_t wait_signal = 0;
+    switch (request->wait_fence().Which()) {
+      case fhd::wire::WaitFence::Tag::kEvent:
+        fence_handle = std::move(request->wait_fence().event());
+        wait_signal = ZX_EVENT_SIGNALED;
+        break;
+      case fhd::wire::WaitFence::Tag::kCounter:
+        fence_handle = std::move(request->wait_fence().counter());
+        wait_signal = ZX_COUNTER_SIGNALED;
+        break;
+      default:
+        // Unknown `WaitFence` union ordinals cannot be constructed via C++ wire bindings without
+        // hand-crafted raw FIDL wire framing, so this defensive branch is intentionally untested.
+        fdf::error("SetLayerImage called with unknown wait_fence union tag");
+        completer.Close(ZX_ERR_INVALID_ARGS);
+        return;
+    }
+
+    zx::result<fbl::RefPtr<Fence>> create_fence_result = Fence::CreateOneShot(
+        this, controller_.driver_dispatcher()->borrow(), std::move(fence_handle), wait_signal);
+    if (create_fence_result.is_error()) {
+      completer.Close(create_fence_result.error_value());
+      return;
+    }
+    wait_fence = std::move(create_fence_result).value();
+  }
+
+  const display::LayerId layer_id(request->layer_id());
+  const display::ImageId image_id(request->image_id());
+  const zx_status_t status = SetLayerImageImpl(layer_id, image_id, std::move(wait_fence));
+  if (status != ZX_OK) {
+    completer.Close(status);
+    return;
+  }
+
+  // One-way call. No reply required.
+}
+
+void Client::SetLayerImage2(SetLayerImage2RequestView request,
+                            SetLayerImage2Completer::Sync& completer) {
+  TRACE_DURATION("gfx", "Display::Client::SetLayerImage2");
+
+  const display::LayerId layer_id(request->layer_id);
+  const display::ImageId image_id(request->image_id);
+  const display::EventId wait_event_id(request->wait_event_id);
+
+  // TODO(https://fxbug.dev/42080337): Check if `wait_event_id` is valid (i.e. imported and not
+  // yet released) before calling `SetLayerImageImpl()`.
+  fbl::RefPtr<Fence> wait_fence = fences_.GetFence(wait_event_id);
+  const zx_status_t status = SetLayerImageImpl(layer_id, image_id, std::move(wait_fence));
+  if (status != ZX_OK) {
+    completer.Close(status);
+    return;
+  }
 
   // One-way call. No reply required.
 }
@@ -924,7 +997,7 @@ void Client::CommitConfig(CommitConfigRequestView request, CommitConfigCompleter
         completer.Close(ZX_ERR_BAD_STATE);
         return;
       }
-      if (!draft_layer_node.layer->ResolveDraftImage(&fences_, latest_config_stamp_)) {
+      if (!draft_layer_node.layer->ResolveDraftImage(latest_config_stamp_)) {
         fdf::error("Failed to resolve draft image for layer {}",
                    draft_layer_node.layer->id().value());
         completer.Close(ZX_ERR_BAD_STATE);
@@ -1647,6 +1720,9 @@ void Client::OnDisplaysChanged(std::span<const display::DisplayId> added_display
 }
 
 void Client::OnFenceSignaled(Fence& fence) {
+  // Keep `fence` alive for the duration of the loop, as `MarkFenceReady()` may
+  // drop the last reference to a one-shot (or released) fence.
+  fbl::RefPtr<Fence> fence_ref(&fence);
   bool new_image_ready = false;
   for (auto& layer : layers_) {
     new_image_ready |= layer.MarkFenceReady(fence);

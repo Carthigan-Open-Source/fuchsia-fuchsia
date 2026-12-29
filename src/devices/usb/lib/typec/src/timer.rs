@@ -261,10 +261,14 @@ pub enum TimerOutcome {
     EnableCompleted(crate::Result<()>),
 }
 
-pub(crate) async fn wait_timer(timer: PendingTimer) -> PendingTimer {
-    if timer.deadline > fasync::BootInstant::now() {
-        fasync::Timer::new(timer.deadline).await;
+pub(crate) async fn wait_deadline(deadline: fasync::BootInstant) {
+    if deadline > fasync::BootInstant::now() {
+        fasync::Timer::new(deadline).await;
     }
+}
+
+pub(crate) async fn wait_timer(timer: PendingTimer) -> PendingTimer {
+    wait_deadline(timer.deadline).await;
     timer
 }
 

@@ -6,9 +6,12 @@
 
 #include <lib/async/cpp/executor.h>
 #include <lib/async/cpp/task.h>
+#include <lib/async/cpp/time.h>
 #include <lib/fit/function.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/time.h>
+
+#include <format>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -470,11 +473,20 @@ TEST_F(AnnotationManagerTest, GetAllCachedAsyncProviders) {
                                  MakePair("annotation1", "value1"),
                                  MakePair("annotation2", Error::kMissingValue),
                                  MakePair("num_calls", "3"),
-                                 MakePair("annotation3", "value10"),
-                                 MakePair("annotation4", "value2"),
+                                 MakePair("annotation3", "value5"),
+                                 MakePair("annotation4", "value1"),
                                  MakePair("annotation5", "value1"),
                              }));
   }
+
+  EXPECT_THAT(manager.ImmediatelyAvailable(), UnorderedElementsAreArray({
+                                                  MakePair("annotation1", "value1"),
+                                                  MakePair("annotation2", Error::kMissingValue),
+                                                  MakePair("num_calls", "4"),
+                                                  MakePair("annotation3", "value10"),
+                                                  MakePair("annotation4", "value2"),
+                                                  MakePair("annotation5", "value1"),
+                                              }));
 }
 
 TEST_F(AnnotationManagerTest, GetAllDynamicAsyncProviders) {
@@ -634,10 +646,18 @@ TEST_F(AnnotationManagerTest, GetAll) {
                                  MakePair("annotation2", Error::kMissingValue),
                                  MakePair("num_calls", "3"),
                                  MakePair("annotation3", "value3"),
-                                 MakePair("annotation4", "value8"),
+                                 MakePair("annotation4", "value3"),
                                  MakePair("annotation5", "call3"),
                              }));
   }
+
+  EXPECT_THAT(manager.ImmediatelyAvailable(), UnorderedElementsAreArray({
+                                                  MakePair("annotation1", "value1"),
+                                                  MakePair("annotation2", Error::kMissingValue),
+                                                  MakePair("num_calls", "4"),
+                                                  MakePair("annotation3", "value3"),
+                                                  MakePair("annotation4", "value8"),
+                                              }));
 }
 
 TEST_F(AnnotationManagerTest, NoProvider) {
@@ -661,44 +681,151 @@ TEST_F(AnnotationManagerTest, MultipleProviders) {
       HasSubstr("Annotation \"annotation\" collected by 4 providers"));
 }
 
-class MultipleTypeProvider : public StaticAsyncAnnotationProvider,
-                             public DynamicAsyncAnnotationProvider {
+class SimpleDynamicSync : public DynamicSyncAnnotationProvider {
  public:
-  MultipleTypeProvider(async_dispatcher_t* dispatcher, Annotations annotations,
-                       const zx::duration delay = zx::sec(0))
-      : dispatcher_(dispatcher), annotations_(std::move(annotations)), delay_(delay) {}
+  SimpleDynamicSync(async_dispatcher_t* dispatcher, std::set<std::string> keys)
+      : dispatcher_(dispatcher), start_time_(async::Now(dispatcher)), keys_(std::move(keys)) {}
 
-  std::set<std::string> GetKeys() const override {
-    std::set<std::string> keys;
-    for (const auto& [k, _] : annotations_) {
-      keys.insert(k);
+  std::set<std::string> GetKeys() const override { return keys_; }
+
+  Annotations Get() override {
+    const std::string value = std::format("{}s", (async::Now(dispatcher_) - start_time_).to_secs());
+
+    Annotations annotations;
+    for (const std::string& key : keys_) {
+      annotations.insert_or_assign(key, ErrorOrString(value));
     }
 
-    return keys;
-  }
-
-  void GetOnce(::fit::callback<void(Annotations)> callback) override {
-    async::PostDelayedTask(
-        dispatcher_, [this, cb = std::move(callback)]() mutable { cb(annotations_); }, delay_);
-  }
-
-  void Get(::fit::callback<void(Annotations)> callback) override {
-    async::PostDelayedTask(
-        dispatcher_, [this, cb = std::move(callback)]() mutable { cb(annotations_); }, delay_);
+    return annotations;
   }
 
  private:
   async_dispatcher_t* dispatcher_;
-  Annotations annotations_;
-  zx::duration delay_;
+  zx::time start_time_;
+  std::set<std::string> keys_;
 };
 
-TEST_F(AnnotationManagerTest, DuplicateProviders) {
-  MultipleTypeProvider multiple_provider(dispatcher(),
-                                         {{"annotation", ErrorOrString(Error::kMissingValue)}});
-  // This should NOT exit abnormally
-  AnnotationManager manager(dispatcher(), {"annotation"}, {}, nullptr, {}, {&multiple_provider}, {},
-                            {&multiple_provider});
+TEST_F(AnnotationManagerTest, GetAllDynamicSyncCapturedBeforeAsync) {
+  async::Executor executor(dispatcher());
+
+  SimpleDynamicSync dynamic_sync(dispatcher(), {"uptime"});
+  SimpleStaticAsync slow_static(dispatcher(), {{"static", ErrorOrString("static_val")}},
+                                zx::sec(3));
+  SimpleCachedAsync slow_cached(dispatcher(), {"cached"}, zx::sec(4));
+  SimpleDynamicAsync slow_dynamic(dispatcher(), {"dynamic"}, zx::sec(5));
+
+  AnnotationManager manager(dispatcher(), /*allowlist=*/{"uptime", "static", "cached", "dynamic"},
+                            /*static_annotations=*/{}, /*non_platform_provider=*/nullptr,
+                            /*dynamic_sync_providers=*/{&dynamic_sync},
+                            /*static_async_providers=*/{&slow_static},
+                            /*cached_async_providers=*/{&slow_cached},
+                            /*dynamic_async_providers=*/{&slow_dynamic});
+
+  {
+    Annotations annotations;
+
+    executor.schedule_task(
+        manager.GetAll(zx::sec(2))
+            .and_then([&annotations](Annotations& result) { annotations = std::move(result); })
+            .or_else([] { FX_LOGS(FATAL) << "Unreachable error reached"; }));
+
+    RunLoopFor(zx::sec(2));
+    EXPECT_THAT(annotations, UnorderedElementsAreArray({
+                                 MakePair("uptime", "0s"),
+                                 MakePair("static", Error::kTimeout),
+                                 MakePair("cached", Error::kTimeout),
+                                 MakePair("dynamic", Error::kTimeout),
+                             }));
+  }
+
+  {
+    Annotations annotations;
+
+    executor.schedule_task(
+        manager.GetAll(zx::sec(10))
+            .and_then([&annotations](Annotations& result) { annotations = std::move(result); })
+            .or_else([] { FX_LOGS(FATAL) << "Unreachable error reached"; }));
+
+    RunLoopFor(zx::sec(5));
+    EXPECT_THAT(annotations, UnorderedElementsAreArray({
+                                 MakePair("uptime", "2s"),
+                                 MakePair("static", "static_val"),
+                                 MakePair("cached", "value1"),
+                                 MakePair("dynamic", "call2"),
+                             }));
+  }
+}
+
+TEST_F(AnnotationManagerTest, GetAllManagerDestroyedBeforeCompletion) {
+  async::Executor executor(dispatcher());
+
+  SimpleDynamicSync dynamic_sync(dispatcher(), {"uptime"});
+  SimpleStaticAsync slow_static(dispatcher(), {{"static", ErrorOrString("static_val")}},
+                                zx::sec(5));
+  SimpleDynamicAsync slow_dynamic(dispatcher(), {"dynamic"}, zx::sec(5));
+
+  Annotations annotations;
+  bool completed = false;
+  {
+    AnnotationManager manager(dispatcher(), /*allowlist=*/{"uptime", "static", "dynamic"},
+                              /*static_annotations=*/{}, /*non_platform_provider=*/nullptr,
+                              /*dynamic_sync_providers=*/{&dynamic_sync},
+                              /*static_async_providers=*/{&slow_static},
+                              /*cached_async_providers=*/{},
+                              /*dynamic_async_providers=*/{&slow_dynamic});
+
+    executor.schedule_task(manager.GetAll(zx::sec(5))
+                               .and_then([&annotations, &completed](Annotations& result) {
+                                 annotations = std::move(result);
+                                 completed = true;
+                               })
+                               .or_else([] { FX_LOGS(FATAL) << "Unreachable error reached"; }));
+
+    RunLoopFor(zx::sec(2));
+  }
+
+  RunLoopFor(zx::sec(3));
+
+  EXPECT_TRUE(completed);
+  EXPECT_THAT(annotations, UnorderedElementsAreArray({
+                               MakePair("uptime", "0s"),
+                           }));
+}
+
+TEST_F(AnnotationManagerTest, GetAllConcurrentCallsPreserveCallTimeValues) {
+  async::Executor executor(dispatcher());
+
+  SimpleDynamicSync dynamic_sync(dispatcher(), {"uptime"});
+  SimpleDynamicAsync slow_dynamic(dispatcher(), {"dynamic"}, zx::sec(5));
+  AnnotationManager manager(dispatcher(), /*allowlist=*/{"uptime", "dynamic"},
+                            /*static_annotations=*/{}, /*non_platform_provider=*/nullptr,
+                            /*dynamic_sync_providers=*/{&dynamic_sync},
+                            /*static_async_providers=*/{}, /*cached_async_providers=*/{},
+                            /*dynamic_async_providers=*/{&slow_dynamic});
+
+  Annotations first;
+  executor.schedule_task(manager.GetAll(zx::sec(5))
+                             .and_then([&first](Annotations& result) { first = std::move(result); })
+                             .or_else([] { FX_LOGS(FATAL) << "Unreachable error reached"; }));
+
+  RunLoopFor(zx::sec(2));
+
+  Annotations second;
+  executor.schedule_task(
+      manager.GetAll(zx::sec(5))
+          .and_then([&second](Annotations& result) { second = std::move(result); })
+          .or_else([] { FX_LOGS(FATAL) << "Unreachable error reached"; }));
+
+  RunLoopFor(zx::sec(5));
+
+  EXPECT_THAT(first, UnorderedElementsAreArray({
+                         MakePair("uptime", "0s"),
+                         MakePair("dynamic", "call1"),
+                     }));
+  EXPECT_THAT(second, UnorderedElementsAreArray({
+                          MakePair("uptime", "2s"),
+                          MakePair("dynamic", "call2"),
+                      }));
 }
 
 }  // namespace

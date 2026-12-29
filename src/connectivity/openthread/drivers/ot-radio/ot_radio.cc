@@ -20,6 +20,7 @@
 #include <zircon/status.h>
 
 #include <iterator>
+#include <limits>
 
 #include <ddktl/fidl.h>
 #include <fbl/auto_lock.h>
@@ -81,11 +82,10 @@ void OtRadioDevice::LowpanSpinelDeviceFidlImpl::Open(OpenCompleter::Sync& comple
   // Initialize state before triggering hardware reset to avoid race conditions
   // with `RadioThread`.
   ot_radio_obj_.power_status_ = OT_SPINEL_DEVICE_ON;
-  ot_radio_obj_.inbound_allowance_ = 0;
+  ot_radio_obj_.ResetInboundState();
   ot_radio_obj_.outbound_allowance_ = 0;
   ot_radio_obj_.inbound_cnt_ = 0;
   ot_radio_obj_.outbound_cnt_ = 0;
-  ot_radio_obj_.inbound_frame_available_ = false;
 
   zx_status_t res = ot_radio_obj_.Reset();
   if (res == ZX_OK) {
@@ -130,6 +130,17 @@ void OtRadioDevice::LowpanSpinelDeviceFidlImpl::SendFrame(SendFrameRequestView r
       (void)fidl::WireSendEvent(*ot_radio_obj_.fidl_binding_)
           ->OnError(lowpan_spinel_fidl::wire::Error::kClosed, false);
     }
+  } else if (request->data.empty()) {
+    zxlogf(ERROR, "ot-radio: ignoring empty outbound frame");
+    fbl::AutoLock lock(&ot_radio_obj_.fidl_lock_);
+    if (ot_radio_obj_.fidl_binding_.has_value()) {
+      fidl::Status result = fidl::WireSendEvent(*ot_radio_obj_.fidl_binding_)
+                                ->OnError(lowpan_spinel_fidl::wire::Error::kUnspecified, false);
+      if (!result.ok()) {
+        zxlogf(ERROR, "ot-radio: failed to send OnError event: %s",
+               result.FormatDescription().c_str());
+      }
+    }
   } else if (request->data.size() > kMaxFrameSize) {
     // TODO(https://fxbug.dev/42176667): Consider handling errors instead of ignoring them.
     fbl::AutoLock lock(&ot_radio_obj_.fidl_lock_);
@@ -172,13 +183,31 @@ void OtRadioDevice::LowpanSpinelDeviceFidlImpl::SendFrame(SendFrameRequestView r
 
 void OtRadioDevice::LowpanSpinelDeviceFidlImpl::ReadyToReceiveFrames(
     ReadyToReceiveFramesRequestView request, ReadyToReceiveFramesCompleter::Sync& completer) {
-  TRACE_DURATION(kOtRadioTraceCategory, __func__, "request->number_of_frames",
-                 request->number_of_frames, "ot_radio_obj_.inbound_allowance",
-                 ot_radio_obj_.inbound_allowance_.load());
   zxlogf(DEBUG, "ot-radio: allow to receive %u frame", request->number_of_frames);
-  ot_radio_obj_.inbound_allowance_ += request->number_of_frames;
-  if (ot_radio_obj_.inbound_allowance_ > 0 && ot_radio_obj_.spinel_framer_.get()) {
-    ot_radio_obj_.spinel_framer_->SetInboundAllowanceStatus(true);
+  if (request->number_of_frames == 0) {
+    return;
+  }
+  uint32_t inbound_allowance = 0;
+  bool should_poll = false;
+  {
+    fbl::AutoLock lock(&ot_radio_obj_.spi_rx_lock_);
+    // Saturate instead of wrapping around `uint32_t` so a large client request
+    // cannot overflow `inbound_allowance_` back to 0 and stall frame reception.
+    if (request->number_of_frames >
+        std::numeric_limits<uint32_t>::max() - ot_radio_obj_.inbound_allowance_) {
+      ot_radio_obj_.inbound_allowance_ = std::numeric_limits<uint32_t>::max();
+    } else {
+      ot_radio_obj_.inbound_allowance_ += request->number_of_frames;
+    }
+    inbound_allowance = ot_radio_obj_.inbound_allowance_;
+    if (ot_radio_obj_.inbound_allowance_ > 0 && ot_radio_obj_.spinel_framer_) {
+      ot_radio_obj_.spinel_framer_->SetInboundAllowanceStatus(true);
+      should_poll = true;
+    }
+  }
+  TRACE_DURATION(kOtRadioTraceCategory, __func__, "request->number_of_frames",
+                 request->number_of_frames, "ot_radio_obj_.inbound_allowance", inbound_allowance);
+  if (should_poll) {
     // Trigger the `RadioThread` to poll and process any incoming frames.
     ot_radio_obj_.InvokeInterruptHandler();
   }
@@ -201,11 +230,10 @@ void OtRadioDevice::SetChannel(SetChannelRequestView request,
   }
 
   // Reset all allowances and status to ensure a clean start for the new channel.
-  inbound_allowance_ = 0;
+  ResetInboundState();
   outbound_allowance_ = 0;
   inbound_cnt_ = 0;
   outbound_cnt_ = 0;
-  inbound_frame_available_ = false;
   hard_reset_end_.store(0);
 
   fidl_impl_obj_ = std::make_unique<LowpanSpinelDeviceFidlImpl>(*this);
@@ -347,18 +375,19 @@ zx_status_t OtRadioDevice::Init() {
 zx_status_t OtRadioDevice::ReadRadioPacket() {
   [[maybe_unused]] auto is_packet_present = spinel_framer_->IsPacketPresent();
 
-  // Acquire the lock to protect the read in TRACE_DURATION, the write in
-  // ReceivePacketFromRadio, and the read in the vector deep copy.
+  // Acquire the lock to protect inbound_allowance_, SpinelFramer allowance
+  // status, the read in TRACE_DURATION, the write in ReceivePacketFromRadio,
+  // and the read in the vector deep copy.
   fbl::AutoLock lock(&spi_rx_lock_);
 
-  TRACE_DURATION(kOtRadioTraceCategory, __func__, "inbound_allowance_", inbound_allowance_.load(),
+  TRACE_DURATION(kOtRadioTraceCategory, __func__, "inbound_allowance_", inbound_allowance_,
                  "is_packet_present", is_packet_present, "spi_rx_buffer_len_", spi_rx_buffer_len_);
-  if ((inbound_allowance_.load() > 0) && (spinel_framer_->IsPacketPresent())) {
+  if (inbound_allowance_ > 0 && spinel_framer_->IsPacketPresent()) {
     spinel_framer_->ReceivePacketFromRadio(spi_rx_buffer_, &spi_rx_buffer_len_);
     if (spi_rx_buffer_len_ > 0) {
       if (thrd_status_.loop_thrd_running) {
         inbound_allowance_--;
-        if ((inbound_allowance_ == 0) && spinel_framer_.get()) {
+        if (inbound_allowance_ == 0) {
           spinel_framer_->SetInboundAllowanceStatus(false);
         }
 
@@ -395,8 +424,13 @@ void OtRadioDevice::InspectInboundFrame(uint8_t* frame_buffer, uint16_t length) 
 }
 
 zx_status_t OtRadioDevice::HandleRadioRxFrame(uint8_t* frameBuffer, uint16_t length) {
+  uint32_t inbound_allowance = 0;
+  if (TRACE_CATEGORY_ENABLED(kOtRadioTraceCategory)) {
+    fbl::AutoLock lock(&spi_rx_lock_);
+    inbound_allowance = inbound_allowance_;
+  }
   TRACE_DURATION(kOtRadioTraceCategory, __func__, "power_status_", power_status_,
-                 "inbound_allowance_", inbound_allowance_.load(), "inbound_cnt_", inbound_cnt_);
+                 "inbound_allowance_", inbound_allowance, "inbound_cnt_", inbound_cnt_);
   zxlogf(DEBUG, "ot-radio: received frame of len:%d", length);
   if (power_status_ == OT_SPINEL_DEVICE_ON) {
     fbl::AutoLock lock(&fidl_lock_);
@@ -467,8 +501,20 @@ zx::result<bool> OtRadioDevice::IsInterruptAsserted() {
 }
 
 void OtRadioDevice::SetMaxInboundAllowance() {
-  spinel_framer_->SetInboundAllowanceStatus(true);
+  fbl::AutoLock lock(&spi_rx_lock_);
   inbound_allowance_ = kOutboundAllowanceInit;
+  if (spinel_framer_) {
+    spinel_framer_->SetInboundAllowanceStatus(true);
+  }
+}
+
+void OtRadioDevice::ResetInboundState() {
+  fbl::AutoLock lock(&spi_rx_lock_);
+  inbound_allowance_ = 0;
+  inbound_frame_available_.store(false);
+  if (spinel_framer_) {
+    spinel_framer_->SetInboundAllowanceStatus(false);
+  }
 }
 
 zx_status_t OtRadioDevice::GetNCPVersion() {
@@ -803,13 +849,7 @@ zx_status_t OtRadioDevice::CheckFWUpdateRequired(bool* update_fw) {
 
   // Clean up temporary inbound allowance and frame availability state on exit
   // so `RadioThread` does not process unsolicited frames before `Open()`.
-  auto cleanup = fit::defer([this]() {
-    inbound_allowance_.store(0);
-    inbound_frame_available_.store(false);
-    if (spinel_framer_.get()) {
-      spinel_framer_->SetInboundAllowanceStatus(false);
-    }
-  });
+  auto cleanup = fit::defer([this] { ResetInboundState(); });
 
   // Now get the ncp version
   auto status = GetNCPVersion();

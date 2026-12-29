@@ -30,6 +30,7 @@ rustc_test(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.net.http:fuchsia.net.http_rust",
+        "//sdk/fidl/fuchsia.net.resources:fuchsia.net.resources_rust",
         "//sdk/fidl/fuchsia.pkg.http:fuchsia.pkg.http_rust",
         "//sdk/rust/zx",
         "//src/lib/fidl/rust/fidl",
@@ -39,10 +40,12 @@ rustc_test(
         "//src/lib/fuchsia-hyper",
         "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_rust",
         "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:http-body-util",
         "//third_party/rust_crates/vendor:hyper",
         "//third_party/rust_crates/vendor:hyper-util",
+        "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:test-case",
     ],
 )

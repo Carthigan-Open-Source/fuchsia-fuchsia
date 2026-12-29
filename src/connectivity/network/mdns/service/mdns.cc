@@ -283,8 +283,11 @@ bool Mdns::PublishServiceInstance(DnsName host_name, std::vector<inet::IpAddress
                                   DnsName service_name, DnsLabel instance_name, Media media,
                                   IpVersions ip_versions, bool perform_probe,
                                   Publisher* publisher) {
-  FX_DCHECK(host_name.empty() == addresses.empty());
-  FX_DCHECK(host_name.empty() || MdnsNames::IsValidHostName(host_name));
+  if (host_name.empty()) {
+    FX_DCHECK(addresses.empty());
+  } else {
+    FX_DCHECK(MdnsNames::IsValidHostName(host_name));
+  }
   FX_DCHECK(MdnsNames::IsValidServiceName(service_name));
   FX_DCHECK(MdnsNames::IsValidInstanceName(instance_name));
   FX_DCHECK(publisher);
@@ -309,8 +312,9 @@ bool Mdns::PublishServiceInstance(DnsName host_name, std::vector<inet::IpAddress
     host_name = MdnsNames::AltHostName(original_local_host_name_);
   }
 
-  auto agent = std::make_shared<InstanceResponder>(this, host_name, addresses, service_name,
-                                                   instance_name, media, ip_versions, publisher);
+  auto agent =
+      std::make_shared<InstanceResponder>(this, host_name, addresses, from_proxy, service_name,
+                                          instance_name, media, ip_versions, publisher);
 
   instance_responders_by_instance_full_name_.emplace(instance_full_name, agent);
   agent->SetOnQuitCallback([this, instance_full_name, service_name, instance_name, from_proxy]() {
@@ -359,6 +363,9 @@ bool Mdns::PublishServiceInstance(DnsName host_name, std::vector<inet::IpAddress
 bool Mdns::PublishHost(DnsName host_name, std::vector<inet::IpAddress> addresses, Media media,
                        IpVersions ip_versions, bool perform_probe, HostPublisher* publisher) {
   FX_DCHECK(MdnsNames::IsValidHostName(host_name));
+  for (const auto& address : addresses) {
+    FX_DCHECK(MdnsAddresses::IsValidProxyHostAddress(address));
+  }
   FX_DCHECK(publisher);
   FX_DCHECK(state_ == State::kActive);
 
@@ -379,9 +386,12 @@ bool Mdns::PublishHost(DnsName host_name, std::vector<inet::IpAddress> addresses
       std::make_shared<AddressResponder>(this, host_full_name, addresses, media, ip_versions);
 
   address_responders_by_host_full_name_.emplace(host_full_name, agent);
-  agent->SetOnQuitCallback([this, host_full_name]() {
+  agent->SetOnQuitCallback([this, host_full_name, agent_ptr = agent.get()] {
+    const bool was_started = agent_ptr->started();
     address_responders_by_host_full_name_.erase(host_full_name);
-    OnRemoveProxyHost(host_full_name);
+    if (was_started) {
+      OnRemoveProxyHost(host_full_name);
+    }
   });
 
   publisher->Connect(agent);
@@ -671,9 +681,11 @@ void Mdns::AddAgent(std::shared_ptr<MdnsAgent> agent) {
     FX_DCHECK(!local_host_full_name_.empty());
     agent->Start(local_host_full_name_);
 
-    // Notify the agent of all current local proxies.
+    // Notify the agent of all current local proxies that have finished probing and been started.
     for (auto& pair : address_responders_by_host_full_name_) {
-      agent->OnAddProxyHost(pair.first, pair.second->addresses());
+      if (pair.second->started()) {
+        agent->OnAddProxyHost(pair.first, pair.second->addresses());
+      }
     }
 
     // Notify the agent of all current local instances.

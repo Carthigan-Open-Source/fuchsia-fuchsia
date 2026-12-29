@@ -32,6 +32,7 @@ use moniker::ExtendedMoniker;
 use selectors::{FastError, SelectorExt, ValidateExt, parse_selector};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::num::NonZero;
 use std::sync::Arc;
 use thiserror::Error;
 use zx::MonotonicDuration;
@@ -390,6 +391,7 @@ async fn serve_iterator(
             format: Format::Cbor,
             per_component_byte_limit: None,
             offload_worker: None,
+            max_concurrent_serializations: NonZero::<usize>::MIN,
         },
     )?
     .run()

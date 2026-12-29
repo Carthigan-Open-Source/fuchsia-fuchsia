@@ -258,8 +258,11 @@ impl Loader {
         request
     }
 
-    async fn start(mut self, loader_client: net_http::LoaderClientProxy) -> Result<(), zx::Status> {
-        let client = fhyper::new_https_client_from_tcp_options(tcp_options());
+    async fn start(
+        mut self,
+        client: &fhyper::HttpsClient,
+        loader_client: net_http::LoaderClientProxy,
+    ) -> Result<(), zx::Status> {
         loop {
             break match client.request(self.build_request()).await {
                 Ok(hyper_response) => {
@@ -312,13 +315,13 @@ impl Loader {
 
     async fn fetch(
         mut self,
+        client: &fhyper::HttpsClient,
     ) -> Result<(hyper::Response<hyper::body::Incoming>, hyper::Uri, hyper::Method), net_http::Error>
     {
         let deadline = self.deadline;
         if deadline < fasync::MonotonicInstant::now() {
             return Err(net_http::Error::DeadlineExceeded);
         }
-        let client = fhyper::new_https_client_from_tcp_options(tcp_options());
 
         async move {
             let mut redirects = 0;
@@ -413,18 +416,46 @@ fn handle_redirect(
     Some((url, redirect.method))
 }
 
+const CONNECTED_LOADER_PROTOCOL: &str = "fuchsia.net.http.Loader-connected";
+
+enum LoaderMode {
+    /// Direct `fuchsia.net.http/Loader`: fresh HTTPS client per request, escrows under `Loader`.
+    Legacy,
+    /// Opened via `LoaderConnector`: per-channel connection pool, escrows under `Loader-connected`.
+    Connected,
+}
+
 async fn loader_server(
     stream: net_http::LoaderRequestStream,
     idle_timeout: fasync::MonotonicDuration,
+    mode: LoaderMode,
 ) -> Result<(), anyhow::Error> {
+    let (session_client, escrow_protocol) = match mode {
+        LoaderMode::Legacy => (None, net_http::LoaderMarker::PROTOCOL_NAME),
+        LoaderMode::Connected => (
+            // Reuse a single client across the session to pool keep-alive connections
+            // until the channel or component becomes idle.
+            Some(fhyper::new_https_client_from_tcp_options(tcp_options())),
+            CONNECTED_LOADER_PROTOCOL,
+        ),
+    };
     let background_tasks = vfs::execution_scope::ExecutionScope::new();
     let (stream, unbind_if_stalled) = detect_stall::until_stalled(stream, idle_timeout);
 
     stream
         .err_into::<anyhow::Error>()
         .try_for_each_concurrent(None, |message| {
+            let session_client = session_client.as_ref();
             let scope = background_tasks.clone();
             async move {
+                let owned_client;
+                let client = match session_client {
+                    Some(client) => client,
+                    None => {
+                        owned_client = fhyper::new_https_client_from_tcp_options(tcp_options());
+                        &owned_client
+                    }
+                };
                 match message {
                     net_http::LoaderRequest::Fetch { request, responder } => {
                         debug!(
@@ -436,7 +467,7 @@ async fn loader_server(
                                 .unwrap_or_default(),
                             request
                         );
-                        let result = Loader::new(request, scope.clone()).await?.fetch().await;
+                        let result = Loader::new(request, scope.clone()).await?.fetch(client).await;
                         responder.send(match result {
                             Ok((hyper_response, final_url, final_method)) => {
                                 to_success_response(
@@ -450,7 +481,11 @@ async fn loader_server(
                             Err(error) => to_error_response(error),
                         })?;
                     }
-                    net_http::LoaderRequest::Start { request, client, control_handle } => {
+                    net_http::LoaderRequest::Start {
+                        request,
+                        client: loader_client,
+                        control_handle,
+                    } => {
                         debug!(
                             "Start request received (url: {}): {:?}",
                             request
@@ -460,8 +495,14 @@ async fn loader_server(
                                 .unwrap_or_default(),
                             request
                         );
-                        Loader::new(request, scope).await?.start(client.into_proxy()).await?;
-                        control_handle.shutdown();
+                        Loader::new(request, scope)
+                            .await?
+                            .start(client, loader_client.into_proxy())
+                            .await?;
+                        // Hold `control_handle` until `start` finishes so
+                        // `until_stalled` cannot unbind the stream while
+                        // `LoaderClient` is active.
+                        drop(control_handle);
                     }
                 }
                 Ok(())
@@ -474,9 +515,57 @@ async fn loader_server(
     // If the connection did not close or receive new messages within the timeout, send it
     // over to component manager to wait for it on our behalf.
     if let Ok(Some(server_end)) = unbind_if_stalled.await {
-        fuchsia_component::client::connect_channel_to_protocol_at::<net_http::LoaderMarker>(
-            server_end.into(),
-            "/escrow",
+        fuchsia_component::client::connect_channel_to_protocol_at_path(
+            server_end,
+            &format!("/escrow/{escrow_protocol}"),
+        )?;
+    }
+
+    Ok(())
+}
+
+async fn loader_connector_server(
+    stream: net_http::LoaderConnectorRequestStream,
+    idle_timeout: fasync::MonotonicDuration,
+    active_guard: vfs::execution_scope::ActiveGuard,
+) -> Result<(), anyhow::Error> {
+    let (stream, unbind_if_stalled) = detect_stall::until_stalled(stream, idle_timeout);
+    let active_guard = &active_guard;
+
+    stream
+        .err_into::<anyhow::Error>()
+        .try_for_each_concurrent(None, |message| async move {
+            match message {
+                net_http::LoaderConnectorRequest::Connect { options, loader, .. } => {
+                    let net_http::LoaderOptions { network_token, __source_breaking } = options;
+                    if network_token.is_some() {
+                        // TODO(https://fxbug.dev/477371935): Support binding `Loader` to
+                        // `network_token`.
+                        if let Err(e) = loader.close_with_epitaph(zx::Status::NOT_SUPPORTED) {
+                            info!("Failed to close Loader with NOT_SUPPORTED: {e:?}");
+                        }
+                        return Ok(());
+                    }
+                    let loader_stream = loader.into_stream();
+                    let task_guard = active_guard.clone();
+                    let _: fasync::JoinHandle<()> = active_guard.spawn(async move {
+                        let _guard = task_guard;
+                        loader_server(loader_stream, idle_timeout, LoaderMode::Connected)
+                            .await
+                            .unwrap_or_else(|e: anyhow::Error| error!("{e:?}"));
+                    });
+                }
+                net_http::LoaderConnectorRequest::_UnknownMethod { ordinal, .. } => {
+                    warn!("Received unknown method with ordinal {ordinal} on LoaderConnector");
+                }
+            }
+            Ok(())
+        })
+        .await?;
+
+    if let Ok(Some(server_end)) = unbind_if_stalled.await {
+        fuchsia_component::client::connect_channel_to_protocol_at::<net_http::LoaderConnectorMarker>(
+            server_end, "/escrow",
         )?;
     }
 
@@ -485,6 +574,9 @@ async fn loader_server(
 
 enum HttpServices {
     Loader(net_http::LoaderRequestStream),
+    /// An unbound `Loader` opened via `LoaderConnector`, revived from escrow.
+    ConnectedLoader(net_http::LoaderRequestStream),
+    LoaderConnector(net_http::LoaderConnectorRequestStream),
     PkgClient(fpkg_http::ClientRequestStream),
 }
 
@@ -511,20 +603,36 @@ pub async fn main() -> Result<(), anyhow::Error> {
     };
 
     let mut fs = ServiceFs::new();
+    let _: &mut ServiceFs<_> = fs.take_and_serve_directory_handle()?;
     let _: &mut ServiceFsDir<'_, _> = fs
-        .take_and_serve_directory_handle()?
         .dir("svc")
         .add_fidl_service(HttpServices::Loader)
+        .add_fidl_service(HttpServices::LoaderConnector)
         .add_fidl_service(HttpServices::PkgClient);
+    let _: &mut ServiceFsDir<'_, _> = fs
+        .dir("escrow")
+        .add_fidl_service_at(CONNECTED_LOADER_PROTOCOL, HttpServices::ConnectedLoader);
 
     let outgoing_dir_task = async move {
         fs.until_stalled(idle_timeout)
             .for_each_concurrent(None, |item| async {
                 match item {
-                    Item::Request(services, _active_guard) => match services {
-                        HttpServices::Loader(stream) => loader_server(stream, idle_timeout)
-                            .await
-                            .unwrap_or_else(|e: anyhow::Error| error!("{:?}", e)),
+                    Item::Request(services, active_guard) => match services {
+                        HttpServices::Loader(stream) => {
+                            loader_server(stream, idle_timeout, LoaderMode::Legacy)
+                                .await
+                                .unwrap_or_else(|e: anyhow::Error| error!("{:?}", e))
+                        }
+                        HttpServices::ConnectedLoader(stream) => {
+                            loader_server(stream, idle_timeout, LoaderMode::Connected)
+                                .await
+                                .unwrap_or_else(|e: anyhow::Error| error!("{:?}", e))
+                        }
+                        HttpServices::LoaderConnector(stream) => {
+                            loader_connector_server(stream, idle_timeout, active_guard)
+                                .await
+                                .unwrap_or_else(|e: anyhow::Error| error!("{:?}", e))
+                        }
                         HttpServices::PkgClient(stream) => pkg::serve_client_request_stream(
                             stream,
                             idle_timeout,

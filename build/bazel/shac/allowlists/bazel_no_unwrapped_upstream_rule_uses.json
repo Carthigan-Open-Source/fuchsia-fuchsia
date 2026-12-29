@@ -265,54 +265,10 @@
             ]
         },
         {
-            "path": "src/connectivity/wlan/drivers/lib-iwlwifi/wlan/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "wlan"
-            ]
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "core",
-                "headers"
-            ]
-        },
-        {
             "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/cfg/BUILD.bazel",
             "bug": "https://fxbug.dev/590197976",
             "targets": [
                 "cfg"
-            ]
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/fw/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "api",
-                "fw"
-            ]
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/mvm/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "mvm"
-            ]
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/pcie/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "pcie"
-            ]
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/queue/BUILD.bazel",
-            "bug": "https://fxbug.dev/590197976",
-            "targets": [
-                "queue"
             ]
         },
         {

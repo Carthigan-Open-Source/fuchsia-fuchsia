@@ -17,12 +17,14 @@ namespace forensics::feedback {
 // Defines an interface for functionality all annotation providers must implement.
 class AnnotationProvider {
  public:
+  virtual ~AnnotationProvider() = default;
+
   // Returns the annotation keys a provider will collect.
   virtual std::set<std::string> GetKeys() const = 0;
 };
 
 // Collects safe-to-cache annotations asynchronously.
-class StaticAsyncAnnotationProvider : public virtual AnnotationProvider {
+class StaticAsyncAnnotationProvider : public AnnotationProvider {
  public:
   // Returns the annotations this provider collects via |callback|.
   //
@@ -33,7 +35,7 @@ class StaticAsyncAnnotationProvider : public virtual AnnotationProvider {
 // Collects unsafe-to-cache annotations synchronously.
 //
 // Note: synchronous calls must be low-cost and return quickly, e.g. not IPC.
-class DynamicSyncAnnotationProvider : public virtual AnnotationProvider {
+class DynamicSyncAnnotationProvider : public AnnotationProvider {
  public:
   // Returns the Annotations from this provider.
   virtual Annotations Get() = 0;
@@ -52,17 +54,15 @@ class NonPlatformAnnotationProvider : public DynamicSyncAnnotationProvider {
 };
 
 // Collects unsafe-to-cache annotations asynchronously.
-class DynamicAsyncAnnotationProvider : public virtual AnnotationProvider {
+class DynamicAsyncAnnotationProvider : public AnnotationProvider {
  public:
   // Returns the annotations this provider collects via |callback|.
   virtual void Get(::fit::callback<void(Annotations)> callback) = 0;
 };
 
 // Collects safe-to-cache but dynamic annotations asynchronously.
-class CachedAsyncAnnotationProvider : public virtual AnnotationProvider {
+class CachedAsyncAnnotationProvider : public AnnotationProvider {
  public:
-  virtual ~CachedAsyncAnnotationProvider() = default;
-
   // Returns the annotations this provider collects via |callback| when they change.
   //
   // Note: this method will be called once and |callback| invoked each time the annotations change.

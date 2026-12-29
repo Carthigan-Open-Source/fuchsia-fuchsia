@@ -9,7 +9,7 @@ use crate::engine::{CcSampleMode, UnitAction};
 use crate::error::{Error, Result};
 use crate::inspect::{ActiveTurn, ActorTelemetry, record_actor};
 use crate::port::{PortType, TypecConfig, TypecInspectSnapshot, TypecStatus};
-use crate::timer::EnableStatus;
+use crate::timer::{EnableStatus, wait_deadline};
 use crate::{PendingTimer, PortController, Typec, TypecPort};
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
@@ -31,6 +31,7 @@ enum TurnKind {
     Irq,
     Command,
     Timer,
+    Aux,
     Controller,
 }
 
@@ -40,6 +41,7 @@ impl TurnKind {
             Self::Irq => "irq",
             Self::Command => "command",
             Self::Timer => "timer",
+            Self::Aux => "aux",
             Self::Controller => "controller",
         }
     }
@@ -64,8 +66,10 @@ struct Command {
     enqueued_at: fasync::BootInstant,
 }
 
-/// High-priority interrupt handler run on [`PortHandle`]'s IRQ lane ahead of queued policy
-/// commands, due timers, and [`PortHandle::with_controller`] tasks.
+/// Interrupt and auxiliary timer handler run on the single-task port actor ([`PortHandle`]).
+///
+/// IRQ turns run ahead of queued policy commands, due timers, and [`PortHandle::with_controller`]
+/// tasks; auxiliary timer turns share the timer lane with [`TypecPort`] debounce timers.
 pub trait IrqHandler<C>: Send + 'static {
     /// Error returned by [`Self::handle_irq`].
     type Error: fmt::Debug + Send + 'static;
@@ -88,6 +92,44 @@ pub trait IrqHandler<C>: Send + 'static {
         port: &mut TypecPort,
         wake_lease: Option<&zx::EventPair>,
     ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send;
+
+    /// Returns the earliest deadline of any driver-owned auxiliary timer (such as backoff, retry,
+    /// wake-lease expiry, or a co-located protocol timer) that should run on the single-task port
+    /// actor, or `None` when idle.
+    ///
+    /// Implementations must be cheap, side-effect-free reads of stored state (the actor queries
+    /// this multiple times per loop pass). The actor re-reads this only after actor turns finish
+    /// and before sleeping idle, so callers must only arm or advance-earlier deadlines
+    /// synchronously inside actor turns (`handle_irq`, `handle_aux_timer`,
+    /// [`Typec`] / [`PortController`] callbacks, or [`PortHandle::with_controller`]). On equal
+    /// deadlines with an armed [`TypecPort`] timer, the [`TypecPort`] timer runs first. Unlike
+    /// [`TypecPort`] timers, auxiliary deadlines carry no actor-managed wake lease and are
+    /// excluded from [`TypecStatus::busy`] and [`testing::PortTestExt::wait_for_debounce`]; retain
+    /// any required wake lease yourself from arming through [`Self::handle_aux_timer`].
+    fn next_aux_deadline(&self, _controller: &C) -> Option<fasync::BootInstant> {
+        None
+    }
+
+    /// Services expired auxiliary timers returned by [`Self::next_aux_deadline`] with exclusive
+    /// access to `controller` and `port`.
+    ///
+    /// Implementations **must** clear or strictly advance [`Self::next_aux_deadline`] past the
+    /// serviced `due` deadline (`next > due`); if the returned deadline stays at or before `due`,
+    /// the actor logs an error and parks all auxiliary deadlines until another non-aux actor turn
+    /// runs. No wake lease is passed here—hold your own lease and forward it into any
+    /// [`TypecPort`] turn you invoke.
+    ///
+    /// Like [`Self::handle_irq`], implementations run on the single-task port actor and must
+    /// finish in bounded time, must not await [`PortHandle`] commands on the same port, must await
+    /// any mutating [`TypecPort`] turn to completion, and must not directly mutate hardware state
+    /// tracked by [`TypecPort`] outside [`TypecPort`] turns.
+    fn handle_aux_timer(
+        &mut self,
+        _controller: &mut C,
+        _port: &mut TypecPort,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 struct NoIrq;
@@ -312,6 +354,7 @@ impl<C: PortController + Typec + 'static> PortActorSetup<C> {
             mutates: VecDeque::new(),
             idle_waiters: Vec::new(),
             enable_waiters: Vec::new(),
+            aux_parked: None,
             rx_closed: false,
         };
         scope.spawn(actor.run());
@@ -672,8 +715,10 @@ pub mod testing {
 
     /// Synchronization helpers for tests driving [`PortHandle`].
     pub trait PortTestExt {
-        /// Waits until the port has no queued messages, active turn, or armed debounce,
-        /// enable-hold, `ErrorRecovery`, or `vSafe0V` timer.
+        /// Waits until the port has no queued messages, active turn, or armed
+        /// [`crate::TypecPort`] debounce, enable-hold, `ErrorRecovery`, or `vSafe0V` timer (driver
+        /// auxiliary timers from [`super::IrqHandler::next_aux_deadline`] do not contribute to
+        /// [`crate::TypecStatus::busy`] or block quiescence).
         fn wait_for_debounce(&self) -> impl Future<Output = ()> + Send;
     }
 
@@ -705,6 +750,7 @@ struct PortActor<C, I: IrqHandler<C>> {
     mutates: VecDeque<(MutateFn, oneshot::Sender<()>)>,
     idle_waiters: Vec<oneshot::Sender<()>>,
     enable_waiters: Vec<oneshot::Sender<Result<()>>>,
+    aux_parked: Option<fasync::BootInstant>,
     rx_closed: bool,
 }
 
@@ -805,6 +851,7 @@ impl<C: PortController + Typec + 'static, I: IrqHandler<C>> PortActor<C, I> {
         for req in &mut reqs {
             req.wake_lease = None;
         }
+        self.aux_parked = None;
         self.reconcile_enable_waiters();
         if let Some(err) =
             send_cloned_result(reqs.into_iter().map(|req| req.reply), res, I::clone_error)
@@ -821,6 +868,7 @@ impl<C: PortController + Typec + 'static, I: IrqHandler<C>> PortActor<C, I> {
                     .typec
                     .run_unit_turn(&mut self.controller, wake_lease.as_ref(), action)
                     .await;
+                self.aux_parked = None;
                 finish_command(turn, reply, res);
             }
             CommandKind::SetEnabled { enabled, wake_lease, reply } => {
@@ -828,6 +876,7 @@ impl<C: PortController + Typec + 'static, I: IrqHandler<C>> PortActor<C, I> {
                     .typec
                     .set_enabled(&mut self.controller, enabled, wake_lease.as_ref())
                     .await;
+                self.aux_parked = None;
                 drop(turn);
                 if enabled && matches!(res, Ok(EnableStatus::Holding)) {
                     self.enable_waiters.retain(|w| !w.is_canceled());
@@ -844,6 +893,7 @@ impl<C: PortController + Typec + 'static, I: IrqHandler<C>> PortActor<C, I> {
             }
             CommandKind::SampleAttachableRole(reply) => {
                 let res = self.typec.sample_attachable_role(&mut self.controller).await;
+                self.aux_parked = None;
                 finish_command(turn, reply, res);
             }
         }
@@ -873,12 +923,56 @@ impl<C: PortController + Typec + 'static, I: IrqHandler<C>> PortActor<C, I> {
             let _turn = TurnTracker::start(&self.shared, TurnKind::Timer, 0);
             let _ = self.typec.run_timer(&mut self.controller, timer).await;
         }
+        self.aux_parked = None;
         self.reconcile_enable_waiters();
+    }
+
+    fn next_unparked_aux_deadline(&self) -> Option<fasync::BootInstant> {
+        self.irq
+            .next_aux_deadline(&self.controller)
+            .filter(|&d| self.aux_parked.is_none_or(|parked| d > parked))
+    }
+
+    async fn run_aux_timer(&mut self, due: fasync::BootInstant) {
+        {
+            let _turn = TurnTracker::start(&self.shared, TurnKind::Aux, 0);
+            self.irq.handle_aux_timer(&mut self.controller, &mut self.typec).await;
+        }
+        if self.irq.next_aux_deadline(&self.controller).is_some_and(|next| next <= due) {
+            error!(
+                "IrqHandler left aux deadline {due:?} armed after servicing it; \
+                 parking until state changes"
+            );
+            self.aux_parked = Some(due);
+        } else {
+            self.aux_parked = None;
+        }
+        self.reconcile_enable_waiters();
+    }
+
+    async fn dispatch_due_timer(
+        &mut self,
+        typec_due: Option<PendingTimer>,
+        aux_due: Option<fasync::BootInstant>,
+    ) -> bool {
+        match (typec_due, aux_due) {
+            (Some(timer), Some(aux)) if aux < timer.deadline => self.run_aux_timer(aux).await,
+            (Some(timer), _) => self.run_timer(timer).await,
+            (None, Some(aux)) => self.run_aux_timer(aux).await,
+            (None, None) => return false,
+        }
+        true
+    }
+
+    fn due_aux_deadline(&self, at: fasync::BootInstant) -> Option<fasync::BootInstant> {
+        let cutoff = at.min(fasync::BootInstant::now());
+        self.next_unparked_aux_deadline().filter(|&d| d <= cutoff)
     }
 
     async fn run_controller(&mut self, req: ControllerRequest<C>) {
         let turn = TurnTracker::start(&self.shared, TurnKind::Controller, 1);
         (req.f)(&mut self.controller, turn).await;
+        self.aux_parked = None;
     }
 
     async fn run(mut self) {
@@ -894,12 +988,14 @@ impl<C: PortController + Typec + 'static, I: IrqHandler<C>> PortActor<C, I> {
             // of stale debounce expiry; yielding 1-for-1 after an IRQ turn keeps timers, commands,
             // and controller tasks from starving.
             let mut due_timer = None;
+            let mut due_aux = None;
             let yield_irq = if ran_irq_last && !self.irqs.is_empty() {
                 if !self.cmds.is_empty() || !self.controllers.is_empty() {
                     true
                 } else {
                     due_timer = self.typec.next_due_timer(fasync::BootInstant::INFINITE);
-                    due_timer.is_some()
+                    due_aux = self.due_aux_deadline(fasync::BootInstant::INFINITE);
+                    due_timer.is_some() || due_aux.is_some()
                 }
             } else {
                 false
@@ -912,17 +1008,19 @@ impl<C: PortController + Typec + 'static, I: IrqHandler<C>> PortActor<C, I> {
             }
             ran_irq_last = false;
             if let Some(cmd) = self.cmds.front() {
-                if let Some(timer) = self.typec.next_due_timer(cmd.enqueued_at) {
-                    self.run_timer(timer).await;
-                } else if let Some(cmd) = self.cmds.pop_front() {
+                let typec_due = self.typec.next_due_timer(cmd.enqueued_at);
+                let aux_due = self.due_aux_deadline(cmd.enqueued_at);
+                if !self.dispatch_due_timer(typec_due, aux_due).await
+                    && let Some(cmd) = self.cmds.pop_front()
+                {
                     self.run_command(cmd).await;
                 }
                 continue;
             }
-            if let Some(timer) =
-                due_timer.or_else(|| self.typec.next_due_timer(fasync::BootInstant::INFINITE))
-            {
-                self.run_timer(timer).await;
+            let typec_due =
+                due_timer.or_else(|| self.typec.next_due_timer(fasync::BootInstant::INFINITE));
+            let aux_due = due_aux.or_else(|| self.due_aux_deadline(fasync::BootInstant::INFINITE));
+            if self.dispatch_due_timer(typec_due, aux_due).await {
                 continue;
             }
             if let Some(req) = self.controllers.pop_front() {
@@ -937,14 +1035,22 @@ impl<C: PortController + Typec + 'static, I: IrqHandler<C>> PortActor<C, I> {
             if self.rx_closed {
                 break;
             }
+            let aux_deadline = self.next_unparked_aux_deadline();
+            let aux_wait = async move {
+                match aux_deadline {
+                    Some(deadline) => wait_deadline(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
             futures::select_biased! {
                 msg = self.rx.next() => match msg {
                     Some(msg) => self.push_message(msg),
                     None => self.rx_closed = true,
                 },
-                timer = self.typec.wait_next_timer().fuse() => {
-                    self.run_timer(timer).await;
-                }
+                // Wake on whichever timer fires first and let the loop head drain arrived messages
+                // and dispatch the earliest due deadline (`aux < timer.deadline`).
+                _timer = self.typec.wait_next_timer().fuse() => {},
+                () = aux_wait.fuse() => {},
             }
         }
     }

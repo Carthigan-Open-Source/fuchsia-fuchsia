@@ -33,6 +33,7 @@ rustc_library(
         "//sdk/rust/zx",
         "//src/lib/fuchsia-runtime",
         "//src/lib/fuchsia-sync",
+        "//src/storage/erofs/zmap",
         "//src/storage/fxfs/crypto",
         "//src/storage/fxfs/serialization",
         "//src/storage/lib/blob_metadata",

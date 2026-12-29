@@ -6,6 +6,7 @@
 
 #include <lib/syslog/cpp/macros.h>
 
+#include "src/connectivity/network/mdns/service/common/mdns_addresses.h"
 #include "src/connectivity/network/mdns/service/common/mdns_names.h"
 #include "src/connectivity/network/mdns/service/common/type_converters.h"
 #include "src/connectivity/network/mdns/service/encoding/dns_formatting.h"
@@ -31,21 +32,42 @@ void ProxyHostPublisherServiceImpl::PublishProxyHost(
     return;
   }
 
+  std::vector<inet::IpAddress> inet_addresses;
+  inet_addresses.reserve(addresses.size());
+  for (const auto& fidl_address : addresses) {
+    if (fidl_address.Which() == fuchsia::net::IpAddress::Tag::Invalid) {
+      FX_LOGS(ERROR) << "PublishProxyHost called with invalid address for host " << host_name
+                     << ", closing connection.";
+      Quit(ZX_ERR_INVALID_ARGS);
+      return;
+    }
+
+    inet::IpAddress inet_address(fidl_address);
+    if (!MdnsAddresses::IsValidProxyHostAddress(inet_address)) {
+      FX_LOGS(ERROR) << "PublishProxyHost called with disallowed address " << inet_address
+                     << " for host " << host_name << ", closing connection.";
+      Quit(ZX_ERR_INVALID_ARGS);
+      return;
+    }
+
+    inet_addresses.push_back(inet_address);
+  }
+
   Media media = options.has_media() ? fidl::To<Media>(options.media()) : Media::kBoth;
   IpVersions ip_versions =
       options.has_ip_versions() ? fidl::To<IpVersions>(options.ip_versions()) : IpVersions::kBoth;
-  bool perform_probe = options.has_perform_probe() ? options.perform_probe() : true;
-
-  std::vector<inet::IpAddress> inet_addresses;
-  std::transform(
-      addresses.begin(), addresses.end(), std::back_inserter(inet_addresses),
-      [](const fuchsia::net::IpAddress& fidl_address) { return inet::IpAddress(fidl_address); });
+  if (options.has_perform_probe() && !options.perform_probe()) {
+    // Always probe for FIDL-initiated proxy host publications so clients cannot bypass RFC 6762
+    // conflict resolution and claim a host name already in use on the subnet.
+    FX_LOGS(WARNING) << "PublishProxyHost called with perform_probe=false for host " << host_name
+                     << "; ignoring and probing anyway.";
+  }
 
   auto host_publisher = new HostPublisher(callback.share(), mdns(), host_name, inet_addresses,
                                           media, ip_versions, std::move(request));
 
-  if (!mdns().PublishHost(host_name, std::move(inet_addresses), media, ip_versions, perform_probe,
-                          host_publisher)) {
+  if (!mdns().PublishHost(host_name, std::move(inet_addresses), media, ip_versions,
+                          /*perform_probe=*/true, host_publisher)) {
     delete host_publisher;
     callback(fpromise::error(fuchsia::net::mdns::PublishProxyHostError::ALREADY_PUBLISHED_LOCALLY));
     return;

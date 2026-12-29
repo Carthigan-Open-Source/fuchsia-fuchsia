@@ -1,10 +1,11 @@
-#!/usr/bin/env fuchsia-vendored-python
 # Copyright 2024 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
 import ipaddress
 import json
+import os
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -76,7 +77,14 @@ def is_already_resolved(target_name):
 
 
 class FfxRunner:
-    def __init__(self, log_file, ssh_key, target=None, verbose=False):
+    def __init__(
+        self,
+        log_file,
+        ssh_key,
+        target=None,
+        verbose=False,
+        subtool_search_paths=None,
+    ):
         """Initializes FfxRunner.
 
         Args:
@@ -86,10 +94,20 @@ class FfxRunner:
               (IP:port or usb:cid:<num>). If None, the default target is
               discovered automatically.
             verbose: If True, prints verbose debug logs.
+            subtool_search_paths: Optional path or list of paths containing
+              external ffx subtools (for example, `ffx-component`). If None,
+              discovered once from non-strict ffx config and the `ffx` binary
+              directory on `PATH`.
         """
         self.log_file = log_file
         self.ssh_key = ssh_key
         self.verbose = verbose
+        if subtool_search_paths is None:
+            self.subtool_search_paths = self.discover_subtool_search_paths()
+        elif isinstance(subtool_search_paths, str):
+            self.subtool_search_paths = [subtool_search_paths]
+        else:
+            self.subtool_search_paths = list(subtool_search_paths)
         self.target = None
         if target:
             self.resolve_target(target)
@@ -142,19 +160,59 @@ class FfxRunner:
         out = self.run_raw(opts + ["--machine", "json"], args)
         return json.loads(out)
 
+    def discover_subtool_search_paths(self):
+        paths = []
+        # Query non-strict ffx config once up front so in-tree wrapper scripts
+        # (which live outside host-tools) still find the build's subtools.
+        res = subprocess.run(
+            [
+                "ffx",
+                "--machine",
+                "json",
+                "config",
+                "get",
+                "ffx.subtool-search-paths",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            try:
+                configured = json.loads(res.stdout).get("data")
+            except json.JSONDecodeError:
+                configured = None
+            if isinstance(configured, str):
+                paths.append(configured)
+            elif isinstance(configured, list):
+                paths.extend(p for p in configured if isinstance(p, str))
+
+        # Also include the directory containing the ffx binary on PATH, which
+        # handles SDK or test environments running outside a Fuchsia checkout.
+        ffx_bin = shutil.which("ffx")
+        if ffx_bin:
+            bin_dir = os.path.dirname(os.path.realpath(ffx_bin))
+            if bin_dir not in paths:
+                paths.append(bin_dir)
+        return paths
+
     def required_configs(self):
-        return [f"ssh.priv={self.ssh_key}"]
+        configs = [f"ssh.priv={self.ssh_key}"]
+        if self.subtool_search_paths:
+            configs.append(
+                json.dumps(
+                    {"ffx": {"subtool-search-paths": self.subtool_search_paths}}
+                )
+            )
+        return configs
 
     def run_strict(self, target, args):
         target_address = (
             target.address if isinstance(target, Target) else target
         )
-        cfgs = ",".join(self.required_configs())
-        res = self.run(
-            target_address,
-            ["--strict", "--config", cfgs, "-o", self.log_file],
-            args,
-        )
+        opts = ["--strict", "-o", self.log_file]
+        for cfg in self.required_configs():
+            opts.extend(["--config", cfg])
+        res = self.run(target_address, opts, args)
         self.debug(res)
         if "unexpected_error" in res:
             raise Exception(res["unexpected_error"])

@@ -9,6 +9,7 @@
 #include "src/storage/f2fs/f2fs.h"
 #include "src/storage/f2fs/node.h"
 #include "src/storage/f2fs/superblock_info.h"
+#include "src/storage/f2fs/vnode_cache.h"
 #include "src/storage/lib/vfs/cpp/shared_mutex.h"
 
 namespace f2fs {
@@ -311,12 +312,20 @@ zx::result<fbl::RefPtr<fs::Vnode>> Dir::CreateWithMode(std::string_view name, um
   fs::SharedLock lock(f2fs::GetGlobalLock());
   bool is_dir = S_ISDIR(mode);
   fbl::RefPtr<VnodeF2fs> new_vnode;
+  bool keep_existing_node = false;
   auto purge = fit::defer([&]() TA_NO_THREAD_SAFETY_ANALYSIS {
     if (!new_vnode) {
       return;
     }
     new_vnode->ClearFlag(InodeInfoFlag::kIncLink);
     new_vnode->ClearLinkCount();
+    if (keep_existing_node) {
+      // Do not purge or re-free an NID that may already belong to a live node.
+      new_vnode->SetFlag(InodeInfoFlag::kNoAlloc);
+      new_vnode->ClearDirty();
+      fs()->GetVCache().Evict(new_vnode.get());
+      return;
+    }
     new_vnode->Purge();
     fs()->GetNodeManager().AddFreeNid(new_vnode->Ino());
   });
@@ -344,6 +353,9 @@ zx::result<fbl::RefPtr<fs::Vnode>> Dir::CreateWithMode(std::string_view name, um
 
   new_vnode = std::move(*vnode);
   if (zx_status_t err = AddLink(name, new_vnode.get()); err != ZX_OK) {
+    if (err == ZX_ERR_IO_DATA_INTEGRITY) {
+      keep_existing_node = true;
+    }
     return zx::error(err);
   }
 

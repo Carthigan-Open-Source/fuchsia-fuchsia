@@ -1,0 +1,21 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library fuchsia.hardware.display;
+
+using zx;
+
+/// A one-shot synchronization fence that must be signaled before an associated
+/// resource (such as a layer image) is used by the display.
+///
+/// The Coordinator waits asynchronously for the fence to become signaled and
+/// never clears signals or modifies the counter value. Once the fence is
+/// signaled (or once the associated resource is superseded or discarded), the
+/// Coordinator closes its handle.
+type WaitFence = flexible resource union {
+    /// A Zircon event signaled with `ZX_EVENT_SIGNALED`.
+    1: event zx.Handle:<EVENT, zx.Rights.WAIT>;
+
+    /// A Zircon counter signaled with `ZX_COUNTER_SIGNALED`.
+    2: counter zx.Handle:<COUNTER, zx.Rights.WAIT>;
+};

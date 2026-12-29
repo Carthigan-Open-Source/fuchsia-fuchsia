@@ -21,6 +21,7 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "android_logd",
     srcs = [
+        "event_tags.rs",
         "lib.rs",
         "protocol.rs",
     ],
@@ -32,6 +33,7 @@ rustc_library(
     deps = [
         "//src/lib/diagnostics/log/encoding/rust",
         "//src/lib/diagnostics/log/types",
+        "//src/starnix/kernel/core",
         "//src/starnix/lib/starnix_uapi",
         "//third_party/rust_crates/vendor:zerocopy",
     ],

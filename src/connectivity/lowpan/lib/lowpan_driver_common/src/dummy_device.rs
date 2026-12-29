@@ -346,6 +346,17 @@ impl Driver for DummyDevice {
         }]);
     }
 
+    async fn set_srp_server_enabled(&self, _enabled: bool) -> ZxResult<()> {
+        Ok(())
+    }
+
+    async fn set_srp_server_lease_config(
+        &self,
+        _config: DeviceTestSetSrpServerLeaseConfigRequest,
+    ) -> ZxResult<()> {
+        Ok(())
+    }
+
     async fn get_counters(&self) -> ZxResult<AllCounters> {
         return Ok(AllCounters {
             mac_tx: Some(MacCounters {

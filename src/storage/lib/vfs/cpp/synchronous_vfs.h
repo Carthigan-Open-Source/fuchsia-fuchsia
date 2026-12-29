@@ -30,11 +30,11 @@ namespace fs {
 // held by connections are released, but callers must ensure no external calls (such as `Serve*()`
 // or `CloseAllConnectionsForVnode()`) run concurrently with destruction.
 //
-// `Serve()`, `ServeDirectory()`, `ServeDeprecated()`, and `CloseAllConnectionsForVnode()` (as well
-// as connection `Unbind()`) are safe to call from any thread, including concurrently with an active
-// dispatcher. When calling `Serve*()` from a non-dispatcher thread or concurrently across threads,
-// the target `Vnode` itself must be thread-safe because `Serve*()` invokes `Vnode` methods
-// synchronously on the calling thread without holding `vfs_lock_`.
+// `Serve()`, `ServeDirectory()`, and `CloseAllConnectionsForVnode()` (as well as connection
+// `Unbind()`) are safe to call from any thread, including concurrently with an active dispatcher.
+// When calling `Serve*()` from a non-dispatcher thread or concurrently across threads, the target
+// `Vnode` itself must be thread-safe because `Serve*()` invokes `Vnode` methods synchronously on
+// the calling thread without holding `vfs_lock_`.
 //
 // Connections and non-thread-safe vnodes still require a single-threaded asynchronous dispatcher.
 // `SetDispatcher()` is not thread-safe with `Serve*()` and must be called before serving.

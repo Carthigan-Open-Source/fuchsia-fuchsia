@@ -52,6 +52,10 @@ void UsbXhci::Control(ControlRequest& request, ControlCompleter::Sync& completer
   completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
 }
 
+void UsbXhci::SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) {
+  completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+}
+
 void UsbXhci::UsbHciSetBusInterface(const usb_bus_interface_protocol_t* bus_intf) {}
 
 size_t UsbXhci::UsbHciGetMaxDeviceCount() { return 0; }

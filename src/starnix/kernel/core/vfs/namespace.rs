@@ -4085,6 +4085,7 @@ mod test {
         fn forget(
             self: Box<Self>,
             _current_task: &CurrentTask,
+            _fs: Option<&FileSystem>,
             info: FsNodeInfo,
         ) -> Result<(), Errno> {
             if info.mode.is_reg() {

@@ -45,6 +45,7 @@ rustc_test(
     deps = [
         "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
         "//src/connectivity/lib/net-declare",
+        "//src/lib/fuchsia-async",
         "//third_party/rust_crates/vendor:test-case",
     ],
 )

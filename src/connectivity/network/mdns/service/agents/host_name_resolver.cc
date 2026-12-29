@@ -4,6 +4,7 @@
 
 #include "src/connectivity/network/mdns/service/agents/host_name_resolver.h"
 
+#include <fuchsia/net/mdns/cpp/fidl.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/time.h>
 
@@ -92,16 +93,18 @@ void HostNameResolver::EndOfMessage() {
 
 void HostNameResolver::OnAddProxyHost(const DnsName& host_full_name,
                                       const std::vector<HostAddress>& host_addresses) {
-  if (!include_local_proxies_ || host_full_name != host_full_name_) {
+  if (!include_local_proxies_ || host_full_name != host_full_name_ || !callback_) {
     return;
   }
 
-  addresses_.clear();
-  for (auto& host_address : host_addresses) {
+  for (const auto& host_address : host_addresses) {
+    if (addresses_.size() >= fuchsia::net::mdns::MAX_ADDRESSES) {
+      break;
+    }
     addresses_.insert(host_address);
   }
 
-  if (callback_) {
+  if (!addresses_.empty()) {
     InvokeCallbackAndRemoveSelf();
   }
 }

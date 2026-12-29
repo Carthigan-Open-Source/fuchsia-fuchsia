@@ -23,6 +23,7 @@
 #include <zircon/assert.h>
 #include <zircon/errors.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -1643,6 +1644,120 @@ TEST_F(MultiDisplayClientTest, SharedImageReleasedOnlyAfterBothDisplaysLatchNewe
         release_called.Signal();
       });
   controller_->OnDisplayVsync(kDisplay2, zx::time_monotonic(200), d2_new_stamp);
+  driver_runtime_.RunUntilIdle();
+  release_called.Wait();
+
+  mock_engine_.ExpectReleaseBufferCollection(
+      [](fuchsia_hardware_display_engine::wire::EngineReleaseBufferCollectionRequest*,
+         fdf::Arena& arena,
+         testing::MockEngineFidl::ReleaseBufferCollectionCompleter::Sync& completer) {
+        completer.buffer(arena).ReplySuccess();
+      });
+}
+
+// Covers only the image's lifetime, not the stamps that `OnConfigLatched()`
+// reports to the client.
+TEST_F(MultiDisplayClientTest, ImageSharedByLayersReleasedOnlyAfterNoLayerUsesIt) {
+  static constexpr display::DriverImageId kSharedDriverImageId(501);
+  static constexpr display::DriverImageId kOtherDriverImageId(502);
+
+  CreateLayer(display::LayerId(1));
+  CreateLayer(display::LayerId(2));
+  ImportImage(display::ImageId(1), kSharedDriverImageId);
+  ImportImage(display::ImageId(2), kOtherDriverImageId);
+
+  auto expect_check_configuration = [&] {
+    mock_engine_.ExpectCheckConfiguration(
+        [](fuchsia_hardware_display_engine::wire::EngineCheckConfigurationRequest*,
+           fdf::Arena& arena,
+           testing::MockEngineFidl::CheckConfigurationCompleter::Sync& completer) {
+          completer.buffer(arena).ReplySuccess();
+        });
+  };
+
+  display::DriverConfigStamp submitted_stamp = display::kInvalidDriverConfigStamp;
+  auto expect_submit_with_images = [&](display::DriverImageId layer1_image_id,
+                                       display::DriverImageId layer2_image_id) {
+    ExpectSubmitConfiguration(
+        [&submitted_stamp, layer1_image_id, layer2_image_id](
+            fuchsia_hardware_display_engine::wire::EngineSubmitConfigurationRequest* request,
+            fdf::Arena& arena,
+            testing::MockEngineFidl::SubmitConfigurationCompleter::Sync& completer) {
+          EXPECT_EQ(display::DisplayId(request->display_config.display_id), kDisplay1);
+          ASSERT_EQ(request->display_config.layers.size(), 2u);
+          EXPECT_EQ(display::DriverLayer(request->display_config.layers[0]).image_id(),
+                    layer1_image_id);
+          EXPECT_EQ(display::DriverLayer(request->display_config.layers[1]).image_id(),
+                    layer2_image_id);
+          submitted_stamp = display::DriverConfigStamp(request->config_stamp);
+          completer.buffer(arena).Reply();
+        });
+  };
+
+  // Present image 1 on both layers of display 1.
+  ConfigureImageLayer(display::LayerId(1), display::ImageId(1));
+  ConfigureImageLayer(display::LayerId(2), display::ImageId(1));
+  driver_runtime_.PerformBlockingWork([&]() {
+    std::array<fuchsia_hardware_display::wire::LayerId, 2> fidl_layers = {
+        display::LayerId(1).ToFidl(),
+        display::LayerId(2).ToFidl(),
+    };
+    ASSERT_TRUE(coordinator_client_
+                    ->SetDisplayLayers(
+                        kDisplay1.ToFidl(),
+                        fidl::VectorView<fuchsia_hardware_display::wire::LayerId>::FromExternal(
+                            fidl_layers))
+                    .ok());
+  });
+  expect_check_configuration();
+  ASSERT_EQ(CheckConfig(), display::ConfigCheckResult::kOk);
+  expect_submit_with_images(kSharedDriverImageId, kSharedDriverImageId);
+  CommitConfig(display::ConfigStamp(1));
+  controller_->OnDisplayVsync(kDisplay1, zx::time_monotonic(100), submitted_stamp);
+  driver_runtime_.RunUntilIdle();
+
+  // Latch a config where only layer 2 still uses image 1.
+  SetLayerImage(display::LayerId(1), display::ImageId(2));
+  expect_submit_with_images(kOtherDriverImageId, kSharedDriverImageId);
+  CommitConfig(display::ConfigStamp(2));
+  controller_->OnDisplayVsync(kDisplay1, zx::time_monotonic(200), submitted_stamp);
+  driver_runtime_.RunUntilIdle();
+
+  // The client's own reference to image 1 would hide a premature retirement
+  // from the engine, so check the display's references directly.
+  bool display_references_shared_image = false;
+  ASSERT_TRUE(controller_->FindDisplayInfo(kDisplay1, [&](const DisplayInfo& info) {
+    display_references_shared_image =
+        std::ranges::any_of(info.images, [](const DisplayInfo::PresentedImage& entry) {
+          return entry.image->driver_id() == kSharedDriverImageId;
+        });
+  }));
+  EXPECT_TRUE(display_references_shared_image);
+
+  // Submit a config that does not use image 1, then release image 1 from the client.
+  SetLayerImage(display::LayerId(2), display::ImageId(2));
+  expect_submit_with_images(kOtherDriverImageId, kOtherDriverImageId);
+  CommitConfig(display::ConfigStamp(3));
+  driver_runtime_.PerformBlockingWork([&]() {
+    ASSERT_TRUE(coordinator_client_->ReleaseImage(display::ImageId(1).ToFidl()).ok());
+    ASSERT_TRUE(coordinator_client_->GetLatestCommittedConfigStamp().ok());
+  });
+  driver_runtime_.RunUntilIdle();
+
+  // The latched config still uses image 1. `Engine::ReleaseImage()` is one-way,
+  // so make a two-way engine call to ensure the mock would have received it.
+  expect_check_configuration();
+  ASSERT_EQ(CheckConfig(), display::ConfigCheckResult::kOk);
+
+  // Latching the config that does not use image 1 releases it.
+  libsync::Completion release_called;
+  mock_engine_.ExpectReleaseImage(
+      [&release_called](fuchsia_hardware_display_engine::wire::EngineReleaseImageRequest* request,
+                        fdf::Arena&) {
+        EXPECT_EQ(display::DriverImageId(request->image_id), kSharedDriverImageId);
+        release_called.Signal();
+      });
+  controller_->OnDisplayVsync(kDisplay1, zx::time_monotonic(300), submitted_stamp);
   driver_runtime_.RunUntilIdle();
   release_called.Wait();
 

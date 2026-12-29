@@ -40,6 +40,7 @@ use crate::bindings::settings::Settings;
 use crate::bindings::stats_sampler::{InterfaceStatusBufferedState, InterfaceStatusSampler};
 use crate::bindings::sync::CoreRwLock;
 use crate::bindings::util::{IntoFidl, NeedsDataNotifier, ScopeExt as _};
+use crate::bindings::waker::WakeLease;
 use crate::bindings::{
     BindingId, BindingsCtx, Ctx, DEFAULT_INTERFACE_METRIC, DeviceId, GlobalConfig, Netstack,
     devices, interfaces_admin, routes,
@@ -234,7 +235,8 @@ impl NetdeviceWorker {
                         }
                     };
                     let bindings_ctx = ctx.bindings_ctx();
-                    bindings_ctx.wake_groups.delegate_rx_lease(lease, bindings_ctx.clone());
+                    let lease = WakeLease::new(lease, bindings_ctx.clone());
+                    bindings_ctx.wake_groups.delegate_rx_lease(lease);
                 })
                 .collect::<()>();
             let _: fasync::JoinHandle<()> = fasync::Scope::current().spawn(fut);

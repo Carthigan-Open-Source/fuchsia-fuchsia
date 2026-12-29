@@ -100,7 +100,7 @@ class HostNameRequestor : public MdnsAgent {
     void EraseV6AddressesOlderThanOneSecond();
 
     // Returns the contained addresses as a vector.
-    std::vector<HostAddress> Addresses();
+    std::vector<HostAddress> Addresses() const;
 
    private:
     struct HostAddressHash {
@@ -120,6 +120,10 @@ class HostNameRequestor : public MdnsAgent {
         insert_times_by_address_;
   };
 
+  // Returns wire/local addresses merged with any local proxy addresses, preserving wire/local
+  // addresses first and capping appended proxy addresses at |MAX_ADDRESSES|.
+  std::vector<HostAddress> CombinedAddresses() const;
+
   // Sends an |AddressesChanged| notification to the subscribers and clear |addresses_dirty_| if
   // |addresses_dirty_| is set.
   void MaybeSendAddressesChanged();
@@ -132,6 +136,7 @@ class HostNameRequestor : public MdnsAgent {
   bool include_local_proxies_;
   DnsName local_host_full_name_;
   HostAddressSet addresses_;
+  HostAddressSet proxy_addresses_;
   bool addresses_dirty_ = false;
   std::unordered_set<Mdns::HostNameSubscriber*> subscribers_;
 

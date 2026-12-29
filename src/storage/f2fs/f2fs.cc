@@ -134,6 +134,21 @@ static zx_status_t CheckBlockSize(const Superblock& sb, uint64_t max_blk, uint64
     return ZX_ERR_INVALID_ARGS;
   }
 
+  const uint64_t total_sit_blocks = uint64_t{segment_count_sit} * blocks_per_seg;
+  const uint64_t nat_segs = segment_count_nat / 2;
+  const uint64_t nat_blocks = nat_segs * blocks_per_seg;
+  const uint64_t total_nat_blocks = uint64_t{segment_count_nat} * blocks_per_seg;
+
+  auto sit_end = safemath::CheckAdd<uint64_t>(sb.sit_blkaddr.get(), total_sit_blocks);
+  auto nat_end = safemath::CheckAdd<uint64_t>(sb.nat_blkaddr.get(), total_nat_blocks);
+  auto max_nid = safemath::CheckMul<uint64_t>(kNatEntryPerBlock, nat_blocks);
+  if (!sit_end.IsValid() || !nat_end.IsValid() || !max_nid.IsValid() ||
+      sb.nat_blkaddr.get() < sit_end.ValueOrDie() || nat_end.ValueOrDie() > sb.ssa_blkaddr.get() ||
+      max_nid.ValueOrDie() > std::numeric_limits<nid_t>::max() ||
+      max_nid.ValueOrDie() <= sb.root_ino.get() || max_nid.ValueOrDie() <= sb.node_ino.get() ||
+      max_nid.ValueOrDie() <= sb.meta_ino.get()) {
+    return ZX_ERR_INVALID_ARGS;
+  }
   return ZX_OK;
 }
 
@@ -592,7 +607,9 @@ zx::result<fbl::RefPtr<VnodeF2fs>> F2fs::CreateNewVnode(umode_t mode, std::optio
     vnode = fbl::MakeRefCounted<File>(this, *ino, mode, gid);
   }
 
-  vnode_cache_->Add(vnode.get());
+  if (zx_status_t status = vnode_cache_->Add(vnode.get()); status != ZX_OK) {
+    return zx::error(ZX_ERR_IO_DATA_INTEGRITY);
+  }
   vnode->SetDirty();
   return zx::ok(std::move(vnode));
 }

@@ -51,6 +51,9 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
   Defines `built_cc_shared_library_import()`, a macro that imports a
   Bazel-built `fx_cc_shared_library_only()` via `cc_import()` and augments its
   `CcInfo` and `DefaultInfo` providers using the underlying `fx_cc_library()`.
+* [`private/forwarding_headers.bzl`](./private/forwarding_headers.bzl): Defines
+  `forwarding_headers()`, which `fx_cc_library()` uses in coverage builds to
+  expose headers under `include_prefix` without hiding their checkout paths.
 * [`private/fx_cc_binary.bzl`](./private/fx_cc_binary.bzl): Defines
   `fx_cc_binary()`, Fuchsia's wrapper macro for `@rules_cc`'s `cc_binary()`
   (re-exported by [`fx_cc_binary.bzl`](./fx_cc_binary.bzl)).

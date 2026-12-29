@@ -22,12 +22,14 @@ namespace mdns {
 class InstanceResponder : public MdnsAgent {
  public:
   // Creates an |InstanceResponder|. The publisher is consulted to determine how queries are
-  // handled. If |host_name| is empty the local host name will be used. If |addresses| is empty,
-  // the local addresses will be used.
+  // handled. If |from_proxy| is true, |host_name| must be non-empty and |addresses| (which may be
+  // empty) are used instead of the local host's addresses. If |from_proxy| is false, |addresses|
+  // must be empty and the local host's addresses are used; if |host_name| is also empty, the local
+  // host name is used (otherwise |host_name| is used as an alternate local host name).
   InstanceResponder(MdnsAgent::Owner* owner, const DnsName& host_name,
-                    std::vector<inet::IpAddress> addresses, const DnsName& service_name,
-                    const DnsLabel& instance_name, Media media, IpVersions ip_versions,
-                    Mdns::Publisher* publisher);
+                    std::vector<inet::IpAddress> addresses, bool from_proxy,
+                    const DnsName& service_name, const DnsLabel& instance_name, Media media,
+                    IpVersions ip_versions, Mdns::Publisher* publisher);
 
   ~InstanceResponder() override;
 
@@ -37,7 +39,7 @@ class InstanceResponder : public MdnsAgent {
   const ServiceInstance* service_instance() const { return instance_ready_ ? &instance_ : nullptr; }
 
   // Indicates whether the instance is published by a local proxy (true) or the local host (false).
-  bool from_proxy() const { return !addresses_.empty(); }
+  bool from_proxy() const { return from_proxy_; }
 
   // MdnsAgent overrides.
   void Start(const DnsName& local_host_full_name) override;
@@ -117,6 +119,7 @@ class InstanceResponder : public MdnsAgent {
 
   DnsName host_full_name_;
   const std::vector<inet::IpAddress> addresses_;
+  const bool from_proxy_;
   Mdns::ServiceInstance instance_;
   inet::IpPort port_;
   bool instance_ready_ = false;

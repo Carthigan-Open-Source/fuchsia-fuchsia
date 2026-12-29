@@ -972,25 +972,6 @@ class WlanPolicy(Affordance, AsyncLazyReady):
         """
         assert self._client_controller is not None
 
-        try:
-            client = await self.get_status(
-                timeout=None if timeout is None else timeout.total_seconds()
-            )
-            if (
-                client.state
-                != f_wlan_policy.WlanClientState.CONNECTIONS_ENABLED
-            ):
-                _LOGGER.info(
-                    "Client connections are not enabled, so they will not be disabled."
-                )
-                return
-        except TimeoutError:
-            # This update should basically be immediate because we get a new client state listener
-            # channel, so this is unexpected
-            _LOGGER.warning(
-                "Unexpectedly timed out getting client state. Proceeding to stop client connections"
-            )
-
         _LOGGER.debug(
             "Calling fuchsia.wlan.policy/ClientController.StopClientConnections()"
         )

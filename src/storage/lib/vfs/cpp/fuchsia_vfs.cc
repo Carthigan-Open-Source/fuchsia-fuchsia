@@ -328,8 +328,11 @@ zx_status_t FuchsiaVfs::ServeDeprecated(const fbl::RefPtr<Vnode>& vnode, zx::cha
   zx_status_t status = ServeDeprecatedImpl(vnode, server_end, options);
   if (status != ZX_OK) {
     FS_PRETTY_TRACE_DEBUG("[FuchsiaVfs::Serve] Error: ", zx_status_get_string(status));
-    if (!(options.flags & fuchsia_io::OpenFlags::kNodeReference)) {
-      vnode->Close();  // Balance open count for non-node reference connections.
+    // Balance the open count taken before calling ServeDeprecated().
+    if (options.flags & fuchsia_io::OpenFlags::kNodeReference) {
+      vnode->CloseNodeReference();
+    } else {
+      vnode->Close();
     }
     // If |server_end| wasn't consumed, send an event if required and close it with an epitaph.
     if (server_end.is_valid()) {

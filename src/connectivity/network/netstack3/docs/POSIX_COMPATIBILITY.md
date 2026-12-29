@@ -179,6 +179,25 @@ delivery, or `IP_TRANSPARENT`). Otherwise, resolution continues to the next
 matching route in the table and then to subsequent policy routing rules and
 tables.
 
+### UDP GRO delivery to raw IP and packet sockets
+
+On Linux, UDP Generic Receive Offload (GRO) only runs when explicitly opted in
+via the `UDP_GRO` socket option or the `NETIF_F_GRO_UDP_FWD` /
+`NETIF_F_GRO_FRAGLIST` device features, all of which are disabled by default.
+When enabled, Linux delivers coalesced UDP packets unsplit to raw IP sockets
+(`SOCK_RAW`) and packet sockets (`AF_PACKET`).
+
+Netstack3 enables UDP GRO by default, coalescing incoming UDP datagrams at the
+device layer without per-socket opt-in. Leaving those packets coalesced would
+effectively change the default system behavior of raw IP and packet sockets by
+losing per-datagram boundaries for message-framed UDP traffic. Instead, when UDP
+GRO is enabled, Netstack3 re-segments received GRO-coalesced UDP packets via
+software GSO before delivering them to matching raw IP sockets
+([`fuchsia.posix.socket.raw`]) and packet sockets
+([`fuchsia.posix.socket.packet`]), falling back to delivering the coalesced
+packet unsplit if segmentation fails. Coalesced TCP GRO packets are still
+delivered unsplit.
+
 [Fuchsia RFC-0184]: /docs/contribute/governance/rfcs/0184_posix_compatibility_for_the_system_netstack.md
 [`fuchsia.posix.socket`]: /sdk/fidl/fuchsia.posix.socket/socket.fidl
 [`fuchsia.posix.socket.packet`]: /sdk/fidl/fuchsia.posix.socket.packet/socket.fidl

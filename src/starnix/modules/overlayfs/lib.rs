@@ -1398,7 +1398,12 @@ impl FsNodeOps for OverlayNodeOps {
         }
     }
 
-    fn forget(self: Box<Self>, _current_task: &CurrentTask, info: FsNodeInfo) -> Result<(), Errno> {
+    fn forget(
+        self: Box<Self>,
+        _current_task: &CurrentTask,
+        _fs: Option<&FileSystem>,
+        info: FsNodeInfo,
+    ) -> Result<(), Errno> {
         if !info.mode.is_dir() {
             self.node.stack.node_cache.remove(&self.node);
         }

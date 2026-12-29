@@ -208,7 +208,7 @@ pub enum OptionWatchStreamError {
 ///
 /// Awaits a probe of the watcher returning (indicating that it has been
 /// registered with the netstack) before returning the stream. If the probe
-/// fails with ClientChannelClosed, this is interpreted to mean the
+/// fails with `Epitaph::PeerClosed`, this is interpreted to mean the
 /// RouterAdvertisementOptionWatcherProvider protocol is not present. In that
 /// event, this returns None. Otherwise, any error encountered is
 /// yielded as Some(Err(...)).
@@ -225,16 +225,15 @@ pub async fn create_watcher_stream(
     if let Err(e) = provider.new_router_advertisement_option_watcher(server_end, &params) {
         return Some(Err(e));
     }
-    proxy
-        .probe()
-        .await
-        .map_err(|e| match e {
-            // Indicates that this protocol isn't present on the
-            // system, so the caller shouldn't use this protocol.
-            fidl::Error::ClientChannelClosed { .. } => return None,
-            err => return Some(err),
-        })
-        .ok()?;
+    match proxy.probe().await {
+        Ok(()) => (),
+        // Indicates that this protocol isn't present on the
+        // system, so the caller shouldn't use this protocol.
+        Err(fidl::Error::ClientChannelClosed { epitaph: fidl::Epitaph::PeerClosed, .. }) => {
+            return None;
+        }
+        Err(err) => return Some(Err(err)),
+    }
 
     Some(Ok(futures::stream::try_unfold(proxy, |proxy| async move {
         Ok(Some((proxy.watch_options().await?, proxy)))
@@ -377,5 +376,47 @@ mod test {
             body: OptionBody::new(vec![0u8; bytes.len()]).unwrap(),
         };
         assert_eq!(entry.try_parse_as_rdnss(), TryParseAsOptionResult::ParseErr(OptionParseErr));
+    }
+
+    #[test_case(None => None; "peer_closed")]
+    #[test_case(
+        Some(fidl::Status::NOT_FOUND) => Some(fidl::Status::NOT_FOUND);
+        "explicit_epitaph"
+    )]
+    fn create_watcher_stream_probe_epitaph(epitaph: Option<fidl::Status>) -> Option<fidl::Status> {
+        let mut exec = fuchsia_async::TestExecutor::new();
+        let (provider, mut stream) = fidl::endpoints::create_proxy_and_stream::<
+            fnet_ndp::RouterAdvertisementOptionWatcherProviderMarker,
+        >();
+        let server_fut = async move {
+            let fnet_ndp::RouterAdvertisementOptionWatcherProviderRequest::NewRouterAdvertisementOptionWatcher {
+                option_watcher,
+                params: _,
+                control_handle: _,
+            } = stream
+                .next()
+                .await
+                .expect("request")
+                .expect("stream read");
+            match epitaph {
+                None => drop(option_watcher),
+                Some(status) => {
+                    option_watcher.close_with_epitaph(status).expect("close with epitaph");
+                }
+            }
+        };
+        let client_fut = async move {
+            match create_watcher_stream(&provider, &Default::default()).await {
+                None => None,
+                Some(Err(fidl::Error::ClientChannelClosed {
+                    epitaph: fidl::Epitaph::Explicit(result),
+                    ..
+                })) => Some(result.expect_err("explicit error epitaph")),
+                Some(Err(err)) => panic!("unexpected error: {err:?}"),
+                Some(Ok(_)) => panic!("unexpectedly succeeded"),
+            }
+        };
+        let ((), result) = exec.run_singlethreaded(futures::future::join(server_fut, client_fut));
+        result
     }
 }

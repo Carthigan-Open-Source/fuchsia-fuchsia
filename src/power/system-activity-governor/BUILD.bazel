@@ -46,6 +46,20 @@ cml_shard(
     visibility = ["//examples/power/wake_lease/rust:__pkg__"],
 )
 
+# @bazel2gn:skip
+filegroup(
+    name = "no_suspender_for_test_sag_shard",
+    srcs = ["meta/no-suspender-for-test-sag.shard.cml"],
+    visibility = ["//src/power/bench/power_framework:__pkg__"],
+)
+
+# @bazel2gn:skip
+filegroup(
+    name = "no_suspending_token_for_test_sag_shard",
+    srcs = ["meta/no-suspending-token-for-test-sag.shard.cml"],
+    visibility = ["//src/power/bench/power_framework:__pkg__"],
+)
+
 _SAG_SOURCES = [
     "src/activity_governor_request_frontend.rs",
     "src/cpu_element_manager.rs",

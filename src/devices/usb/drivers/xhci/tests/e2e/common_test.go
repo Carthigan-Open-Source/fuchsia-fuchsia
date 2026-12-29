@@ -34,7 +34,7 @@ const (
 	vidPIDStorage = "46F4:0001"
 
 	lsusbHeader    = "ID    VID:PID   SPEED  MANUFACTURER PRODUCT"
-	busReadyMarker = "UsbHciSetBusInterface completed"
+	busReadyMarker = "xhci: SetInterface completed"
 
 	usbDiskSizeBytes = 10 * 1024 * 1024
 	pollTimeout      = 90 * time.Second

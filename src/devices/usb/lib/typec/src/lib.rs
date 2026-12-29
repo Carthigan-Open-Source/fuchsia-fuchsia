@@ -9,7 +9,7 @@
 //! | Configures | [`TypecConfig`]: timings, [`PortType`], feature flags |
 //! | Implements | [`PortController`]: port controller hardware operations (`&mut self`) |
 //! | Implements | [`Typec`]: partner callbacks (receiving [`AttachInfo`] on attach) |
-//! | Implements | [`IrqHandler`]: optional high-priority interrupt handler on [`PortHandle`]'s IRQ lane |
+//! | Implements | [`IrqHandler`]: optional IRQ and auxiliary timer handler on [`PortHandle`] |
 //! | Drives | [`TypecPort`]: single-owner `&mut self` engine, timers, and snapshots |
 //! | Spawns | [`PortHandle`] / [`spawn_port`] / [`PortActorSetup`]: optional single-task actor shell |
 //! | Reports | [`CcStatus`] and [`RoleControl`]: CC line state and presented terminations |

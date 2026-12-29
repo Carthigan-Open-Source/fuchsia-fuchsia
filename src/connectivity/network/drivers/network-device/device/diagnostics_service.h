@@ -18,10 +18,10 @@ class NetworkDeviceTest;
 }  // namespace network::testing
 
 namespace network {
-class DiagnosticsService : public fidl::WireServer<netdev::Diagnostics> {
+class DiagnosticsService {
  public:
   DiagnosticsService();
-  void LogDebugInfoToSyslog(LogDebugInfoToSyslogCompleter::Sync& completer) override;
+  ~DiagnosticsService();
 
   // Binds |server_end| to the diagnostics service.
   //
@@ -30,11 +30,22 @@ class DiagnosticsService : public fidl::WireServer<netdev::Diagnostics> {
 
  private:
   friend testing::NetworkDeviceTest;
-  async::Loop loop_;
-  std::atomic<bool> thread_started_ = false;
 
-  // Functions hooks for override in tests.
-  fit::function<void()> trigger_stack_trace_;
+  class Server final : public fidl::WireServer<netdev::Diagnostics> {
+   public:
+    explicit Server(fit::function<void()> trigger_stack_trace);
+    void LogDebugInfoToSyslog(LogDebugInfoToSyslogCompleter::Sync& completer) override;
+
+    // Function hook for override in tests.
+    fit::function<void()> trigger_stack_trace_;
+  };
+
+  std::atomic<bool> thread_started_ = false;
+  Server server_;
+
+  // Shut down in ~DiagnosticsService() and declared last so the diagnostics thread is joined and
+  // all FIDL bindings are torn down before |server_| begins destruction.
+  async::Loop loop_;
 };
 }  // namespace network
 

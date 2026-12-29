@@ -123,6 +123,11 @@ zx::result<fbl::RefPtr<fs::Vnode>> VnodeDir::Create(std::string_view name, fs::C
     return zx::error(status);
   }
 
+  // Match the fs::Vnode::Create() contract: newly created vnodes are returned already opened.
+  if (zx_status_t status = vn->Open(nullptr); status != ZX_OK) {
+    return zx::error(status);
+  }
+
   return zx::ok(std::move(vn));
 }
 

@@ -4,7 +4,10 @@
 
 #include "src/connectivity/network/mdns/service/agents/host_name_resolver.h"
 
+#include <fuchsia/net/mdns/cpp/fidl.h>
 #include <lib/zx/time.h>
+
+#include <algorithm>
 
 #include <gtest/gtest.h>
 
@@ -531,11 +534,147 @@ TEST_F(HostNameResolverTest, IgnoreWireLoopbackAddresses) {
       inet::IpAddress(192, 168, 1, 100), kInterfaceId, Media::kWireless, IpVersions::kV4);
   under_test.ReceiveResource(DnsResource(kHostFullName, inet::IpAddress::kV4Loopback),
                              MdnsResourceSection::kAnswer, sender_address);
+  under_test.ReceiveResource(DnsResource(kHostFullName, inet::IpAddress(127, 0, 0, 2)),
+                             MdnsResourceSection::kAnswer, sender_address);
   under_test.ReceiveResource(DnsResource(kHostFullName, inet::IpAddress::kV6Loopback),
                              MdnsResourceSection::kAnswer, sender_address);
   under_test.EndOfMessage();
 
   EXPECT_FALSE(callback_called);
+  ExpectNoOther();
+}
+
+// Tests that adding a local proxy host merges with, rather than clearing, wire-derived addresses.
+TEST_F(HostNameResolverTest, LocalProxyHostMergesWithWireAddresses) {
+  bool callback_called = false;
+  DnsName callback_host_name;
+  std::vector<HostAddress> callback_addresses;
+  HostNameResolver under_test(this, kHostName, Media::kBoth, IpVersions::kBoth, kExcludeLocal,
+                              kIncludeLocalProxies, timeout,
+                              [&callback_called, &callback_host_name, &callback_addresses](
+                                  const DnsName& host_name, std::vector<HostAddress> addresses) {
+                                callback_called = true;
+                                callback_host_name = host_name;
+                                callback_addresses = std::move(addresses);
+                              });
+  SetAgent(under_test);
+
+  under_test.Start(kLocalHostFullName);
+
+  auto message = ExpectOutboundMessage(ReplyAddress::Multicast(Media::kBoth, IpVersions::kBoth));
+  ExpectQuestion(message.get(), kHostFullName, DnsType::kA);
+  ExpectQuestion(message.get(), kHostFullName, DnsType::kAaaa);
+  ExpectNoOtherQuestionOrResource(message.get());
+  ExpectPostTaskForTime(timeout, timeout);
+  ExpectNoOther();
+
+  const inet::IpAddress kWireIp(192, 168, 1, 200);
+  const DnsResource wire_resource(kHostFullName, kWireIp);
+  ReplyAddress sender_address(
+      inet::SocketAddress(192, 168, 1, 200, inet::IpPort::From_uint16_t(5353)),
+      inet::IpAddress(192, 168, 1, 100), kInterfaceId, Media::kWireless, IpVersions::kV4);
+  under_test.ReceiveResource(wire_resource, MdnsResourceSection::kAnswer, sender_address);
+  EXPECT_FALSE(callback_called);
+
+  const HostAddress kProxyAddress(inet::IpAddress(0xfd00, 1), 0,
+                                  zx::sec(DnsResource::kShortTimeToLive));
+  under_test.OnAddProxyHost(kHostFullName, {kProxyAddress});
+
+  EXPECT_TRUE(callback_called);
+  EXPECT_EQ(kHostName, callback_host_name);
+  const std::vector<HostAddress> expected{
+      HostAddress(kWireIp, kInterfaceId, zx::sec(wire_resource.time_to_live_)),
+      kProxyAddress,
+  };
+  EXPECT_TRUE(VerifyAddresses(expected, callback_addresses));
+
+  ExpectPostTaskForTime(zx::sec(0), zx::sec(0));
+  ExpectNoOther();
+}
+
+// Tests that a local proxy host with no addresses does not terminate resolution before a wire
+// response arrives.
+TEST_F(HostNameResolverTest, LocalProxyHostEmptyDoesNotShortCircuit) {
+  bool callback_called = false;
+  std::vector<HostAddress> callback_addresses;
+  HostNameResolver under_test(this, kHostName, Media::kBoth, IpVersions::kBoth, kExcludeLocal,
+                              kIncludeLocalProxies, timeout,
+                              [&callback_called, &callback_addresses](
+                                  const DnsName& host_name, std::vector<HostAddress> addresses) {
+                                callback_called = true;
+                                callback_addresses = std::move(addresses);
+                              });
+  SetAgent(under_test);
+
+  under_test.Start(kLocalHostFullName);
+
+  auto message = ExpectOutboundMessage(ReplyAddress::Multicast(Media::kBoth, IpVersions::kBoth));
+  ExpectQuestion(message.get(), kHostFullName, DnsType::kA);
+  ExpectQuestion(message.get(), kHostFullName, DnsType::kAaaa);
+  ExpectNoOtherQuestionOrResource(message.get());
+  ExpectPostTaskForTime(timeout, timeout);
+  ExpectNoOther();
+
+  under_test.OnAddProxyHost(kHostFullName, {});
+  EXPECT_FALSE(callback_called);
+  ExpectNoOther();
+
+  ReplyAddress sender_address(
+      inet::SocketAddress(192, 168, 1, 200, inet::IpPort::From_uint16_t(5353)),
+      inet::IpAddress(192, 168, 1, 100), kInterfaceId, Media::kWireless, IpVersions::kV4);
+  under_test.ReceiveResource(DnsResource(kHostFullName, kAddresses[0]),
+                             MdnsResourceSection::kAnswer, sender_address);
+  under_test.EndOfMessage();
+
+  EXPECT_TRUE(callback_called);
+  EXPECT_TRUE(VerifyAddresses(std::vector<inet::IpAddress>{kAddresses[0]}, callback_addresses));
+  ExpectPostTaskForTime(zx::sec(0), zx::sec(0));
+  ExpectNoOther();
+}
+
+// Tests that merging proxy addresses preserves wire-derived addresses and does not exceed
+// |MAX_ADDRESSES|.
+TEST_F(HostNameResolverTest, LocalProxyHostMergeCapsAtMaxAddresses) {
+  bool callback_called = false;
+  std::vector<HostAddress> callback_addresses;
+  HostNameResolver under_test(this, kHostName, Media::kBoth, IpVersions::kBoth, kExcludeLocal,
+                              kIncludeLocalProxies, timeout,
+                              [&callback_called, &callback_addresses](
+                                  const DnsName& host_name, std::vector<HostAddress> addresses) {
+                                callback_called = true;
+                                callback_addresses = std::move(addresses);
+                              });
+  SetAgent(under_test);
+
+  under_test.Start(kLocalHostFullName);
+
+  auto message = ExpectOutboundMessage(ReplyAddress::Multicast(Media::kBoth, IpVersions::kBoth));
+  ExpectQuestion(message.get(), kHostFullName, DnsType::kA);
+  ExpectQuestion(message.get(), kHostFullName, DnsType::kAaaa);
+  ExpectNoOtherQuestionOrResource(message.get());
+  ExpectPostTaskForTime(timeout, timeout);
+  ExpectNoOther();
+
+  const inet::IpAddress kWireIp(192, 168, 1, 200);
+  const DnsResource wire_resource(kHostFullName, kWireIp);
+  const HostAddress expected_wire(kWireIp, kInterfaceId, zx::sec(wire_resource.time_to_live_));
+  ReplyAddress sender_address(
+      inet::SocketAddress(192, 168, 1, 200, inet::IpPort::From_uint16_t(5353)),
+      inet::IpAddress(192, 168, 1, 100), kInterfaceId, Media::kWireless, IpVersions::kV4);
+  under_test.ReceiveResource(wire_resource, MdnsResourceSection::kAnswer, sender_address);
+
+  std::vector<HostAddress> proxy_addresses;
+  proxy_addresses.reserve(fuchsia::net::mdns::MAX_ADDRESSES);
+  for (uint16_t i = 0; i < fuchsia::net::mdns::MAX_ADDRESSES; ++i) {
+    proxy_addresses.emplace_back(inet::IpAddress(0xfd00, static_cast<uint16_t>(i + 1)), 0,
+                                 zx::sec(DnsResource::kShortTimeToLive));
+  }
+  under_test.OnAddProxyHost(kHostFullName, proxy_addresses);
+
+  EXPECT_TRUE(callback_called);
+  EXPECT_EQ(fuchsia::net::mdns::MAX_ADDRESSES, callback_addresses.size());
+  EXPECT_NE(std::ranges::find(callback_addresses, expected_wire), callback_addresses.end());
+  ExpectPostTaskForTime(zx::sec(0), zx::sec(0));
   ExpectNoOther();
 }
 

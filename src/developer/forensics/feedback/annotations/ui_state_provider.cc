@@ -5,7 +5,6 @@
 #include "src/developer/forensics/feedback/annotations/ui_state_provider.h"
 
 #include <lib/async/cpp/task.h>
-#include <lib/fit/function.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/time.h>
 
@@ -41,7 +40,8 @@ UIStateProvider::UIStateProvider(async_dispatcher_t* dispatcher,
     : dispatcher_(dispatcher),
       services_(std::move(services)),
       clock_(std::move(clock)),
-      backoff_(std::move(backoff)) {
+      backoff_(std::move(backoff)),
+      state_(Error::kMissingValue) {
   StartListening();
 }
 
@@ -102,12 +102,7 @@ void UIStateProvider::OnDisconnect(const zx_status_t status,
   const internal::DisconnectResponse disconnect =
       internal::DisconnectResponse::BuildFrom(status, interface_name);
 
-  current_state_ = ErrorOrString(disconnect.error);
-  last_transition_time_ = disconnect.error;
-
-  if (on_update_) {
-    on_update_({{kSystemUserActivityCurrentStateKey, *current_state_}});
-  }
+  state_ = disconnect.error;
 
   if (!disconnect.should_reconnect) {
     reconnect_task_.Cancel();
@@ -138,43 +133,36 @@ std::set<std::string> UIStateProvider::GetKeys() const {
 void UIStateProvider::OnStateChanged(OnStateChangedRequest& request,
                                      OnStateChangedCompleter::Sync& completer) {
   backoff_->Reset();
-  current_state_ = ErrorOrString(GetUIStateString(request.state()));
-  last_transition_time_ = zx::time_monotonic(request.transition_time());
+  state_ = ActivityState{
+      .state = GetUIStateString(request.state()),
+      .transition_time = zx::time_monotonic(request.transition_time()),
+  };
   completer.Reply();
-
-  if (on_update_) {
-    on_update_({{kSystemUserActivityCurrentStateKey, *current_state_}});
-  }
 }
 
 Annotations UIStateProvider::Get() {
-  if (std::holds_alternative<std::monostate>(last_transition_time_)) {
-    return {};
-  }
-  if (std::holds_alternative<Error>(last_transition_time_)) {
-    return {{kSystemUserActivityCurrentDurationKey,
-             ErrorOrString(std::get<Error>(last_transition_time_))}};
+  if (std::holds_alternative<Error>(state_)) {
+    const Error error = std::get<Error>(state_);
+    return {
+        {kSystemUserActivityCurrentStateKey, ErrorOrString(error)},
+        {kSystemUserActivityCurrentDurationKey, ErrorOrString(error)},
+    };
   }
 
-  const auto& time = std::get<zx::time_monotonic>(last_transition_time_);
+  const ActivityState& activity = std::get<ActivityState>(state_);
   const std::optional<std::string> formatted_duration =
-      FormatDuration(clock_->MonotonicNow() - time);
+      FormatDuration(clock_->MonotonicNow() - activity.transition_time);
 
-  // FormatDuration returns std::nullopt if duration was negative- if so, send Error::kBadValue as
-  // annotation value
+  // FormatDuration returns std::nullopt if duration was negative; send Error::kBadValue as
+  // annotation value.
   const ErrorOrString duration = formatted_duration.has_value()
                                      ? ErrorOrString(formatted_duration.value())
                                      : ErrorOrString(Error::kBadValue);
 
-  return {{kSystemUserActivityCurrentDurationKey, duration}};
-}
-
-void UIStateProvider::GetOnUpdate(::fit::function<void(Annotations)> callback) {
-  on_update_ = std::move(callback);
-
-  if (current_state_.has_value()) {
-    on_update_({{kSystemUserActivityCurrentStateKey, *current_state_}});
-  }
+  return {
+      {kSystemUserActivityCurrentStateKey, ErrorOrString(activity.state)},
+      {kSystemUserActivityCurrentDurationKey, duration},
+  };
 }
 
 }  // namespace forensics::feedback

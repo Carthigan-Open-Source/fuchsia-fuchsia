@@ -399,7 +399,7 @@ class VnodeF2fs : public fs::PagedVnode,
 
   block_t GetBlockAddrOnDataSegment(LockedPage& page);
 
-  zx_status_t CloseNode() override __TA_EXCLUDES(f2fs::GetGlobalLock(), mutex_);
+  zx_status_t OnZeroOpenCount() override __TA_EXCLUDES(f2fs::GetGlobalLock(), mutex_);
   void RecycleNode() override;
   VmoManager& vmo_manager() const { return *vmo_manager_; }
   void ReportPagerError(const uint32_t op, const uint64_t offset, const uint64_t length,

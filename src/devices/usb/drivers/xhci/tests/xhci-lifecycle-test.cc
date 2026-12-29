@@ -7,7 +7,6 @@
 #include <fidl/fuchsia.hardware.usb.phy/cpp/fidl.h>
 #include <fidl/fuchsia.power.system/cpp/fidl.h>
 #include <fidl/fuchsia.power.system/cpp/test_base.h>
-#include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <lib/async/cpp/task.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
@@ -784,6 +783,28 @@ TEST(XhciLifecycleTest, StartFailsWithoutPdevOrPciDoesNotStartDdkInteractionDisp
   EXPECT_FALSE(alive_token->load(std::memory_order_acquire));
 }
 
+void RegisterBusInterface(
+    fdf_testing::ForegroundDriverTest<XhciLifecycleConfig>& driver_test,
+    fidl::ServerEnd<fuchsia_hardware_usb_hci::UsbHciInterface>* out_server_end) {
+  zx::result hci_client_end =
+      driver_test.Connect<fuchsia_hardware_usb_hci::UsbHciService::Device>();
+  ASSERT_OK(hci_client_end);
+
+  auto [client_end, server_end] =
+      fidl::Endpoints<fuchsia_hardware_usb_hci::UsbHciInterface>::Create();
+
+  // Call SetInterface from a background dispatcher so ForegroundDriverTest pumps
+  // xhci's default dispatcher to service the request and signal bringup_.
+  ASSERT_OK(driver_test.RunOnBackgroundDispatcherSync(
+      [hci_client_end = std::move(*hci_client_end), client_end = std::move(client_end)]() mutable {
+        fidl::SyncClient<fuchsia_hardware_usb_hci::UsbHci> hci_client(std::move(hci_client_end));
+        auto res = hci_client->SetInterface({std::move(client_end)});
+        ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+      }));
+
+  *out_server_end = std::move(server_end);
+}
+
 void SetupAddressedStateWithActiveEndpoint(UsbXhci* driver, fbl::RefPtr<DeviceState>* out_state) {
   // Synchronize past Ring0Bringup()'s initial root-port scan on interrupter 0
   // so HandlePortStatusChangeEvent(1) cannot race with synthetic slot 1 setup.
@@ -815,8 +836,6 @@ void SetupAddressedStateWithActiveEndpoint(UsbXhci* driver, fbl::RefPtr<DeviceSt
 }
 
 TEST(XhciLifecycleTest, DeviceStateWithActiveRingsOutlivingUsbXhciDetachesEventRingSafely) {
-  usb_bus_interface_protocol_ops_t bus_ops{};
-  usb_bus_interface_protocol_t bus_intf{.ops = &bus_ops, .ctx = nullptr};
   fbl::RefPtr<DeviceState> external_state;
   std::shared_ptr<const std::atomic<bool>> alive_token;
   {
@@ -830,12 +849,12 @@ TEST(XhciLifecycleTest, DeviceStateWithActiveRingsOutlivingUsbXhciDetachesEventR
     ASSERT_TRUE(alive_token);
     EXPECT_TRUE(alive_token->load(std::memory_order_acquire));
 
-    auto clear_bus = fit::defer([driver] { driver->UsbHciSetBusInterface(nullptr); });
-    driver->UsbHciSetBusInterface(&bus_intf);
+    fidl::ServerEnd<fuchsia_hardware_usb_hci::UsbHciInterface> bus_server_end;
+    ASSERT_NO_FATAL_FAILURE(RegisterBusInterface(driver_test, &bus_server_end));
 
     ASSERT_NO_FATAL_FAILURE(SetupAddressedStateWithActiveEndpoint(driver, &external_state));
 
-    clear_bus.call();
+    bus_server_end.reset();
     stop_driver.cancel();
     ASSERT_OK(driver_test.StopDriver());
     {
@@ -855,8 +874,6 @@ TEST(XhciLifecycleTest, DeviceStateWithActiveRingsOutlivingUsbXhciDetachesEventR
 }
 
 TEST(XhciLifecycleTest, DeviceStateDestructionWhileUsbXhciAliveRemovesEventRingPressure) {
-  usb_bus_interface_protocol_ops_t bus_ops{};
-  usb_bus_interface_protocol_t bus_intf{.ops = &bus_ops, .ctx = nullptr};
   // Declare state before driver_test so an early ASSERT_* tears down UsbXhci
   // first and ~DeviceState() does not issue a blocking DisableSlotCommand().
   fbl::RefPtr<DeviceState> state;
@@ -866,8 +883,8 @@ TEST(XhciLifecycleTest, DeviceStateDestructionWhileUsbXhciAliveRemovesEventRingP
   auto stop_driver = fit::defer([&driver_test] { (void)driver_test.StopDriver(); });
 
   UsbXhci* driver = driver_test.driver();
-  auto clear_bus = fit::defer([driver] { driver->UsbHciSetBusInterface(nullptr); });
-  driver->UsbHciSetBusInterface(&bus_intf);
+  fidl::ServerEnd<fuchsia_hardware_usb_hci::UsbHciInterface> bus_server_end;
+  ASSERT_NO_FATAL_FAILURE(RegisterBusInterface(driver_test, &bus_server_end));
 
   ASSERT_NO_FATAL_FAILURE(SetupAddressedStateWithActiveEndpoint(driver, &state));
   const size_t pressure_before_reset = driver->interrupter(0).ring().GetPressure();
@@ -877,7 +894,7 @@ TEST(XhciLifecycleTest, DeviceStateDestructionWhileUsbXhciAliveRemovesEventRingP
   // Destroying DeviceState while alive_token_ is still true must keep
   // TransferRing::ring_ attached so DeinitIfActive() calls RemovePressure()
   // once for EP0 and once for the active non-EP0 ring.
-  clear_bus.call();
+  bus_server_end.reset();
   stop_driver.cancel();
   ASSERT_OK(driver_test.StopDriver());
   ASSERT_TRUE(driver->alive_token()->load(std::memory_order_acquire));

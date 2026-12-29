@@ -17,11 +17,11 @@ use readers::{Reader, ReaderError, ReaderExt};
 
 pub mod format;
 pub mod mapper;
-use erofs_zmap::ResolvedExtentKind;
 pub use erofs_zmap::{
     COMPACT_ENTRY_LOBITS, CompactEntry, CompactPack, CompactPackEntry, CompactPackLayout,
     ErofsZmapSpec, LClusterEntry, LClusterHead, LClusterType, ResolveError, ZmapError, ZmapLayout,
 };
+use erofs_zmap::{CompressedWindowHeader, RawWindowExtent, ResolvedExtentKind};
 pub use mapper::VolumeMapper;
 
 bitflags! {
@@ -115,7 +115,7 @@ pub enum ParsingError {
     #[error("Integer overflow during calculation")]
     Overflow,
     #[error("Decompression failed: {}", _0)]
-    DecompressionFailed(#[from] lz4::Error),
+    DecompressionFailed(String),
     #[error("Zmap error: {}", _0)]
     Zmap(#[source] ZmapError),
     #[error("Missing shared xattr area but inode has shared xattrs")]
@@ -723,26 +723,6 @@ impl std::ops::Deref for Node {
     }
 }
 
-/// The representation of an extent's backing content.
-#[derive(Debug, Clone, Copy)]
-enum ExtentKind {
-    /// Sparse extents are regions of zeros without physical backing.
-    Sparse,
-    /// Plain extents are uncompressed data stored at a fixed on-disk offset.
-    Plain { byte_offset: u64 },
-    /// Compressed extents are compressed data that require decompression to read.
-    Compressed { block_addr: u32 },
-}
-
-/// A compression extent is a logical, unaligned region of a file that maps to a single physical
-/// cluster.
-#[derive(Debug, Clone, Copy)]
-struct CompressionExtent {
-    logical_start: u64,
-    logical_len: u32,
-    kind: ExtentKind,
-}
-
 /// The filesystem implementation for an EROFS image.
 pub struct ErofsFilesystem {
     reader: Arc<dyn Reader>,
@@ -962,94 +942,98 @@ impl ErofsFilesystem {
         Ok(spec.read_lcluster_entry(ZmapReaderAdapter(self.reader.as_ref()), cluster_index)?)
     }
 
-    /// Maps a logical offset in a compressed file to the logical compression extent that contains
-    /// it. This extent contains the metadata for this section of compressed data, and how to
-    /// decompress it.
-    fn get_extent_at(
-        &self,
-        node: &NodeInner,
-        logical_offset: u64,
-    ) -> Result<CompressionExtent, ErofsError> {
-        let block_size = self.block_size();
-        let spec = node.zmap_spec(
-            0,
-            block_size,
-            self.feature_incompat.contains(FeatureIncompat::ZERO_PADDING),
-        )?;
-        let resolved =
-            spec.extent_at(ZmapReaderAdapter(self.reader.as_ref()), logical_offset, u64::MAX)?;
-        let kind = match resolved.kind {
-            ResolvedExtentKind::Sparse => ExtentKind::Sparse,
-            ResolvedExtentKind::Plain { parent_offset } => {
-                ExtentKind::Plain { byte_offset: parent_offset }
-            }
-            ResolvedExtentKind::CompressedLz4 { parent_offset, .. } => {
-                ExtentKind::Compressed { block_addr: (parent_offset / block_size) as u32 }
-            }
-        };
-        Ok(CompressionExtent {
-            logical_start: resolved.logical_start,
-            logical_len: resolved.logical_len,
-            kind,
-        })
-    }
-
     /// Reads a range of bytes from a compressed file node, decompressing as needed. This method is
     /// intended to be called by read_node_range. Use that for general reading to handle all
     /// possible data layouts.
     fn read_compressed_range(
         &self,
         node: &NodeInner,
-        mut offset: u64,
-        mut buf: &mut [u8],
+        offset: u64,
+        buf: &mut [u8],
     ) -> Result<usize, ErofsError> {
+        // Bound each resolve/decompress chunk so reads with >65,535 extents never hit the `u16`
+        // wire header extent count limit and peak temporary buffering stays bounded.
+        const MAX_COMPRESSED_READ_CHUNK_BYTES: usize = 1024 * 1024;
+
         // This value is checked and tweaked as needed by read_node_range.
         let read_len = buf.len();
-        let block_size = self.block_size();
+        if read_len == 0 {
+            return Ok(0);
+        }
+        let zero_padding = self.feature_incompat.contains(FeatureIncompat::ZERO_PADDING);
+        let spec = node.zmap_spec(0, self.block_size(), zero_padding)?;
 
-        while !buf.is_empty() {
-            let extent = self.get_extent_at(node, offset)?;
-            let offset_in_cluster = (offset - extent.logical_start) as usize;
-            let available = extent.logical_len as usize - offset_in_cluster;
-            let copy_len = std::cmp::min(buf.len(), available);
-            let (head, tail) = buf.split_at_mut(copy_len);
+        let mut runs_bytes = Vec::new();
+        let mut wire_extents = Vec::new();
+        let mut scratch = Vec::new();
+        let mut bytes_written = 0usize;
 
-            match &extent.kind {
-                ExtentKind::Sparse => {
-                    head.fill(0);
-                }
-                ExtentKind::Plain { byte_offset: disk_offset } => {
-                    self.reader.read(*disk_offset + offset_in_cluster as u64, head)?;
-                }
-                ExtentKind::Compressed { block_addr } => {
-                    let mut compressed_buf = vec![0u8; block_size as usize];
-                    self.reader.read(*block_addr as u64 * block_size, &mut compressed_buf)?;
-                    let margin = if self.feature_incompat.contains(FeatureIncompat::ZERO_PADDING) {
-                        compressed_buf.iter().position(|&b| b != 0).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let compressed_data = &compressed_buf[margin..];
+        while bytes_written < read_len {
+            let chunk_len =
+                std::cmp::min(read_len - bytes_written, MAX_COMPRESSED_READ_CHUNK_BYTES);
+            let chunk_start =
+                offset.checked_add(bytes_written as u64).ok_or(ParsingError::Overflow)?;
+            let chunk_end =
+                chunk_start.checked_add(chunk_len as u64).ok_or(ParsingError::Overflow)?;
+            let resolved = spec.resolve_window(
+                ZmapReaderAdapter(self.reader.as_ref()),
+                chunk_start..chunk_end,
+                u64::MAX,
+            )?;
+            if resolved.is_empty() {
+                break;
+            }
 
-                    if offset_in_cluster == 0 && copy_len == extent.logical_len as usize {
-                        lz4::decompress_into(compressed_data, head)
-                            .map_err(|e| ParsingError::DecompressionFailed(e))?;
-                    } else {
-                        let mut decompressed_buf = vec![0u8; extent.logical_len as usize];
-                        lz4::decompress_into(compressed_data, &mut decompressed_buf)
-                            .map_err(|e| ParsingError::DecompressionFailed(e))?;
-                        head.copy_from_slice(
-                            &decompressed_buf[offset_in_cluster..offset_in_cluster + copy_len],
-                        );
+            runs_bytes.clear();
+            wire_extents.clear();
+            for ext in &resolved {
+                match ext.kind {
+                    ResolvedExtentKind::Sparse => {
+                        wire_extents.push(RawWindowExtent::sparse(ext.logical_len));
+                    }
+                    ResolvedExtentKind::Plain { parent_offset } => {
+                        let data_offset =
+                            u32::try_from(runs_bytes.len()).map_err(|_| ParsingError::Overflow)?;
+                        let start = runs_bytes.len();
+                        runs_bytes.resize(start + ext.logical_len as usize, 0);
+                        self.reader.read(parent_offset, &mut runs_bytes[start..])?;
+                        wire_extents.push(RawWindowExtent::plain(ext.logical_len, data_offset));
+                    }
+                    ResolvedExtentKind::CompressedLz4 { parent_offset, stored_len } => {
+                        let data_offset =
+                            u32::try_from(runs_bytes.len()).map_err(|_| ParsingError::Overflow)?;
+                        let start = runs_bytes.len();
+                        runs_bytes.resize(start + stored_len as usize, 0);
+                        self.reader.read(parent_offset, &mut runs_bytes[start..])?;
+                        wire_extents.push(RawWindowExtent::compressed_lz4(
+                            ext.logical_len,
+                            data_offset,
+                            stored_len,
+                        ));
                     }
                 }
             }
 
-            buf = tail;
-            offset += copy_len as u64;
+            let header = CompressedWindowHeader::new(
+                1,
+                u16::try_from(wire_extents.len()).map_err(|_| ParsingError::Overflow)?,
+                zero_padding,
+                resolved[0].logical_start,
+            );
+            erofs_zmap::decompress_window(
+                &header,
+                &wire_extents,
+                &runs_bytes,
+                chunk_start..chunk_end,
+                node.size,
+                &mut buf[bytes_written..bytes_written + chunk_len],
+                &mut scratch,
+            )
+            .map_err(ParsingError::from)?;
+            bytes_written += chunk_len;
         }
 
-        Ok(read_len)
+        Ok(bytes_written)
     }
 
     /// Returns an iterator over the entries in a directory. Entries are yielded in
@@ -1516,7 +1500,7 @@ impl erofs_zmap::ZmapReader for ZmapReaderAdapter<'_> {
 impl From<ZmapError> for ParsingError {
     fn from(err: ZmapError) -> Self {
         match err {
-            ZmapError::InvalidLClusterType(t) => Self::InvalidLClusterType(t),
+            ZmapError::InvalidLClusterType(v) => Self::InvalidLClusterType(v),
             ZmapError::ExpectedHeadLCluster(lcn) => Self::ExpectedHeadLCluster(lcn),
             ZmapError::LClusterOutOfBounds { cluster_index, total_lclusters } => {
                 Self::LClusterOutOfBounds { cluster_index, total_lclusters }
@@ -1532,6 +1516,7 @@ impl From<ZmapError> for ParsingError {
                 Self::InvalidClusterOffset { offset, cluster_start }
             }
             ZmapError::Overflow => Self::Overflow,
+            ZmapError::DecompressionFailed(e) => Self::DecompressionFailed(e.to_string()),
             other => Self::Zmap(other),
         }
     }
@@ -1863,46 +1848,47 @@ mod tests {
     #[test]
     fn test_synthetic_sparse_extents() {
         let (fs, file_node) = create_synthetic_sparse_filesystem();
+        let spec = file_node
+            .0
+            .zmap_spec(
+                0,
+                fs.block_size(),
+                fs.feature_incompat.contains(FeatureIncompat::ZERO_PADDING),
+            )
+            .unwrap();
+        let extent_at = |offset| {
+            spec.extent_at(ZmapReaderAdapter(fs.reader.as_ref()), offset, u64::MAX).unwrap()
+        };
 
         // Cluster 0: Block extent (0..4096)
-        let extent0 = fs.get_extent_at(&file_node.0, 0).unwrap();
+        let extent0 = extent_at(0);
         assert_eq!(extent0.logical_start, 0);
         assert_eq!(extent0.logical_len, 4096);
-        match extent0.kind {
-            ExtentKind::Plain { byte_offset: disk_offset } => {
-                assert_eq!(disk_offset, 4 * 4096);
-            }
-            other => panic!("expected Plain extent at 0, got {:?}", other),
-        }
+        assert_eq!(extent0.kind, ResolvedExtentKind::Plain { parent_offset: 4 * 4096 });
 
         // Cluster 1: Sparse extent (4096..8192)
-        let extent1 = fs.get_extent_at(&file_node.0, 4096).unwrap();
+        let extent1 = extent_at(4096);
         assert_eq!(extent1.logical_start, 4096);
         assert_eq!(extent1.logical_len, 4096);
-        assert!(matches!(extent1.kind, ExtentKind::Sparse));
+        assert_eq!(extent1.kind, ResolvedExtentKind::Sparse);
 
         // Inside Cluster 1: Sparse extent at offset 5000
-        let extent_mid = fs.get_extent_at(&file_node.0, 5000).unwrap();
+        let extent_mid = extent_at(5000);
         assert_eq!(extent_mid.logical_start, 4096);
         assert_eq!(extent_mid.logical_len, 4096);
-        assert!(matches!(extent_mid.kind, ExtentKind::Sparse));
+        assert_eq!(extent_mid.kind, ResolvedExtentKind::Sparse);
 
         // Cluster 2: Sparse extent (8192..12288)
-        let extent2 = fs.get_extent_at(&file_node.0, 8192).unwrap();
+        let extent2 = extent_at(8192);
         assert_eq!(extent2.logical_start, 8192);
         assert_eq!(extent2.logical_len, 4096);
-        assert!(matches!(extent2.kind, ExtentKind::Sparse));
+        assert_eq!(extent2.kind, ResolvedExtentKind::Sparse);
 
         // Cluster 3: Block extent (12288..16384)
-        let extent3 = fs.get_extent_at(&file_node.0, 12288).unwrap();
+        let extent3 = extent_at(12288);
         assert_eq!(extent3.logical_start, 12288);
         assert_eq!(extent3.logical_len, 4096);
-        match extent3.kind {
-            ExtentKind::Plain { byte_offset: disk_offset } => {
-                assert_eq!(disk_offset, 5 * 4096);
-            }
-            other => panic!("expected Plain extent at 12288, got {:?}", other),
-        }
+        assert_eq!(extent3.kind, ResolvedExtentKind::Plain { parent_offset: 5 * 4096 });
     }
 
     #[test]
@@ -1944,6 +1930,305 @@ mod tests {
         assert_eq!(&multi_sparse_buf[..96], &[0xAA; 96]); // 4000..4096
         assert_eq!(&multi_sparse_buf[96..8288], &[0x00; 8192]); // 4096..12288
         assert_eq!(&multi_sparse_buf[8288..9000], &[0xBB; 712]); // 12288..13000
+
+        // 6. Empty buffer read at offset 0 enters `read_compressed_range` and returns Ok(0).
+        assert_eq!(fs.read_file_range(&file_node, 0, &mut []).unwrap(), 0);
+    }
+
+    /// Encodes a valid raw LZ4 block that decompresses to `len` bytes (`len >= 28`):
+    /// `out[i] = pat[i % 8]` for `0 <= i < len - 5`, followed by `tail[0..5]`.
+    fn encode_synthetic_lz4_block(pat: [u8; 8], tail: [u8; 5], len: usize) -> (Vec<u8>, Vec<u8>) {
+        assert!(len >= 28);
+        let match_len = len - 8 - 5;
+        let match_extra = match_len - 4;
+        assert!(match_extra >= 15);
+        let mut compressed = Vec::new();
+        // Token: 8 literals, 15+ match length.
+        compressed.push((8u8 << 4) | 15u8);
+        compressed.extend_from_slice(&pat);
+        // Match offset = 8 bytes back.
+        compressed.extend_from_slice(&8u16.to_le_bytes());
+        let mut rem = match_extra - 15;
+        while rem >= 255 {
+            compressed.push(255);
+            rem -= 255;
+        }
+        compressed.push(rem as u8);
+        // Final sequence: 5 trailing literals, no match.
+        compressed.push(5u8 << 4);
+        compressed.extend_from_slice(&tail);
+
+        let mut expected = Vec::with_capacity(len);
+        for i in 0..(len - 5) {
+            expected.push(pat[i % 8]);
+        }
+        expected.extend_from_slice(&tail);
+        (compressed, expected)
+    }
+
+    fn build_synthetic_compressed_image(
+        num_blocks: usize,
+        file_size: u32,
+        feature_incompat: FeatureIncompat,
+    ) -> Vec<u8> {
+        let block_size = 4096usize;
+        let mut image = vec![0u8; num_blocks * block_size];
+
+        let sb = format::SuperBlock {
+            magic: LEU32::new(format::EROFS_MAGIC),
+            checksum: LEU32::new(0),
+            feature_compat: LEU32::new(0),
+            block_size_bits: 12,
+            sb_ext_slots: 0,
+            root_nid: LEU16::new(0),
+            inode_count: LEU64::new(2),
+            epoch: LEU64::new(0),
+            fixed_nsec: LEU32::new(0),
+            blocks: LEU32::new(num_blocks as u32),
+            meta_block_addr: LEU32::new(1),
+            xattr_block_addr: LEU32::new(0),
+            uuid: [0; 16],
+            volume_name: [0; 16],
+            feature_incompat: LEU32::new(feature_incompat.bits()),
+            available_compr_algs: LEU16::new(0),
+            extra_devices: LEU32::new(0),
+            dirblkbits: 0,
+            reserved: [0; 37],
+        };
+        image[format::SUPERBLOCK_OFFSET as usize
+            ..format::SUPERBLOCK_OFFSET as usize + std::mem::size_of::<format::SuperBlock>()]
+            .copy_from_slice(sb.as_bytes());
+
+        let root_inode = format::InodeCompact {
+            format: LEU16::new(0),
+            xattr_icount: LEU16::new(0),
+            mode: LEU16::new(0o040755),
+            link_count: LEU16::new(2),
+            size: LEU32::new(0),
+            reserved_1: [0; 4],
+            i_u: [0; 4],
+            ino: LEU32::new(1),
+            uid: LEU16::new(0),
+            gid: LEU16::new(0),
+            reserved_2: [0; 4],
+        };
+        image[4096..4096 + 32].copy_from_slice(root_inode.as_bytes());
+
+        let file_inode = format::InodeCompact {
+            format: LEU16::new((InodeDataLayout::CompressedFull as u16) << 1),
+            xattr_icount: LEU16::new(0),
+            mode: LEU16::new(0o100644),
+            link_count: LEU16::new(1),
+            size: LEU32::new(file_size),
+            reserved_1: [0; 4],
+            i_u: [0; 4],
+            ino: LEU32::new(2),
+            uid: LEU16::new(0),
+            gid: LEU16::new(0),
+            reserved_2: [0; 4],
+        };
+        image[4128..4128 + 32].copy_from_slice(file_inode.as_bytes());
+
+        let map_header = format::CompressionMapHeader {
+            reserved_1: [0; 2],
+            inline_data_size: LEU16::new(0),
+            advisory_flags: LEU16::new(0),
+            algorithm_type: 0,
+            lcluster_bits: 0,
+        };
+        image[4160..4160 + 8].copy_from_slice(map_header.as_bytes());
+        image
+    }
+
+    #[test]
+    fn test_read_compressed_range_multi_chunk_straddling_1mib() {
+        // Build a synthetic >1 MiB compressed file (260 clusters = 1,064,960 bytes) with:
+        //   lcn 0:         Plain (block 10, position-sensitive pattern)
+        //   lcn 1..255:    Sparse (holes)
+        //   lcn 255..257:  CompressedLz4 8 KiB extent straddling the 1 MiB chunk boundary
+        //                  (1 MiB - 4 KiB .. 1 MiB + 4 KiB, pcluster at block 11, ZERO_PADDING=1)
+        //   lcn 257..259:  CompressedLz4 8 KiB extent after 1 MiB (pcluster at block 12)
+        //   lcn 259:       Plain (block 13, position-sensitive pattern)
+        let block_size = 4096usize;
+        let num_lclusters = 260usize;
+        let file_size = num_lclusters * block_size;
+        let mut image =
+            build_synthetic_compressed_image(16, file_size as u32, FeatureIncompat::ZERO_PADDING);
+
+        // Zmap table starts at 4176 (260 * 8 = 2080 bytes -> fits well inside blocks 1..2).
+        let zmap_start = 4176usize;
+        let write_entry = |img: &mut [u8], lcn: usize, entry: format::LClusterIndex| {
+            let off = zmap_start + lcn * 8;
+            img[off..off + 8].copy_from_slice(entry.as_bytes());
+        };
+        write_entry(
+            &mut image,
+            0,
+            format::LClusterIndex {
+                advisory_flags: LEU16::new(0), // Plain
+                extent_start_offset: LEU16::new(0),
+                data_union: 10u32.to_le_bytes(),
+            },
+        );
+        for lcn in 1..255 {
+            write_entry(
+                &mut image,
+                lcn,
+                format::LClusterIndex {
+                    advisory_flags: LEU16::new(0), // Sparse
+                    extent_start_offset: LEU16::new(0),
+                    data_union: 0u32.to_le_bytes(),
+                },
+            );
+        }
+        // Straddling 1 MiB (lcn 255..257): CompressedLz4 at block 11.
+        write_entry(
+            &mut image,
+            255,
+            format::LClusterIndex {
+                advisory_flags: LEU16::new(1), // Head1
+                extent_start_offset: LEU16::new(0),
+                data_union: 11u32.to_le_bytes(),
+            },
+        );
+        write_entry(
+            &mut image,
+            256,
+            format::LClusterIndex {
+                advisory_flags: LEU16::new(2), // NonHead, delta0 = 1
+                extent_start_offset: LEU16::new(0),
+                data_union: [1, 0, 0, 0],
+            },
+        );
+        // Second compressed extent after 1 MiB (lcn 257..259): block 12.
+        write_entry(
+            &mut image,
+            257,
+            format::LClusterIndex {
+                advisory_flags: LEU16::new(1), // Head1
+                extent_start_offset: LEU16::new(0),
+                data_union: 12u32.to_le_bytes(),
+            },
+        );
+        write_entry(
+            &mut image,
+            258,
+            format::LClusterIndex {
+                advisory_flags: LEU16::new(2), // NonHead, delta0 = 1
+                extent_start_offset: LEU16::new(0),
+                data_union: [1, 0, 0, 0],
+            },
+        );
+        // Trailing plain extent (lcn 259): block 13.
+        write_entry(
+            &mut image,
+            259,
+            format::LClusterIndex {
+                advisory_flags: LEU16::new(0), // Plain
+                extent_start_offset: LEU16::new(0),
+                data_union: 13u32.to_le_bytes(),
+            },
+        );
+
+        let plain0: Vec<u8> = (0..block_size).map(|i| (i.wrapping_mul(7) ^ 0x13) as u8).collect();
+        let plain_tail: Vec<u8> =
+            (0..block_size).map(|i| (i.wrapping_mul(11) ^ 0x5A) as u8).collect();
+        let (comp11, exp11) = encode_synthetic_lz4_block(
+            [0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87],
+            [1, 2, 3, 4, 5],
+            8192,
+        );
+        let (comp12, exp12) = encode_synthetic_lz4_block(
+            [0x90, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07],
+            [6, 7, 8, 9, 10],
+            8192,
+        );
+
+        image[10 * block_size..11 * block_size].copy_from_slice(&plain0);
+        // ZERO_PADDING=1: place LZ4 block at the end of the pcluster with leading zeroes.
+        image[12 * block_size - comp11.len()..12 * block_size].copy_from_slice(&comp11);
+        image[13 * block_size - comp12.len()..13 * block_size].copy_from_slice(&comp12);
+        image[13 * block_size..14 * block_size].copy_from_slice(&plain_tail);
+
+        let fs = ErofsFilesystem::new(Arc::new(VecReader::new(image))).unwrap();
+        let Node::File(file_node) = fs.node(1).unwrap() else { panic!("expected file") };
+
+        let mut expected = vec![0u8; file_size];
+        expected[0..block_size].copy_from_slice(&plain0);
+        expected[255 * block_size..257 * block_size].copy_from_slice(&exp11);
+        expected[257 * block_size..259 * block_size].copy_from_slice(&exp12);
+        expected[259 * block_size..260 * block_size].copy_from_slice(&plain_tail);
+
+        // 1. Full multi-chunk (> 1 MiB) read.
+        let mut full = vec![0xFFu8; file_size];
+        assert_eq!(fs.read_file_range(&file_node, 0, &mut full).unwrap(), file_size);
+        assert_eq!(full, expected);
+
+        // 2. Unaligned non-zero-offset read crossing the 1 MiB chunk boundary.
+        let off = 1000usize;
+        let len = (1024 * 1024) + 5000;
+        let mut unaligned = vec![0xEEu8; len];
+        assert_eq!(fs.read_file_range(&file_node, off as u64, &mut unaligned).unwrap(), len);
+        assert_eq!(unaligned, expected[off..off + len]);
+    }
+
+    #[test]
+    fn test_read_compressed_range_without_zero_padding_and_errors() {
+        let block_size = 4096usize;
+        // 8 KiB compressed extent at block 4 (lcn 0..2), ZERO_PADDING disabled.
+        let mut image = build_synthetic_compressed_image(8, 8192, FeatureIncompat::empty());
+        let head = format::LClusterIndex {
+            advisory_flags: LEU16::new(1), // Head1
+            extent_start_offset: LEU16::new(0),
+            data_union: 4u32.to_le_bytes(),
+        };
+        let non_head = format::LClusterIndex {
+            advisory_flags: LEU16::new(2), // NonHead, delta0 = 1
+            extent_start_offset: LEU16::new(0),
+            data_union: [1, 0, 0, 0],
+        };
+        image[4176..4184].copy_from_slice(head.as_bytes());
+        image[4184..4192].copy_from_slice(non_head.as_bytes());
+
+        // Without ZERO_PADDING, LZ4 stream starts at byte 0 followed by non-zero trailing garbage.
+        let (comp, expected) = encode_synthetic_lz4_block(
+            [0x31, 0x42, 0x53, 0x64, 0x75, 0x86, 0x97, 0xA8],
+            [0xD1, 0xD2, 0xD3, 0xD4, 0xD5],
+            8192,
+        );
+        image[4 * block_size..5 * block_size].fill(0xEE);
+        image[4 * block_size..4 * block_size + comp.len()].copy_from_slice(&comp);
+
+        let fs = ErofsFilesystem::new(Arc::new(VecReader::new(image.clone()))).unwrap();
+        let Node::File(file_node) = fs.node(1).unwrap() else { panic!("expected file") };
+
+        let mut out = vec![0u8; 8192];
+        assert_eq!(fs.read_file_range(&file_node, 0, &mut out).unwrap(), 8192);
+        assert_eq!(out, expected);
+
+        let mut partial = vec![0u8; 3000];
+        assert_eq!(fs.read_file_range(&file_node, 2500, &mut partial).unwrap(), 3000);
+        assert_eq!(partial, expected[2500..5500]);
+
+        // Corrupt the compressed pcluster and verify `ParsingError::DecompressionFailed`.
+        let mut corrupt_image = image.clone();
+        corrupt_image[4 * block_size..5 * block_size].fill(0xFF);
+        let corrupt_fs = ErofsFilesystem::new(Arc::new(VecReader::new(corrupt_image))).unwrap();
+        let Node::File(corrupt_file) = corrupt_fs.node(1).unwrap() else { panic!("expected file") };
+        assert!(matches!(
+            corrupt_fs.read_file_range(&corrupt_file, 0, &mut out),
+            Err(ErofsError::Parse(ParsingError::DecompressionFailed(_)))
+        ));
+
+        // Truncate the backing image before block 4 and verify `ErofsError::ReadError`.
+        let mut trunc_image = image;
+        trunc_image.truncate(4 * block_size);
+        let trunc_fs = ErofsFilesystem::new(Arc::new(VecReader::new(trunc_image))).unwrap();
+        let Node::File(trunc_file) = trunc_fs.node(1).unwrap() else { panic!("expected file") };
+        assert!(matches!(
+            trunc_fs.read_file_range(&trunc_file, 0, &mut out),
+            Err(ErofsError::ReadError(_))
+        ));
     }
 
     fn load_image(file: &str) -> Vec<u8> {

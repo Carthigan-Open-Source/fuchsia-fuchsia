@@ -167,6 +167,8 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
                             SetLayerPrimaryAlphaCompleter::Sync& completer) override;
   void SetLayerColorConfig(SetLayerColorConfigRequestView request,
                            SetLayerColorConfigCompleter::Sync& completer) override;
+  void SetLayerImage(SetLayerImageRequestView request,
+                     SetLayerImageCompleter::Sync& completer) override;
   void SetLayerImage2(SetLayerImage2RequestView request,
                       SetLayerImage2Completer::Sync& completer) override;
   void CheckConfig(CheckConfigCompleter::Sync& completer) override;
@@ -225,6 +227,10 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
     // protocol.
     display::DriverBufferCollectionId driver_buffer_collection_id;
   };
+
+  // Shared implementation for `SetLayerImage()` and `SetLayerImage2()`.
+  zx_status_t SetLayerImageImpl(display::LayerId layer_id, display::ImageId image_id,
+                                fbl::RefPtr<Fence> wait_fence);
 
   display::ConfigCheckResult CheckConfigImpl();
 

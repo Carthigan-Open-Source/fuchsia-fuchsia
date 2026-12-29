@@ -1149,9 +1149,13 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     }
 
     /// Called when the FsNode is freed by the Kernel.
+    ///
+    /// `fs` is `None` if the owning `FileSystem` has already been dropped. If `fs` is `Some`,
+    /// the filesystem is kept alive until `forget` returns.
     fn forget(
         self: Box<Self>,
         _current_task: &CurrentTask,
+        _fs: Option<&FileSystem>,
         _info: FsNodeInfo,
     ) -> Result<(), Errno> {
         Ok(())
@@ -3994,10 +3998,11 @@ impl Releasable for FsNode {
 
     fn release<'a>(self, context: &'a CurrentTask) {
         let current_task = context;
-        if let Some(fs) = self.fs.upgrade() {
+        let fs = self.fs.upgrade();
+        if let Some(fs) = &fs {
             fs.remove_node(&self);
         }
-        if let Err(err) = self.ops.forget(current_task, self.info.into_inner()) {
+        if let Err(err) = self.ops.forget(current_task, fs.as_deref(), self.info.into_inner()) {
             log_error!("Error on FsNodeOps::forget: {err:?}");
         }
     }

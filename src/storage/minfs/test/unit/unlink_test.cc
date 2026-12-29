@@ -55,6 +55,57 @@ TEST(UnlinkTest, PurgedFileHasCorrectMagic) {
   EXPECT_EQ(inodes[ino % kMinfsInodesPerBlock].magic, kMinfsMagicPurged);
 }
 
+TEST(UnlinkTest, PurgedFileDeferredByNodeReference) {
+  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+
+  constexpr uint64_t kBlockCount = 1 << 20;
+  auto device = std::make_unique<FakeBlockDevice>(kBlockCount, kMinfsBlockSize);
+
+  auto bcache_or = Bcache::Create(std::move(device), kBlockCount);
+  ASSERT_TRUE(bcache_or.is_ok());
+  ASSERT_TRUE(Mkfs(bcache_or.value().get()).is_ok());
+  MountOptions options = {};
+
+  auto fs_or = Runner::Create(loop.dispatcher(), std::move(bcache_or.value()), options);
+  ASSERT_TRUE(fs_or.is_ok());
+
+  ino_t ino;
+  uint32_t inode_block;
+  {
+    auto root = fs_or->minfs().VnodeGet(kMinfsRootIno);
+    ASSERT_TRUE(root.is_ok());
+    zx::result fs_child = root->Create("foo", fs::CreationType::kFile);
+    ASSERT_TRUE(fs_child.is_ok()) << fs_child.status_string();
+
+    const char kData[] = "hello";
+    size_t actual = 0;
+    ASSERT_EQ(fs_child->Write(kData, sizeof(kData) - 1, 0, &actual), ZX_OK);
+    ASSERT_EQ(actual, sizeof(kData) - 1);
+    auto child = fbl::RefPtr<File>::Downcast(*std::move(fs_child));
+    EXPECT_EQ(child->Close(), ZX_OK);
+
+    // Open a node reference before unlinking; this must defer purging until CloseNodeReference().
+    child->OpenNodeReference();
+    ino = child->GetIno();
+    inode_block = fs_or->minfs().Info().ino_block + ino / kMinfsInodesPerBlock;
+
+    EXPECT_EQ(root->Unlink("foo", /*must_be_dir=*/false), ZX_OK);
+    EXPECT_TRUE(child->IsUnlinked());
+    EXPECT_GT(child->GetInode()->block_count, 0u);
+    EXPECT_NE(child->GetInode()->magic, kMinfsMagicPurged);
+
+    EXPECT_EQ(child->CloseNodeReference(), ZX_OK);
+    EXPECT_EQ(child->GetInode()->block_count, 0u);
+    EXPECT_EQ(child->GetInode()->magic, kMinfsMagicPurged);
+  }
+  bcache_or = zx::ok(Runner::Destroy(std::move(fs_or.value())));
+
+  Inode inodes[kMinfsInodesPerBlock];
+  EXPECT_TRUE(bcache_or->Readblk(inode_block, &inodes).is_ok());
+
+  EXPECT_EQ(inodes[ino % kMinfsInodesPerBlock].magic, kMinfsMagicPurged);
+}
+
 TEST(UnlinkTest, UnlinkedDirectoryFailure) {
   async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
 

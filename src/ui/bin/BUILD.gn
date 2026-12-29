@@ -15,7 +15,6 @@ group("tests") {
 
   deps = [
     "scene_manager:tests",
-    "system_monitor:tests",
     "terminal:tests",
     "text:tests",
     "tiling_wm:tests",

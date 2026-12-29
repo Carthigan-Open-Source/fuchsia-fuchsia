@@ -5,6 +5,7 @@
 #ifndef SRC_CONNECTIVITY_NETWORK_MDNS_SERVICE_COMMON_MDNS_ADDRESSES_H_
 #define SRC_CONNECTIVITY_NETWORK_MDNS_SERVICE_COMMON_MDNS_ADDRESSES_H_
 
+#include "src/lib/inet/ip_address.h"
 #include "src/lib/inet/socket_address.h"
 
 namespace mdns {
@@ -29,6 +30,13 @@ class MdnsAddresses {
 
   // Gets the V6 socket address to bind to.
   static inet::SocketAddress v6_bind() { return inet::SocketAddress(in6addr_any, kMdnsPort); }
+
+  // Determines whether |address| is permitted for a published proxy host. Accepts routable,
+  // non-link-local unicast addresses (including IPv4 private/global unicast and IPv6 ULA/GUA) and
+  // rejects invalid, unspecified, loopback, link-local, multicast, reserved, broadcast,
+  // discard-only, deprecated site-local, and embedded-IPv4 (IPv4-mapped, IPv4-translated, and
+  // deprecated IPv4-compatible) addresses.
+  static bool IsValidProxyHostAddress(const inet::IpAddress& address);
 
  private:
   static const inet::IpPort kMdnsPort;

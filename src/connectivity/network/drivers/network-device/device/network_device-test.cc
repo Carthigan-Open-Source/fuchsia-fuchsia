@@ -319,7 +319,7 @@ class NetworkDeviceTest : public ::testing::Test {
 
   void SetBacktraceCallback(fit::function<void()> cb) {
     auto* dev = static_cast<internal::DeviceInterface*>(device_.get());
-    dev->diagnostics().trigger_stack_trace_ = std::move(cb);
+    dev->diagnostics().server_.trigger_stack_trace_ = std::move(cb);
   }
 
   // Create an RX queue packet event handler that will signal a completion once the RX queue has
@@ -4171,6 +4171,88 @@ TEST_F(NetworkDeviceTest, LogDebugInfoToSyslog) {
   fidl::WireSyncClient diagnostics{std::move(client_end)};
   ASSERT_OK(diagnostics->LogDebugInfoToSyslog().status());
   EXPECT_TRUE(bt_requested);
+}
+
+TEST_F(NetworkDeviceTest, DiagnosticsTeardownDuringLogDebugInfoToSyslog) {
+  ASSERT_OK(CreateDeviceWithPort13());
+
+  struct State {
+    libsync::Completion callback_entered;
+    libsync::Completion allow_callback_finish;
+    libsync::Completion callback_destroyed;
+    std::atomic<bool> destroyed_during_call = false;
+  };
+  auto state = std::make_shared<State>();
+
+  struct CallbackGuard {
+    explicit CallbackGuard(std::shared_ptr<State> state) : state(std::move(state)) {}
+    ~CallbackGuard() { state->callback_destroyed.Signal(); }
+    std::shared_ptr<State> state;
+    int sentinel = 0x5a5a5a5a;
+  };
+
+  SetBacktraceCallback([guard = std::make_unique<CallbackGuard>(state), state]() {
+    state->callback_entered.Signal();
+    state->allow_callback_finish.Wait();
+    state->destroyed_during_call.store(
+        state->callback_destroyed.signaled() || guard->sentinel != 0x5a5a5a5a,
+        std::memory_order_relaxed);
+  });
+
+  zx::result port = OpenPort(kPort13);
+  ASSERT_OK(port.status_value());
+  fidl::WireSyncClient port_connection = std::move(port.value());
+
+  auto [client_end, server_end] = fidl::Endpoints<netdev::Diagnostics>::Create();
+  ASSERT_OK(port_connection->GetDiagnostics(std::move(server_end)).status());
+  port_connection = {};
+
+  std::thread client_thread([client_end = std::move(client_end)]() mutable {
+    fidl::WireSyncClient diagnostics{std::move(client_end)};
+    fidl::Status status = diagnostics->LogDebugInfoToSyslog();
+    EXPECT_TRUE(status.ok() || status.is_peer_closed()) << status.FormatDescription();
+  });
+  auto cleanup = fit::defer([state, &client_thread]() {
+    state->allow_callback_finish.Signal();
+    if (client_thread.joinable()) {
+      client_thread.join();
+    }
+  });
+
+  ASSERT_OK(state->callback_entered.Wait(TEST_DEADLINE));
+
+  // Teardown completes without unbinding diagnostics channels, so destroying the device runs
+  // ~DiagnosticsService() while LogDebugInfoToSyslog is still executing on the diagnostics thread.
+  libsync::Completion teardown_complete;
+  device_->Teardown([&teardown_complete]() { teardown_complete.Signal(); });
+  ASSERT_OK(teardown_complete.Wait(TEST_DEADLINE));
+  impl_.WaitReleased();
+  port13_.WaitPortRemoved();
+
+  libsync::Completion destroy_started;
+  std::thread destroy_thread([this, &destroy_started]() {
+    destroy_started.Signal();
+    device_ = nullptr;
+  });
+  auto join_destroy = fit::defer([state, &destroy_thread]() {
+    state->allow_callback_finish.Signal();
+    if (destroy_thread.joinable()) {
+      destroy_thread.join();
+    }
+  });
+
+  ASSERT_OK(destroy_started.Wait(TEST_DEADLINE));
+  // Without shutting down the diagnostics loop before destroying the server and its callback, the
+  // callback guard is destroyed immediately while the diagnostics thread is still blocked inside
+  // it.
+  EXPECT_STATUS(state->callback_destroyed.Wait(zx::deadline_after(zx::msec(20))), ZX_ERR_TIMED_OUT);
+
+  state->allow_callback_finish.Signal();
+  destroy_thread.join();
+  client_thread.join();
+
+  EXPECT_FALSE(state->destroyed_during_call.load(std::memory_order_relaxed));
+  EXPECT_TRUE(state->callback_destroyed.signaled());
 }
 
 TEST_F(NetworkDeviceTest, TooManySessions) {

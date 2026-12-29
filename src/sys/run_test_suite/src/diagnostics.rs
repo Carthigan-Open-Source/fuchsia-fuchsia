@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::output::{LogRecord, LogWrite};
 use crate::trace::duration;
 use anyhow::Error;
 use diagnostics_data::{LogTextDisplayOptions, LogTextPresenter, LogsData, Severity};
@@ -9,7 +10,6 @@ use flex_fuchsia_diagnostics::LogInterestSelector;
 use flex_fuchsia_test_manager::LogsIteratorType;
 use futures::{Stream, TryStreamExt};
 use selectors::SelectorExt;
-use std::io::Write;
 
 /// Configuration for display of text-based (unstructured)
 /// logs.
@@ -77,8 +77,8 @@ impl From<Vec<String>> for LogCollectionOutcome {
     }
 }
 
-/// Collects logs from |stream|, filters out low severity logs, and stores the results
-/// in |log_artifact|. Returns any high severity restricted logs that are encountered.
+/// Collects logs from `stream`, filters out low severity logs, and writes each displayed record to
+/// `log_artifact`. Returns any high severity restricted logs that are encountered.
 pub(crate) async fn collect_logs<S, W>(
     mut stream: S,
     mut log_artifact: W,
@@ -86,7 +86,7 @@ pub(crate) async fn collect_logs<S, W>(
 ) -> Result<LogCollectionOutcome, Error>
 where
     S: Stream<Item = Result<LogsData, Error>> + Unpin,
-    W: Write,
+    W: LogWrite,
 {
     duration!("collect_logs");
     let mut restricted_logs = vec![];
@@ -101,7 +101,7 @@ where
         let log_repr = format!("{}", LogTextPresenter::new(&log, options.format.text_options));
 
         if should_display {
-            writeln!(log_artifact, "{}", log_repr)?;
+            log_artifact.write_log(&LogRecord { data: &log, text: &log_repr, is_restricted })?;
         }
 
         if is_restricted {
@@ -126,6 +126,13 @@ mod test {
     use super::*;
     use diagnostics_data::{BuilderArgs, LogsDataBuilder, Timestamp};
     use moniker::Moniker;
+    use std::io::Write;
+
+    impl LogWrite for &mut Vec<u8> {
+        fn write_log(&mut self, record: &LogRecord<'_>) -> Result<(), std::io::Error> {
+            writeln!(&mut **self, "{}", record.text)
+        }
+    }
 
     #[fuchsia::test]
     async fn filter_low_severity() {
@@ -541,5 +548,60 @@ mod test {
             String::from_utf8(log_artifact).unwrap(),
             displayed_logs.iter().map(|log| format!("{}\n", log)).collect::<Vec<_>>().concat()
         );
+    }
+
+    #[fuchsia::test]
+    async fn collect_logs_passes_structured_logs_data_and_restricted_flag() {
+        #[derive(Default)]
+        struct RecordingLogWriter(Vec<(LogsData, String, bool)>);
+        impl LogWrite for &mut RecordingLogWriter {
+            fn write_log(&mut self, record: &LogRecord<'_>) -> Result<(), std::io::Error> {
+                self.0.push((record.data.clone(), record.text.to_string(), record.is_restricted));
+                Ok(())
+            }
+        }
+
+        let info_log = LogsDataBuilder::new(BuilderArgs {
+            moniker: "child".try_into().unwrap(),
+            timestamp: Timestamp::from_nanos(0),
+            component_url: Some("test-url".into()),
+            severity: Severity::Info,
+        })
+        .set_message("routing info")
+        .add_key(diagnostics_data::LogsProperty::String(
+            diagnostics_data::LogsField::Other("fuchsia.log_category".into()),
+            "routing".into(),
+        ))
+        .build();
+        let error_log = LogsDataBuilder::new(BuilderArgs {
+            moniker: "child".try_into().unwrap(),
+            timestamp: Timestamp::from_nanos(1000),
+            component_url: Some("test-url".into()),
+            severity: Severity::Error,
+        })
+        .set_message("boom")
+        .build();
+
+        let mut writer = RecordingLogWriter::default();
+        let outcome = collect_logs(
+            futures::stream::iter([Ok(info_log.clone()), Ok(error_log.clone())]),
+            &mut writer,
+            LogCollectionOptions {
+                max_severity: Some(Severity::Warn),
+                format: LogDisplayConfiguration::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(writer.0.len(), 2);
+        assert_eq!(writer.0[0].0, info_log);
+        assert!(!writer.0[0].2);
+        assert_eq!(writer.0[1].0, error_log);
+        assert!(writer.0[1].2);
+        assert!(matches!(
+            outcome,
+            LogCollectionOutcome::Error { restricted_logs } if restricted_logs.len() == 1
+        ));
     }
 }

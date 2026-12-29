@@ -160,7 +160,7 @@ sequenceDiagram
             BlockDriver-->>PkgCache: Ok
         end
         PkgCache->>PkgCache: Create child pager VMO bound to shared child port
-        PkgCache->>BlockDriver: Push ChildCompressedMappings over child mapping FIFO
+        PkgCache->>BlockDriver: Push MappingPayload::ChildCompressed over child mapping FIFO
         PkgCache-->>Starnix: Return (child_key, read_only_child_vmo)
         Starnix->>Starnix: Cache VMO for subsequent opens
         Starnix-->>Client: Return file wrapping child_vmo
@@ -191,7 +191,7 @@ sequenceDiagram
         Fxfs->>Fxfs: Validate spec against parent file size
         Fxfs->>BlockDriver: Create child pager VMO
         BlockDriver-->>Fxfs: Return (child_key, child_vmo)
-        Fxfs->>BlockDriver: Push ChildCompressedMappings over child mapping FIFO
+        Fxfs->>BlockDriver: Push MappingPayload::ChildCompressed over child mapping FIFO
         Fxfs-->>Starnix: Return (child_key, read_only_child_vmo)
         Starnix->>Starnix: Cache VMO for subsequent opens
         Starnix-->>Client: Return file wrapping child_vmo
@@ -273,7 +273,7 @@ sequenceDiagram
   registered parent VMO (or closes a direct-pager VMO). Direct-pager sessions already own their
   parent VMOs locally and do not use `RegisterVmo`.
 * **Shared-memory mapping and delivery FIFOs ([protocol.rs](/src/storage/lib/mapping/src/protocol.rs)):**
-  * `MappingCommand::ChildCompressedMappings` registers a compressed child's `parent_key` and zmap
+  * `MappingPayload::ChildCompressed` registers a compressed child's `parent_key` and zmap
     descriptor over `mapping_vmo`.
   * `DeliveryCommand::ChildCompressedData` delivers concatenated verification-aligned parent runs
     followed by a trailing metadata page describing the runs and extents over `delivery_vmo`.

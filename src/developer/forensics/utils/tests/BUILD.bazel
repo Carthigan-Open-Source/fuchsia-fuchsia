@@ -158,6 +158,17 @@ fx_cc_test_binary(
 )
 
 fx_cc_test_binary(
+    name = "storage_size_unittest_exe",
+    srcs = ["storage_size_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
+    deps = [
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/utils:storage_size",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
     name = "time_unittest_exe",
     srcs = ["time_unittest.cc"],
     aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
@@ -272,6 +283,11 @@ fx_unittest_component(
 )
 
 fx_unittest_component(
+    name = "storage_size_unittest",
+    binary = ":storage_size_unittest_exe",
+)
+
+fx_unittest_component(
     name = "time_unittest",
     binary = ":time_unittest_exe",
 )
@@ -330,6 +346,7 @@ fx_package(
         ":numbered_entries_unittest",
         ":promise_timeout_unittest",
         ":purge_memory_unittest",
+        ":storage_size_unittest",
         ":time_unittest",
         ":utc_clock_ready_watcher_unittest",
         ":utc_time_provider_unittest",

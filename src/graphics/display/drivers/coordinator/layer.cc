@@ -27,7 +27,6 @@
 #include "src/graphics/display/lib/api-types/cpp/config-stamp.h"
 #include "src/graphics/display/lib/api-types/cpp/coordinate-transformation.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-image-id.h"
-#include "src/graphics/display/lib/api-types/cpp/event-id.h"
 #include "src/graphics/display/lib/api-types/cpp/image-metadata.h"
 #include "src/graphics/display/lib/api-types/cpp/layer-id.h"
 #include "src/graphics/display/lib/api-types/cpp/pixel-format.h"
@@ -118,12 +117,12 @@ bool Layer::ResolveDraftLayerProperties() {
   return true;
 }
 
-bool Layer::ResolveDraftImage(FenceCollection* fences, display::ConfigStamp stamp) {
+bool Layer::ResolveDraftImage(display::ConfigStamp stamp) {
   if (draft_image_ != nullptr) {
-    auto wait_fence = fences->GetFence(draft_image_wait_event_id_);
-    draft_image_wait_event_id_ = display::kInvalidEventId;
-    if (auto result = waiting_images_.PushImage(std::move(draft_image_), std::move(wait_fence));
-        result.is_error()) {
+    const zx::result<> push_image_result =
+        waiting_images_.PushImage(std::move(draft_image_), std::move(draft_image_wait_fence_));
+    if (push_image_result.is_error()) {
+      fdf::error("Failed to push waiting image: {}", push_image_result);
       return false;
     }
   }
@@ -171,7 +170,7 @@ void Layer::CommitChanges() {
 
 void Layer::DiscardChanges() {
   draft_image_config_gen_ = applied_image_config_gen_;
-  draft_image_ = nullptr;
+  RetireDraftImage();
   if (draft_layer_config_differs_from_committed_) {
     draft_layer_config_ = committed_layer_config_;
     draft_layer_config_differs_from_committed_ = false;
@@ -282,7 +281,7 @@ void Layer::SetPrimaryConfig(display::ImageMetadata image_metadata) {
   draft_layer_config_differs_from_committed_ = true;
 
   ++draft_image_config_gen_;
-  draft_image_ = nullptr;
+  RetireDraftImage();
 }
 
 void Layer::SetPrimaryPosition(display::CoordinateTransformation image_source_transformation,
@@ -340,12 +339,13 @@ void Layer::SetColorConfig(display::Color color, display::Rectangle display_dest
 
   draft_layer_config_differs_from_committed_ = true;
 
-  draft_image_ = nullptr;
+  RetireDraftImage();
 }
 
-void Layer::SetImage(fbl::RefPtr<Image> image, display::EventId wait_event_id) {
+void Layer::SetImage(fbl::RefPtr<Image> image, fbl::RefPtr<Fence> wait_fence) {
+  ZX_DEBUG_ASSERT(image != nullptr);
   draft_image_ = std::move(image);
-  draft_image_wait_event_id_ = wait_event_id;
+  draft_image_wait_fence_ = std::move(wait_fence);
 }
 
 bool Layer::MarkFenceReady(Fence& fence) { return waiting_images_.MarkFenceReady(fence); }
@@ -356,7 +356,7 @@ void Layer::ClearWaitingImages() { waiting_images_.RemoveAllImages(); }
 
 void Layer::RetireDraftImage() {
   draft_image_ = nullptr;
-  draft_image_wait_event_id_ = display::kInvalidEventId;
+  draft_image_wait_fence_ = nullptr;
 }
 
 void Layer::RetireWaitingImage(const Image& image) { waiting_images_.RemoveImage(image); }

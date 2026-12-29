@@ -1344,7 +1344,9 @@ zx_status_t VnodeF2fs::SetExtendedAttribute(XattrIndex index, std::string_view n
 
     zx::result<LockedPage> page = fs()->GetNodeManager().NewNodePage(ino_, xattr_nid_, IsDir(), 0);
     if (page.is_error()) {
-      fs()->GetNodeManager().AddFreeNid(xattr_nid_);
+      if (page.error_value() != ZX_ERR_IO_DATA_INTEGRITY) {
+        fs()->GetNodeManager().AddFreeNid(xattr_nid_);
+      }
       xattr_nid_ = 0;
       return page.error_value();
     }
@@ -1500,7 +1502,7 @@ zx_status_t VnodeF2fs::RecoverInode(NodePage& node_page) {
   return fbl::RefPtr<Dir>::Downcast(*parent)->RecoverLink(*this).status_value();
 }
 
-zx_status_t VnodeF2fs::CloseNode() {
+zx_status_t VnodeF2fs::OnZeroOpenCount() {
   fs::SharedLock lock(f2fs::GetGlobalLock());
   {
     fs::SharedLock file_lock(mutex_);

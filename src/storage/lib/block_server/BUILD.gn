@@ -48,6 +48,7 @@ _BLOCK_SERVER_SRCS = [
   "src/mapper.rs",
   "src/testing.rs",
   "src/verifier.rs",
+  "src/verifier/compressed_child.rs",
 ]
 
 # To avoid "Assignment had no effect" from GN.
@@ -62,6 +63,7 @@ _BLOCK_SERVER_DEPS = [
   "//src/lib/fuchsia-runtime",
   "//src/lib/fuchsia-sync",
   "//src/lib/trace/rust:trace",
+  "//src/storage/erofs/zmap",
   "//src/storage/lib/block_protocol",
   "//src/storage/lib/delivery_blob",
   "//src/storage/lib/mapping",

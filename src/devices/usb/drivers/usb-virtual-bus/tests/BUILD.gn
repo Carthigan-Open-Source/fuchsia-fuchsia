@@ -142,7 +142,6 @@ cc_test_executable("usb-virtual-bus-unit-test-bin") {
   ]
   testonly = true
   emit_tool_path = false
-  check_includes = false
 }
 
 fuchsia_unittest_package("usb-virtual-bus-unit-test") {

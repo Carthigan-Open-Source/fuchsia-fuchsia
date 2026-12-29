@@ -99,8 +99,14 @@ TEST(IpAddressTest, Constructors) {
 TEST(IpAddressTest, IsLoopback) {
   EXPECT_FALSE(IpAddress::kInvalid.is_loopback());
   EXPECT_FALSE(IpAddress(1, 2, 3, 4).is_loopback());
+  EXPECT_FALSE(IpAddress(126, 255, 255, 255).is_loopback());
+  EXPECT_FALSE(IpAddress(128, 0, 0, 0).is_loopback());
   EXPECT_FALSE(IpAddress(0x1234, 0x5678).is_loopback());
+  EXPECT_FALSE(IpAddress(0, 0, 0, 0, 0, 0, 0, 2).is_loopback());
   EXPECT_TRUE(IpAddress::kV4Loopback.is_loopback());
+  EXPECT_TRUE(IpAddress(127, 0, 0, 0).is_loopback());
+  EXPECT_TRUE(IpAddress(127, 0, 0, 2).is_loopback());
+  EXPECT_TRUE(IpAddress(127, 255, 255, 255).is_loopback());
   EXPECT_TRUE(IpAddress::kV6Loopback.is_loopback());
 }
 

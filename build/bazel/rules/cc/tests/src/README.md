@@ -18,6 +18,9 @@ directory exercises cross-package header and `includes` propagation across
 * [`fx_shlib_consumer/`](./fx_shlib_consumer/): Executable (`fx_cc_binary`) that
   depends on `fx_shlib` and calls its exported, unreferenced-TU, and inline
   functions.
+* [`include_prefix_lib/`](./include_prefix_lib/): Header-only `fx_cc_library()`
+  targets that use `include_prefix`, with checked-in and generated headers, and
+  a library that includes those headers.
 * [`leaf_shlib/`](./leaf_shlib/): Standalone shared library (`libleaf_shlib.so`)
   imported with `built_cc_shared_library_import()`. Reached by `top_shlib` only
   through `mid_shlib`'s private `implementation_deps` so tests can verify that

@@ -441,7 +441,7 @@ pub(crate) struct BindingsCtxInner {
     ebpf_manager: EbpfManager,
     packet_captures: PacketCaptures,
     power: PowerWorkerSink,
-    wake_groups: waker::WakeGroups<BindingsCtx>,
+    wake_groups: waker::WakeGroups,
     settings: Settings,
     destruction_dispatcher: SocketDestructionDispatcher,
 }

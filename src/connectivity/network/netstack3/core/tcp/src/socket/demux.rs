@@ -18,9 +18,9 @@ use netstack3_base::socket::{
 };
 use netstack3_base::{
     BidirectionalConverter as _, Control, CounterContext, CtxPair, EitherDeviceId, GsoInfo,
-    IpDeviceAddr, Marks, MonotonicTimer, Mss, NotFoundError, PacketType, Payload, Segment,
-    SegmentHeader, SegmentablePayload, SeqNum, StrongDeviceIdentifier, VerifiedTcpSegment,
-    WeakDeviceIdentifier,
+    IpDeviceAddr, Marks, MonotonicTimer, Mss, NotFoundError, PacketType, Payload,
+    RxTimestampOption, Segment, SegmentHeader, SegmentablePayload, SeqNum, StrongDeviceIdentifier,
+    VerifiedTcpSegment, WeakDeviceIdentifier,
 };
 use netstack3_filter::{
     DualStackSocketLookup, DynamicTransportSerializer, FilterIpExt, SocketIngressFilterResult,
@@ -57,9 +57,8 @@ use crate::internal::socket::{
     TcpIpTransportContext, TcpPortSpec, TcpSocketId, TcpSocketSetEntry, TcpSocketState,
     TcpSocketStateInner, TcpSocketTxMetadata,
 };
-use crate::internal::state::{
-    BufferProvider, Closed, DataAcked, Initial, NewlyClosed, State, TimeWait,
-};
+use crate::internal::state::{BufferProvider, Closed, DataAcked, Initial, NewlyClosed, State};
+use crate::internal::timestamp::PawsCheckResult;
 
 impl<BT: TcpBindingsTypes> BufferProvider<BT::ReceiveBuffer, BT::SendBuffer> for BT {
     type ActiveOpen = BT::ListenerNotifierOrProvidedBuffers;
@@ -908,6 +907,8 @@ where
     let Connection { accept_queue, state, ip_sock, defunct, soft_error: _, handshake_status } =
         conn;
 
+    let now = bindings_ctx.now();
+
     // Per RFC 9293 Section 3.6.1:
     //   When a connection is closed actively, it MUST linger in the TIME-WAIT
     //   state for a time 2xMSL (Maximum Segment Lifetime) (MUST-13). However,
@@ -923,9 +924,13 @@ where
         && incoming.header().control == Some(Control::SYN)
         && incoming.header().ack.is_none()
     {
-        if let State::TimeWait(TimeWait { last_seq: _, closed_rcv, expiry: _, snd_info: _ }) = state
-        {
-            if !incoming.header().seq.before(closed_rcv.ack) {
+        if let State::TimeWait(tw) = state {
+            if !incoming.header().seq.before(tw.closed_rcv.ack)
+                && tw.check_paws(
+                    now,
+                    incoming.header().options.timestamp().map(RxTimestampOption::from),
+                ) == PawsCheckResult::Accept
+            {
                 return ConnectionIncomingSegmentDisposition::ReuseCandidateForListener;
             }
         }
@@ -934,7 +939,7 @@ where
         &conn_id.either(),
         &TcpCountersRefs::from_ctx(core_ctx, conn_id),
         incoming,
-        bindings_ctx.now(),
+        now,
         socket_options,
         &*bindings_ctx.settings(),
         *defunct,

@@ -7,7 +7,6 @@
 
 #include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.hci/cpp/fidl.h>
-#include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <fuchsia/hardware/usb/hci/cpp/banjo.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/incoming/cpp/namespace.h>
@@ -32,7 +31,6 @@ class UsbDevice;
 // The USB bus driver binds to a USB host controller (HCI) and publishes a child node for each USB
 // device the HCI reports, under a "usb-bus" node owned by this driver.
 class UsbBus : public fdf::DriverBase2,
-               public ddk::UsbBusInterfaceProtocol<UsbBus>,
                public fidl::Server<fuchsia_hardware_usb_hci::UsbHciInterface> {
  public:
   static constexpr std::string_view kDriverName = "usb-bus";
@@ -45,12 +43,6 @@ class UsbBus : public fdf::DriverBase2,
   // fdf::DriverBase2 implementation.
   zx::result<> Start(fdf::DriverContext context) override;
   void Stop(fdf::StopCompleter completer) override;
-
-  // USB Bus interface implementation.
-  zx_status_t UsbBusInterfaceAddDevice(uint32_t device_id, uint32_t hub_id, usb_speed_t speed);
-  zx_status_t UsbBusInterfaceRemoveDevice(uint32_t device_id);
-  zx_status_t UsbBusInterfaceResetPort(uint32_t hub_id, uint32_t port, bool enumerating);
-  zx_status_t UsbBusInterfaceReinitializeDevice(uint32_t device_id);
 
   // fuchsia_hardware_usb_hci.UsbHciInterface methods.
   void AddDevice(AddDeviceRequest& request, AddDeviceCompleter::Sync& completer) override;
@@ -74,9 +66,8 @@ class UsbBus : public fdf::DriverBase2,
   // driver dispatcher.
   void RemoveAllDevices();
 
-  // Runs |task| on the driver dispatcher and returns its result. Runs |task| inline if called on
-  // the driver dispatcher.
-  zx_status_t RunOnDispatcher(fit::function<zx_status_t()> task);
+  // Adds a USB device and publishes its child node. Must be called on the driver dispatcher.
+  zx_status_t AddDeviceInternal(uint32_t device_id, uint32_t hub_id, usb_speed_t speed);
 
   // The driver's incoming namespace.
   std::shared_ptr<fdf::Namespace> incoming_;
@@ -107,7 +98,7 @@ class UsbBus : public fdf::DriverBase2,
   struct PendingReinitialize {
     uint32_t hub_id;
     usb_speed_t speed;
-    std::optional<ReinitializeDeviceCompleter::Async> completer;
+    ReinitializeDeviceCompleter::Async completer;
   };
   std::map<uint32_t, PendingReinitialize> pending_reinitializes_;
 
