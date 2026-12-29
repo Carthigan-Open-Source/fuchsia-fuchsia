@@ -149,11 +149,6 @@ TEST_P(MaxFileTest, WritingBeyondMaxSupportedOffset) {
   if (!fs().GetTraits().supports_sparse_files) {
     GTEST_SKIP();
   }
-  if (fs().GetTraits().name == "memfs") {
-    // TODO(https://fxbug.dev/42067655): Remove this when the memfs file size limit is back under
-    // off_t::max.
-    GTEST_SKIP();
-  }
   fbl::unique_fd fd(open(GetPath("foo").c_str(), O_CREAT | O_RDWR, S_IRUSR | S_IWUSR));
   ASSERT_TRUE(fd);
   ASSERT_EQ(pwrite(fd.get(), "h", 1, fs().GetTraits().max_file_size), -1);
