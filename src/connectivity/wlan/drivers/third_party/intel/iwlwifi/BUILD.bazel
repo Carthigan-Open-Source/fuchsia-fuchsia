@@ -2,8 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = [":license_intel"])
 
@@ -11,10 +11,15 @@ license(
     name = "license_intel",
     package_name = "iwlwifi (Intel)",
     license_text = "LICENSE",
-    visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:__subpackages__"],
+    visibility = [
+        # TODO(https://fxbug.dev/596185702): Remove once the `fx_cc_library()`
+        # macro no longer requires license visibility for its defining package.
+        "//build/bazel/rules/cc/private:__pkg__",
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:__subpackages__",
+    ],
 )
 
-cc_library(
+fx_cc_library(
     name = "headers",
     srcs = [],
     hdrs = [
@@ -34,7 +39,7 @@ cc_library(
     visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/queue:__pkg__"],
 )
 
-cc_library(
+fx_cc_library(
     name = "core",
     srcs = [
         "iwl-drv.c",

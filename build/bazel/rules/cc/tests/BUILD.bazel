@@ -46,6 +46,13 @@ load(
     "verify_imported_symbols_test",
 )
 load(
+    ":include_prefix_test.bzl",
+    "forwarding_headers_actions_test",
+    "include_prefix_coverage_cts_test",
+    "include_prefix_coverage_test",
+    "include_prefix_no_coverage_test",
+)
+load(
     ":shared_library_test.bzl",
     "cc_link_stub_from_ifs_file_name_test",
     "cc_shared_library_transitive_features_test",
@@ -573,10 +580,61 @@ cc_link_stub_from_ifs_file_name_test(
     target_under_test = ":test_stub_eager",
 )
 
+_INCLUDE_PREFIX_ONLY_PATHS = [
+    "test_prefix/include/checked_in.h",
+    "test_prefix/include/generated.h",
+]
+
+_INCLUDE_PREFIX_AND_STRIP_PATHS = [
+    "test_prefix/checked_in.h",
+    "test_prefix/generated.h",
+]
+
+include_prefix_coverage_test(
+    name = "include_prefix_only_coverage_test",
+    expected_exposed_paths = _INCLUDE_PREFIX_ONLY_PATHS,
+    expected_include_dir = "include_prefix_only.forwarding_headers",
+    target_under_test = "//build/bazel/rules/cc/tests/src/include_prefix_lib:include_prefix_only",
+)
+
+include_prefix_coverage_cts_test(
+    name = "include_prefix_only_coverage_cts_test",
+    expected_exposed_paths = _INCLUDE_PREFIX_ONLY_PATHS,
+    expected_include_dir = "include_prefix_only.forwarding_headers",
+    target_under_test = "//build/bazel/rules/cc/tests/src/include_prefix_lib:include_prefix_only",
+)
+
+include_prefix_no_coverage_test(
+    name = "include_prefix_only_no_coverage_test",
+    expected_exposed_paths = _INCLUDE_PREFIX_ONLY_PATHS,
+    expected_include_dir = "_virtual_includes/include_prefix_only",
+    target_under_test = "//build/bazel/rules/cc/tests/src/include_prefix_lib:include_prefix_only",
+)
+
+include_prefix_coverage_test(
+    name = "include_prefix_and_strip_coverage_test",
+    expected_exposed_paths = _INCLUDE_PREFIX_AND_STRIP_PATHS,
+    expected_include_dir = "include_prefix_and_strip.forwarding_headers",
+    target_under_test = "//build/bazel/rules/cc/tests/src/include_prefix_lib:include_prefix_and_strip",
+)
+
+include_prefix_no_coverage_test(
+    name = "include_prefix_and_strip_no_coverage_test",
+    expected_exposed_paths = _INCLUDE_PREFIX_AND_STRIP_PATHS,
+    expected_include_dir = "_virtual_includes/include_prefix_and_strip",
+    target_under_test = "//build/bazel/rules/cc/tests/src/include_prefix_lib:include_prefix_and_strip",
+)
+
+forwarding_headers_actions_test(
+    name = "forwarding_headers_actions_test",
+    target_under_test = "//build/bazel/rules/cc/tests/src/include_prefix_lib:forwarding_headers",
+)
+
 # Analysis tests to be run in the Fuchsia configuration.
 test_suite(
     name = "analysis_tests",
     tests = [
+        ":forwarding_headers_actions_test",
         ":fuchsia_only_overlap_propagation_test",
         ":fuchsia_shlib_pic_link_flag_test",
         ":fx_shlib_gn_outputs_novariant_test",
@@ -584,6 +642,11 @@ test_suite(
         ":fx_shlib_link_actions_test",
         ":fx_shlib_version_script_link_actions_test",
         ":headers_overlap_propagation_test",
+        ":include_prefix_and_strip_coverage_test",
+        ":include_prefix_and_strip_no_coverage_test",
+        ":include_prefix_only_coverage_cts_test",
+        ":include_prefix_only_coverage_test",
+        ":include_prefix_only_no_coverage_test",
         ":no_import_shlib_info_test",
         ":no_import_shlib_link_actions_test",
         ":no_import_version_script_link_actions_test",
@@ -807,6 +870,7 @@ filegroup(
         "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib.gn_outputs.novariant",
         "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib_version_script",
         "//build/bazel/rules/cc/tests/src/fx_shlib_consumer",
+        "//build/bazel/rules/cc/tests/src/include_prefix_lib:consumer",
         "//build/bazel/rules/cc/tests/src/shlib_consumer",
         "//build/bazel/rules/cc/tests/src/top_shlib",
         "//build/bazel/rules/cc/tests/src/zx_lib:build_only_tests",

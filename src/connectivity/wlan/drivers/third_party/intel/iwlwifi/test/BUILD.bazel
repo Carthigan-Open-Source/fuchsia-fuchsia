@@ -10,6 +10,7 @@ load(
     "fuchsia_test_component",
     "fuchsia_test_package",
 )
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 # List to hold the list of tests.
 iwlwifi_tests = []
@@ -22,7 +23,7 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-cc_library(
+fx_cc_library(
     name = "sim_library",
     srcs = [
         "fake-ucode-test.cc",
@@ -75,7 +76,7 @@ cc_library(
     ],
 )
 
-cc_library(
+fx_cc_library(
     name = "mock_function",
     hdrs = ["mock-function.h"],
     include_prefix = "third_party/iwlwifi/test",
