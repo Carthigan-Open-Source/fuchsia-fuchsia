@@ -19,6 +19,18 @@
             delivery: "on_readable",
         },
         {
+            // Unexposed capability used solely to escrow unbound `Loader`
+            // channels opened via `LoaderConnector` so they keep per-channel
+            // connection pooling when revived without altering legacy `Loader`.
+            protocol: "fuchsia.net.http.Loader-connected",
+            path: "/escrow/fuchsia.net.http.Loader-connected",
+            delivery: "on_readable",
+        },
+        {
+            protocol: "fuchsia.net.http.LoaderConnector",
+            delivery: "on_readable",
+        },
+        {
             protocol: "fuchsia.pkg.http.Client",
             delivery: "on_readable",
         },
@@ -32,7 +44,8 @@
             // The definition of idleness is:
             // - The main outgoing directory connection don't have pending requests.
             // - There are no additional outgoing directory connections.
-            // - The `fuchsia.net.http.Loader` connections don't have pending requests.
+            // - The `fuchsia.net.http.Loader` and `fuchsia.net.http.LoaderConnector`
+            //   connections don't have pending requests.
             // - There are no `fuchsia.net.http.LoaderClient` connections.
             config: "fuchsia.http-client.StopOnIdleTimeoutMillis",
             key: "stop_on_idle_timeout_millis",
@@ -57,6 +70,16 @@
             path: "/escrow/fuchsia.net.http.Loader",
         },
         {
+            protocol: "fuchsia.net.http.Loader-connected",
+            from: "self",
+            path: "/escrow/fuchsia.net.http.Loader-connected",
+        },
+        {
+            protocol: "fuchsia.net.http.LoaderConnector",
+            from: "self",
+            path: "/escrow/fuchsia.net.http.LoaderConnector",
+        },
+        {
             protocol: "fuchsia.pkg.http.Client",
             from: "self",
             path: "/escrow/fuchsia.pkg.http.Client",
@@ -66,6 +89,7 @@
         {
             protocol: [
                 "fuchsia.net.http.Loader",
+                "fuchsia.net.http.LoaderConnector",
                 "fuchsia.pkg.http.Client",
             ],
             from: "self",

@@ -4,16 +4,21 @@
 
 #![cfg(test)]
 
+use assert_matches::assert_matches;
 use component_events::events::*;
 use component_events::matcher::*;
 use fidl_fuchsia_net_http as http;
+use fidl_fuchsia_net_resources as fnet_resources;
 use fuchsia_async as fasync;
 use fuchsia_component_test::ScopedInstance;
 use futures::stream::FuturesUnordered;
-use futures::{FutureExt as _, StreamExt as _, select};
+use futures::{AsyncReadExt as _, FutureExt as _, StreamExt as _, select};
+use std::convert::Infallible;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use test_case::test_case;
 
 mod pkg;
@@ -38,9 +43,6 @@ async fn run_without_connecting<F: Future<Output = ()>>(
 ) {
     use futures::future::Either;
     use hyper::{Method, Response, StatusCode, header};
-    use std::convert::{Infallible, TryInto as _};
-    use std::net::{IpAddr, Ipv6Addr};
-    use std::sync::Arc;
 
     let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
     let listener = fasync::net::TcpListener::bind(&addr).expect("bind");
@@ -205,8 +207,6 @@ fn check_response_big(response: &http::Response) {
 }
 
 async fn check_body(body: Option<zx::Socket>, mut expected: &[u8]) {
-    use futures::AsyncReadExt as _;
-
     let body = body.expect("response did not include body socket");
     let mut body = fasync::Socket::from_socket(body);
 
@@ -216,16 +216,26 @@ async fn check_body(body: Option<zx::Socket>, mut expected: &[u8]) {
         assert_eq!(buf[..n], expected[..n]);
         expected = &expected[n..];
     }
+    assert_eq!(body.read(&mut buf).await.expect("failed to read EOF from response body socket"), 0);
+}
+
+fn start_loader_http(
+    loader: &http::LoaderProxy,
+    addr: SocketAddr,
+) -> impl Future<Output = ()> + use<> {
+    // `LoaderProxy::fetch` serializes and writes the request into the channel synchronously,
+    // allowing callers to pipeline the first request before handing `server_end` to `Connect`.
+    let fetch_fut = loader.fetch(make_request("GET", format!("http://{addr}"), None));
+    async move {
+        let response = fetch_fut.await.expect("failed to fetch");
+        let () = check_response(&response);
+        let http::Response { body, .. } = response;
+        let () = check_body(body, ROOT_DOCUMENT.as_bytes()).await;
+    }
 }
 
 async fn check_loader_http(loader: http::LoaderProxy, addr: SocketAddr) {
-    let response = loader
-        .fetch(make_request("GET", format!("http://{}", addr), None))
-        .await
-        .expect("failed to fetch");
-    let () = check_response(&response);
-    let http::Response { body, .. } = response;
-    let () = check_body(body, ROOT_DOCUMENT.as_bytes()).await;
+    start_loader_http(&loader, addr).await;
 }
 
 #[test_case("never_idle")]
@@ -233,6 +243,58 @@ async fn check_loader_http(loader: http::LoaderProxy, addr: SocketAddr) {
 #[fuchsia::test]
 async fn test_fetch_http(behavior: &str) {
     run(behavior, check_loader_http).await
+}
+
+#[test_case("never_idle")]
+#[test_case("idle_1ms")]
+#[fuchsia::test]
+async fn test_loader_connector_fetch_http(behavior: &str) {
+    let (addr, accept_count, _server) = start_counting_http_server();
+    let mut event_stream = EventStream::open().await.expect("open event stream");
+    let http_client = ScopedInstance::new(behavior.into(), HTTP_CLIENT_URL.into())
+        .await
+        .expect("create http-client");
+    let connector: http::LoaderConnectorProxy = http_client
+        .connect_to_protocol_at_exposed_dir()
+        .expect("failed to connect to LoaderConnector");
+    let (loader, loader_server_end) = fidl::endpoints::create_proxy::<http::LoaderMarker>();
+    let first_fetch = start_loader_http(&loader, addr);
+    connector
+        .connect(http::LoaderOptions::default(), loader_server_end)
+        .expect("failed to call LoaderConnector.Connect");
+    first_fetch.await;
+    if behavior == "idle_1ms" {
+        expect_started(&mut event_stream, &http_client.moniker()).await;
+        expect_stopped(&mut event_stream, &http_client.moniker()).await;
+
+        // Send `Start` on the escrowed `loader` and hold `keepalive_rx` before acknowledging
+        // `OnResponse`. That revives `loader` via `Loader-connected` and keeps an active
+        // `LoaderControlHandle` on `loader`'s stream so neither `http-client` nor `loader`'s 1ms
+        // stall timer can unbind and drop `session_client` between sequential `Fetch` calls.
+        let (keepalive_tx, keepalive_rx) =
+            fidl::endpoints::create_endpoints::<http::LoaderClientMarker>();
+        loader
+            .start(make_request("GET", format!("http://{addr}"), None), keepalive_tx)
+            .expect("call Start on escrowed Loader");
+        expect_started(&mut event_stream, &http_client.moniker()).await;
+        let _: zx::Signals = fasync::OnSignals::new(&keepalive_rx, zx::Signals::CHANNEL_READABLE)
+            .await
+            .expect("wait for OnResponse on revived Loader");
+
+        // The revived `Loader` must preserve per-channel TCP connection pooling rather than
+        // falling back to unpooled legacy mode, and the escrowed `LoaderConnector` must also
+        // remain usable.
+        assert_loader_reuses_connection(&loader, addr, &accept_count).await;
+
+        let (revived_loader, revived_loader_server) =
+            fidl::endpoints::create_proxy::<http::LoaderMarker>();
+        connector
+            .connect(http::LoaderOptions::default(), revived_loader_server)
+            .expect("call Connect on revived LoaderConnector");
+        check_loader_http(revived_loader, addr).await;
+
+        drop(keepalive_rx);
+    }
 }
 
 #[test_case("never_idle")]
@@ -313,6 +375,7 @@ async fn test_start_http(behavior: &str) {
         let () = check_body(body, ROOT_DOCUMENT.as_bytes()).await;
 
         let () = responder.send().expect("failed to respond");
+        check_loader_http(loader, addr).await;
     })
     .await
 }
@@ -594,6 +657,202 @@ async fn test_http_client_stops(behavior: &str) {
     .await
 }
 
+pub(crate) async fn expect_started(event_stream: &mut EventStream, moniker: &str) {
+    let _: Started = EventMatcher::ok()
+        .moniker(moniker)
+        .wait::<Started>(event_stream)
+        .await
+        .expect("wait for Started event");
+}
+
+pub(crate) async fn expect_stopped(event_stream: &mut EventStream, moniker: &str) {
+    let _: Stopped = EventMatcher::ok()
+        .stop(Some(ExitStatusMatcher::Clean))
+        .moniker(moniker)
+        .wait::<Stopped>(event_stream)
+        .await
+        .expect("wait for clean Stopped event");
+}
+
+fn counting_http_response() -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
+    hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::from_static(
+        ROOT_DOCUMENT.as_bytes(),
+    )))
+}
+
+pub(crate) fn start_counting_http_server() -> (SocketAddr, Arc<AtomicUsize>, fasync::Scope) {
+    let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+    let listener = fasync::net::TcpListener::bind(&addr).expect("bind");
+    let server_addr = listener.local_addr().expect("local address");
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_server = Arc::clone(&accept_count);
+
+    let scope = fasync::Scope::new();
+    let conn_scope = scope.to_handle();
+    let _: fasync::JoinHandle<()> = scope.spawn(async move {
+        let mut listener = listener;
+        loop {
+            let (next_listener, conn, _) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    log::info!("counting HTTP server accept failed: {e:?}");
+                    break;
+                }
+            };
+            listener = next_listener;
+            let _: usize = accept_count_server.fetch_add(1, Ordering::SeqCst);
+            let io = hyper_util::rt::TokioIo::new(fuchsia_hyper::TcpStream { stream: conn });
+            let service =
+                hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+                    Ok::<_, Infallible>(counting_http_response())
+                });
+            let _: fasync::JoinHandle<()> = conn_scope.spawn(async move {
+                if let Err(e) =
+                    hyper_util::server::conn::auto::Builder::new(fuchsia_hyper::Executor)
+                        .serve_connection(io, service)
+                        .await
+                {
+                    log::info!("counting HTTP server connection failed: {e:?}");
+                }
+            });
+        }
+    });
+
+    (server_addr, accept_count, scope)
+}
+
+/// Issues sequential fetches on `loader` until one completes without increasing `accept_count`,
+/// proving the channel reuses keep-alive TCP connections without racing `hyper-util`'s
+/// asynchronous `on_idle` pool return.
+async fn assert_loader_reuses_connection(
+    loader: &http::LoaderProxy,
+    addr: SocketAddr,
+    accept_count: &AtomicUsize,
+) {
+    const MAX_ATTEMPTS: usize = 10;
+    for _ in 0..MAX_ATTEMPTS {
+        let before = accept_count.load(Ordering::SeqCst);
+        check_loader_http(loader.clone(), addr).await;
+        let after = accept_count.load(Ordering::SeqCst);
+        if after == before {
+            return;
+        }
+    }
+    panic!("expected Loader to reuse a pooled TCP connection within {MAX_ATTEMPTS} fetches");
+}
+
+#[fuchsia::test]
+async fn test_loader_connector_connection_reuse() {
+    let (addr, accept_count, _server) = start_counting_http_server();
+    let http_client = ScopedInstance::new("never_idle".into(), HTTP_CLIENT_URL.into())
+        .await
+        .expect("create http-client");
+    let connector: http::LoaderConnectorProxy =
+        http_client.connect_to_protocol_at_exposed_dir().expect("connect LoaderConnector");
+
+    let (loader_a, loader_a_server) = fidl::endpoints::create_proxy::<http::LoaderMarker>();
+    connector.connect(http::LoaderOptions::default(), loader_a_server).expect("connect loader_a");
+    let (loader_b, loader_b_server) = fidl::endpoints::create_proxy::<http::LoaderMarker>();
+    connector.connect(http::LoaderOptions::default(), loader_b_server).expect("connect loader_b");
+
+    // Interleave requests while both Loaders remain open to verify per-channel pooling and
+    // isolation between concurrent channels.
+    assert_loader_reuses_connection(&loader_a, addr, &accept_count).await;
+    let accepts_after_a = accept_count.load(Ordering::SeqCst);
+    check_loader_http(loader_b.clone(), addr).await;
+    assert_eq!(accept_count.load(Ordering::SeqCst), accepts_after_a + 1);
+    assert_loader_reuses_connection(&loader_b, addr, &accept_count).await;
+
+    // Completing a `Start` request must leave the connected `Loader` open and preserve its pool.
+    let (start_tx, start_rx) = fidl::endpoints::create_endpoints::<http::LoaderClientMarker>();
+    loader_a
+        .start(make_request("GET", format!("http://{addr}"), None), start_tx)
+        .expect("call Start on loader_a");
+    let (start_resp, start_responder) = start_rx
+        .into_stream()
+        .next()
+        .await
+        .expect("expected OnResponse")
+        .expect("LoaderClient error")
+        .into_on_response()
+        .expect("expected OnResponse variant");
+    check_response(&start_resp);
+    check_body(start_resp.body, ROOT_DOCUMENT.as_bytes()).await;
+    start_responder.send().expect("ack OnResponse");
+    assert_loader_reuses_connection(&loader_a, addr, &accept_count).await;
+}
+
+/// Dropping `LoaderConnector` while a vended `Loader` has an in-flight `Start` call must keep
+/// `http-client` alive until the `LoaderClient` closes.
+#[fuchsia::test]
+async fn test_loader_connector_start_blocks_stop_after_connector_dropped() {
+    let (addr, _accept_count, _server) = start_counting_http_server();
+    let mut event_stream = EventStream::open().await.expect("open event stream");
+    let http_client = ScopedInstance::new("idle_1ms".into(), HTTP_CLIENT_URL.into())
+        .await
+        .expect("create http-client");
+    let connector: http::LoaderConnectorProxy =
+        http_client.connect_to_protocol_at_exposed_dir().expect("connect LoaderConnector");
+
+    let (loader, loader_server) = fidl::endpoints::create_proxy::<http::LoaderMarker>();
+    connector.connect(http::LoaderOptions::default(), loader_server).expect("connect loader");
+    drop(connector);
+
+    let (client_tx, client_rx) = fidl::endpoints::create_endpoints::<http::LoaderClientMarker>();
+    loader
+        .start(make_request("GET", format!("http://{addr}"), None), client_tx)
+        .expect("call Start on vended Loader");
+
+    expect_started(&mut event_stream, &http_client.moniker()).await;
+    let _: zx::Signals = fasync::OnSignals::new(&client_rx, zx::Signals::CHANNEL_READABLE)
+        .await
+        .expect("wait for OnResponse");
+
+    let mut stop_event = Box::pin(
+        EventMatcher::ok()
+            .stop(Some(ExitStatusMatcher::Clean))
+            .moniker(http_client.moniker())
+            .wait::<Stopped>(&mut event_stream)
+            .fuse(),
+    );
+    select! {
+        event = &mut stop_event => panic!("Unexpected stop event while LoaderClient open: {event:?}"),
+        _ = fasync::Timer::new(fasync::MonotonicDuration::from_millis(200)).fuse() => {},
+    };
+
+    drop(client_rx);
+    drop(loader);
+    let _: Stopped = stop_event.await.expect("wait for clean stop after LoaderClient closed");
+}
+
+#[fuchsia::test]
+async fn test_loader_connector_epitaphs() {
+    let http_client = ScopedInstance::new("never_idle".into(), HTTP_CLIENT_URL.into())
+        .await
+        .expect("create http-client");
+    let connector: http::LoaderConnectorProxy =
+        http_client.connect_to_protocol_at_exposed_dir().expect("connect LoaderConnector");
+
+    // Passing `network_token` before `SocketProviderConnector` binding is wired up closes
+    // the vended `Loader` with `ZX_ERR_NOT_SUPPORTED`.
+    let (token, _peer) = zx::EventPair::create();
+    let (loader, loader_server) = fidl::endpoints::create_proxy::<http::LoaderMarker>();
+    connector
+        .connect(
+            http::LoaderOptions {
+                network_token: Some(fnet_resources::NetworkToken { value: token }),
+                ..Default::default()
+            },
+            loader_server,
+        )
+        .expect("call LoaderConnector.Connect");
+    assert_matches!(
+        loader.take_event_stream().next().await,
+        Some(Err(fidl::Error::ClientChannelClosed { epitaph, .. }))
+            if epitaph == zx::Status::NOT_SUPPORTED
+    );
+}
+
 /// Tests that the `http-client` component doesn't stop if we configure it so.
 #[test_case("never_idle")]
 #[fuchsia::test]
@@ -717,4 +976,20 @@ async fn test_fetch_http_many_concurrent_connections_at_different_intervals(beha
         }
     })
     .await
+}
+
+#[fuchsia::test]
+async fn test_legacy_loader_does_not_pool_across_requests() {
+    let (addr, accept_count, _server) = start_counting_http_server();
+    let http_client = ScopedInstance::new("never_idle".into(), HTTP_CLIENT_URL.into())
+        .await
+        .expect("create http-client");
+    let loader: http::LoaderProxy =
+        http_client.connect_to_protocol_at_exposed_dir().expect("connect Loader");
+
+    // Legacy `fuchsia.net.http/Loader` opens a fresh `HttpsClient` per request rather than
+    // pooling keep-alive connections across requests on the channel.
+    check_loader_http(loader.clone(), addr).await;
+    check_loader_http(loader, addr).await;
+    assert_eq!(accept_count.load(Ordering::SeqCst), 2);
 }
